@@ -14,6 +14,13 @@ PATH="/some/other/python:$PATH"
 `python` runs `/some/other/python`, not the version from `mise.toml`. Move
 `mise activate` to the end of your shell startup file, or set
 `activate_aggressive = true` to keep mise's tools first.
+
+The same ordering applies to `mise exec`: directories before mise's shims on the
+caller's `PATH` stay ahead of mise's tool directories in the child environment.
+`mise exec -- node` resolves the program with mise's tools first, but a child
+that searches `PATH` itself (`/usr/bin/env node`, or a `mise exec -c` command)
+finds those directories first. Run `MISE_ACTIVATE_AGGRESSIVE=1 mise exec -- <command>`
+to put mise's tool directories first for that invocation.
 """
 env = "MISE_ACTIVATE_AGGRESSIVE"
 type = "Bool"
@@ -430,7 +437,8 @@ By default, mise looks for config files in the current directory and every
 parent up to the filesystem root. The search stops at a ceiling directory, which
 is not searched itself: with `MISE_CEILING_PATHS=/home/user`,
 `/home/user/projects/app/mise.toml` loads but `/home/user/mise.toml` does not.
-This matches Git's `GIT_CEILING_DIRECTORIES`.
+A ceiling that goes through a symlink also stops the search at the directory
+the link points to. This matches Git's `GIT_CEILING_DIRECTORIES`.
 
 `mise settings` and `mise settings add` refuse this setting, because mise
 reads it before config files load; put it in a `.miserc.toml` file or the
@@ -753,6 +761,24 @@ See [`download_cache`](#download_cache).
 env = "MISE_DOWNLOAD_CACHE_MAX_SIZE"
 type = "String"
 
+[enable_backends]
+default = []
+description = "Allowlist of backends mise may resolve and install tools with, such as `core` or `aqua`."
+docs = """
+When the list is empty, every backend is allowed. Once it has entries, a tool
+whose backend is not listed fails to resolve, and a registry shorthand skips to
+its next allowed backend. Core tools such as `node` use the `core` backend.
+[`disable_backends`](#disable_backends) still applies on top of this list. A
+vfox backend plugin is allowed by its plugin name.
+
+This checks the backend a tool is configured with, not tools a backend runs
+itself, such as the `node` that the `npm` backend uses.
+"""
+env = "MISE_ENABLE_BACKENDS"
+parse_env = "list_by_comma"
+rust_type = "Vec<String>"
+type = "ListString"
+
 [enable_tools]
 description = "Allowlist of configured tools mise uses; other tools are ignored."
 docs = """
@@ -1025,7 +1051,10 @@ A small download can be built to unpack to far more data than the disk holds:
 1 GiB of zeroes is under 1 KiB of bzip2. When mise unpacks a tool's archive or
 compressed file, it stops, and the install fails, once the output is larger
 than 256 MiB and more than this many times the size of the download. Tool
-archives rarely unpack to more than 10 times their size.
+archives rarely unpack to more than 10 times their size. A Homebrew bottle's
+files count at their full length, including the holes of a sparse file, and
+each hard link counts as a file of its own, since copying a bottle's config
+files or re-signing its binaries can write each name separately.
 
 Raise it for a tool that legitimately unpacks to more, such as an archive of
 mostly empty disk images. `0` means no limit.
@@ -1682,6 +1711,33 @@ env = "MISE_HISTORY_ALLOW_PLAINTEXT_HISTORY"
 global_only = true
 type = "Bool"
 
+[history.allow_secret_values]
+default = []
+description = "Values the secret scan of saved versions accepts, such as a known placeholder."
+docs = """
+Before a push, mise refuses to publish saved versions with lines that look like
+secrets. A value listed here is ignored by that scan when it is a whole value, so a
+file that holds a harmless placeholder such as `ctx7_api_key` stops blocking
+the sync, while the scan still covers everything else in it:
+
+```toml [~/.config/mise/config.toml]
+[settings.history]
+allow_secret_values = ["ctx7_api_key"]
+```
+
+Each entry is matched literally and has to be the whole value after `=` or `:`,
+not the key name or part of a longer value. A line that also holds another suspicious value is still refused. Unlike
+[`history.allow_plaintext_history`](#history.allow_plaintext_history), this does
+not skip the check for files that are now encrypted. mise ignores this setting
+in project config. See
+[Secrets in saved versions](/dotfiles/encryption.html#secrets-in-saved-versions).
+"""
+env = "MISE_HISTORY_ALLOW_SECRET_VALUES"
+global_only = true
+parse_env = "list_by_comma"
+rust_type = "Vec<String>"
+type = "ListString"
+
 [history.describe_command]
 default = ""
 description = "Command, such as an AI agent, that writes the description of each checkpoint the history watcher saves."
@@ -2064,11 +2120,11 @@ Versions without a vendor prefix, such as `java@21`, `java@lts` or
 Temurin), which keeps publishing quarterly updates for long-term-support
 releases.
 
-Earlier versions of mise defaulted to `openjdk`. jdk.java.net publishes OpenJDK
-builds only until the next feature release, so with that vendor `java@21` stays
-on 21.0.2. To keep the old behavior, set this to `openjdk`, or request
-`openjdk-21` explicitly. Temurin has no builds of Java 9, 10 or 12 through 15;
-request those with an `openjdk-` prefix.
+Set this to `openjdk` to install builds from jdk.java.net instead, or request
+`openjdk-21` explicitly. jdk.java.net publishes OpenJDK builds only until the
+next feature release, so with that vendor `java@21` stays on 21.0.2. Temurin
+has no builds of Java 9, 10 or 12 through 15; request those with an `openjdk-`
+prefix.
 
 Installed versions are not changed: a version such as `21.0.2` installed from
 OpenJDK keeps resolving to that OpenJDK build when the current vendor does not
@@ -2286,7 +2342,7 @@ Neither mode creates lockfiles; set [`lockfile = true`](#lockfile) or run
 [Complete lockfile generation](/dev-tools/mise-lock-reference.html#complete-lockfile-generation).
 
 ::: warning
-`merge` is deprecated. mise will start warning about it in 2027.4.0 and remove it in
+`merge` is deprecated. mise warns about it from 2027.4.0 and removes it in
 2027.10.0. Remove `lockfile_mode` to use the default `generate` mode.
 :::
 """
@@ -2407,6 +2463,11 @@ type = "Bool"
 
 [netrc_file]
 description = "Path of the netrc file to use instead of `~/.netrc` (`%USERPROFILE%\\_netrc` on Windows)."
+docs = """
+An absolute path, or one that starts with `~/` for the home directory. mise
+ignores a relative path with a warning and uses no netrc file, since it would
+name a file in whichever directory mise runs in.
+"""
 env = "MISE_NETRC_FILE"
 optional = true
 type = "Path"
@@ -2880,6 +2941,23 @@ parse_env = "list_by_colon"
 rc = true
 type = "ListString"
 
+[packslip.compinit]
+default = true
+description = "Let zsh activation run `compinit -i` to register packslip completions when `compdef` is not defined yet."
+docs = """
+Packslip completions are registered with zsh's `compdef`. When `compdef` does
+not exist yet, `mise activate zsh` runs `compinit -i` itself so registration
+can proceed. A plugin manager that defers `compinit` (zinit, for example) then
+runs it a second time, and mise's run writes the default `~/.zcompdump`.
+
+Set this to `false` to skip registration while `compdef` is missing instead.
+Completions for packslip tools register once a later prompt finds `compdef`
+defined. A `compinit` that is already loaded but left `_comps` as a plain array
+is still repaired.
+"""
+env = "MISE_PACKSLIP_COMPINIT"
+type = "Bool"
+
 [packslip.exec]
 default = false
 description = "Let packslip tools run their own executable at install time to generate resources, such as an agent skill."
@@ -2948,7 +3026,8 @@ paranoid = ["env_files"]
 - `plugins`: mise refuses to install an unregistered community plugin by short
   name.
 - `provenance`: [`locked_verify_provenance`](#locked_verify_provenance) is turned
-  on, and a "no attestations" answer from mise-versions is confirmed with GitHub.
+  on, and a "no attestations" or "no release list" answer from mise-versions is
+  confirmed with GitHub.
 
 From the environment, `MISE_PARANOID=1` selects every category and
 `MISE_PARANOID=config,env_files` selects those listed. An unknown category is an
@@ -3080,6 +3159,26 @@ env = "MISE_PRUNE_EXCLUDE"
 parse_env = "set_by_comma"
 rust_type = "BTreeSet<String>"
 type = "SetString"
+
+[prune.forget_unused_after]
+default = "90d"
+description = "Forget a tracked config or tool stub that no mise command has loaded for this long."
+docs = """
+mise records each config file it loads and each tool stub it runs, and
+`mise prune` and `mise upgrade` keep the tool versions those still use. A
+project you have not used in this long stops protecting its versions, so they
+can be pruned; the next mise command run in that project tracks it again, and
+`mise install` reinstalls any that were pruned. Set to `0s` to keep tracking
+until the file is deleted. mise records a use to within a day, so a value under a day counts as a day.
+
+A tracked file that no longer exists stops protecting its versions at once and
+is forgotten after a week without use, whatever this is set to, so a project
+that is only away for a while is not lost. `mise prune` forgets it straight
+away.
+"""
+env = "MISE_PRUNE_FORGET_UNUSED_AFTER"
+global_only = true
+type = "Duration"
 
 [pypi.keyring_provider]
 description = "Read a `pypi:` index password from a `keyring` command when the index URL names a user but no password."
@@ -3355,7 +3454,6 @@ mise applies them through ruby-build, or ruby-install when
 patched.
 """
 env = "MISE_RUBY_APPLY_PATCHES"
-global_only = true
 optional = true
 type = "String"
 
@@ -4471,8 +4569,14 @@ cpu = "8"
 Set it once per machine, in the global config, rather than per project: runs
 that disagree on how many slots a pool has can exceed the smaller number
 between them. A task whose `count` is above the pool's slots takes all of them.
+
+`mise settings set task.lock_pools.cpu 8` sets one pool and keeps the others.
+`MISE_TASK_LOCK_POOLS` takes `cpu=8,gpu=1` or a JSON object such as
+`{"cpu":"8"}`, so one run can size a pool without a config file.
 """
+env = "MISE_TASK_LOCK_POOLS"
 optional = true
+parse_env = "parse_lock_pools"
 type = "IndexMap<String, String>"
 
 [task.lock_timeout]
@@ -4783,6 +4887,31 @@ GNOME Terminal and Ptyxis, and not to Alacritty, WezTerm or kitty.
 env = "MISE_TERMINAL_PROGRESS"
 type = "Bool"
 
+[tool_request_limit]
+default = 1000
+description = "How many tool versions a config file, and the config files together, may request."
+docs = """
+mise resolves every tool version the config files request each time it builds
+the toolset, which under `mise activate` is on every prompt. `.tool-versions`,
+idiomatic version files and plain `[tools]` entries load without trust, so a
+checkout could otherwise make each prompt take seconds or gigabytes of memory
+with a file that asks for a huge number of versions.
+
+A config file that requests more than this many tool versions fails to load,
+and `mise use` refuses to save one. When the files together request more, the
+closest files win and mise ignores the tools that would take the count over,
+with a warning. A tool's versions count only in the highest-priority file that
+names it. Real configs request tens of versions.
+
+Raise it if a setup of yours legitimately requests more. `0` means no limit; a
+negative value keeps the default of 1000, with a warning.
+This setting is only read from the environment and the global config, so a
+project's `mise.toml` cannot raise it.
+"""
+env = "MISE_TOOL_REQUEST_LIMIT"
+global_only = true
+type = "Integer"
+
 [tool_update.check_duration]
 default = "24h"
 description = "How often mise checks for a newer version of a global tool that sets `auto_update = true`, or of every global tool with `tool_update.global_auto = true`."
@@ -4816,6 +4945,30 @@ global_only = true
 rust_type = "AutoUpdate"
 type = "BoolOrString"
 
+[tool_update.self_update_first]
+default = false
+description = "Update mise before automatic tool updates, and skip the tools if that fails."
+docs = """
+With `true`, each automatic tool update pass, whether from a shell prompt or
+the `tool-update` service, first checks for a newer mise release the way
+[`self_update.auto`](#self_update.auto) does, using its
+[`check_duration`](#self_update.check_duration), and installs it. The tools
+then update with the new mise. If the mise update fails, the tools are skipped
+until the next interval and the error is reported by `mise doctor`.
+It needs `self_update.auto` to be on, and is skipped in CI, in offline and
+prefer-offline modes, and for installations whose packager disabled
+self-update. See [Automatic tool updates](/dev-tools/#automatic-tool-updates).
+
+```toml
+[settings]
+self_update.auto = true
+tool_update.self_update_first = true
+```
+"""
+env = "MISE_TOOL_UPDATE_SELF_UPDATE_FIRST"
+global_only = true
+type = "Bool"
+
 [trace]
 description = "Set the log level to trace."
 env = "MISE_TRACE"
@@ -4845,6 +4998,11 @@ They override trust prompts you declined and `mise trust --ignore`, but
 [`ignored_config_paths`](#ignored_config_paths) still stops configs from
 loading. Paranoid mode still trusts these paths, without tying trust to file
 contents. See [Trust by path](/security.html#trust-by-path).
+
+Write entries as absolute paths or with a leading `~/`. A relative entry is
+ignored with a warning: it would name a different directory wherever mise
+runs, and the directory mise runs in must not decide what is trusted.
+`mise settings add trusted_config_paths .` stores the directory you run it in.
 
 mise first compares each entry as written with the config's canonical path,
 which needs no filesystem lookup. Only if none match does it resolve the
@@ -5014,8 +5172,9 @@ User-Agent. When mise runs in CI, these requests also send an
 The host's request logs record each request's IP address, path and query,
 User-Agent, and time. They are kept in private storage for up to 35 days and
 then deleted automatically. A nightly job turns them into usage counts, such
-as monthly active users and installs per tool, keyed by a salted hash of the IP
-address.
+as monthly active users and how many machines looked up each tool, keyed by a
+salted hash of the IP address. mise sends nothing to the host beyond the
+requests it needs to list and install tools; it does not report installs.
 
 Set this to `false` to stop these requests. mise still downloads Python's list
 of precompiled builds from this host; see
@@ -5029,28 +5188,15 @@ type = "Bool"
 
 [use_versions_host_track]
 default = true
-description = "Send download statistics to mise-versions after installing a tool."
+description = "[no effect] mise no longer reports installs to mise-versions."
 docs = """
-After a successful install of a core or registry tool, mise reports it to
-[mise-versions](https://mise-versions.jdx.dev), which shows tool popularity.
-Set this to `false` to opt out. Nothing is sent when
-[`use_versions_host`](#use_versions_host) is `false`.
+This setting has no effect: mise no longer sends install reports. Older mise
+releases reported each install of a core or registry tool to
+[mise-versions](https://mise-versions.jdx.dev), and setting this to `false`
+turned that off.
 
-The report is a `GET https://mise-versions.jdx.dev/t` request whose query
-parameters carry:
-
-- the tool name, its full backend identifier such as `aqua:BurntSushi/ripgrep`
-  (with any URL credentials, query string, and fragment removed, and left out
-  when a URL in it cannot be parsed), and the version
-- the OS and architecture
-
-The request also sends the mise version and invoking shell, in the User-Agent,
-and whether it runs in CI.
-
-The host's request logs store the report with your raw IP address, User-Agent,
-and time in private storage for up to 35 days, then delete it automatically. A
-nightly job counts installs from these logs, keyed by a salted hash of the IP
-address.
+mise still accepts the setting without a warning, so a config shared with older
+mise releases can keep `false` to opt them out.
 """
 env = "MISE_USE_VERSIONS_HOST_TRACK"
 type = "Bool"
@@ -5152,11 +5298,11 @@ env = "MISE_WINDOWS_SHIM_MODE"
 type = "String"
 
 [write_targets.dotfiles]
-description = "Global config file where `mise dot add` creates new `[dotfiles]` entries."
+description = "Global config file where `mise dot add` and `mise dot track` create new `[dotfiles]` entries."
 docs = """
-`mise dot edit` uses it too when it adds an entry. `mise dot track` does not:
-it writes new track entries to the global `config.toml`, or to
-`conf.d/dotfiles-tracking.toml` when another entry already manages the target.
+`mise dot edit` uses it too when it adds an entry. `mise dot track` writes a
+new track entry for a target that another entry already manages to
+`conf.d/dotfiles-tracking.toml` instead.
 Existing entries stay in the file that declares them. The path may be absolute,
 start with `~/`, or be relative to the `config_root` of the config file that sets it, and may use
 templates such as `{{ config_source | dirname }}`. It must name a file that mise loads from the global config

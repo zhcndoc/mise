@@ -53,10 +53,12 @@ impl En {
             allow_read: vec![],
             allow_write: vec![],
             allow_net: vec![],
+            allow_connect_port: vec![],
             allow_unix: vec![],
             allow_env: vec![],
             secrets: vec![],
             secrets_all: false,
+            native_shim_completion: false,
         }
         .run()
         .await

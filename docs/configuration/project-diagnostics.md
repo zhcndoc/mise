@@ -95,7 +95,7 @@ run = 'test -n "$(examplectl config get project)"'
 hint = "examplectl config set project <name>"
 ```
 
-`examplectl:auth` 失败时，`examplectl:project` 会标记为 `blocked`：不会运行该检查，也不会显示其提示。依赖项以 `fail`、`error`、`skipped`（被 `os` 排除）或 `blocked` 结束时，其依赖检查都会被阻止。未设置 `depends` 的检查仍按原方式运行。`depends` 指定了未知检查，或检查之间出现循环依赖时，会报错且不运行任何检查。
+`examplectl:auth` 失败时，`examplectl:project` 的状态为 `blocked`，此时不会运行或显示提示。依赖项最终状态为 `fail`、`error`、`skipped`（被 `os` 排除）或 `blocked` 时，依赖它的检查都会被阻止。如果 `depends` 指定了未知检查，或检查之间存在循环依赖，则会报错且不会运行任何检查。
 
 ## What a check sees
 
@@ -118,7 +118,6 @@ Each check ends with one of these statuses:
 | `pass`    | The command exited with status 0.                                                                                                                                                  |
 | `fail`    | The command exited with another status. A shell that reports a missing command this way also counts as `fail`.                                                                     |
 | `error`   | mise could not run or finish the check: a timeout, too much output, invalid options, a shell that failed to start, or an unavailable project environment.                          |
-| `blocked` | 依赖的检查未通过，因此没有运行此检查。`blocked` 本身不会导致整体运行失败：依赖项为 `fail` 或 `error` 时会失败，但依赖项为 `skipped` 时不会。 |
 | `blocked` | A check named in `depends` did not pass, so the command was not run. `blocked` does not fail the run by itself: a `fail` or `error` dependency does, but a `skipped` one does not. |
 | `skipped` | The check's `os` selection excludes this machine.                                                                                                                                  |
 

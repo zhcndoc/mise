@@ -23,15 +23,15 @@ socialDescription: "安装、更新和移除为 mise 添加工具、环境变量
 ## 插件类型 {#choose-a-plugin-type}
 
 | 类型            | 提供内容                                                     | 使用方式                                                       | 开发指南                                                    |
-| --------------- | ------------------------------------------------------------ | -------------------------------------------------------------- | ----------------------------------------------------------- |
+| --------------- | ---------------------------------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------- |
 | 工具            | 单个工具及其版本                                             | `[tools]` `my-tool = "1.2.0"`                                  | [工具插件](/tool-plugin-development.html)                   |
 | 后端            | 使用同一前缀的一系列工具                                     | `[tools]` `"my-backend:some-tool" = "1.2.0"`                   | [后端插件](/backend-plugin-development.html)                |
 | 环境            | 环境变量和 `PATH` 条目；不安装任何内容                       | `[env]` `_.my-env-plugin = { api_url = "..." }`                | [环境插件](/env-plugin-development.html)                   |
 | 包管理器        | 由其他程序（如 VS Code）管理的软件包                         | `[bootstrap.packages]` `"vscode:ms-python.python" = "latest"` | [包管理器插件](/package-plugin-development.html)           |
+| 设置 | 其他程序的设置，例如 Linux 桌面 | `[bootstrap.settings.desk]` `appearance.blur = true` | [设置插件](/settings-plugin-development.html) |
 | asdf（旧版）    | 通过 Shell 脚本管理单个工具；仅支持 Linux 和 macOS            | `[tools]` `my-tool = "1.2.0"`                                  | [asdf 插件（旧版）](/asdf-legacy-plugins.html)              |
 
-Lua 插件属于 [vfox](https://vfox.dev) 插件：工具插件使用 vfox 钩子，因此大多数 vfox 插件都能在
-mise 中使用。后端、环境和包管理器钩子是 mise 新增的功能，vfox CLI 不会运行这些钩子。
+Lua 插件属于 [vfox](https://vfox.dev) 插件。工具插件使用 vfox 钩子，因此大多数 vfox 插件都可在 mise 中运行。后端、环境、包管理器和设置钩子是 mise 扩展，vfox CLI 不运行它们。
 
 Linux、macOS 和 Windows 版 mise 都内置 Lua 运行时。插件仍需通过所选下载项和运行的程序决定支持
 哪些平台。asdf 插件使用 Shell 脚本，mise 不会在 Windows 上运行基于 asdf 的工具。
@@ -168,10 +168,7 @@ mise use my-backend:some-tool@1.0.0
 _.my-env-plugin = { api_url = "https://api.example.com", debug = true }
 ```
 
-`mise env` 会显示插件设置的变量。mise 会自行读取两个键，不会将它们传给插件：设置
-`tools = true` 后，指令会在已配置工具加入 `PATH` 后运行；设置 `redact = true` 后，变量值会按
-[敏感信息隐藏](/environments/secrets/#redaction)处理。添加指令前，请先安装插件或在 `[plugins]`
-中列出它；参阅[故障排除](#troubleshooting)。
+`mise env` 会显示插件设置的变量。有两个键由 mise 自己处理，不会传给插件。`tools = true` 会在配置的工具加入 `PATH` 后运行指令，`redact = true` 将值标记为需[遮盖](/environments/secrets/#redaction)。添加指令前，请安装插件或将其列在 `[plugins]` 中。mise 会跳过找不到插件的指令并发出警告，详见[故障排查](#troubleshooting)。
 
 ### 包管理器插件 {#package-plugins}
 
@@ -200,7 +197,7 @@ my-tool = { version = "2.0.0", mirror = "https://mirror.example.com" }
 ```
 
 `os`、`depends`、`install_env`、`lazy`、`lazy_bins` 和 `auto_update` 由 mise 自行处理；参阅
-[工具选项](/dev-tools/#tool-options)。其他所有选项都会传给插件，包括 mise 也会处理的
+[工具选项](/dev-tools/tool-options.html)。其他所有选项都会传给插件，包括 mise 也会处理的
 `postinstall` 和 `minimum_release_age`。Lua 钩子可从 `ctx.options` 读取选项。安装、卸载和环境钩子，
 以及作用于某个已安装版本的 asdf 脚本，还能通过 `MISE_TOOL_OPTS__` 环境变量读取这些选项；此处
 示例为 `MISE_TOOL_OPTS__MIRROR`。详见[工具插件选项](/tool-plugin-development.html#tool-options)。
@@ -255,10 +252,10 @@ Lua 工具插件；[asdf 插件（旧版）](/asdf-legacy-plugins.html)说明了
 ## 故障排除 {#troubleshooting}
 
 | 现象                                                                   | 处理方法                                                                                                                                                                    |
-| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `mise plugins install` 克隆失败                                         | 使用 `git ls-remote <url>` 检查 URL 和 ref；私有仓库还需检查 Git 凭据。                                                                                                      |
 | `Plugin my-tool already installed` 且没有变化                           | 使用 URL 或 `[plugins]` 配置运行 `mise plugins install --force my-tool`。                                                                                                   |
 | 提示插件与 `[plugins]` 配置不匹配                                       | 运行 `mise plugins install --force my-tool`，根据 `[plugins]` 配置重新安装。                                                                                                  |
 | 工具安装失败                                                             | 运行 `MISE_DEBUG=1 mise install my-tool@2.0.0` 查看插件输出。确认插件支持当前平台，且所需程序均已安装。                                                                        |
-| 项目中的每条命令都报 `Invalid version: my-env-plugin`                    | `_.my-env-plugin` 指定的环境插件尚未安装。请在 `[plugins]` 中列出，或切换到其他目录运行 `mise plugins install` 或 `mise plugins link`。                                       |
+| 以 `skipping env plugin my-env-plugin` 开头的警告 | `_.my-env-plugin` 指定的环境插件尚未安装，且 mise 不知道从哪里获取它，因此未设置变量。请将其列在 `[plugins]` 下，或运行 `mise plugins install my-env-plugin <git-url>` 或 `mise plugins link`。 |
 | 环境插件设置的变量缺失                                                   | 运行 `mise env`，并确认 `mise plugins ls` 中存在与指令同名的插件。`mise env` 输出可能包含机密信息，请勿粘贴到 issue 中。                                                     |

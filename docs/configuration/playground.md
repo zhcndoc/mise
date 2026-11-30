@@ -4,6 +4,8 @@ description: "在浏览器中编写 mise.toml：悬停查看键的说明，获�
 
 # mise.toml 在线编辑器
 
+在浏览器中编辑这份 `mise.toml`，可以先试用配置键，再将它们添加到项目中。
+
 ```toml editor share
 min_version = "2026.10.0"
 

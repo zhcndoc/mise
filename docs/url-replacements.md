@@ -35,7 +35,9 @@ socialDescription: "重写 mise 请求的 URL，通过镜像或代理获取下�
 
 ## 规则匹配方式
 
-普通匹配键可以匹配 URL 中的任意位置，包括路径和查询字符串，并替换所有匹配项。`github.com` 也会匹配 `api.github.com` 和 `github.com.example.org`。如需只匹配一个主机，请包含协议和末尾斜杠，例如 `https://github.com/`。
+普通键可以匹配 URL 中的任意位置，包括路径和查询字符串，所有匹配都会替换。`github.com` 也会匹配 `api.github.com` 和 `github.com.example.org`。要匹配特定主机，请包含协议和结尾斜杠，例如 `https://github.com/`。如果这段文本出现在另一主机 URL 的路径或查询字符串中，仍会匹配。只有以 `^` 锚定的正则表达式才仅匹配 URL 开头。
+
+规则匹配时会去除 URL 自带的 `user:password@`。因此，`https://github.com/` 也能匹配 `https://user:token@github.com/...`，捕获组不会包含登录信息。
 
 以 `regex:` 开头的键会被视为正则表达式；详见[正则规则](#regex-rules)。
 
@@ -100,9 +102,21 @@ URL 替换是路由规则，不是允许列表。如果必须禁止流量访问�
 
 ## 凭据
 
-规则将请求发送到其他主机时，mise 会移除原主机对应的凭据：`Authorization` 标头、Cookie、API key 标头，以及 URL 中的 `user:password`。如果新主机有对应的 [netrc](#netrc) 凭据，mise 随后会添加这些凭据。主机不变的规则会保留原凭据。
+规则将请求发送到另一台服务器（不同主机，或同一主机的其他端口）时，mise 会移除发给原 URL 的凭据，包括 `Authorization`、`Proxy-Authorization` 和 `Cookie` 头、名称表明是 API 密钥、令牌、密钥或凭据的请求头，以及原 URL 中的 `user:password`。目标是不同主机时，会附加该主机的 [netrc](#netrc) 凭据（如果存在）。目标是同一主机的其他端口时，则不会附加任何凭据。如果规则保留主机和端口，凭据会保留，包括只在各自默认端口之间切换 HTTP 与 HTTPS 的规则。
 
-通过规则将 HTTPS 请求改写为普通 HTTP 后，mise 会拒绝发送凭据，无论凭据来自原始请求还是写在规则中。不携带凭据的降级请求可以发送；从新主机对应的 netrc 条目获取凭据时也可以发送。这些规则同样适用于 GitHub 证明请求和 Conda channel。对于 Sigstore TUF 元数据，mise 会忽略此类改写并保留默认 HTTPS URL。
+替换文本含有 `user:password@` 的规则，仅当改写后的 URL 将其作为自己的登录信息，并使用替换文本指定的协议、主机和端口时才适用。如果键匹配其他位置，例如另一主机 URL 的路径或查询字符串，mise 会跳过该规则并尝试下一条，避免将登录信息带入发往其他服务器的请求。
+
+HTTPS 降级为 HTTP 的改写，仅在请求仍会通过明文 HTTP 发送下列凭据时被拒绝：
+
+- 规则保留主机和端口时，原始请求的凭据。
+- 写在规则自身的 `user:password`，无论它指定哪个主机。
+- 规则保留主机和端口时，原主机的 netrc 登录信息。
+
+其他降级仍会执行。发往原主机另一个端口的请求不带上述凭据，发往其他主机的请求则会携带该主机的 netrc 登录信息（如果有）。netrc 以主机为键，即使不执行改写，它也会把登录信息发送到该主机的明文 HTTP URL。这些规则同样适用于 Conda 频道。对于 GitHub 构件证明请求，规则改换主机时，mise 会移除 GitHub 令牌。如果 HTTPS 降级时目标主机相同，mise 会拒绝该改写。对于 Sigstore TUF 元数据，mise 会忽略这种改写，继续使用默认 HTTPS URL。
+
+::: warning
+mise 不会自动移除查询字符串中的凭据。查询中的令牌（例如签名 URL 的签名）会到达替换服务器，除非规则本身改写或移除了它。降级后它会通过明文 HTTP 发送。请勿将签名 URL 或查询字符串含有密钥的 URL 改写到 `http://`。
+:::
 
 请勿将凭据写入替换 URL，以免它们出现在日志中。请求只能转发到同时受信任且可安全交付制品和凭据的服务器。
 
@@ -118,7 +132,8 @@ machine mirror.example.com
 
 在 Unix 上，请使用 `chmod 600 ~/.netrc` 限制该文件的权限。
 
-netrc 凭据是备用凭据：如果已有 `Authorization` 标头，则优先使用该标头。规则更改主机后，新主机的 netrc 凭据会替换该标头。规则只更改路径或查询字符串时，则会保留现有 `Authorization`。上游令牌的来源请参阅 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。
+netrc 凭据用于回退，已有 `Authorization` 头优先。规则改换主机时会移除该请求头，并使用新主机的 netrc 凭据。如果切换到同一主机的另一个端口，会移除请求头且不添加 netrc 凭据，因为 netrc 条目按主机指定，不区分各端口上的服务器。只更改路径或查询字符串则会保留已有的 `Authorization`。
+上游令牌的来源见 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。
 
 ## 通过环境变量设置规则
 

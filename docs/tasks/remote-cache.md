@@ -20,7 +20,7 @@ mise 通过 HTTPS 使用第 1 版[远程缓存协议](/tasks/remote-cache-protoc
 cargo install --git https://github.com/jdx/mr-boxington-cache
 ```
 
-同一仓库曾以 `jdx/mise-cache` 名称发布 `mise-cache` 0.1 版本。这些版本预期接收 `mise-cache-*` 请求头，而 mise 发送的是 `mbx-cache-*`，因此会拒绝 mise 的请求。
+请勿使用 crates.io 或仓库 `v0.1` 标签中的 `mise-cache` 0.1 发行版。它们需要 `mise-cache-*` 请求头，会拒绝 mise 发送的 `mbx-cache-*` 请求。
 
 ## 配置 mise
 
@@ -106,14 +106,14 @@ mise 会将 token 保存在内存中，并在过期前刷新。请配置服务�
 
 命名空间中的所有读取者都可以读取其中缓存条目的全部内容。上传的条目包括：
 
-- mise 用于计算缓存键的操作描述。它包含任务名称、`run` 条目、参数、Shell、输出模式、目录、源文件哈希、解析后的工具版本、操作系统和体系结构。它还会列出已缓存依赖项的缓存键，以及每个 `cache.command_inputs` 命令的文本和命令输出哈希。此外还包含任务自身 `env` 条目的值、`cache.env` 或 `task_config.global_env` 中列出的所有变量值，以及任务可以访问的所有 mise 变量值，包括 `[vars]` 和任务的 `vars`。
+- mise 会将操作描述的哈希用作缓存键。描述包含任务名、`run` 条目、shell、输出模式、目录、来源哈希、解析后的工具版本、操作系统和架构。它列出已缓存依赖的缓存键，以及各 `cache.command_inputs` 命令的原文和输出哈希。参数和变量值只以 BLAKE3 摘要出现。描述会列出任务的 `env` 条目、`cache.env` 或 `task_config.global_env` 中的变量，以及任务从 `[vars]` 和自身 `vars` 获取的所有 mise 变量，并标明各环境变量是否已设置。
 - 任务捕获的 stdout 和 stderr；mise 会先应用[脱敏规则](/environments/secrets/#redaction)。
 - 每个已声明的输出文件。
 
 源文件不会上传，只会上传其哈希值。
 
 ::: danger 操作描述中包含秘密信息
-mise 会将变量值和命令输入文本原样写入操作描述，不会对它们应用 `redact = true` 或 `redactions`。不要将秘密放在已缓存任务的 `env`、`{ task = ... }` 运行条目的 `env`、`cache.env` 或 `task_config.global_env` 中列出的变量、`vars`，或命令输入中。请改为通过作业环境提供凭据；如果任务运行在环境沙箱中，请将对应变量列入 [`pass_through_env`](/tasks/caching.html#environment-variables-and-cache-keys)。
+mise 将 `run` 条目和命令输入文本原样写入操作描述，包括 `{ task = ... }` 中的 `args` 和 `env`。`redact = true` 和 `redactions` 不适用于这些内容，请勿在其中放置密钥。摘要不加盐，因此能够读取该命名空间的人可以验证猜测的短值或可预测的参数及变量值。请通过作业环境提供凭据，在环境沙箱内运行任务时将凭据列于 [`pass_through_env`](/tasks/caching.html#environment-variables-and-cache-keys)。
 :::
 
 日志脱敏只能捕获 mise 已知的值。任务仍可能打印未知凭据或将其写入输出文件，因此只有在日志和输出可安全地与命名空间中所有读取者共享时，才应缓存此类任务。

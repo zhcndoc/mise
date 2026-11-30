@@ -7,11 +7,11 @@ use crate::backend::Backend;
 use crate::config::SettingsExt;
 use crate::config::{Alias, Config};
 use crate::plugins::VERSION_REGEX;
-use crate::semver::split_version_prefix;
+use crate::semver::{split_version_prefix, version_sort_key};
 use crate::toolset::{
     ConfigScope, ResolveOptions, ToolRequest, Toolset, ToolsetBuilder, install_state,
 };
-use crate::{env, file};
+use crate::{dirs, env, file};
 use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -39,8 +39,8 @@ pub(crate) async fn rebuild_for_backends(
             .into_iter()
             .map(move |installs_dir| (backend.clone(), installs_dir))
     });
-    run_all_rebuilds(rebuilds, |(backend, installs_dir)| {
-        let shared = installs_dir != backend.ba().installs_path();
+    let rebuilt = run_all_rebuilds(rebuilds, |(backend, installs_dir)| {
+        let shared = !is_own_installs_dir(backend.ba(), &installs_dir);
         let global = if shared {
             system.as_ref()
         } else {
@@ -53,7 +53,10 @@ pub(crate) async fn rebuild_for_backends(
                 installs_dir.display()
             )
         })
-    })
+    });
+    // A link may now stand where a directory was, or the other way around.
+    crate::toolset::install_state::forget_installed_checks();
+    rebuilt
 }
 
 /// The tools global and system config select, resolved against what is
@@ -119,6 +122,13 @@ fn install_dirs_for(backend: &Arc<dyn Backend>) -> Vec<PathBuf> {
     dirs
 }
 
+/// Whether `installs_dir` is this tool's dir in the user's own installs root.
+/// `installs_path()` cannot say: install state points a tool installed only in
+/// a shared dir at that shared dir.
+fn is_own_installs_dir(ba: &crate::args::BackendArg, installs_dir: &Path) -> bool {
+    installs_dir == dirs::INSTALLS.join(ba.tool_dir_name())
+}
+
 fn rebuild_symlinks_in_dir(
     config: &Config,
     ts: &Toolset,
@@ -126,7 +136,7 @@ fn rebuild_symlinks_in_dir(
     backend: &Arc<dyn Backend>,
     installs_dir: &Path,
 ) -> Result<()> {
-    if installs_dir == backend.ba().installs_path() {
+    if is_own_installs_dir(backend.ba(), installs_dir) {
         crate::install_layout::resolver::heal_links(backend.ba());
     }
     let concrete_installs = concrete_installs_in_dir(backend, installs_dir);
@@ -279,7 +289,7 @@ fn list_symlinks_for_dir(
     // name is the user's and stays untouched.
     let global_link = installs_dir.join(GLOBAL_LINK);
     if std::fs::symlink_metadata(&global_link).is_err() || is_runtime_symlink(&global_link) {
-        let shared = installs_dir != backend.ba().installs_path();
+        let shared = !is_own_installs_dir(backend.ba(), installs_dir);
         // A shared dir this process can neither write nor elevate for cannot
         // take a new target or a new link: writing would only fail the install.
         let frozen = shared && !can_modify(installs_dir);
@@ -321,7 +331,7 @@ fn list_symlinks_for_dir(
     }
     symlinks = symlinks
         .into_iter()
-        .sorted_by_cached_key(|(k, _)| (Versioning::new(k), k.to_string()))
+        .sorted_by_cached_key(|(k, _)| (version_sort_key(k), k.to_string()))
         .collect();
     symlinks
 }
@@ -426,7 +436,7 @@ fn installed_versions_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) ->
         .into_iter()
         .filter(|v| !is_install_incomplete(backend, installs_dir, v))
         .filter(|v| !VERSION_REGEX.is_match(v) && !backend.is_backend_prerelease(v))
-        .sorted_by_cached_key(|v| (Versioning::new(v), v.to_string()))
+        .sorted_by_cached_key(|v| (version_sort_key(v), v.to_string()))
         .collect()
 }
 

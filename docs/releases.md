@@ -11,7 +11,7 @@ import Releases from '@jdxcode/docs-releases/Releases.vue';
 import { data } from './releases.data';
 </script>
 
-mise 每周会发布数个版本。若要更新，请运行 `mise self-update`，或使用安装 mise 的包管理器；详见[更新 mise](/installing-mise.html#updating)。
+本页列出 mise 的各个发行版、所含变更及解决的问题，并说明版本号的规则。mise 每周发布多个版本。要更新，可运行 `mise self-update` 或使用最初安装 mise 的包管理器，详见[更新 mise](/installing-mise.html#updating)。
 
 ## 版本时间线 {#timeline}
 

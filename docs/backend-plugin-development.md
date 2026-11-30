@@ -69,7 +69,7 @@ function M.base_url(options)
     return options.mirror or "https://artifacts.example.com"
 end
 
--- 服务器只提供 Linux 和 macOS 构建。
+-- The server builds for Linux and macOS only.
 function M.asset_name(tool, version)
     local os_names = { darwin = "macos", linux = "linux" }
     local arch_names = { amd64 = "x64", arm64 = "arm64" }
@@ -86,13 +86,6 @@ function M.find_checksum(body, filename)
         end
     end
     error("no SHA-256 for " .. filename)
-end
-
--- Lua 模块没有哈希函数，因此调用系统命令计算哈希值。
-function M.sha256(path)
-    local cmd = require("cmd")
-    local command = RUNTIME.osType == "darwin" and 'shasum -a 256 "$FILE"' or 'sha256sum "$FILE"'
-    return cmd.exec(command, { env = { FILE = path } }):match("^(%x+)")
 end
 
 return M
@@ -118,6 +111,7 @@ end
 
 ```lua [hooks/backend_install.lua]
 local archiver = require("archiver")
+local checksum = require("checksum")
 local file = require("file")
 local http = require("http")
 local acme = require("acme")
@@ -134,9 +128,7 @@ function PLUGIN:BackendInstall(ctx)
     local expected = acme.find_checksum(sums.body, filename)
 
     http.download_file({ url = dir .. filename }, archive)
-    if acme.sha256(archive) ~= expected then
-        error("checksum mismatch for " .. filename)
-    end
+    checksum.verify(archive, "sha256:" .. expected) -- raises on a mismatch
 
     archiver.decompress(archive, ctx.install_path, { strip_components = 1 })
     return {}
@@ -202,7 +194,7 @@ return {
 }
 ```
 
-之后，mise 会将 `tool@recommended` 解析为 `9.10.3`，安装到 `9.10.3/` 并在锁文件中记录 `9.10.3`，因此名称指向的版本变动时，工具也会随之更新。配置中的别名优先级更高。以数字开头的版本请求，以及 `latest`、`system` 或包含 `:` 的请求，都不会作为别名查询。在支持 `aliases` 的版本发布之前，mise 会忽略此字段，因此插件可以立即返回它。
+mise 会将 `tool@recommended` 解析为 `9.10.3`，安装到 `9.10.3/` 并在锁文件中记录 `9.10.3`，使工具版本能随别名的指向更新。配置中定义的别名优先。如果请求的版本以数字开头、等于 `latest` 或 `system`，或包含 `:`，mise 会直接按版本解析。
 
 ### BackendInstall
 
@@ -318,14 +310,7 @@ PLUGIN = {
 
 ## 测试 {#testing-your-plugin}
 
-```sh
-mise plugins link acme ./mise-acme
-mise ls-remote acme:deploy
-mise use acme:deploy@2.1.0
-mise exec -- deploy --version
-```
-
-通过调试输出运行失败的命令，可以查看钩子的错误和输出；如果缓存的版本列表或环境导致钩子修改未生效，请清除该工具的缓存：
+在测试项目中运行[快速开始](#quick-start)里的命令。开启调试输出后重跑失败的命令，可查看钩子的错误和输出。如果修改钩子后仍看到旧的版本列表或环境，请清理相应工具的缓存：
 
 ```sh
 MISE_DEBUG=1 mise install acme:deploy@2.1.0
@@ -347,7 +332,7 @@ mise cache clear acme:deploy
 - 擅自删去发布方未注明为前缀的内容。版本其余部分应视为不透明字符串，不要用 SemVer 解析器排序。
 - 在 `cmd.exec` 输出中搜索 `error` 一词。命令以非零状态退出时，`cmd.exec` 会将命令的 stderr 作为错误抛出。
 - 根据工具名称、版本或选项拼接 shell 命令。应像完整示例一样，通过 `cmd.exec` 的 `env` 选项传递并引用这些值。
-- 调用 `mv`、`mkdir` 或 `cp` 等外部命令。移动文件应使用 `file.move`。`file.move`、`http.download_file` 和 `archiver.decompress` 会自动创建写入目录，因此大多数插件不需要 `mkdir`。file 模块没有复制或创建目录的函数；若要调用外部命令完成这些操作，请引用所有路径，并注意 Windows 上的命令有所不同。
+- 通过 shell 调用 `mv`、`mkdir`、`rm` 或 `cp`。使用 `file.move` 代替 `mv`，用 `file.mkdir` 代替 `mkdir -p`，用 `file.remove` 代替 `rm`。`file.move`、`http.download_file` 和 `archiver.decompress` 会创建写入所需的目录，因此多数插件无需调用 `mkdir`。文件模块没有复制函数。如果通过 shell 复制文件，请给每条路径加引号，并留意 Windows 使用的命令有所不同。
 - 使用 `..` 和 `"/"` 拼接路径。请使用 `file.join_path`。
 - 期望 Lua 表格能在不同命令间缓存数据。每次 mise 命令都会启动新的 Lua 运行时；mise 会自行缓存版本列表和环境。详见[缓存行为](/cache-behavior.html)及 [Lua 参考](/plugin-lua-modules.html#caching)。
 

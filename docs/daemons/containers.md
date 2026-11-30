@@ -17,28 +17,31 @@ socialDescription: 将 Docker 和 Podman 容器用作项目守护进程。
 [daemons.postgres]
 image = "postgres:18"
 port = { auto = true, base = 5432 }
+proxy = false
 env = { POSTGRES_PASSWORD = "dev" }
 data_mount = "/var/lib/postgresql"
 ready_cmd = "{{ runtime }} exec {{ container }} pg_isready -U postgres"
 ```
 
-在主检出目录中，`mise daemons start postgres` 会将容器的 `5432` 端口映射到 `127.0.0.1:5432`。在关联工作树中，主机端口为该工作树的槽位加上 `base`，例如 `5471`；容器仍监听 `5432`。这两种情况下，应用都可读取 `POSTGRES_PORT`。槽位的工作方式详见[自动端口](/daemons/worktrees.html#automatic-ports)。
+在主检出目录中，`mise daemons start postgres` 会将容器的 `5432` 端口发布到 `127.0.0.1:5432`。在链接的 worktree 中，宿主机端口为 `base` 加上该 worktree 的槽位，例如 `5471`，容器仍监听 `5432`。两种情况下，应用都读取 `POSTGRES_PORT`。槽位的工作方式见[自动端口](/daemons/worktrees.html#automatic-ports)。PostgreSQL 不使用 HTTP，因此设置 `proxy = false`。详见[键](#keys)。
 
 mise 会在前台运行容器并使用 `--rm`，因此容器输出就是守护进程日志（`mise daemons logs postgres`），容器停止后也会被移除。
+
+<a id="keys"></a>
 
 ## 配置项
 
 | Key              | Meaning                                                                                                                                                                       |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `image`          | 要运行的镜像。设置此项后，守护进程即为容器类型；不能同时设置 `run`、`task` 或 `preset`。 |
 | `command`        | 容器命令及参数，会替换镜像默认命令。字符串按 Shell 文本处理，与 `run` 相同；数组则原样传递。 |
-| `port`           | 容器主端口映射到主机的端口：可以是整数，也可以是 `{ auto = true, base = 5432 }`。单独使用 `"auto"` 时必须设置 `base`，因为镜像没有默认端口。 |
+| `port` | 容器主端口对应的宿主机端口，可以是整数或 `{ auto = true, base = 5432 }`。镜像没有可用作基准的默认端口，单独使用 `"auto"` 会报错。 |
 | `container_port` | `port` 对应的容器监听端口。自动分配端口时默认为 `base`；固定端口时默认为该端口本身。 |
 | `ports`          | 按名称声明其他映射端口，详见[多个端口](#several-ports)。 |
 | `env`            | 传入容器的变量。变量值会设置在守护进程环境中，并按名称交给运行时，因此不会出现在命令行上。 |
 | `volumes`        | `source:target[:options]` 格式的挂载项。以 `.`、`/` 或 `~` 开头的来源是路径（相对于项目根目录）；如果路径不存在则会创建。其他来源会作为命名卷处理。 |
 | `data_mount`     | 用于在容器内持久保存数据的路径，详见[保留数据](#keep-data)。 |
-| `data_dir`       | `data_mount` 在主机上的目录，可以是相对于项目根目录的路径，也可以是绝对路径。 |
+| `data_dir` | `data_mount` 对应的宿主机目录，可用相对于项目根目录的路径或绝对路径。需要同时设置 `data_mount`。 |
 | `runtime`        | `"auto"`（默认值）、`"docker"` 或 `"podman"`，详见[Docker 与 Podman](#docker-and-podman)。 |
 | `runtime_args`   | 传给 `<runtime> run` 的额外参数，例如 `["--shm-size=1g"]`；这些参数会放在镜像名称之前。 |
 
@@ -46,13 +49,14 @@ mise 会在前台运行容器并使用 `--rm`，因此容器输出就是守护�
 
 ## 多个端口
 
-为每个额外映射的端口指定名称。整数表示主机端口使用相同的端口号；表格可以设置容器端口和固定主机端口，也可以像 `port` 一样启用按工作树分配端口：
+为每个新增的已发布端口指定名称。整数表示在宿主机上发布同一端口。表形式需指定 `container` 端口，再指定固定的 `host` 端口（如 `{ container = 8080, host = 8081 }`），或使用与 `port` 相同的按 worktree 分配方式：
 
 ```toml
 [daemons.cockroach]
 image = "cockroachdb/cockroach:v25.1.0"
 command = ["start-single-node", "--insecure"]
 port = { auto = true, base = 26257 }
+proxy = false
 ports.http = { container = 8080, auto = true, base = 27000 }
 ready_cmd = "{{ runtime }} exec {{ container }} cockroach sql --insecure -e 'select 1'"
 ```
@@ -82,6 +86,7 @@ ready_cmd = "{{ runtime }} exec {{ container }} cockroach sql --insecure -e 'sel
 [daemons.postgres]
 image = "postgres:18"
 port = { auto = true, base = 5432 }
+proxy = false
 data_mount = "/var/lib/postgresql"
 data_dir = ".data/postgres"
 ```
@@ -90,7 +95,7 @@ data_dir = ".data/postgres"
 
 ## 工作树与清理
 
-容器名称格式为 `mise-<namespace>-<daemon>-<hash>`。其中，[命名空间](/daemons/worktrees.html#namespaces)包含项目信息；对于关联工作树，也包含工作树信息；`<hash>` 是根据完整命名空间和守护进程名称生成的短哈希。因此，不同检出目录或名称相似的守护进程也不会共用或争抢同一个容器名称。每个容器都会添加 `dev.mise.daemon` 和 `dev.mise.project` 标签，可通过 `docker ps --filter label=...` 查找。
+容器命名为 `mise-<namespace>-<daemon>-<hash>`。[命名空间](/daemons/worktrees.html#namespaces)包含项目信息，在链接的 worktree 中还包含该 worktree 的信息。`<hash>` 是准确的命名空间与守护进程名称的短哈希。这样，不同检出目录或名称相似的守护进程就不会共用或争抢容器名。每个容器带有 `dev.mise.daemon=<namespace>/<daemon>` 和 `dev.mise.project=<project root>` 标签，可通过 `docker ps --filter label=dev.mise.daemon` 列出 mise 启动的所有容器。
 
 守护进程停止时，mise 会对容器运行 `<runtime> stop` 并等待它退出，因此镜像的关闭信号和宽限时间都会生效。如果上次运行被强制终止而遗留了容器，下次启动时会先移除同名容器，不会删除其他容器。如果镜像仍在下载时停止守护进程，启动过程会取消。
 
@@ -100,6 +105,8 @@ data_dir = ".data/postgres"
 
 mise 不会替你启动运行时：Docker 或 Podman 自己的服务（Docker Desktop、`podman machine`）必须已经运行。
 
+<a id="limitations"></a>
+
 ## 限制
 
 - 不支持 Windows。容器命令是 POSIX Shell 脚本；在 Windows 上仍会加载配置，但启动守护进程时会报错。
@@ -107,3 +114,9 @@ mise 不会替你启动运行时：Docker 或 Podman 自己的服务（Docker De
 - 容器守护进程不是[共享服务器](/daemons/sharing.html#shared-server-providers)，mise 也不会拉取或构建镜像；首次使用时由 `docker run` 拉取镜像。
 - `[env]` 中的变量不会传入容器。请在守护进程的 `env` 中设置变量。
 - 容器停止后会有十秒宽限期，之后运行时才会强制结束容器。mise 会将守护进程的 `stop_signal` 超时设置为 15 秒，以便 pitchfork 等待容器退出；如果自行设置 `stop_signal`，该设置会保留，且时间应长于十秒。
+
+## 后续步骤 {#next-steps}
+
+- [端口、URL 和 worktree](/daemons/worktrees.html)介绍槽位、命名端口和端口变量。
+- [数据与清理](/daemons/data.html)介绍如何查找、重置和清理 `data_mount` 保留的数据。
+- [服务预设](/daemons/presets.html)介绍如何在无需容器运行时的情况下运行 PostgreSQL、Redis、CockroachDB、NATS 或 SpiceDB。

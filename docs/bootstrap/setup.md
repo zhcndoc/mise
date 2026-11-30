@@ -255,7 +255,7 @@ mise dot status
 
 ## 添加更多文件
 
-跟踪你手动编辑的配置文件。跟踪目录前，请使用 `mise dot track --dry-run <dir>` 预览内容：主题、插件、缓存和应用状态通常不应加入历史记录。mise 会跳过嵌套 Git 仓库，不会记录其内容；请将其根目录作为独立条目跟踪，或单独备份。参阅[嵌套仓库](/dotfiles/history.html#nested-repositories)。
+跟踪你手动编辑的配置文件。跟踪目录前，请使用 `mise dot track --dry-run <dir>` 预览内容：主题、插件、缓存和应用状态通常不应加入历史记录。mise 会跳过嵌套 Git 仓库，不会记录其内容；请将其根目录作为独立条目跟踪，或单独备份。参阅[嵌套仓库](/dotfiles/reference.html#nested-repositories)。
 
 升级系统前，先保存所有内容：
 

@@ -74,4 +74,11 @@ idiomatic_version_file_enable_tools = ["terraform"]
 
 ## 从 dotenv 文件加载凭据 {#load-credentials-from-a-dotenv-file}
 
-如果凭据保存在本地 dotenv 文件中，请使用 [`_.file`](/environments/#env-file) 加载。不要将明文凭据文件提交到版本控制；加密存储方式请参阅[密钥管理](/environments/secrets/)。
+如果将凭据保存在本地 dotenv 文件中，请通过 [`_.file`](/environments/#env-file) 加载，任务就能读取其中的变量：
+
+```toml [mise.toml]
+[env]
+_.file = ".env"
+```
+
+请将明文凭据文件排除在版本控制之外，加密存储见[密钥](/environments/secrets/)。

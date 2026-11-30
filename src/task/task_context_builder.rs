@@ -178,6 +178,8 @@ impl TaskContextBuilder {
             let task_ts = ToolsetBuilder::new()
                 .with_config_files(task_config_files)
                 .with_args(tools)
+                .with_task_tool_args()
+                .with_task_tool_lockfile_owner(task_cf.source(), &task.tool_args()?)
                 .build(config)
                 .await?;
 
@@ -201,7 +203,11 @@ impl TaskContextBuilder {
         } else {
             trace!("task {} using standard toolset build", task.name);
             // Standard toolset build - includes all config files
-            ToolsetBuilder::new().with_args(tools).build(config).await
+            ToolsetBuilder::new()
+                .with_args(tools)
+                .with_task_tool_args()
+                .build(config)
+                .await
         }
     }
 
@@ -677,10 +683,11 @@ impl TaskContextBuilder {
         }
         env_remove.extend(results.env_remove.iter().cloned());
 
-        // Apply path additions
+        // Apply path additions. `env` holds the PATH the toolset built, whose command wrappers
+        // stay ahead of the directories added here.
         if !results.env_paths.is_empty() {
             use crate::path_env::PathEnv;
-            let mut path_env = PathEnv::from_iter(env::split_paths(
+            let mut path_env = PathEnv::from_child_path(env::split_paths(
                 &env.get(&*env::PATH_KEY).cloned().unwrap_or_default(),
             ));
             for path in &results.env_paths {

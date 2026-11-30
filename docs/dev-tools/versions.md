@@ -22,7 +22,7 @@ ripgrep = "latest"   # 后端定义的最新版本
 | Exact version                     | `"24.11.1"`                        | That release.                                                                                             |
 | Prefix                            | `"24"`, `"3.14"`                   | A release that starts with the prefix. If a release is named exactly the prefix, that release is chosen.  |
 | `latest`                          | `"latest"`                         | The release the tool's backend considers newest.                                                          |
-| Alias                             | `"lts"`, `"project-lts"`           | The request an alias stands for, such as Node.js `lts` (`24`) or a [tool alias](/dev-tools/aliases.html). |
+| Alias                             | `"lts"`, `"project-lts"`           | The request an alias stands for, such as Node.js `lts` (`26`) or a [tool alias](/dev-tools/aliases.html). |
 | `prefix:`                         | `"prefix:1.20"`                    | A release that starts with the prefix, even when a release has exactly that name.                         |
 | `ref:`, `tag:`, `branch:`, `rev:` | `"ref:main"`                       | A build from a version-control reference, on backends that build from source.                             |
 | `path:`                           | `"path:/opt/homebrew/opt/node@24"` | An existing directory, used as the installation.                                                          |
@@ -31,12 +31,9 @@ ripgrep = "latest"   # 后端定义的最新版本
 
 A prefix matches at separators: `1.2` matches `1.2.3` and `1.2+build`, but not
 `1.20`. Prefixes and `latest` skip prereleases such as `1.0.0-rc1` unless you
-request one exactly or set the `prerelease` [tool option](/dev-tools/#tool-options).
+request one exactly or set the `prerelease` [tool option](/dev-tools/tool-options.html).
 
-The same requests work on the command line (`mise use node@24`,
-`mise exec go@prefix:1.20 -- go version`) and in `.tool-versions`. mise does not
-accept npm-style ranges such as `^24` or `>=20` outside `package.json`: it warns
-and then treats the range as a literal version, which fails to install.
+相同的请求也可用于命令行（`mise use node@24`、`mise exec go@prefix:1.20 -- go version`）和 `.tool-versions`。`^24` 或 `>=20` 等 npm 风格的范围仅在 [`package.json`](/lang/node.html#package-json) 中支持。在其他位置，mise 会发出警告，将范围视为字面版本，安装因而失败。
 
 `mise use node` without a version writes `latest`. `mise install node` and
 `mise exec node` use the version the config selects, or `latest` when no config
@@ -49,12 +46,7 @@ Go releases before 1.21 were named `1.20`, then `1.20.1`, so `go = "1.20"`
 selects the `1.20` release itself. `go = "prefix:1.20"` selects the newest
 1.20.x release instead.
 
-`ref:<REF>` builds from a branch, tag, or commit. `tag:`, `branch:`, and `rev:`
-name the kind of reference explicitly. Support depends on the backend: npm
-packages from Git accept all four, cargo packages from Git accept `tag:`,
-`branch:`, and `rev:` but not `ref:`, `spm` packages accept `ref:` and `rev:`,
-and plugins accept the references they implement. The Python and Erlang core
-tools do not build from references.
+`ref:<REF>` 可从分支、标签或提交构建。`tag:`、`branch:` 和 `rev:` 显式指定引用类型。支持情况取决于后端。来自 Git 的 npm 包支持全部四种，来自 Git 的 cargo 包支持 `tag:`、`branch:` 和 `rev:`，`spm` 包支持 `ref:` 和 `rev:`，插件则支持各自实现的引用。Python 和 Erlang 核心工具不支持从引用构建。`ref:` 或 `rev:` 可以指定托管平台提供的任意提交，包括来自 fork 的拉取请求，因此项目配置使用它们时[需要信任](/security.html#what-needs-trust)。
 
 `path:<PATH>` uses a directory you built or installed elsewhere, such as a
 Homebrew keg (`path:/opt/homebrew/opt/node@24`). `~/` expands to your home
@@ -71,7 +63,7 @@ shell commands with it. 该目录会在未安装工具的情况下直接使用�
 
 `sub-<PARTIAL>:<REQUEST>` resolves `REQUEST`, subtracts `PARTIAL` from the
 matching components of the result, and resolves what remains as a prefix.
-`sub-2:lts` turns Node.js `24` into `22`, and `sub-0.1:latest` turns Python
+`sub-2:lts` turns Node.js `26` into `24`, and `sub-0.1:latest` turns Python
 `3.14.8` into a request for `3.13`. This is arithmetic on version numbers, not a
 request for the Nth previous release.
 
@@ -89,7 +81,7 @@ node = { path = "/opt/homebrew/opt/node@24" }
 mise 按以下顺序解析请求：
 
 1. 如果[锁文件](/dev-tools/mise-lock.html)中有该请求对应的条目，mise 就使用锁定版本。
-2. 展开别名，例如 Node.js 的 `lts` 会变为 `24`。
+2. 展开别名，例如 Node.js 的 `lts` 会变为 `26`。
 3. 如果已安装版本符合请求，mise 就会使用它。新发布的版本不会自动改变当前环境，必须主动安装或升级。
 4. 否则，mise 会向工具后端查询可用版本并选择匹配项。
 
@@ -127,9 +119,9 @@ gitlab、forgejo 和 http 后端，如果发行版顺序不固定（例如 2.0 �
 "github:owner/tool" = { version = "latest", version_order = "semver" }
 ```
 
-`nightly` 等不符合 semver 的版本会按来源顺序排在语义化版本之前，并且仍可精确匹配。构建元数据
-不会影响优先级。对于 `latest`，后端标记为最新的发行版（例如 GitHub 的 Latest release）仍会
-胜出；但如果该发行版没有当前工具对应的制品，则不会胜出。这种情况可能出现在同时发布多个产品的仓库中。
+对于 github、gitlab 和 forgejo 工具，`version_order = "published_at"` 会按发布日期排序。此时 `latest` 指最近发布的发行版，即使它的版本号低于更早发布的发行版。
+
+`nightly` 等无效语义版本保留来源顺序，排在语义版本之前，仍可精确匹配。构建元数据不影响优先级。对 `latest` 而言，后端标记为最新的发行版（例如 GitHub 的 Latest）仍优先，除非没有当前工具的资源，这可能发生在发布多种产品的仓库中。使用 `version_order = "published_at"` 时，直接选择最近发布的发行版。
 
 注册表条目可以为工具设置 `version_order`，因此 `ripgrep` 这样的简写名称可能已经使用 semver
 排序。设置 `version_order = "source"` 可恢复为后端提供的顺序。packslip 后端始终按 semver 排序。
@@ -282,10 +274,7 @@ A configuration-format major is different. A GoReleaser config's `version: 2`
 selects a schema that is tied to the CLI major, so mise reads it and selects the
 newest GoReleaser 2.x.
 
-::: tip 最低版本字段已移除
-mise 不再将两个最低版本字段作为版本请求读取：`go.mod` 中的 `go X.Y` 指令和 `CMakeLists.txt` 中的 `cmake_minimum_required`。对于 Go，请在 `go.mod` 中添加 `toolchain goX.Y.Z` 行，或使用 `.go-version`、`mise.toml`。对于 CMake，请使用 `mise.toml`。
-
-:::
+因此，`go.mod` 中两段式的 `go X.Y` 指令与 `CMakeLists.txt` 中的 `cmake_minimum_required` 都只是版本下限。Go 可在 `go.mod` 中添加 `toolchain goX.Y.Z`，或使用 `.go-version` 或 `mise.toml`。CMake 请使用 `mise.toml`。
 
 在 `package.json` 中，mise 读取开发环境运行时和包管理器的声明，不读取 `engines` 兼容范围。
 具体字段请参阅 [Node.js 指南](/lang/node.html#package-json)，Bun 和 Deno 的字段则见

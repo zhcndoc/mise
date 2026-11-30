@@ -36,8 +36,19 @@ impl Toolset {
         config: &Arc<Config>,
         bin_name: &str,
     ) -> Result<Option<ToolVersion>> {
+        // Only versions that could provide this bin need the backend-specific
+        // satisfaction check; running it for every tool would spawn e.g. rustup
+        // on each shim call.
+        let may_provide = |tv: &ToolVersion| {
+            tv.request.options().lazy == Some(true)
+                || tv.ba().matches_bin_name(bin_name)
+                || tv
+                    .ba()
+                    .registry_tool()
+                    .is_some_and(|tool| tool.provides_bin(bin_name))
+        };
         let mut providers = self
-            .list_missing_versions_for_install(config)
+            .list_missing_versions_checking(config, may_provide)
             .await
             .into_iter()
             .filter_map(|tv| {
@@ -283,7 +294,7 @@ impl Toolset {
     }
 
     /// sets the options on incoming requests to install to whatever is already in the toolset
-    /// this handles the use-case where you run `mise use ubi:cilium/cilium-cli` (without CLi options)
+    /// this handles the use-case where you run `mise use github:cilium/cilium-cli` (without CLi options)
     /// but this tool has options inside mise.toml
     pub(super) fn init_request_options(&self, requests: &mut Vec<ToolRequest>) {
         for tr in requests {
@@ -343,6 +354,9 @@ impl Toolset {
         // key, rather than just their backend, so that private runtimes are not
         // returned to callers such as `mise use` and persisted as user tools.
         let private_dependency_keys = self.add_private_install_dependencies(&mut versions)?;
+        for request in &versions {
+            crate::backend::npm::ensure_node_option_unlocked(config, request, opts.locked)?;
+        }
         ensure_compatible_install_requests(&versions)?;
         ensure_safe_install_options(&versions)?;
 
@@ -613,15 +627,14 @@ impl Toolset {
         let mut private_dependency_keys = HashSet::new();
         let mut next = 0;
         while next < versions.len() {
-            // Only the PyPI selector owns a private runtime. Do not inspect
-            // every backend's install metadata here: an ordinary unknown tool
-            // must continue through the installer so its failure is rendered
-            // as `Failed to install <tool>`, rather than escaping this setup
-            // phase without install context.
-            let mut dependencies =
-                crate::backend::pipx::selected_python_dependency(&versions[next])?
-                    .into_iter()
-                    .collect_vec();
+            // Only a runtime selector (pipx `python`, npm `node`) owns a private
+            // runtime. Do not inspect every backend's install metadata here: an
+            // ordinary unknown tool must continue through the installer so its
+            // failure is rendered as `Failed to install <tool>`, rather than
+            // escaping this setup phase without install context.
+            let mut dependencies = crate::backend::selected_runtime_dependency(&versions[next])?
+                .into_iter()
+                .collect_vec();
             // A selector-owned runtime is resolved in the consumer's source
             // scope, but its installer options still come from the effective
             // configured runtime request. Apply those before duplicate and
@@ -952,8 +965,11 @@ impl Toolset {
             &tv,
             &backend.get_platform_key_for(&tv),
         )?;
-        tv.ba()
-            .warn_if_locked_backend_superseded(&tv.version, tv.request.lockfile_owner_source());
+        tv.ba().warn_if_locked_backend_superseded(
+            &tv.version,
+            tv.request.lockfile_owner_source(),
+            tv.request.options().opts.contains_key("checksum"),
+        );
         let install_dir = opts.install_dir.clone().or_else(|| {
             opts.scoped_install_dirs
                 .then(|| scope_installs_dir(tr))
@@ -1070,15 +1086,19 @@ impl Toolset {
         // been installed. Prefer those configured providers, applying registry override order,
         // before falling back to executable discovery from existing installs.
         let mut plugins = IndexSet::new();
+        // Only the registry providers of this bin need the backend-specific
+        // satisfaction check. Running it for every configured tool would spawn
+        // e.g. rustup on each inactive shim call.
+        let provides_bin = |tv: &ToolVersion| {
+            REGISTRY
+                .get(&tv.ba().short)
+                .is_some_and(|tool| tool.provides_bin(bin_name))
+        };
         let mut registry_providers = self
-            .list_missing_versions_for_install(config)
+            .list_missing_versions_checking(config, provides_bin)
             .await
             .into_iter()
-            .filter(|tv| {
-                REGISTRY
-                    .get(&tv.ba().short)
-                    .is_some_and(|tool| tool.provides_bin(bin_name))
-            })
+            .filter(provides_bin)
             .filter(|tv| match &Settings::get().auto_install_disable_tools {
                 Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
                 None => true,
@@ -1122,7 +1142,7 @@ impl Toolset {
         // Install missing versions for backends that provide this bin
         for plugin in plugins {
             let versions = self
-                .list_missing_versions_for_install(config)
+                .list_missing_versions_checking(config, |tv| tv.ba() == &**plugin.ba())
                 .await
                 .into_iter()
                 .filter(|tv| tv.ba() == &**plugin.ba())

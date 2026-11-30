@@ -39,6 +39,8 @@ node = "24"
 python = "3.14"
 ```
 
+如果目录只有 `.tool-versions` 而没有 `mise.toml`，`mise use` 会将工具添加到 `.tool-versions`。若要在那里使用 `mise.toml`，请先通过 `touch mise.toml` 创建空文件，详见 [mise 写入哪个文件](/configuration.html#target-file-for-write-operations)。
+
 每个版本请求都可以选择精确程度。`node@24` 这样的前缀接受任意 Node.js 24 版本，因此不同机器可能解析出不同版本。`mise use --pin` 会写入精确版本；也可以在 `mise.toml` 中保留版本前缀，并通过[锁文件](#share-the-setup)记录精确版本。如果不指定版本，`mise use node` 会写入 `node = "latest"`。各形式的解析规则请参阅[版本请求](/dev-tools/versions.html)；[`mise use` 与 `mise install` 的区别](/dev-tools/#choose-the-right-command)请参阅相应说明。
 
 语言包管理器也可以作为后端使用。请同时声明它们所需的运行时：

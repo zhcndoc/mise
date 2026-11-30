@@ -79,8 +79,7 @@ mise exec -- my-tool --version
 括起 TOML 字符串。
 
 ::: v-pre
-单花括号占位符 `{version}` 已弃用：mise 从 2026.3.0 起发出警告，并将于 2027.3.0
-停止接受此写法。请改用 `{{ version }}`。
+单花括号占位符 `{version}` 已弃用。URL 使用它时 mise 会发出警告，并从 2027.3.0 起停止接受这种写法。请改为 `{{ version }}`。
 :::
 
 ### 本地文件 {#local-files}
@@ -94,7 +93,7 @@ mise exec -- my-tool --version
 "http:my-tool" = { version = "1.0.0", url = "file:///opt/archives/my-tool-v1.0.0-linux-x64.tar.gz", checksum = "sha256:REPLACE_WITH_THE_64_HEX_DIGIT_DIGEST" }
 ```
 
-`mise.lock` 会按原样记录 URL，因此引用本地路径的锁文件只能在该路径存在相应文件的机器上使用。
+`mise.lock` 会按原样记录 URL。因此，使用本地路径的锁文件只适用于该路径下存在相应文件的机器。只有 `http:` 后端会读取 `file://` URL，而在[安全模式](/security.html#safe-mode)下，只有全局或系统配置请求的工具才能使用这类 URL。
 
 ## 按平台下载 {#platform-specific-urls}
 
@@ -115,9 +114,7 @@ linux-x64 = { url = "https://example.com/releases/my-tool-v1.0.0-linux-x64.tar.g
 `aarch64` 等别名，因此 `darwin-aarch64` 表示 `macos-arm64`。如果当前平台未配置 URL，
 安装会失败，并列出已配置 URL 的平台。
 
-其他下载选项也可以按平台设置，例如 `checksum`、
-`checksum_url`, `size`, `headers`, `format`, `strip_components`, `bin_path`,
-`bin`、`rename_exe` 和 `windows_script_interpreter`。平台级设置会覆盖顶层设置：
+其他下载选项也可用相同方式按平台设置，包括 `checksum`、`checksum_url`、`size`、`headers`、`headers_forward`、`format`、`strip_components`、`bin_path`、`bin`、`rename_exe`、`filter_bins` 和 `windows_script_interpreter`。平台值会覆盖顶层值：
 
 ```toml
 [tools."http:my-tool".platforms]
@@ -240,6 +237,8 @@ version_expr = 'fromJSON(body) | map({ trimPrefix(#.tag_name, "v") }) | sortVers
 [`version_order = "semver"`](#version-order)；如果表达式中途需要已排序的值，则使用
 `sortVersions()`。
 
+由于表达式没有内存或运行时间限制，[安全模式](/security.html#safe-mode)会拒绝项目配置为工具指定的表达式选项（`version_expr`、`version_date_expr`、`version_date_next_expr` 和 `checksum_expr`）。注册表自带的表达式仍可运行。
+
 ### `version_date_expr` 和 `version_date_url` {#version-date-expr}
 
 没有发布日期的版本列表无法应用[`minimum_release_age`](/configuration/settings.html#minimum_release_age)：没有发布日期的版本不会受到冷却期限制。上游提供日期时，可用 `version_date_expr` 读取。它是一个 [expr-lang](https://expr-lang.org/) 表达式，接收 `body`（`version_list_url` 的响应）、`bodies`（见下文）和 `versions`（由 `version_expr` 生成的列表），并返回 `[version, date]` 配对列表或版本到日期的映射表。日期可以是 RFC 3339 时间戳、HTTP 日期（例如 `Last-Modified` 的值）或 `YYYY-MM-DD` 日期；其他格式会被 mise 跳过并发出警告。
@@ -255,7 +254,7 @@ version_date_expr = 'map(fromJSON(body).releases, { [#.version, #.published_at] 
 
 表达式未列出的版本仍视为无日期版本；表达式返回但不在版本列表中的版本会被忽略。表达式格式错误会导致版本列表获取失败。
 
-日期与版本列表分开提供时，请设置 `version_date_url`。此时 `body` 是日期接口的响应，而不是版本列表的响应。上游列表采用分页时，还需设置 `version_date_next_expr`。该表达式会将每页内容作为 `body`、页面地址作为 `url`，并返回下一页地址；最后一页后返回 `nil`。`bodies` 按顺序保存所有页面。由于每次请求都会发送 `headers`，下一页必须位于同一主机；mise 最多读取 100 页。
+日期与版本列表不在同一位置时，请设置 `version_date_url`。这时，`body` 指该请求的响应。如果上游分页提供日期列表，还需设置 `version_date_next_expr`。它通过 `body` 获取当前页面，通过 `url` 获取该页地址，并返回下一页地址，最后一页则返回 `nil`。`bodies` 按顺序包含所有页面。每个请求都会附带 `headers`，因此下一页必须位于同一主机。列表超过 100 页时会失败。
 
 <!-- schema: skip -->
 
@@ -286,9 +285,7 @@ version_json_path = ".[].version"
 
 ## 验证
 
-启用[锁文件](/dev-tools/mise-lock.html)后，mise 会在首次安装时记录校验和与文件大小，
-并在之后每次安装时检查。即使不使用锁文件，也可以通过 `checksum` 和 `size` 固定这些值；
-`checksum_url` 则让 `mise lock` 记录所有平台已发布的校验和。
+启用[锁文件](/dev-tools/mise-lock.html)后，mise 会在首次安装时记录校验和与大小，并在后续安装中检查它们。`checksum` 和 `size` 可在没有锁文件的情况下固定这些值。`checksum_url` 指向已发布的校验和。当 `checksum` 和锁文件条目都未固定构件时，安装会使用它验证下载，`mise lock` 会为每个平台记录该值。
 
 ### `checksum`
 
@@ -310,6 +307,8 @@ checksum = "sha256:REPLACE_WITH_THE_64_HEX_DIGIT_DIGEST"
 已发布校验和文件的 URL。配置后，[`mise lock`](/dev-tools/mise-lock.html) 无需下载制品，
 就能记录所有目标平台（包括当前机器未运行的平台）的校验和。因此，可以在一台机器上
 生成完整的跨平台锁文件。
+
+下载与发布的校验和不匹配，或无法解析校验和时，安装失败。`checksum` 或 `mise.lock` 中对应平台的条目优先。
 
 ::: v-pre
 `checksum_url` 与 `url` 一样支持模板，也可以按平台分别设置。它可以指向单个校验和文件，
@@ -480,6 +479,18 @@ bin_path = "bin"
 未设置 `bin_path` 时，如果安装目录中存在 `bin/`，mise 会将它加入 `PATH`；否则会加入
 每个直属子目录中存在的 `bin/`；如果这些目录都不存在，则将安装目录本身加入 `PATH`。
 
+### `filter_bins` {#filter-bins}
+
+用字符串或数组指定要加入 `PATH` 的可执行文件。mise 会在 `bin_path`、`bin/` 和安装目录中查找它们，并链接到 `.mise-bins`，随后只将这个目录加入 `PATH`。当归档文件附带辅助程序或自己的运行时（例如私有的 `node`），可能覆盖已安装的工具时，可使用此选项。
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+url = "https://example.com/releases/my-tool-v1.0.0.tar.gz"
+bin_path = "dist"
+filter_bins = ["my-tool"]
+```
+
 ### `bin`
 
 为下载的单个文件指定名称，无论文件是原始格式还是 `.gz`、`.xz` 等压缩格式。名称可以
@@ -551,17 +562,12 @@ shared_extraction = true
 安装。通过 `mise install --system`、`mise install --shared` 和 `mise install-into` 指定的
 目标位置始终会获得独立副本。
 
-在 Windows 上，如果原始文件（而非压缩包）设置了 `bin_path`，且共享副本与安装目录位于同一卷、文件系统支持硬链接，则 mise 会创建硬链接。否则会复制文件，文件会存储两份，共享机制无法为它节省空间。不设置 `bin_path` 时，整个安装目录会链接到共享存储，并继续依赖该目录。
-
 ::: warning 共享存储中的文件会被直接信任
 mise 不会根据锁文件中的校验和重新检查 `http-tarballs` 中已有的文件。不要允许不可信的任务
 或用户写入共享存储或恢复的存储。另见[恢复缓存与已安装工具](/dev-tools/mise-lock.html#restored-caches)。
 :::
 
-由于安装目录可能仍链接到 `http-tarballs`，`mise prune`、`mise cache prune` 和
-`mise cache clear` 都不会清理该目录。旧版 mise 创建的安装也可能链接到这里。若要让某个
-安装使用独立副本，请移除 `shared_extraction` 并运行
-`mise install --force <tool>@<version>`。只修改选项不会改变已安装版本。
+安装可能仍链接到 `http-tarballs`，因此 `mise prune`、`mise cache prune` 和 `mise cache clear` 都不会移除它。若要让某项安装使用独立副本，请移除 `shared_extraction` 并运行 `mise install --force <tool>@<version>`。仅更改选项不会调整已安装的版本。
 
 要回收磁盘空间，请为所有相关安装创建独立副本或卸载它们，确认没有任何路径链接到该目录，
 然后再删除目录：

@@ -16,7 +16,7 @@ mise 为项目安装并加入 `PATH` 的程序，例如 `node`、`terraform` 或
 
 ### Backend {#backend}
 
-mise 获取并安装工具的来源及方式，例如 `aqua`、`github`、`npm` 或 `pypi`（也接受 `pipx`）。核心工具使用 mise 内置安装器。`ubi` 后端已弃用；请按[ubi 迁移指南](/dev-tools/backends/ubi.html)改用 `github`，或对其他托管平台使用 `gitlab` 或 `http`。详见[后端](/dev-tools/backends/)。
+决定 mise 从哪里获取工具以及如何安装它，例如 `aqua`、`github`、`npm` 或 `pypi`（也接受名称 `pipx`）。核心工具使用 mise 内置的安装器。详见[后端](/dev-tools/backends/)。
 
 ### Backend identifier {#backend-identifier}
 
@@ -29,6 +29,10 @@ mise 获取并安装工具的来源及方式，例如 `aqua`、`github`、`npm` 
 ### Registry {#registry}
 
 mise 已知的工具简称列表，每个简称映射到一个或多个后端。例如，`aws-cli` 会映射到 `aqua:aws/aws-cli`。详见[注册表](/registry.html)。
+
+### packslip {#packslip}
+
+一种发行格式，由工具发布者为列有各下载项和摘要的清单签名。mise 内置的 `packslip:` 后端会在安装前验证签名者和下载内容。对于提供 packslip 发行版的工具，注册表优先选择此后端。详见 [packslip 后端](/dev-tools/backends/packslip.html)。
 
 ### Plugin {#plugin}
 
@@ -68,7 +72,7 @@ asdf 使用的版本文件，每行指定一个工具，例如 `node 24.11.1`。
 
 ### Tool options {#tool-options}
 
-针对单个工具条目的设置，例如下载 URL、资源匹配模式、`os` 或 `postinstall` 命令，以表格形式书写：`node = { version = "24", postinstall = "corepack enable" }`。详见[工具选项](/dev-tools/#tool-options)。
+针对单个工具条目的设置，例如下载 URL、资源匹配模式、`os` 或 `postinstall` 命令，以表格形式书写：`node = { version = "24", postinstall = "corepack enable" }`。详见[工具选项](/dev-tools/tool-options.html)。
 
 ### Tool alias {#tool-alias}
 
@@ -86,6 +90,10 @@ asdf 使用的版本文件，每行指定一个工具，例如 `node 24.11.1`。
 
 [mise-versions](https://mise-versions.jdx.dev) 服务为大多数工具提供版本列表和 GitHub 发行版元数据，以减少 mise 对 GitHub 的请求。通过 [`use_versions_host`](/configuration/settings.html#use_versions_host) 可关闭此功能。详见[新发行版未列出](/troubleshooting.html#new-version-of-a-tool-is-not-available)。
 
+### aube {#aube}
+
+内嵌于 mise 的 Node.js 包管理器。`npm` 后端默认用它安装 `npm:` 工具，安装无需 Node.js 或 npm。若要改用 npm、pnpm 或 Bun，请参阅[选择安装器](/dev-tools/backends/npm.html#choosing-an-installer)。
+
 ## 配置 {#configuration}
 
 ### mise.toml {#mise-toml}
@@ -99,6 +107,14 @@ asdf 使用的版本文件，每行指定一个工具，例如 `node 24.11.1`。
 ### Global config {#global-config}
 
 `~/.config/mise/config.toml`，适用于所有目录。`mise use -g` 会写入此文件，项目配置则优先于它。详见[全局与系统配置](/configuration.html#global-config)。
+
+### 系统配置 {#system-config}
+
+`/etc/mise` 下的配置（例如 `/etc/mise/config.toml`），适用于机器上的所有用户。其优先级最低，全局和项目配置都可以覆盖它。详见[全局和系统配置](/configuration.html#global-config)。
+
+### conf.d {#conf-d}
+
+用于按主题拆分配置的 `*.toml` 片段目录，例如 `~/.config/mise/conf.d/git.toml`。mise 会按字母顺序加载这些片段，之后加载 `conf.d` 旁的 `config.toml`，后者可以覆盖片段中的设置。项目、全局和系统配置目录都可以使用它。详见[使用 conf.d 拆分配置](/configuration.html#conf-d)。
 
 ### Config file precedence {#config-file-precedence}
 
@@ -123,6 +139,10 @@ mise 会加载从当前目录到根目录的配置文件，以及全局和系统
 ### Tera templates {#templates}
 
 mise 读取配置文件时会渲染的值，例如 <code v-pre>{{ env.HOME }}</code> 或 <code v-pre>{{ arch() }}</code>。详见 [Tera 模板](/templates.html)。
+
+### 配置变量 {#vars}
+
+在 `[vars]` 中定义、由 [Tera 模板](#templates)通过 <code v-pre>{{ vars.NAME }}</code> 读取的值，例如多个条目共用的版本号。需要在 mise 渲染配置时使用的值可放在这里。要把值导出给命令，请使用 `[env]`。详见[配置变量](/configuration/vars.html)。
 
 ### Directories {#directories}
 
@@ -158,6 +178,10 @@ mise 会将已安装工具、缓存元数据、全局配置和信任记录等状
 
 在 `[env]` 条目中设置 `tools = true`，mise 会在工具加入 `PATH` 后再解析该条目，因此其值可以调用这些工具。详见[使用工具设置的值](/environments/#lazy-eval)。
 
+### 密钥 {#secrets}
+
+应避免写入明文配置的值，例如 API 密钥和密码。实验功能 mise secrets 从 [fnox](/environments/secrets/fnox.html) 获取这些值，只提供给在 `secrets` 中列出它们的任务，以及使用 `--secrets` 运行的命令。SOPS 文件或 age 值会解密到 `[env]`，所有加载该配置的命令均可读取。详见[密钥](/environments/secrets/)。
+
 ### Redaction {#redaction}
 
 在任务输出和 mise 捕获的日志中，将标记为 `redact = true` 的值替换为 `[redacted]`。原始模式和交互式任务的输出不会脱敏。详见[脱敏与 CI 掩码](/environments/secrets/#redaction)。
@@ -188,9 +212,21 @@ mise 会将已安装工具、缓存元数据、全局配置和信任记录等状
 
 在任务目录（例如 `mise-tasks/` 或 `.mise/tasks/`）中以可执行脚本形式定义的任务。详见[文件任务](/tasks/file-tasks.html)。
 
+### 远程任务 {#remote-task}
+
+`file` 使用 `https://` 或 `git::` URL 的任务。mise 会下载、缓存并运行脚本，因此请仅使用受信任的来源。详见[远程任务](/tasks/toml-tasks.html#remote-tasks)。
+
+### Usage 规范 {#usage-spec}
+
+采用 [usage](https://usage.jdx.dev) 格式描述任务的参数和标志。可写在 TOML 任务的 `usage` 字段，或文件任务的 `#USAGE` 注释中。mise 按规范解析命令行，从而提供验证、`--help` 输出和 shell 补全，并将各值作为 `usage_*` 环境变量传给脚本。详见[任务参数](/tasks/task-arguments.html)。
+
 ### Task dependencies {#task-dependencies}
 
 任务之间的运行顺序：`depends` 会先运行依赖任务，`depends_post` 会在任务之后运行，`wait_for` 则等待已加入当前运行流程的任务。详见[依赖关系和执行顺序](/tasks/architecture.html)。
+
+### 任务模板 {#task-template}
+
+`[task_templates.<name>]` 下的一组命名任务属性，可包含命令、工具和依赖等，供任务通过 `extends` 继承。任务模板不能直接运行，与 [Tera 模板](#templates)无关。详见[任务模板](/tasks/templates.html)。
 
 ### Monorepo root {#monorepo-root}
 
@@ -208,7 +244,27 @@ mise 会将已安装工具、缓存元数据、全局配置和信任记录等状
 
 ### Paranoid mode {#paranoid-mode}
 
-一种设置，要求每个项目配置文件都必须经过信任，并在文件变更后重新信任。它还会关闭自动信任（包括 CI 中的自动信任），并在每次安装时重新验证来源证明。详见 [Paranoid 模式](/paranoid.html)。
+可一起或逐项开启的四类设置。`config` 要求每个项目配置文件在首次加载及每次变更后获得信任，并关闭自动信任，包括在 CI 中。`env_files` 对 dotenv 文件及引用的脚本要求同样的批准。`plugins` 拒绝通过简称安装未在注册表登记的社区插件。`provenance` 会在每次安装时重新验证来源证明。详见[偏执模式](/paranoid.html)。
+
+### 沙箱 {#sandbox}
+
+限制由 `mise exec` 或 `mise run` 启动的命令可读写和访问网络的范围，以及可见的环境变量。可用 `--deny-*`、`--allow-*`、相应任务属性或 `sandbox.*` 设置开启。沙箱只约束该命令，mise 在沙箱外加载配置、安装工具和运行钩子。详见[沙箱](/sandboxing.html)。
+
+### 校验和 {#checksum}
+
+下载文件的摘要，例如 SHA-256 哈希，mise 将其与预期值比较。校验通过表示字节一致，发布者身份则需另行验证。[锁文件](#lockfile)记录校验和，确保后续安装获取同样的内容。详见[下载验证](/security.html#download-verification)。
+
+### 来源证明 {#provenance}
+
+将发行构件与签名者或构建过程关联起来的签名证据，包括 SLSA 来源证明、Cosign 和 Minisign 签名，以及 GitHub 构件证明。mise 验证哪些证据取决于后端和项目提供的内容。锁文件记录 mise 已验证的来源证明，后续安装可复用结果。详见[下载验证](/security.html#download-verification)。
+
+### 构件证明 {#attestation}
+
+GitHub 构件证明是[来源证明](#provenance)的一种。`aqua:` 和 `github:` 后端以及预编译的 Ruby 和 Python 会在发行版提供证明时验证它，并要求证明指定构件的仓库。详见[下载验证](/security.html#download-verification)。
+
+### 最低发布时长 {#minimum-release-age}
+
+mise 为 `node@24` 或 `latest` 等请求选中新版本前需等待的时长，默认为 24 小时。这给发现受损发行版留出了时间。确切版本或 `mise.lock` 已记录的版本不受限制。可通过 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 更改。详见[最低发布时长](/security.html#minimum-release-age)。
 
 ## 机器初始化 {#machine-setup}
 

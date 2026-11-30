@@ -1,18 +1,36 @@
 ---
-description: "没有 Homebrew cask 时，可从厂商下载地址安装 macOS 应用，并通过校验和验证文件。"
+description: "通过供应商下载或 Homebrew cask 安装 macOS 应用，使用校验和验证下载，无需写入 Homebrew 前缀。"
 ---
 
-# 直接下载 macOS 应用（macos-app）
+# 无需 Homebrew 的 macOS 应用安装（macos-app） {#macos-apps-without-homebrew-macos-app}
 
-The `macos-app` manager installs an app bundle from a download you declare, for
-a vendor or internal app that has no Homebrew cask. You give the URL, checksum,
-and version yourself, and mise verifies the download before installing it into
-`/Applications`.
+`macos-app` 管理器将应用包安装到 `/Applications`，并在 mise 的状态目录中保存安装记录。它无需 `brew` 二进制文件，也不会写入 Homebrew 前缀。
 
-Prefer [`brew-cask`](/bootstrap/packages/brew-cask.html) when a suitable cask
-exists: the cask supplies the download details and tracks new releases for
-you. `macos-app` cannot discover releases, so you update each declaration by
-hand.
+下载有两种来源：
+
+- [官方 Homebrew cask](#install-from-a-homebrew-cask)，用于获取当前版本、URL 和校验和。
+- [自行声明的下载](#declare-a-download)，适用于没有 cask 的供应商应用或内部应用。
+
+如果希望由 Homebrew 管理应用，请优先使用 [`brew-cask`](/bootstrap/packages/brew-cask.html)。如果 Homebrew 前缀属于其他用户（例如共享 Mac 上的另一个账户），可在 `macos-app` 中声明 cask。
+
+## 从 Homebrew cask 安装 {#install-from-a-homebrew-cask}
+
+将 `cask` 设为官方 cask 标识：
+
+```toml
+[bootstrap.packages]
+"macos-app:figma" = { cask = "figma", os = "macos" }
+```
+
+mise 从 Homebrew 的 cask 索引获取当前版本、下载地址及校验和，验证下载后仅安装 cask 中的应用包。该 cask 必须满足以下条件：
+
+- 来自官方索引，`owner/tap/name` 等 tap cask 会被拒绝。
+- 只安装应用包，不包含 pkg 安装程序、命令行二进制文件、字体或安装脚本。
+- 提供下载的校验和，且不依赖其他 cask 或 formula。
+
+mise 会拒绝不符合这些规则的 cask 并说明原因，这类 cask 可以通过 `brew-cask` 安装。Homebrew 只公布 cask 的当前版本，因此设置 `cask` 时不能同时设置 `version`、`url`、`sha256` 或 `artifact`。
+
+更新方式与 `brew-cask` 一致。`mise bootstrap packages apply` 会在应用缺失时安装 cask 的当前版本，已安装时跳过。cask 的当前版本与已安装版本不同时，`mise bootstrap packages upgrade` 会安装当前版本。cask 标记为自动更新的应用只有在已安装的应用包版本较旧且应用未运行时才会被替换。mise 会跳过 cask 中的卸载与 zap 步骤，详见[移除应用](#remove-an-app)。
 
 ## Declare a download
 
@@ -102,7 +120,7 @@ app was being staged; it was left untouched
 A dry run warns about an existing app it does not own, but cannot tell whether
 adoption succeeds, because it has not downloaded the archive to compare.
 
-## Update a declared app
+## 更新声明的下载 {#update-a-declared-app}
 
 For each new release, change `version` and `sha256`, and change `url` if it
 does not use <code v-pre>{{version}}</code> or the vendor changed its URL

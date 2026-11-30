@@ -75,4 +75,4 @@ mise 会从 `builds.hex.pm` 下载对应构建的 zip 归档，并在 `PATH` 中
 
 ## 工具选项 {#tool-options}
 
-Elixir 没有专属选项。`install_env`、`postinstall` 和 `os` 等通用选项的用法请参阅[工具选项](/dev-tools/#tool-options)。`install_env` 只会影响 `elixir --version` 检查和 `postinstall` 命令，不会为后续使用设置 `MIX_HOME` 或其他变量；请在 `[env]` 中设置这些变量。
+Elixir 没有专属选项。`install_env`、`postinstall` 和 `os` 等通用选项的用法请参阅[工具选项](/dev-tools/tool-options.html)。`install_env` 只会影响 `elixir --version` 检查和 `postinstall` 命令，不会为后续使用设置 `MIX_HOME` 或其他变量；请在 `[env]` 中设置这些变量。

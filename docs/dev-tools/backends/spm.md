@@ -56,6 +56,8 @@ mise exec -- swift-testing-revolutionary --help
 
 ## Tool options
 
+`provider`、`api_url`、`artifactbundle` 和 `artifactbundle_asset` 也可在 `platforms.<os>-<arch>` 下为单个平台设置。
+
 ### `install_env` {#install-env}
 
 传递给 mise 所运行 Swift 命令的环境变量，例如 `swift package dump-package`、`swift -print-target-info` 和 `swift build`。安装制品包时，这些变量只会传给 `swift -print-target-info`；下载、解压和链接制品包的工作由 mise 自行完成。在 macOS 上，可为系统 Swift 工具链选择 Xcode 开发者目录：
@@ -76,10 +78,9 @@ mise exec -- swift-testing-revolutionary --help
 
 ### `api_url` {#api-url}
 
-The provider's API URL. For a self-hosted package, write the full package URL,
-so that source builds clone from that server. mise derives the API URL from its
-host, `https://<host>/api/v3` for GitHub or `https://<host>/api/v4` for GitLab;
-set `api_url` when the API lives somewhere else. 该主机会收到你的 GitHub 或 GitLab 令牌，因此，通过此方式指定 github.com 或 gitlab.com 之外主机上软件包的配置需要[信任](/cli/trust.html)，与 `api_url` 相同。[安全模式](/security.html#safe-mode)会拒绝此类软件包，除非设置了 `api_url`：
+提供方的 API URL。对于自托管包，请写出完整的包 URL，使源码构建从该服务器克隆。mise 会按主机生成 API URL，GitHub 为 `https://<host>/api/v3`，GitLab 为 `https://<host>/api/v4`。如果 API 使用其他地址，请设置 `api_url`。
+
+API 主机会收到 GitHub 或 GitLab 令牌，因此若用 github.com 或 gitlab.com 以外的主机 URL 指定软件包，配置需要[信任](/cli/trust.html)。[安全模式](/security.html#safe-mode)下，这类包必须设置 `api_url`：
 
 ```toml
 [tools]

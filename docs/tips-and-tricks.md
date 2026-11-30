@@ -5,7 +5,7 @@ socialDescription: "通过简明示例了解 mise 常用命令、脚本、配置
 
 # 使用技巧
 
-这里收录了一些 mise 日常用法示例，每篇都链接到对应的完整指南。
+这些简短示例介绍 mise 的日常用法，包括追踪工具或设置的来源、在脚本中固定工具版本、让贡献者不安装 mise 也能运行任务、在 shell 提示符中显示项目，以及在 Apple 芯片上运行 Intel 工具。每项均链接到完整指南。
 
 ## 常用命令
 
@@ -59,7 +59,7 @@ mise generate task-stubs --mise-bin ./bin/mise
 
 将 `bin/` 提交到仓库，并把 `.mise/` 加入 `.gitignore`；本地化后的包装器会将 mise、工具和缓存保存在该目录。贡献者随后可在项目根目录运行 `./bin/test`；Windows 用户则运行 `.\bin\test.cmd`。`--windows` 还会生成 `bin/mise.cmd`，并使用生成该包装器时记录的校验和检查下载的 `mise.exe`。如需升级 mise，请重新生成包装器。
 
-[`mise generate task-stubs`](/cli/generate/task-stubs.html) 会为 mise 加载的每个任务生成存根，但隐藏任务和全局配置中的任务除外。旧版 mise 为这些任务生成的存根会继续留在 `bin/` 中，直到你手动删除。Windows 默认的 `.cmd` 启动器可能会修改包含 `& ^ | " %` 的参数；如果必须原样传递参数，请在 Windows 上使用 `--windows-launcher exe` 生成启动器。关于包装器的版本固定和目录设置，请参阅 [CI 引导配置](/continuous-integration.html#bootstrapping)。
+[`mise generate task-stubs`](/cli/generate/task-stubs.html) 为 mise 加载的各个任务生成任务桩，隐藏任务和全局配置中的任务除外。在 Windows 上，默认的 `.cmd` 启动器可能改变包含 `& ^ | " %` 的参数。若需要保持参数原样，请在 Windows 上使用 `--windows-launcher exe` 生成。有关包装器的版本固定和目录，请参阅 [CI 引导](/continuous-integration.html#bootstrapping)。
 
 ## 配置
 
@@ -84,64 +84,6 @@ hugo-extended = "{{ read_file(path=config_root ~ '/.hvm') | trim | split(pat='/'
 ```
 
 这样会得到 `0.152.2`。mise 将 Hugo 的不同发行版作为独立工具安装（`hugo`、`hugo-extended` 和 `hugo-extended-withdeploy`），因此应选择与项目发行版相符的工具。`config_root` 可确保即使从子目录运行 mise，路径仍相对于配置文件解析。
-
-### 在多个仓库之间共享任务 {#share-task-catalogs}
-
-[`task_config.includes`](/tasks/task-discovery.html#include-task-files-and-directories) 用于指定任务的加载来源：目录、`tasks.toml` 文件或远程 git 仓库。设置该选项后，默认任务目录会被替换，因此仍要使用的默认目录（例如 `.mise/tasks`）也必须列出。远程 include 会运行该仓库中的代码，请固定到你信任的标签或提交：
-
-```toml [mise.toml]
-[task_config]
-includes = [
-  "mise-tasks",
-  "tasks.toml",
-  "git::https://github.com/myorg/shared-tasks.git//tasks?ref=v1.0.0",
-]
-```
-
-被 include 的 `tasks.toml` 中，任务写法与 `[tasks]` 下相同，但省略 `tasks.` 前缀。URL 语法和缓存说明请参阅[远程 git include](/tasks/task-discovery.html#remote-git-includes)。
-
-### 使用模板复用任务设置 {#reuse-task-definitions-with-templates}
-
-多个任务共用的工具、环境变量和命令可以写在[任务模板](/tasks/templates.html)中：
-
-```toml [mise.toml]
-[task_templates."node:test"]
-tools = { node = "24", pnpm = "latest" }
-run = "pnpm test"
-
-[tasks.test]
-extends = "node:test"
-
-[tasks."test:watch"]
-extends = "node:test"
-run = "pnpm test --watch"
-```
-
-任务会继承模板中的字段，并覆盖自身设置的字段。
-
-### 对任务输出中的秘密信息脱敏 {#redact-secrets-from-task-output}
-
-如需屏蔽任务输出中的变量值，可将变量名列入顶层 `redactions` 数组，或为单个变量设置 `redact = true`；任务的 `env` 中也支持此设置：
-
-```toml [mise.toml]
-redactions = ["API_KEY", "SECRETS_*"]
-
-[tasks.deploy]
-env = { TOKEN = { value = "{{ env.DEPLOY_TOKEN }}", redact = true } }
-run = "./deploy.sh"
-```
-
-mise 会用 `[redacted]` 替换匹配的值。原始任务和交互式任务不会进行脱敏，但命令仍会收到真实值。脱敏范围请参阅[脱敏说明](/environments/secrets/#redaction)。
-
-### 为 `cargo:` 工具使用预构建二进制文件 {#cargo-binstall}
-
-安装 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) 后，mise 会用它安装 [`cargo:` 工具](/dev-tools/backends/cargo.html)：如果 crate 发布了预构建二进制文件，mise 会直接下载，而不必从源码编译：
-
-```sh
-mise use -g cargo-binstall
-```
-
-如果没有预构建二进制文件，mise 会退回到 `cargo install`。设置 [`cargo.binstall`](/configuration/settings.html#cargo.binstall) 可关闭此功能。
 
 ## Shell 提示符 {#shell-prompt}
 

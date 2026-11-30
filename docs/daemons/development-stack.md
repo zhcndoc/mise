@@ -160,7 +160,7 @@ NATS_URL = "nats://127.0.0.1:4222"
 
 检查并信任 `../services` 后，再次运行 `mise daemons register`。mise 也会注册所引用的 daemon；请求 API 时，pitchfork 会先启动 `events`。`project` 路径相对于当前项目根目录，因此请保持这种同级目录结构，或改用绝对路径。
 
-引用共享的是进程，而不是环境变量。上方的 `NATS_URL` 连接到共享服务的固定端口，因为预设导出的变量仍属于 services 项目。请在基础设施所属项目中停止共享服务，并且只有在没有其他使用方依赖它时才停止。
+引用只共享进程。预设的连接变量仍保留在服务项目中，引用仅导出守护进程端口，此处为 `EVENTS_PORT`。因此，上面将 `NATS_URL` 手动设为共享服务的固定端口。只有其他使用者都无需使用共享基础设施时，才从设施所在的项目停止它。
 
 若要让所有检出目录共用一个 PostgreSQL 服务器，同时为每个目录保留独立数据库，请使用[共享服务器 provider](/daemons/sharing.html#shared-server-providers)，而不是为每个 worktree 单独运行数据库。授权和消息传递服务栈示例请参阅 [CockroachDB、SpiceDB 和 NATS 示例](/daemons/presets.html#example-cockroachdb-spicedb-and-nats)。
 

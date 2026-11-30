@@ -21,9 +21,7 @@ and `mise env` see the plaintext. mise redacts them in task output by default.
 
 ### 1. Get an identity
 
-An existing SSH key works: `~/.ssh/id_ed25519` or `~/.ssh/id_rsa`, with its
-`.pub` file beside it. To use a dedicated age identity instead, create one. Skip
-`age-keygen` if `age.txt` already holds an identity you want to keep:
+也可以使用已有的 SSH 密钥 `~/.ssh/id_ed25519` 或 `~/.ssh/id_rsa`，公钥 `.pub` 文件需放在旁边。密钥不能设置口令。mise 不会询问口令，所以有口令的密钥只能加密，不能解密。要使用专用的 age 身份，请创建一个。如果 `age.txt` 已有想保留的身份，请跳过 `age-keygen`：
 
 ```sh
 mise use -g age

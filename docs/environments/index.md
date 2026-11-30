@@ -53,7 +53,7 @@ mise unset NODE_ENV             # 移除变量
 ## 变量的生效范围 {#using-environment-variables}
 
 | 命令的运行方式                                      | 是否接收 `[env]`                                                       |
-| --------------------------------------------------- | ---------------------------------------------------------------------- |
+| ---------------------------------------------------- | -------------------------------------------------------------------- |
 | `mise exec -- <command>`                            | 是                                                                     |
 | `mise run <task>`                                   | 是，并叠加任务自身的 `env`                                             |
 | [已激活 mise](/shell-setup.html) 的 Shell           | 是；每次切换目录时都会更新                                             |
@@ -126,6 +126,8 @@ mise WARN  Required environment variable 'DATABASE_URL' is not defined. It must 
 Help: 请将 DATABASE_URL 设置为 PostgreSQL 连接字符串
 ```
 
+通过 `_.file` 或 `_.source` 指令加载的值也可通过检查，即使指令在同一个配置文件中。因此，`required` 可以声明由未跟踪的 `.env` 提供的变量。
+
 `required` 不能与 `value` 或 `default` 同时使用。
 
 若要在任务输出中隐藏变量值（包括调用方为必需变量提供的值），请设置 `redact = true`；参见
@@ -156,7 +158,9 @@ LD_LIBRARY_PATH = "{{env.PROJECT_LIB}}:${LD_LIBRARY_PATH:-}"
 | `$VAR`            | `VAR` 的值                                                       |
 | `${VAR}`          | 与上者相同；当变量后紧跟字母或数字时使用，例如 `${VAR}_suffix`    |
 | `${VAR:-default}` | `VAR` 未设置或为空时使用 `default`                                |
+| `${VAR-default}` | 仅当 `VAR` 未设置时使用 `default`。已设置的空 `VAR` 保持为空 |
 | `${VAR:-}`        | `VAR` 未设置时展开为空字符串，且不发出警告                       |
+| `$$` | 字面量 `$` |
 
 模板渲染后才会展开变量，因此一个值中可以同时使用两种形式。变量未定义且没有默认值时，会保留
 原样并由 mise 发出警告。若要关闭展开，请将 [`env_shell_expand`](/configuration/settings.html#env_shell_expand)
@@ -206,10 +210,7 @@ _.path = ["bin", "node_modules/.bin"]
 _.source = { path = "scripts/env.sh", redact = true }
 ```
 
-相对路径始终相对于项目目录解析，即使配置文件位于 `.config/mise/` 或 `.mise/` 中也是如此
-（参见[`config_root`](/configuration.html#config-root)）。路径支持模板、`$VAR` 和 `~`。
-各指令按书写顺序执行，因此 `_.path` 可以使用前面的
-`_.source` 设置的变量；`_.python.venv` 始终最后执行。
+相对路径以项目目录为基准，即使配置文件位于 `.config/mise/` 或 `.mise/`（见 [`config_root`](/configuration.html#config-root)）。路径可以使用模板、`$VAR` 和 `~`。指令按编写顺序执行，因此 `_.path` 可以读取前面的 `_.source` 所设置的变量。`_.python.venv` 始终最后运行。要在同一文件的不同位置使用同一指令，请使用 [`[[env]]`](#env-array)。
 
 | Option     | `_.file` | `_.source` | `_.path` | Effect                                                                   |
 | ---------- | -------- | ---------- | -------- | ------------------------------------------------------------------------ |
@@ -232,7 +233,7 @@ _.file = ".env"
 - 文件扩展名决定解析格式。`.json`、`.yaml` 和 `.toml` 文件会按结构化格式解析，其顶层键会
   成为环境变量。其他名称（包括 `.yml` 和 `.env`）则按 dotenv 格式解析。
 - YAML 值会按原样读取：`VERSION: 1.10` 会设置为 `1.10`，`ZIP: 02134` 会保留开头的零。
-- 路径可以是 glob 模式，例如 `.env.*`；所有匹配的文件都会载入。
+- 路径可使用 `.env.*` 等通配模式。匹配的文件按名称排序后全部加载，包括每个 `{a,b}` 分支的匹配文件。与 shell 相同，`*` 只匹配一个目录内的内容，`**` 匹配任意深度。因此，`.env.*` 会加载配置旁的文件，`**/.env.*` 则还会加载所有下级目录中的匹配文件。路径必须写有 `*` 才是模式，因此 `.env.{local,test}` 只指一个文件。要加载多个这类文件，请分别列出各文件。<span v-pre>`{{cwd}}`</span> 等模板可以指定匹配模式所在的目录，例如 <span v-pre>`{{cwd}}/.env.*`</span>。模板结果会作为目录名，即使含有 `*`。模板不能出现在模式本身，例如 <span v-pre>`env.d/{{env.PROFILE}}*.env`</span> 会报错。默认开启 [`env_shell_expand`](/configuration/settings.html#env_shell_expand) 时，`$VAR` 也遵循这一规则。`env.d/$PROFILE/*.env` 会加载该目录中的匹配文件，`env.d/$PROFILE*.env` 则会报错。关闭该选项后，`$` 属于名称的一部分，因此 `env.d/$PROFILE*.env` 会匹配以 `$PROFILE` 开头的名称。
 - 没有匹配文件时会跳过而不报错，因此 `_.file` 可以指向可选且未跟踪的 `.env` 文件。
 - 文件中的值会覆盖环境中已有的同名变量。
 
@@ -245,14 +246,9 @@ _.file = [
 ]
 ```
 
-dotenv 文件使用 `KEY=value` 格式的行，支持 `#` 注释和带引号的值。引号规则与 Shell 类似：
-单引号中的文本按字面值处理；相邻的带引号和未加引号部分会去掉引号后拼接，因此
-`'it'\''s'` 会得到 `it's`。如果一行中没有配对的后续引号，例如 `O'Brien`，则会保留原样。
-行尾注释中的引号也会参与配对，因此可以写成 `NAME="O'Brien" # owner's name`。若值本身
-必须保留引号（例如 JSON），请使用单引号：`CONFIG='{"debug": true}'`。dotenv 值可以引用
-同一文件中更早赋值的变量，以及 mise 启动时继承环境中的变量。JSON、YAML 和 TOML 的值会
-按字面值读取，因此 `$` 仍是 `$`。设置 `expand = true` 后，任何格式的文件都可以引用此前
-载入的值，包括更早载入的文件或更早出现的 `[env]` 条目：
+Dotenv 文件每行采用 `KEY=value`，并支持 `#` 注释和带引号的值。引号规则与 shell 相同。单引号中的文本按字面处理，相邻的带引号和不带引号的部分会去掉引号后拼接，因此 `'it'\''s'` 会成为 `it's`。如果同一行后面没有配对引号（如 `O'Brien`），引号会原样保留。行尾注释中的引号也会参与配对，因此请写成 `NAME="O'Brien" # owner's name`。需要保留内部引号的值（例如 JSON）请用单引号括起来，如 `CONFIG='{"debug": true}'`。
+
+dotenv 值可以引用同一文件中先前赋值的变量，也可以引用 mise 启动时环境中的变量。JSON、YAML 和 TOML 值按字面读取，因此 `$` 仍是 `$`。设置 `expand = true` 后，任何格式的文件都可引用之前从其他文件或 `[env]` 条目加载的值：
 
 ```toml [mise.toml]
 [env]
@@ -376,6 +372,25 @@ _.my-env-plugin = { api_url = "https://api.example.com" }
 `tools` 和 `redact` 也适用于插件指令。如果插件尚未安装，且 mise 没有可用于安装它的
 来源，mise 会发出警告并跳过该指令。编写环境插件的方法请参阅
 [环境插件](/env-plugin-development.html)。
+
+## 通过 `[[env]]` 重复使用同一个键 {#env-array}
+
+TOML 表中的每个键只能出现一次，因此同一个 `[env]` 表无法多次设置同一变量，也无法在两个位置使用 `_.source`。使用 `[[env]]` 可将文件中的环境拆成多组。mise 会像处理一个列表一样从上到下求值，因此后面的组可以读取前面的组设置的值，也可以重新赋值：
+
+```toml [mise.toml]
+[[env]]
+_.source = "scripts/base.sh" # exports APP_HOST
+
+[[env]]
+APP_URL = "https://{{ env.APP_HOST }}"
+_.source = "scripts/urls.sh" # reads $APP_URL
+```
+
+同一文件只能选择 `[env]` 或 `[[env]]`。此语法仅适用于顶层 `env`，`[vars]` 和任务的 `env` 都是单个表。
+
+`mise set` 和 `mise unset` 也按此顺序编辑使用 `[[env]]` 的文件。`mise set KEY=value` 会重写最后一个设置了 `KEY` 的组，如果没有组设置它，则将 `KEY` 添加到最后一组。`mise unset KEY` 会从各组移除 `KEY`。
+
+如果前一组为 `KEY` 设置了 [`tools = true`](#lazy-eval)，而后一组设置 `KEY` 时没有这一选项，`mise set` 会重写后一组。前一条仍会生效，因为 mise 在加载工具后才解析它。
 
 ## 用于配置 mise 的变量 {#mise-variables}
 

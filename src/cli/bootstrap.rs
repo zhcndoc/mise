@@ -255,6 +255,15 @@ pub(crate) struct Bootstrap {
     /// repositories and `mise self-update` for mise.
     #[usage(long)]
     upgrade: bool,
+
+    /// Update mise itself first, then run the bootstrap with the new version
+    ///
+    /// Runs `mise self-update`, then runs this bootstrap again in a new
+    /// process, so every phase uses the new mise. If the update fails, nothing
+    /// is applied. Combine it with `--upgrade` to update mise, then every
+    /// package and tool. Skipped by `--dry-run`, and for a subcommand.
+    #[usage(long)]
+    self_update: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, usage_rs::ValueEnum)]
@@ -376,6 +385,8 @@ type BootstrapPredictionGraph = HashMap<ResourceId, (ResourceAction, Vec<Resourc
 /// Set for a bootstrap that runs after the global config was fast-forwarded,
 /// so that run does not fast-forward it again.
 const CONFIG_UPDATED_ENV: &str = "__MISE_BOOTSTRAP_CONFIG_UPDATED";
+/// Set on the bootstrap `--self-update` starts, which must not update again.
+const SELF_UPDATED_ENV: &str = "__MISE_BOOTSTRAP_SELF_UPDATED";
 
 /// The Git checkout that `mise bootstrap --update` fast-forwards for the
 /// global config: the config directory itself when it is the top of a
@@ -454,6 +465,20 @@ fn rerun_bootstrap_after_config_update() -> Result<()> {
     let status = command.status()?;
     if !status.success() {
         bail!("bootstrap from the updated global config failed with {status}");
+    }
+    Ok(())
+}
+
+fn rerun_bootstrap_with_new_mise() -> Result<()> {
+    let args = crate::env::ARGS.read().unwrap().clone();
+    let mut command = Command::new(&*crate::env::MISE_BIN);
+    command.args(args.iter().skip(1)).env(SELF_UPDATED_ENV, "1");
+    if let Some(cwd) = crate::env::original_cwd() {
+        command.current_dir(cwd);
+    }
+    let status = command.status()?;
+    if !status.success() {
+        bail!("bootstrap with the updated mise failed with {status}");
     }
     Ok(())
 }
@@ -2061,6 +2086,17 @@ impl Bootstrap {
         if self.save_env && self.command.is_some() {
             bail!("--save-env only applies to a full `mise bootstrap` run, not a subcommand");
         }
+        // The new mise runs everything, so this process updates it and hands
+        // the whole command over. The binary is started by its path: this
+        // process's own executable has just been replaced.
+        if self.self_update
+            && self.command.is_none()
+            && !self.dry_run
+            && std::env::var_os(SELF_UPDATED_ENV).is_none()
+        {
+            super::self_update::update_now().await?;
+            return rerun_bootstrap_with_new_mise();
+        }
         // A full run with --update first fast-forwards a global config that is
         // a Git checkout, or links into one. New commits can change miserc.toml
         // and the environments, which this process has already read, so the
@@ -2800,20 +2836,29 @@ impl Bootstrap {
             debug!("bootstrap: `bootstrap` task skipped");
         } else {
             let tasks = config.tasks().await?;
-            if tasks.iter().any(|(_, t)| {
+            // The name `mise run` is given. A bare `bootstrap` resolves relative to the working
+            // directory, so a monorepo root task is named in full to keep a sub-project's own
+            // `bootstrap` from running in its place.
+            let task_name = if tasks.iter().any(|(_, t)| {
                 t.aliases.iter().any(|a| a == "bootstrap")
                     || (!t.name.contains(':') && t.is_match("bootstrap"))
             }) {
+                Some("bootstrap")
+            } else if tasks.iter().any(|(_, t)| t.name == "//:bootstrap") {
+                Some("//:bootstrap")
+            } else {
+                None
+            };
+            if let Some(task_name) = task_name {
                 // The task `mise run bootstrap` below starts, found the way it finds it, so an
                 // exact name wins over an alias another task declares.
                 let skip_deps = Settings::get().task.skip_depends;
                 let roots = crate::task::task_list::get_task_lists(
                     &config,
-                    &["bootstrap".to_string()],
+                    &[task_name.to_string()],
                     false,
                     skip_deps,
-                    false,
-                    false,
+                    None,
                 )
                 .await?;
                 // Tasks-only config and template-free task files load without trust because
@@ -2836,7 +2881,7 @@ impl Bootstrap {
                 // tasks it actually resolves, templated `run` entries included.
                 config::run_only_trusted_tasks();
                 info!("bootstrap: running `bootstrap` task");
-                self.run_task("bootstrap", skip.contains(&BootstrapPart::Tools))
+                self.run_task(task_name, skip.contains(&BootstrapPart::Tools))
                     .await?;
             } else {
                 debug!("bootstrap: no `bootstrap` task defined, skipping");
@@ -2951,10 +2996,24 @@ impl Bootstrap {
         // process records the bootstrap itself, so it is a generation of its
         // own. A checkout reused as-is changes nothing and records nothing.
         let mutates_checkout = !reuse_checkout || self.update;
-        let generation = if mutates_checkout {
-            Some(OperationScope::begin("bootstrap --from", self.dry_run).await?)
+        // Opening the scope reads the config the existing checkout holds,
+        // which a broken commit stops from loading; the pull is how the fix
+        // arrives. So when only that config fails to load, pull without the
+        // history record, but still under the operation lock. Any other
+        // error opening the scope, such as a lock timeout, stops the run.
+        let (generation, fallback_lock) = if !mutates_checkout {
+            (None, None)
+        } else if reuse_checkout && !self.dry_run && system::host::config().await.is_err() {
+            debug!("bootstrap: pulling the source without a history record");
+            (
+                None,
+                Some(system::history::scope::hold_operation_lock().await?),
+            )
         } else {
-            None
+            (
+                Some(OperationScope::begin("bootstrap --from", self.dry_run).await?),
+                None,
+            )
         };
         let checked_out = checkout_bootstrap_repository(
             &url,
@@ -2976,6 +3035,9 @@ impl Bootstrap {
                 Err(err) => generation.finish(Some(format!("{err:#}")), None),
             }
         }
+        // the child takes the operation lock for its own record, so the
+        // fallback lock must not outlive the checkout
+        drop(fallback_lock);
         if !checked_out? {
             return Ok(());
         }
@@ -3197,6 +3259,8 @@ impl Bootstrap {
             args: vec![],
             args_last: vec![],
             all: false,
+            global: false,
+            no_global: false,
             multi: false,
             at: None,
             at_setup: None,
@@ -3574,17 +3638,31 @@ fn simulate_dotfiles_dry_run(
         if file.mode != FileMode::Content && !file.source.is_file() {
             continue;
         }
-        if file.mode == FileMode::Template {
-            config_files.shift_remove(&file.target);
-            unavailable_bodies.insert(file.target.clone());
-            debug!(
-                "bootstrap: template config target {} skipped in dry-run config simulation \
-                 because template rendering may execute commands",
-                file.target.display()
-            );
-            continue;
-        }
-        let contents = if file.mode == system::files::FileMode::Content {
+        // a template is rendered only with the renderer that cannot run
+        // commands, read the environment or files, or resolve secrets, so a
+        // preview has no side effects. A template that needs more is not
+        // rendered: its target leaves the simulation, as the file on disk may
+        // be stale
+        let rendered = if file.mode == FileMode::Template {
+            match system::files::render_template_for_oci(config, file) {
+                Ok(body) => Some(body),
+                Err(err) => {
+                    config_files.shift_remove(&file.target);
+                    unavailable_bodies.insert(file.target.clone());
+                    debug!(
+                        "bootstrap: template config target {} not rendered in dry-run config \
+                         simulation: {err}",
+                        file.target.display()
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let contents = if let Some(body) = rendered {
+            Ok(body)
+        } else if file.mode == system::files::FileMode::Content {
             Ok(file.content.clone().expect("inline content"))
         } else {
             crate::file::read_to_string(&file.source)
@@ -5119,6 +5197,9 @@ impl BootstrapStatus {
                     (PackageState::Unavailable { reason }, _) => {
                         ("".to_string(), "skipped", Some(reason.as_str()), false)
                     }
+                    (PackageState::Unresolved { reason }, _) => {
+                        ("".to_string(), "error", Some(reason.as_str()), true)
+                    }
                 };
                 report.row(
                     "packages",
@@ -6024,6 +6105,16 @@ fn selected_settings_sections(
         .collect())
 }
 
+/// Settings plugins are experimental; the built-in `[bootstrap.settings.git]` is not.
+fn ensure_settings_experimental(
+    sections: &[system::bootstrap_settings::SettingsSection],
+) -> Result<()> {
+    if sections.iter().any(|section| section.is_experimental()) {
+        Settings::get().ensure_experimental(mise_config::experimental::BOOTSTRAP_SETTINGS.what)?;
+    }
+    Ok(())
+}
+
 /// Applies `[bootstrap.settings]`, limited to `plugins` unless it is empty. Returns the
 /// follow-up items: steps a plugin asks the user to take, and each section that could not run.
 async fn apply_bootstrap_settings(
@@ -6036,7 +6127,7 @@ async fn apply_bootstrap_settings(
         debug!("bootstrap: no [bootstrap.settings] configured, skipping");
         return Ok(vec![]);
     }
-    Settings::get().ensure_experimental("bootstrap settings plugins")?;
+    ensure_settings_experimental(&sections)?;
     info!("bootstrap: settings");
     let mut follow_up = vec![];
     for section in sections {
@@ -6097,9 +6188,7 @@ impl BootstrapSettingsStatus {
     async fn run(self) -> Result<()> {
         let config = Config::get().await?;
         let sections = selected_settings_sections(&config, &self.plugins)?;
-        if !sections.is_empty() {
-            Settings::get().ensure_experimental("bootstrap settings plugins")?;
-        }
+        ensure_settings_experimental(&sections)?;
         let mut any_missing = false;
         let mut rows = vec![];
         let mut entries = vec![];
@@ -6113,7 +6202,7 @@ impl BootstrapSettingsStatus {
                         rows.push(vec![
                             section.plugin.clone(),
                             status.key.clone(),
-                            status.declared.to_string(),
+                            status.declared_display(),
                             status.current_display(),
                             state.to_string(),
                         ]);

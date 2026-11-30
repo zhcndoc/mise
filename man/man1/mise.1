@@ -149,6 +149,9 @@ Remove a backend alias or a version alias from the global config
 \fIAliases: \fRrm, remove, delete, del
 .RE
 .TP
+\fBaudit\fR
+Check tool versions for known vulnerabilities
+.TP
 \fBbackends\fR
 Manage backends
 .RS
@@ -1327,6 +1330,62 @@ Remove node's project version alias
 .RS 4
 mise tool\-alias unset node project
 .RE
+.SH "MISE AUDIT"
+Check tool versions for known vulnerabilities
+
+Looks up each tool version the current config uses in the OSV.dev
+vulnerability database and lists the advisories that affect it. Exits
+with status 1 when it finds any. Run `mise upgrade \-\-vulnerable` to
+upgrade only the affected tools.
+
+Package registry tools (npm, pipx, cargo, gem, go, dotnet) are looked up
+by package name. Tools released from GitHub (github, aqua, packslip) are
+looked up by repository and release tag, and Go programs also as Go
+modules. Of the core tools, go, node, python, deno, bun and erlang are
+covered. Other tools are listed as not checked.
+.PP
+\fBUsage:\fR mise audit [OPTIONS] [<TOOL@VERSION>] ...
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-J, \-\-json\fR
+Output in JSON format
+.TP
+\fB\-\-no\-header\fR
+Do not print the table header
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBArguments:\fR
+.PP
+.TP
+\fB<TOOL@VERSION>\fR
+Tools to check, such as `node` or `node@20`
+
+Checks every tool in the current config when omitted.
+\fBExamples:\fR
+.PP
+Check every tool in the current config
+.PP
+.RS 4
+mise audit
+Tool        Version  ID                   Severity  Fixed    Summary
+npm:lodash  4.17.15  GHSA\-35jh\-r3h4\-6jhm  high      4.17.21  Command Injection in lodash
+go          1.22.0   GO\-2024\-2887         \-         1.22.4   Unexpected behavior from Is methods for IPv4\-mapped IPv6 addresses in net/netip
+.RE
+.PP
+Check only some tools
+.PP
+.RS 4
+mise audit node python
+.RE
+.PP
+Print the advisories as JSON
+.PP
+.RS 4
+mise audit \-\-json
+.RE
 .SH "MISE BACKENDS"
 Manage backends
 
@@ -1565,6 +1624,11 @@ Also fast\-forwards a checkout that `\-\-from` or `\-\-adopt` reuses. Without ei
 Upgrade installed packages and tools as well as installing missing ones
 
 In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `\-\-bump`) after installing. Package pins and tool version ranges are respected. Does not update mise itself, repositories, or container images, and does not restart services; see `\-\-update` for repositories and `mise self\-update` for mise.
+.TP
+\fB\-\-self\-update\fR
+Update mise itself first, then run the bootstrap with the new version
+
+Runs `mise self\-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `\-\-upgrade` to update mise, then every package and tool. Skipped by `\-\-dry\-run`, and for a subcommand.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -2111,7 +2175,8 @@ Install or remove packages to match `[bootstrap.packages]`
 
 Installs each configured package that is missing or does not match its
 declared version, and removes packages declared `state = "absent"` on the
-managers that support removal (pacman, scoop, snap, and zypper). On other
+managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+when it layers packages with rpm\-ostree). On other
 managers, an installed package declared absent is left in place with a
 warning; `apply` fails for it only when you pass `\-\-manager` or name the
 package.
@@ -2141,7 +2206,7 @@ Skip the confirmation prompt
 \fB\-\-update\fR
 Refresh package manager metadata first, where the manager supports it
 
-For example, apt runs `apt\-get update` and dnf adds `\-\-refresh`. brew, brew\-cask, flatpak, flatpak\-user, macos\-app, mas, and snap ignore this flag.
+For example, apt runs `apt\-get update` and dnf adds `\-\-refresh`. brew, brew\-cask, choco, flatpak, flatpak\-user, macos\-app, mas, and snap ignore this flag.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -5085,7 +5150,7 @@ mise dot origin \-\-remove
 .SH "MISE DOTFILES ORIGIN SET"
 Connect an origin repository
 
-Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise shows the sync mode and the tracked files before you confirm, then runs the first sync. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
+Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch\-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked\-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`\-\-branch`) of the one you adopt as global config with `mise bootstrap \-\-adopt`.
 .PP
@@ -5102,10 +5167,10 @@ Reconnecting a repository this machine already follows keeps that connection's b
 \fB\-\-sync\fR \fI<MODE>\fR
 How to sync with the repository: sync, fetch\-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch\-only` fetches automatically and never pushes. `manual` makes no automatic network calls: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `\-\-yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch\-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `\-\-yes`, it uses the `history.sync` setting.
 .TP
 \fB\-y, \-\-yes\fR
-Skip the confirmation prompt
+Skip the sync mode prompt and use the `history.sync` setting
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -5122,7 +5187,7 @@ Connect and choose a sync mode at the prompt
 mise dot origin set https://github.com/you/dotfiles.git
 .RE
 .PP
-Connect without automatic network activity
+Connect, then sync only when you run `mise dot sync`
 .PP
 .RS 4
 mise dot origin set git@github.com:you/dotfiles.git \-\-sync manual
@@ -5500,7 +5565,7 @@ mise dot sync \-\-fetch\-only
 .SH "MISE DOTFILES TRACK"
 Track a file or directory in place
 
-Adds a `[dotfiles]` entry with `mode = "track"` to your global config: the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `\-\-dry\-run` to see what a large directory would add before tracking it.
+Adds a `[dotfiles]` entry with `mode = "track"` to your global config (or to the `write_targets.dotfiles` file when that setting is set): the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `\-\-dry\-run` to see what a large directory would add before tracking it.
 
 `\-\-os` and `\-\-profile` declare a variant: machines that match the platform or config environment keep their own version of the file, so a Mac and a Linux machine can have different contents at the same path. `\-\-machine` gives every machine its own version instead, for files such as a monitor layout that should never be applied on another machine.
 
@@ -6025,6 +6090,12 @@ Put the command after `\-\-`, or pass a shell command string with `\-c`. Missing
 tools are installed first unless the `exec_auto_install` or `auto_install`
 setting is off; when you name tools, only those are installed. The \-\-allow\-* and
 \-\-deny\-* flags sandbox the command; see https://mise.jdx.dev/sandboxing.html.
+
+By default, `PATH` entries that come before mise's shims directory stay ahead of mise's
+tool directories in the command's environment. `mise exec \-\- node` looks the
+program up with mise's tools first, but a child that searches `PATH` itself,
+such as `/usr/bin/env node` or a `\-c` command, finds those entries first. Set
+`activate_aggressive` to put mise's tool directories first for that run.
 .PP
 \fBUsage:\fR mise exec [OPTIONS] [<TOOL@VERSION>] ... [<COMMAND>] ...
 .PP
@@ -6053,6 +6124,12 @@ Allow network access only to HOST (not supported on any platform)
 Per\-host filtering does not work: Linux and macOS exit with an error,
 and Windows runs the command without network restrictions. See
 https://mise.jdx.dev/sandboxing.html#access\-to\-particular\-hosts
+.TP
+\fB\-\-allow\-connect\-port\fR \fI<PORT>\fR
+Allow outbound TCP connections to PORT on any IP address (Linux 6.7 or later)
+
+Blocks TCP connections to other ports and creation of other IP sockets.
+Repeat to allow multiple ports. Conflicts with \-\-deny\-net and \-\-deny\-all.
 .TP
 \fB\-\-allow\-read\fR \fI<PATH>\fR
 Allow reads from PATH (implies \-\-deny\-read for everything else)
@@ -7266,6 +7343,12 @@ Values below 1 are treated as 1.
 .TP
 \fB\-n, \-\-dry\-run\fR
 Show what would change, without writing anything
+
+Resolves every tool on every platform as `mise lock` would, then lists
+each platform entry as a new entry, a version change, a new platform,
+the fields it would fill or change (such as a missing checksum), or
+unchanged. Like `mise lock`, it may download artifacts to compute
+checksums.
 .TP
 \fB\-p, \-\-platform\fR \fI<PLATFORM>\fR
 Platforms to lock, comma\-separated, such as `linux\-x64,macos\-arm64`
@@ -7315,8 +7398,8 @@ Upgrade lockfiles to the latest format
 mise keeps an existing lockfile at its format version during normal updates,
 so collaborators on an older mise can still read it. This flag rewrites it in
 the newest format, which adds request bindings, dependency\-graph sidecars,
-and packslip repository IDs. It processes every configured tool and cannot be
-combined with tool arguments. See
+packslip repository IDs, and npm source repositories. It processes every
+configured tool and cannot be combined with tool arguments. See
 https://mise.jdx.dev/dev\-tools/mise\-lock\-reference.html#format\-versions.
 .TP
 \fB\-\-sidecars\fR
@@ -7332,6 +7415,24 @@ Paths are relative to the current directory when they are inside it,
 and absolute otherwise, such as the sidecars of a symlinked lockfile.
 Combine with `\-\-json` for machine\-readable output, or with `\-\-local`
 and `\-\-global` to choose the lockfiles.
+.TP
+\fB\-\-check\fR
+Check that the lockfile is up to date, without changing it
+
+Reads each lockfile in scope and fails, listing each problem, when a
+locked install (`mise install \-\-locked`) would reject it: a configured
+tool or tool stub whose request no longer matches a locked version, a
+platform entry without the URL or checksum the install needs, or a
+dependency graph that is missing, was edited, or does not describe the
+locked package. It checks the platforms `mise lock` would lock (see
+`\-\-platform`) and the scopes `locked_scopes` enforces. It runs offline
+and writes nothing: remote task includes are skipped, and a remote
+config include is read from its cache, failing when it was never
+fetched. Each platform entry lists the provenance type recorded when
+the lockfile was generated (such as `github\-attestations`), `checksum
+only`, or `none`. A locked install may check only the recorded checksum
+(see `locked_verify_provenance`). Combine with `\-\-json` for one object
+per platform entry.
 .TP
 \fB\-h, \-\-help\fR
 Print help
@@ -7646,7 +7747,7 @@ It offers:
 \- quick fixes that replace an unknown key or task name with the suggested one, and rewrite a deprecated key to its replacement when the schema names one
 \- formatting, as `mise fmt` does
 \- semantic tokens, which color task, tool and env var names, env directives, deprecated keys and the `{{ }}` and `{% %}` of templates
-\- for tasks: completion of task names in `depends`, `depends_post`, `wait_for` and `run = [{ task = "..." }]` (and of templates in `extends`), hover with the task's description and command, go to definition, find references, and rename together with every reference in the file
+\- for tasks: completion of task names in `depends`, `depends_post`, `wait_for` and the `{ task = "..." }` and `{ tasks = [...] }` entries of `run` and `run_windows` (and of templates in `extends`), hover with the task's description and command, go to definition, find references, and rename together with every reference in the file
 
 Tasks come from the open file, the configs in the directories above it and the TOML files their `[task_config] includes` name.
 
@@ -7654,9 +7755,9 @@ A client that runs another TOML server beside this one can switch features off w
 
 The server only parses a config. It never renders templates or runs anything, so opening an untrusted file is safe.
 
-A mise that predates this command runs a task named `lsp` instead, so a client that needs to know whether the command exists can check that `mise help lsp` prints `Usage: mise lsp`.
+A client that needs to know whether the installed mise has this command can check that `mise help lsp` prints `Usage: mise lsp`.
 
-See https://mise.jdx.dev/ide\-integration.html for editor configuration.
+See https://mise.jdx.dev/lsp.html for editor configuration.
 .PP
 \fBUsage:\fR mise lsp [OPTIONS]
 .PP
@@ -8280,7 +8381,7 @@ Pass a name that the registry or a `[plugins]` entry knows, a name and a
 URL, or only a URL. With only a URL, the plugin is named after the
 repository without an `asdf\-`, `mise\-`, or `vfox\-` prefix. Pass several names
 to install several plugins. Prefix a name with `vfox:`, `vfox\-backend:`,
-`package:`, or `asdf:` to choose the plugin type.
+`package:`, `bootstrap\-settings:`, or `asdf:` to choose the plugin type.
 
 A Git URL may end in `#ref` to select a plugin commit, tag, or branch. This
 selects the plugin code, separately from the tool version `mise use` installs.
@@ -8491,9 +8592,10 @@ mise plugins ls\-remote
 Remove an installed plugin
 
 Installed tool versions are kept unless you pass `\-\-purge`, which also
-removes a tool plugin's installs, downloads, and cache. `\-\-purge` does not
-remove the tools of a backend plugin (`<plugin>:<tool>`); uninstall those
-first with `mise uninstall \-\-all <plugin>:<tool>`.
+removes the plugin's installs, downloads, and cache. For a backend plugin,
+`\-\-purge` removes those of every `<plugin>:<tool>` tool that is installed or
+configured. It skips a tool whose directory another tool also uses, with a
+warning.
 .PP
 \fBUsage:\fR mise plugins uninstall [OPTIONS] [<PLUGIN>] ...
 .PP
@@ -8782,8 +8884,15 @@ deleted. Versions that a running process was started from are kept, so a
 long\-running program keeps its files.
 
 It also forgets tracked, trusted, and ignored config files that no longer
-exist. Pass `\-\-tools` or `\-\-configs` to do only one of the two. List the
+exist; without it, mise forgets a missing tracked file a week after its last
+use, and one unused for `prune.forget_unused_after`. Pass `\-\-tools` or `\-\-configs` to do only one of the two. List the
 versions it would delete with `mise ls \-\-prunable`.
+
+Versions in the system installs directory (see `mise install \-\-system`) are
+left alone unless you pass `\-\-system`, which prunes that directory instead of
+your own. mise only knows the config files your user has loaded, so preview
+with `\-\-dry\-run` first: another user's project may need a version that none
+of them names.
 .PP
 \fBUsage:\fR mise prune [OPTIONS] [<INSTALLED_TOOL>] ...
 .PP
@@ -8803,6 +8912,11 @@ Use it in scripts that check whether tools need pruning.
 .TP
 \fB\-\-monorepo\fR
 Placeholder for future monorepo pruning; `mise prune \-\-monorepo` is not implemented yet.
+.TP
+\fB\-\-system\fR
+Delete unused versions from the system installs directory instead of your own
+
+A version is kept when a config file your user has loaded, such as the system config, still selects it, or when a process you can inspect runs from it. Config files of other users are not known. mise uses `sudo` when it cannot write to the directory. Implies `\-\-tools`.
 .TP
 \fB\-\-tools\fR
 Only delete unused tool versions
@@ -8828,6 +8942,12 @@ Delete unused node versions only
 .PP
 .RS 4
 mise prune \-\-tools node
+.RE
+.PP
+Preview unused versions in the system installs directory
+.PP
+.RS 4
+mise prune \-\-system \-\-dry\-run
 .RE
 .SH "MISE REGISTRY"
 List registry shorthand names and their backends
@@ -8993,7 +9113,9 @@ Combines with the other source flags. Alone, ignores committed changes. Needs th
 \fB\-\-at\fR \fI<REV>\fR
 Run the tasks at another git revision, in a temporary worktree
 
-Checks REV out into a detached `git worktree` under mise's temporary directory, with its submodules, and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `\-\-at\-setup` to prepare them.
+Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `\-\-at\-setup` to prepare them.
+
+REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
 
 The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `\-\-yes`.
 .TP
@@ -9004,6 +9126,16 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
 .TP
 \fB\-\-all\fR
 Open the task picker with tasks from every project in the monorepo
+.TP
+\fB\-\-global\fR
+Open the task picker with only the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
+.TP
+\fB\-\-no\-global\fR
+Open the task picker without the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `\-\-all` or `\-\-multi` to filter those pickers too.
 .TP
 \fB\-\-multi\fR
 Open the task picker as a checklist and run every task you check
@@ -10410,6 +10542,9 @@ Include tasks from every project in the monorepo, not only the current directory
 \fB\-\-complete\fR
 Display tasks for usage completion
 .TP
+\fB\-\-complete\-word\fR \fI<WORD>\fR
+The word being completed, so `\-\-complete` offers only the spellings that fit it
+.TP
 \fB\-\-hidden\fR
 Show hidden tasks
 .TP
@@ -10872,6 +11007,9 @@ Include tasks from every project in the monorepo, not only the current directory
 .TP
 \fB\-\-complete\fR
 Display tasks for usage completion
+.TP
+\fB\-\-complete\-word\fR \fI<WORD>\fR
+The word being completed, so `\-\-complete` offers only the spellings that fit it
 .TP
 \fB\-\-hidden\fR
 Show hidden tasks
@@ -11498,14 +11636,17 @@ Every argument after the stub path is passed to the tool unchanged, including a 
 Mark a config file as trusted
 
 Trust lets mise load the parts of a config file that can run code or change
-your environment. Without it, mise prompts, skips the file, or fails with an
+your environment. A mise command you type in a terminal, with stdin, stdout
+and stderr all on it, trusts the project's config for you and says so, unless
+paranoid mode's `config` category is on or the config belongs to another
+account. Otherwise mise prompts, skips the file, or fails with an
 untrusted\-config error when it cannot prompt.
 
 A file with no template syntax that contains only `min_version`, `[tools]`
 entries with plain version strings (or arrays of them), and `[tasks]` in
 which no task lists `secrets` does not need trust unless paranoid mode is on.
-Commands that run project code (`mise run`, task shorthand such as
-`mise build`, `mise install`, `mise exec`, `mise watch`, and
+Commands that run project code (`mise run`, the `mise <task>` shorthand,
+`mise install`, `mise exec`, `mise watch`, and
 `mise daemons start|restart|register`) trust their active config
 automatically.
 
@@ -11515,7 +11656,9 @@ setting), which have trust of their own. Give a file's path to trust only
 that file.
 
 Trusting a config file in a repository's main checkout also trusts the same
-path in its git worktrees. Paranoid mode (https://mise.jdx.dev/paranoid.html)
+path in its git worktrees. `\-\-worktrees` trusts it in every checkout of the
+repository instead, from any of them, which is how worktrees of a bare
+repository share trust. Paranoid mode (https://mise.jdx.dev/paranoid.html)
 turns off automatic and worktree trust and requires trust, tied to the
 file's contents, for every config outside the global and system config.
 See https://mise.jdx.dev/security.html#configuration\-trust
@@ -11541,6 +11684,11 @@ Does not trust or untrust any files.
 \fB\-\-untrust\fR
 Remove explicit trust for this config
 .TP
+\fB\-\-worktrees\fR
+Trust this config in every checkout of its git repository
+
+Covers the same path in the main checkout and in every linked worktree, including worktrees created later and worktrees of a bare repository. A config at another path in a worktree still needs its own trust. With `\-\-untrust`, removes this grant. Not available in paranoid mode, which ties trust to each file's contents.
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBArguments:\fR
@@ -11560,6 +11708,12 @@ Trust a specific file
 .PP
 .RS 4
 mise trust ~/src/app/mise.toml
+.RE
+.PP
+Trust the nearest config here in every worktree of this git repository
+.PP
+.RS 4
+mise trust \-\-worktrees
 .RE
 .PP
 List configs here and above with their trust status
@@ -11780,6 +11934,9 @@ are enabled; see https://mise.jdx.dev/dev\-tools/mise\-lock.html
 The version you upgraded from is removed after the `upgrade.prune_after`
 setting's grace period unless a tracked config or tool stub still uses it.
 Pass `\-\-prune` to remove it now or `\-\-no\-prune` to keep it.
+A replaced system install that needs `sudo` to remove is kept instead,
+because later commands never prompt for a password; pass `\-\-prune` or run
+`mise prune \-\-system` to remove it.
 .PP
 \fBUsage:\fR mise upgrade [OPTIONS] [<INSTALLED_TOOL@VERSION>] ...
 .PP
@@ -11813,6 +11970,11 @@ Show what would change without changing anything
 .TP
 \fB\-x, \-\-exclude\fR \fI<INSTALLED_TOOL>\fR
 Tools to exclude from upgrading, such as go python
+.TP
+\fB\-\-vulnerable\fR
+Only upgrade tools with a known vulnerability
+
+Looks up the installed versions in OSV.dev, as `mise audit` does, and upgrades only the affected tools: within their configured range, or to the newest release with `\-\-bump`. Warns about affected tools that have no newer version to upgrade to, and about upgrades that are still affected.
 .TP
 \fB\-\-dry\-run\-code\fR
 Like \-\-dry\-run, but exit with code 1 if there are outdated tools
@@ -11909,6 +12071,12 @@ Choose tools from a menu
 .PP
 .RS 4
 mise upgrade \-\-interactive
+.RE
+.PP
+Upgrade only tools with a known vulnerability (see `mise audit`)
+.PP
+.RS 4
+mise upgrade \-\-vulnerable
 .RE
 .PP
 Upgrade claude within the global config's request, leaving project config alone
@@ -12249,6 +12417,8 @@ mise version \-\-json
 Run tasks and rerun them when files change
 
 Runs the tasks with `mise run` under watchexec, then reruns them whenever one of their `sources` changes, including the sources of their dependencies unless you pass `\-\-skip\-deps`. When no selected task declares `sources`, watchexec watches the current directory. With no task, runs the `default` task.
+
+Several tasks separated by `:::` share one watcher and one `mise run`. A change that matches any of their sources runs all of them again, each subject to its usual up\-to\-date check, and `\-\-restart` restarts them all. A change while they are running is ignored unless you set `\-\-restart`, `\-\-signal` or `\-\-on\-busy\-update`. To watch tasks independently, run a separate `mise watch` for each, for example from a wrapper task.
 
 Choose what to watch with `\-\-watch`, `\-\-exts`, and `\-\-filter`, and use `\-\-print\-events` to see what triggered a run. Arguments for the task go after `\-\-`. Requires watchexec, which `mise use \-g watchexec` installs.
 
@@ -12909,6 +13079,13 @@ Turn off color in the global config
 mise settings color=0
 .RE
 .SH CONFIGURATION
+.PP
+\fBoffline\fR
+.RS 4
+Check that the lockfile is up to date, without changing it
+.PP
+type: bool; optional: true; set with: \-\-check
+.RE
 .PP
 \fBtask.remote_no_cache\fR
 .RS 4

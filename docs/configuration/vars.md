@@ -23,7 +23,7 @@ run = "echo {{ vars.test_mode | quote }}"
 
 mise 在配置中渲染模板的任何位置都可以使用 vars，例如工具版本和选项、任务定义、[钩子](/hooks.html)、[`watch_files`](/hooks.html#watch-files-hook)、[任务引入](/tasks/task-discovery.html)和 [dotfile 模板](/dotfiles.html)。
 
-可用的文件、来源和插件提供的指令形式请参阅 [`env._` 指令参考](/environments/#env-directives)。在 `[vars]` 下使用时，这些指令会填充 `vars`，而不是将值导出为环境变量。
+## 配置层级 {#configuration-hierarchy}
 
 Vars 遵循[配置文件层级](/configuration.html#configuration-hierarchy)：优先级更高的文件会覆盖同名变量。可在全局配置中定义默认值：
 

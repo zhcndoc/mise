@@ -77,10 +77,10 @@ mise 可以直接读取代码托管服务 CLI 保存的令牌，而不会运行�
 
 这些 CLI 会按主机分别保存令牌，因此只需对每个 GitHub Enterprise 主机各运行一次 `gh auth login --hostname <host>`，mise 就能通过它们进行身份验证。
 
-mise 会在 CLI 保存文件的位置查找，并使用找到的第一个文件：
+mise 会在每个 CLI 存放相应文件的位置查找，并使用第一个找到的文件。如果设置了 `GH_CONFIG_DIR` 或 `GLAB_CONFIG_DIR`，mise 只读取该目录下的文件：
 
-- `gh`：先查找 `$GH_CONFIG_DIR/hosts.yml`，然后查找 `$XDG_CONFIG_HOME/gh/hosts.yml`（如果设置了该变量），再查找 macOS 上的 `~/Library/Application Support/gh/hosts.yml` 或 Windows 上的 `%APPDATA%\GitHub CLI\hosts.yml`，最后查找 `~/.config/gh/hosts.yml`。
-- `glab`：先查找 `$GLAB_CONFIG_DIR/config.yml`，然后查找 `~/.config/glab-cli/config.yml`（glab 的旧路径；如果此文件存在，glab 仍会优先使用它），再查找 `$XDG_CONFIG_HOME/glab-cli/config.yml`，最后查找 macOS 上的 `~/Library/Application Support/glab-cli/config.yml` 或 Windows 上的 `%LOCALAPPDATA%\glab-cli\config.yml`。
+- `gh`：`$GH_CONFIG_DIR/hosts.yml`。未设置时，依次查找 `$XDG_CONFIG_HOME/gh/hosts.yml`（已设置 `XDG_CONFIG_HOME` 时），以及 macOS 上的 `~/Library/Application Support/gh/hosts.yml` 或 Windows 上的 `%APPDATA%\GitHub CLI\hosts.yml`。未设置 `XDG_CONFIG_HOME` 时，Linux 和 macOS 会回退到 `~/.config/gh/hosts.yml`。
+- `glab`：`$GLAB_CONFIG_DIR/config.yml`。未设置时，依次查找 `~/.config/glab-cli/config.yml`（glab 的旧位置，存在时仍优先使用）、`$XDG_CONFIG_HOME/glab-cli/config.yml`，以及 macOS 上的 `~/Library/Application Support/glab-cli/config.yml` 或 Windows 上的 `%LOCALAPPDATA%\glab-cli\config.yml`。
 - `fj`：先查找 `$XDG_DATA_HOME/forgejo-cli/keys.json`（默认路径为 `~/.local/share/forgejo-cli/keys.json`），然后查找 macOS 上的 `~/Library/Application Support/forgejo-cli.forgejo-cli/keys.json` 和旧路径 `~/Library/Application Support/Cyborus.forgejo-cli/keys.json`。
 
 #### 如果 gh 将令牌保存在系统钥匙串中 {#gh-keyring}
@@ -113,10 +113,10 @@ credential_command = "op read 'op://Private/GitHub Token/credential'"
 credential_command = "op read 'op://Private/GitLab Token/credential'"
 ```
 
-Forgejo 对应的设置是 [`forgejo.credential_command`](/configuration/settings.html#forgejo.credential_command)。mise 会使用默认的内联 shell 运行命令（[`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)，Windows 上则使用 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)），并将去掉首尾空白的输出作为令牌。命令会收到 `MISE_CREDENTIAL_HOST`（主机名）和 `MISE_CREDENTIAL_PROVIDER`（`github`、`gitlab` 或 `forgejo`）环境变量。运行时，mise 会从 `PATH` 中移除自己的 shims、设置 `GIT_TERMINAL_PROMPT=0`，并关闭标准输入；每条 mise 命令对每台主机最多调用一次。如果命令出错或没有输出，mise 会继续查找下一个来源。
+Forgejo 的对应设置是 [`forgejo.credential_command`](/configuration/settings.html#forgejo.credential_command)。mise 通过默认的行内 shell 运行该命令（[`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)，Windows 上则是 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)），并将去掉首尾空白的输出用作令牌。命令接收 `MISE_CREDENTIAL_HOST`（主机名）和 `MISE_CREDENTIAL_PROVIDER`（`github`、`gitlab` 或 `forgejo`）。它在你的主目录中运行，`PATH` 中会移除 mise 的 shims，设置 `GIT_TERMINAL_PROMPT=0`，并且没有标准输入。每条 mise 命令最多为每台主机调用它一次。命令中的相对路径以主目录为基准。如果命令出错退出或没有输出，mise 会尝试下一个来源。只有符合 DNS 名称或 IP 地址写法的主机才会调用该命令（允许字母、数字、`.`、`-`、`_`，以及 IPv6 使用的 `[`、`:`、`]`）。这样，主机名就无法改变 shell 展开后的命令行，例如 `cmd` 中的 `%MISE_CREDENTIAL_HOST%`。
 
-::: warning 计划弃用
-兼容 sh 的 shell（`ash`、`bash`、`dash`、`ksh`、`sh` 和 `zsh`）还会将主机名作为 `$1` 传入。该参数已弃用，请改用 `MISE_CREDENTIAL_HOST`。mise 将从 2026.11.0 开始发出警告，并在 2027.11.0 中移除 `$1`。
+::: warning 已弃用
+兼容 sh 的 shell（`ash`、`bash`、`dash`、`ksh`、`sh` 和 `zsh`）还会通过 `$1` 接收主机名。此参数已弃用，使用时 mise 会发出警告，并将在 2027.11.0 中移除它。请改用 `MISE_CREDENTIAL_HOST`。
 :::
 
 #### 使用 ghtkn
@@ -184,9 +184,11 @@ oauth_cache_get = "pass show mise/github-oauth"
 oauth_cache_set = "pass insert -m -f mise/github-oauth"
 ```
 
-`oauth_cache_set` 会从标准输入接收值，`oauth_cache_get` 则将其打印出来；mise 不会解析该值，因此任何支持保存多行密钥的工具都可用，包括 `op`、`bw` 和 fnox。GitHub 每次刷新时都会轮换刷新令牌，因此这两个命令都必须设置。这两项只能配置为全局设置，项目的 `mise.toml` 无法设置它们。
+`oauth_cache_set` 从标准输入接收值，`oauth_cache_get` 则将它打印出来。mise 不解析其内容，任何能存储多行密钥的工具都可使用，包括 `op`、`bw` 和 fnox。GitHub 每次刷新都会轮换刷新令牌，所以这两条命令缺一不可。它们都只能在全局设置，项目的 `mise.toml` 无法设置。与 `credential_command` 一样，它们在主目录中运行。
 
-你授权时以及刷新令牌轮换时，mise 会通过 `oauth_cache_set` 写入刷新令牌；大约每 8 小时访问令牌需要刷新时，会通过 `oauth_cache_get` 读取令牌。它们不会在每次 mise 调用时运行。如果 mise 需要刷新时 `oauth_cache_get` 失败（例如密码库已锁定），mise 会跳过刷新并保留缓存的令牌；首次保存令牌时，如果条目尚不存在，该命令也可能失败。每条命令最多运行 60 秒。如果 `oauth_cache_set` 失败，mise 会发出警告，并将新的刷新令牌保留在缓存文件中，以免丢失。缓存文件中已有的刷新令牌会在下一次刷新时移入存储。
+授权及每次轮换时，mise 通过 `oauth_cache_set` 写入刷新令牌。需要刷新访问令牌时，它会通过 `oauth_cache_get` 读取，通常约每八小时一次。两者都按需运行，每条命令最多运行 60 秒。
+
+如果 mise 需要刷新而 `oauth_cache_get` 失败，例如密钥库被锁定，mise 会跳过刷新并保留缓存令牌。mise 首次存储令牌时，也可能因条目尚不存在而读取失败。如果 `oauth_cache_set` 失败，mise 会发出警告，并在缓存文件中保留新的刷新令牌。缓存文件如果已有刷新令牌，会在下次刷新时将令牌迁入存储。
 
 ##### 在 macOS 上使用 Touch ID
 
@@ -201,7 +203,7 @@ oauth_cache_secure_enclave = true
 
 ### Git 凭据助手
 
-启用 `use_git_credentials` 后，mise 会将 `git credential fill` 作为最后一个令牌来源，并在该命令的剩余执行期间按主机缓存结果。适用于 devcontainer 等 Git 已经有凭据的环境，例如凭据由钥匙串助手管理：
+启用 `use_git_credentials` 后，mise 最后会尝试 `git credential fill`，并按服务器缓存结果，供本次命令剩余步骤使用。适用于 devcontainer 等 Git 已配置凭据的环境，例如已配置钥匙串助手的环境：
 
 ```toml [~/.config/mise/config.toml]
 [settings.github]
@@ -213,6 +215,8 @@ use_git_credentials = true
 [settings.forgejo]
 use_git_credentials = true
 ```
+
+mise 会像 Git 一样查询请求目标服务器的凭据。查询包括 API URL 的协议和端口，因此 `http://git.example.com:3000` 使用为它自己保存的凭据，`https://git.example.com` 的凭据不会发送给它。
 
 mise 会以 `GIT_TERMINAL_PROMPT=0` 运行 Git，因此 Git 不会暂停并在终端中询问密码。
 
@@ -288,19 +292,6 @@ GitHub Actions 会通过 `secrets.GITHUB_TOKEN` 提供工作流令牌。[`jdx/mi
 
 在其他 CI 系统中，请将令牌保存为密钥，并通过 `MISE_GITHUB_TOKEN`、`MISE_GITLAB_TOKEN` 或 `MISE_FORGEJO_TOKEN` 暴露给 mise。
 
-## 故障排查
-
-先运行 [`mise token`](#check-which-token-mise-uses)，查看 mise 选择了哪个令牌来源。
-
-| 现象                                                       | 检查内容                                                                                                               |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| 令牌来源是意料之外的环境变量                               | 在运行 mise 的环境中移除或修复该变量；找到令牌后，mise 不会再检查优先级较低的来源                                       |
-| `gh auth status` 成功，但显示 `(none)`                     | gh 将令牌保存在系统钥匙串中；参见[钥匙串说明](#gh-keyring)                                                             |
-| 找到了令牌，但无法访问仓库                                 | 检查令牌的仓库访问权限、有效期、组织授权和 API 主机                                                                     |
-| GitHub 返回 `403` 或 `429`                                 | 查看响应中的速率限制详情；`403` 也可能表示权限不足。参见[错误说明](/errors.html#http-403)                              |
-| 自托管 GitLab 或 Forgejo 主机未使用令牌                    | 检查工具的 `api_url`；mise 按其主机查找令牌，并且只会将令牌发送到对应源站                                               |
-| OAuth 刷新被拒绝                                           | 检查 GitHub App client ID；修复后运行 `mise token github --oauth --refresh`                                              |
-
 ## 使用锁定文件减少 API 请求 {#avoiding-tokens-entirely-with-lockfiles}
 
 记录了制品 URL 和校验和的[锁定文件](/dev-tools/mise-lock.html)可让后续安装跳过发行版查找：
@@ -315,3 +306,16 @@ mise install --locked
 ## netrc 凭据 {#netrc}
 
 mise 也会从 `~/.netrc` 中读取 HTTP Basic 身份验证凭据（Windows 上优先读取 `%USERPROFILE%\_netrc`），例如用于 Artifactory 镜像。它是备用凭据来源：mise 已附加到请求中的令牌优先。例外情况是[替换 URL](/url-replacements.html) 将请求发送到了另一个主机；此时 mise 会丢弃原主机的凭据，并使用与新主机匹配的 netrc 凭据。可通过 [`netrc`](/configuration/settings.html#netrc) 关闭此功能，或通过 [`netrc_file`](/configuration/settings.html#netrc_file) 选择其他文件。
+
+## 故障排查
+
+先运行 [`mise token`](#check-which-token-mise-uses)，查看 mise 选择了哪个令牌来源。
+
+| 现象                                                       | 检查内容                                                                                                               |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| 令牌来源是意料之外的环境变量                               | 在运行 mise 的环境中移除或修复该变量；找到令牌后，mise 不会再检查优先级较低的来源                                       |
+| `gh auth status` 成功，但显示 `(none)`                     | gh 将令牌保存在系统钥匙串中；参见[钥匙串说明](#gh-keyring)                                                             |
+| 找到了令牌，但无法访问仓库                                 | 检查令牌的仓库访问权限、有效期、组织授权和 API 主机                                                                     |
+| GitHub 返回 `403` 或 `429`                                 | 查看响应中的速率限制详情；`403` 也可能表示权限不足。参见[错误说明](/errors.html#http-403)                              |
+| 自托管 GitLab 或 Forgejo 主机未使用令牌                    | 检查工具的 `api_url`；mise 按其主机查找令牌，并且只会将令牌发送到对应源站                                               |
+| OAuth 刷新被拒绝                                           | 检查 GitHub App client ID；修复后运行 `mise token github --oauth --refresh`                                              |

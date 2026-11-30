@@ -32,11 +32,12 @@ pub enum Declaration {
     Definition(toml::Table),
 }
 
-/// Experimental project-wide daemon options.
+/// Project-wide daemon options.
 // Every field is optional so a higher-precedence file can set one key without discarding the
 // others; see [`DaemonSettings::merge`].
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = crate::experimental::DAEMONS.labels())]
 pub struct DaemonSettings {
     /// Fixed pitchfork namespace for this project, replacing the hashed default so other projects can refer to its daemons by qualified ID.
     #[serde(default)]
@@ -167,13 +168,15 @@ pub enum DaemonInit {
 #[schemars(extend("not" = {"required": ["auto"]}))]
 pub struct DaemonPitchforkPort(#[schemars(schema_with = "any_table")] pub toml::Table);
 
-// The port of a custom daemon: mise's own, or pitchfork's structured form.
+// The port of a custom daemon: mise's own, or one of the forms pitchfork reads itself.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
 pub enum DaemonCommandPort {
     Mise(#[schemars(schema_with = "refs::daemon_port")] DaemonPort),
     Pitchfork(DaemonPitchforkPort),
+    /// Ports the daemon is expected to listen on, forwarded to pitchfork verbatim.
+    PitchforkList(Vec<u16>),
 }
 
 // One `[daemons]` entry. Which shape a table is follows from its keys, so each names the keys
@@ -231,6 +234,8 @@ pub struct DaemonCommandDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -253,6 +258,9 @@ pub struct DaemonTaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_init")]
     pub init: Option<DaemonInit>,
+    /// false runs the daemon's setup steps and probes without the project's tool environment; the task itself always runs through `mise run`.
+    pub mise: Option<bool>,
+    pub port: Option<DaemonCommandPort>,
     /// More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
@@ -268,6 +276,8 @@ pub struct DaemonTaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -291,6 +301,8 @@ pub struct DaemonPresetDecl {
     pub preset: String,
     /// Version request for the preset's tool.
     pub version: String,
+    /// Tool to install the server from, in place of the preset's default.
+    pub tool: Option<String>,
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_port")]
     pub port: Option<DaemonPort>,
@@ -418,6 +430,8 @@ pub struct DaemonContainerDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    pub url: Option<String>,
 }
 
 /// Port for this named port of the preset: a fixed port, or an allocation that gives each linked git worktree its own.

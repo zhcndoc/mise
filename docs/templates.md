@@ -19,6 +19,8 @@ mise 会在配置值中渲染 [Tera](https://keats.github.io/tera/) 模板，因
 | `.tool-versions`                                            | The whole file                                                                                                                                                  | `config_source`                                               |
 | `.miserc.toml`                                              | The whole file, before it is parsed                                                                                                                             | Limited; see [below](#miserc-template-support)                |
 
+当 `mise use`、`mise unuse` 或 `mise upgrade --bump` 编辑包含模板的 `.tool-versions` 时，未更改的行会连同模板原样写回。渲染成注释或空内容的模板行也是如此，即使删掉它上一行的工具也会保留。在修改的行中，保留的版本按原写法留下，新增版本则替代由模板生成的版本。如果工具名由模板生成，或保留的版本可能来自模板，mise 会要求手动编辑。后者包括模板渲染为多个版本、与旁边的版本拼接（<span v-pre>`2 {{- ... }}`</span>），或该行含有多个模板。如果 `.tool-versions` 包含模板标签（<span v-pre>`{% ... %}`</span> 或 <span v-pre>`{# ... #}`</span>）、跨行的 <span v-pre>`{{ ... }}`</span> 或值、行首的 <span v-pre>`{{- ... }}`</span>，或行尾的 <span v-pre>`{{ ... -}}`</span>，mise 会跳过整个文件的写入。
+
 ## 示例
 
 ```toml [mise.toml]
@@ -112,13 +114,13 @@ _.path = "{{ config_source | canonicalize | dirname }}/bin"
 `[]` 表示可选参数。
 
 | 函数                                                      | 返回值  | 说明                                                                                                                                                                                                                                                  |
-| --------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| --------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `exec(command, [cache_key], [cache_duration])`            | 字符串  | 使用默认内联 shell 运行 `command`，并返回去掉末尾换行符的输出。参见 [`exec()`](#exec)。                                                                                                                                                                   |
 | `read_file(path)`                                         | 字符串  | 返回文件内容。相对路径以模板所在目录为基准，而不是 `cwd`；参见 [`exec()`](#exec)。                                                                                                                                                                      |
 | `read_json(path)`                                         | 任意    | 读取并解析 JSON 文件。参见 [`read_json()`](#read-structured)。                                                                                                                                                                                          |
 | `read_yaml(path)`                                         | 任意    | 读取并解析 YAML 文件。参见 [`read_json()`](#read-structured)。                                                                                                                                                                                          |
 | `read_toml(path)`                                         | 任意    | 读取并解析 TOML 文件。参见 [`read_json()`](#read-structured)。                                                                                                                                                                                          |
-| `get_env(name, [default])`                                | 字符串  | 返回 mise 启动时环境中的变量；若变量未设置，则返回 `default`。空值会原样返回。此函数看不到 `[env]` 的值；建议使用 <span v-pre>`{{ env.NAME \| default(value="...") }}`</span>。 |
+| `get_env(name, [default])` | string | 返回 mise 启动时环境中的变量。变量未设置时返回 `default`，如果未提供 `default` 则报错。空值会原样返回。它无法读取 `[env]` 中的值，建议使用 <span v-pre>`{{ env.NAME \| default(value="...") }}`</span>。 |
 | `arch([x64=...], [arm64=...])`                            | 字符串  | 返回 CPU 架构：`x64`、`arm64` 或其他 Rust 架构名称。可传入以架构命名的关键字来重命名，例如 <span v-pre>`{{ arch(x64="amd64", arm64="aarch64") }}`</span>。                                                                                          |
 | `os([linux=...], [macos=...], [windows=...])`             | 字符串  | 返回操作系统：`linux`、`macos` 或 `windows`。可用关键字重命名，例如 <span v-pre>`{{ os(macos="darwin") }}`</span>。                                                                                                                                     |
 | `os_family()`                                             | 字符串  | 返回 `unix` 或 `windows`。                                                                                                                                                                                                                             |
@@ -143,15 +145,14 @@ GIT_SHA = "{{ exec(command='git rev-parse --short HEAD') }}"
 VERSION = "{{ read_file(path='VERSION') | trim }}"
 ```
 
-传入 `cache_key` 或 `cache_duration` 可将输出缓存在 `MISE_CACHE_DIR` 下。缓存键由命令、命令目录和 `cache_key` 组成，因此更改 `cache_key` 会重新运行命令。设置 `cache_duration`（例如 `"1h"` 或 `"1d"`）后，缓存输出会在指定时长后过期；不设置时，mise 会一直复用输出，直到缓存被清除：
+传入 `cache_key` 或 `cache_duration` 可将输出缓存到 `MISE_CACHE_DIR`。缓存键由命令、执行目录和 `cache_key` 组成，因此更改 `cache_key` 会重新运行命令。`cache_duration`（例如 `"1h"` 或 `"1d"`）会使缓存输出在指定时间后过期。省略时，mise 会复用输出，直到缓存被清除。缓存输出不加密。在 Unix 上，mise 将其保存在仅当前用户可读取的目录中：
 
 ```toml
 [env]
 AWS_ACCOUNT_ID = "{{ exec(command='aws sts get-caller-identity --query Account --output text', cache_key='aws-account', cache_duration='1d') }}"
 ```
 
-Both functions need a [trusted](/security.html#configuration-trust) config. In
-[安全模式](/security.html#safe-mode)（`MISE_SAFE=1`）下，这些函数会报错而不会运行，而且 `.miserc.toml` 中也无法使用它们。安全模式还会拒绝 `get_env()` 以及 `hash_file`、`file_size` 和 `last_modified` 过滤器；全局和系统配置文件之外的模板中，`env` 为空。
+这两个函数都需要[受信任的配置](/security.html#configuration-trust)。在[安全模式](/security.html#safe-mode)（`MISE_SAFE=1`）下，调用会直接报错，在 `.miserc.toml` 中也不可用。安全模式同样拒绝 `get_env()` 和 `hash_file`、`file_size`、`last_modified` 过滤器，在全局和系统配置文件之外，`env` 和 `vars` 也为空。
 
 ::: warning
 每次渲染模板时都会运行 `exec()`，包括使用 `--dry-run` 时。因此只能用它运行没有副作用的命令。
@@ -194,7 +195,7 @@ Tera 不支持在函数调用后直接使用 `.key`。如需从同一文件读�
 | `capitalize`                                                                                       | 首字母大写，其余字母小写                                                                                                                                                                               |
 | `title`                                                                                            | 将每个单词首字母大写：`"foo bar"` 会变成 `Foo Bar`                                                                                                                                                     |
 | `replace(from, to)`                                                                                | 将所有 `from` 替换为 `to`                                                                                                                                                                              |
-| `trim`、`trim_start([pat])`、`trim_end([pat])`                                                      | 删除两端、开头或末尾的空白字符或 `pat`：<span v-pre>`{{ "v1.2.3" \| trim_start(pat="v") }}`</span> 会得到 `1.2.3`                                                                                 |
+| `trim([pat])`、`trim_start([pat])`、`trim_end([pat])`                                                      | 删除两端、开头或末尾的空白字符或 `pat`：<span v-pre>`{{ "v1.2.3" \| trim_start(pat="v") }}`</span> 会得到 `1.2.3`                                                                                 |
 | `truncate(length, [end])`                                                                          | 将字符串截断至 `length` 个字符，并在末尾添加 `end`（默认为 `…`）                                                                                                                                       |
 | `split(pat)`                                                                                       | 按 `pat` 将字符串拆分为列表                                                                                                                                                                            |
 | `regex_replace(pattern, rep)`                                                                      | 替换匹配正则表达式的内容                                                                                                                                                                               |
@@ -396,7 +397,6 @@ mise 会先渲染 [`.miserc.toml`](/configuration.html#miserc)，再读取 `mise
 - `cwd`
 - `xdg_cache_home`, `xdg_config_home`, `xdg_data_home`, `xdg_state_home`
 - `mise_config_dir`
-- `mise_config_dir`
 - `system_brew_prefix`
 - 无需项目上下文的函数，例如 `arch()`、`os()`、`os_family()`、`libc()`、`avx2()`、`num_cpus()`、`choice()` 和 `get_env()`
 - 所有[过滤器](#filters)和[测试条件](#tests)
@@ -455,7 +455,7 @@ env = ["{{ config_root | basename }}"]
 
 ## 从 Tera v1 迁移 {#tera-v2-migration}
 
-mise 使用 Tera v2 渲染模板。目前仍接受大多数 Tera v1 辅助语法，但从 mise 2026.10.0 起，使用这些语法时会发出警告；mise 2027.4.0 将移除它们。请按下表替换：
+mise 使用 Tera v2 渲染模板。大多数 Tera v1 辅助项仍可使用，但模板使用它们时会发出警告。mise 2027.4.0 将移除它们。请按下表替换：
 
 | Tera v1 写法                                                                                   | Tera v2 替代写法                                                               |
 | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |

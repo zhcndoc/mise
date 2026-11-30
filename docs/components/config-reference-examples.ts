@@ -179,11 +179,6 @@ version = "1.2.3"
 url = "https://artifacts.example.com/internal-cli-{{ version }}.tar.gz"
 headers = { Authorization = "Bearer {{ env.ARTIFACTS_TOKEN }}" }
 `,
-  "tools.<ubi:…>": toml`
-[tools."ubi:goreleaser/goreleaser"]
-version = "latest"
-exe = "goreleaser"
-`,
   "tools.<aqua:…>": toml`
 [tools]
 "aqua:BurntSushi/ripgrep" = "latest"
@@ -1532,6 +1527,31 @@ autohide = true
 [bootstrap.settings.omarchy.appearance]
 blur = true
 `,
+  "bootstrap.settings.git": toml`
+[bootstrap.settings.git]
+init.defaultBranch = "main"
+pull.rebase = true
+safe.directory = ["/srv/app", "/srv/web"]
+
+[bootstrap.settings.git.user]
+email = "me@example.com"
+`,
+  "bootstrap.settings.git.<key>": toml`
+[bootstrap.settings.git]
+init.defaultBranch = "main"   # a string, a boolean or an integer
+safe.directory = ["/srv/app"] # every value of a key Git allows more than once
+`,
+  "bootstrap.settings.git.<key>.<key>": toml`
+[bootstrap.settings.git.user]
+email = "me@example.com"
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+`,
+  "bootstrap.settings.git.<key>.<key>.<key>": toml`
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+`,
   "bootstrap.settings.macos": toml`
 [bootstrap.settings.macos.dock]
 autohide = true
@@ -1845,7 +1865,6 @@ const platformOptions: Record<
     linux: '"tool-*-linux-amd64.tar.gz"',
     macos: '"tool-*-darwin-arm64.tar.gz"',
   },
-  ubi: { repository: "owner/tool", key: "bin_path", linux: '"bin"' },
   http: {
     repository: "my-tool",
     key: "url",

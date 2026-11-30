@@ -56,6 +56,8 @@ test:units                 ./mise-tasks/test/units
 
 `mise run 'test:*'` 会运行 `test:integration` 和 `test:units`；详见[通配符](/tasks/running-tasks.html#wildcards)。
 
+<a id="configure-with-mise-comments"></a>
+
 ## 使用 `#MISE` 注释配置
 
 在脚本开头附近添加 `#MISE` 注释来设置[任务属性](/tasks/task-configuration.html)：
@@ -74,7 +76,7 @@ cargo build
 
 运行 `mise run build` 或它的别名 `mise run b` 都会执行此文件。
 
-注释符可以是 `#`、`//`（用于 JavaScript、TypeScript 或 Go）或 `::`（用于批处理文件），后面也可以有空格。关键字还可以加方括号。`#MISE`、`# MISE`、`// MISE` 和 `# [MISE]` 均有效，因此格式化工具在 `#` 后添加空格不会破坏文件头。若要禁用某行文件头，将关键字改掉即可，例如改为 `# NOMISE`。
+注释标记可以是 `#`、`//`（JavaScript、TypeScript 或 Go）、`--`（Lua）或 `::`（批处理文件），标记之后允许空白。关键字也可以加方括号。`#MISE`、`# MISE`、`// MISE` 和 `# [MISE]` 都有效，因此格式化工具在 `#` 后添加空格也不会破坏文件头。若要停用文件头中的某一行，可更改关键字，例如写成 `# NOMISE`。
 
 每条 `#MISE` 行都包含 TOML。文件头支持与 `[tasks.<name>]` 表相同的[任务属性](/tasks/task-configuration.html)，但不包括 `run`、`run_windows`、`file` 和 `usage`：前几项由脚本本身提供，参数则通过 `#USAGE` 行定义。若要配置无法编辑的脚本，请在 `mise.toml` 中为其添加 `[tasks.<name>]` 配置块，详见
 [从 TOML 配置文件任务](/tasks/task-discovery.html#configuring-file-tasks-from-toml)。

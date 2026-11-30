@@ -75,6 +75,8 @@ mise 会将文件留在原处，将当前内容保存为检查点，并在全局
 "~/.config/nvim" = { source = "nvim" }   # a symlink, the default mode
 ```
 
+条目由三部分组成。键是_目标_，也就是使用文件的路径。_来源_是目标所用的文件或目录。_模式_决定 mise 如何从来源创建目标。`symlink` 创建链接，`copy` 复制，`template` 渲染模板。完整选项见[模式](/dotfiles/managed.html#modes)。
+
 信任该文件，预览并应用配置，然后检查结果：
 
 ```sh
@@ -85,7 +87,9 @@ mise dot apply
 mise dot status
 ```
 
-mise 会将 `git/config` 复制到 `~/.gitconfig`，并将 `~/.config/nvim` 链接到 `nvim` 目录；`status` 会将两者都报告为 `applied`。相对源路径以声明它们的配置文件所在目录为基准。之后若要修改文件，请编辑其源文件并再次运行 `mise dot apply`。
+mise 会将 `git/config` 复制到 `~/.gitconfig`，并将 `~/.config/nvim` 链接到 `nvim` 目录。`status` 会将两者都显示为 `applied`。相对来源路径以声明它的配置文件所在目录为基准。
+
+`mise dot apply` 会比较每个目标与其来源，只写入有差异的目标，因此再次运行不会产生变更。若要更改已复制的文件，请修改其来源后重新应用。链接目录会自动反映其来源的更改。如果链接将替换实际文件或目录，应用会停止并列出相关路径，详见[冲突](/dotfiles/managed.html#conflicts)。
 
 仓库中的 `mise.toml` 属于项目配置。只有在信任该配置后，mise 才会读取其中的 `[dotfiles]`；并且需要在该目录中运行，或在其他位置运行 `mise -C ~/src/dotfiles dot apply`。
 
@@ -96,7 +100,7 @@ mise 会将 `git/config` 复制到 `~/.gitconfig`，并将 `~/.config/nvim` 链�
 "~" = { source = ".", mode = "symlink-each", exclude = ["mise.toml", "*.md", ".git"] }
 ```
 
-只有明确声明的路径及其内容会受管理。未包含在这些路径中的 `README.md` 会保留在版本库中；像上例这样的目录条目可使用 `exclude = ["*.md", ...]` 将其排除。条目键是其_目标路径_，因此 `"/README.md"` 指的是文件系统根目录下的文件，而不是版本库中的 README。`mise dot apply` 不会更改版本库的 Git 历史；[dotfiles 历史记录](/dotfiles/history.html)存储在单独的位置，只有连接 origin 后才会共享。
+mise 只管理已声明的路径及其中的内容。范围之外的 `README.md` 会留在仓库中，上面这类目录条目则可通过 `exclude` 排除它。条目的键是目标，因此 `"/README.md"` 指文件系统根目录下的文件。`mise dot apply` 不会改动仓库的 Git 历史。[Dotfiles 历史](/dotfiles/history.html)单独存储，仅在连接 origin 后共享。
 
 For a GNU Stow layout, with one directory per application, use
 [groups](/dotfiles/groups.html). To start from files you already have,
@@ -108,11 +112,7 @@ covers modes, templates, permissions, and conflicts.
 
 Put `[dotfiles]` in one of these places:
 
-- Your global config, `~/.config/mise/config.toml`, so that it applies from
-  any directory. `mise dot track` writes its entries here, and so does
-  `mise dot add`, unless
-  [`write_targets.dotfiles`](/configuration/settings.html#write_targets.dotfiles)
-  names another global file.
+- 放在全局配置 `~/.config/mise/config.toml` 中，它可从任何目录生效。`mise dot track` 和 `mise dot add` 默认将条目写到这里，[`write_targets.dotfiles`](/configuration/settings.html#write_targets.dotfiles) 可以指定其他全局文件。
 - A [`conf.d` folder](/configuration.html#conf-d-folders) next to the sources
   it uses. The folder can be a symlink into your dotfiles repository.
 - The `mise.toml` of your dotfiles repository, as above.
@@ -163,5 +163,7 @@ file it would write.
 - [组](/dotfiles/groups.html)：部署目录树并按机器选择。
 - [编辑文件片段](/dotfiles/edits.html)：代码块、行和合并键。
 - [Dotfiles 历史记录](/dotfiles/history.html)：保存、比较并回滚跟踪的文件。
+- [跨机器同步](/dotfiles/sync.html)介绍如何通过私有 Git 仓库共享已跟踪的文件。
+- [加密文件](/dotfiles/encryption.html)介绍如何在保存到 Git 前加密已跟踪的文件。
 - [Dotfiles 参考](/dotfiles/reference.html)：所有键、模式规则和状态说明。
 - [让 Dotfiles 自动保存](https://jdx.dev/posts/2026-09-07-dotfiles-that-save-themselves/)：通过实际配置介绍文件跟踪与同步。

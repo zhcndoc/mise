@@ -44,7 +44,7 @@ mise 每次加载配置时都会读取所有 `[env]` 值，并解密 [SOPS](/env
 mise use fnox
 ```
 
-mise 需要 fnox 1.39.0 或更高版本；若要从 fnox 守护进程读取，则需要 1.43.0 或更高版本。mise 会先在项目工具中查找 fnox CLI，然后再检查 `PATH`。
+mise 需要 fnox 1.39.0 或更高版本。要从 fnox 守护进程读取，还需 fnox 1.50.0 或更高版本。它会先在项目工具中查找 fnox CLI，再搜索 `PATH`。
 
 ### 2. 将 fnox 设为密钥来源并授权密钥
 
@@ -262,7 +262,7 @@ jobs:
 
 ### 使用 fnox 守护进程缓存 {#caching-with-the-fnox-daemon}
 
-fnox 守护进程运行且已缓存你的值时，mise 会直接从守护进程套接字读取。这需要 fnox 1.43.0 或更高版本，其守护进程使用协议 7：
+当 fnox 守护进程正在运行且已缓存所需值时，mise 会直接从其套接字读取。此功能需要 fnox 1.50.0 或更高版本，其中守护进程使用协议 8：
 
 ```toml [fnox.toml]
 root = true
@@ -279,9 +279,7 @@ enabled = true
   `fnox env --json` on your terminal. fnox resolves the values, prompts if it
   must, and stores them in the daemon, so the next run hits for every key that
   does not need a lease.
-- mise runs the fnox CLI and does not use the daemon when fnox's config sets
-  `[daemon] enabled = false` or `FNOX_DAEMON=0` is set, when no daemon is
-  正在运行（1.43.0 之前版本的 fnox 守护进程监听的套接字不在 mise 的查找范围内，因此会视为未运行）、守护进程使用其他协议或其套接字不归你所有、处于 CI 或没有终端，以及使用没有 fnox 守护进程的 Windows 时，都会退回 CLI。mise 会通过 `fnox env --json --describe` 读取 fnox 自身的决定；若 fnox 版本过旧，无法报告该信息，也只会使用 CLI。
+- 如果 fnox 配置设置 `[daemon] enabled = false` 或环境中设置了 `FNOX_DAEMON=0`，mise 会使用 fnox CLI。没有守护进程运行、守护进程使用不同协议、套接字不属于当前用户，以及 CI、无终端或没有 fnox 守护进程的 Windows 上，mise 也会使用 CLI。早于 fnox 1.50.0 的守护进程监听的套接字不在 mise 的查找范围内，因此视为未运行。mise 通过 `fnox env --json --describe` 读取 fnox 自身的决定。旧版本如果无法报告这个决定，也只使用 CLI。
 - A daemon that accepts the connection but does not answer in time is skipped
   for the rest of the run; the fnox CLI then runs with `--no-daemon`, still
   interactively.
@@ -332,8 +330,7 @@ secret. The plain `sources`/`outputs` freshness check still applies.
 - A task that lists secrets does not run when a mise hook, `watch_files`, a
   pitchfork daemon or `mise bootstrap` starts it. Run it directly with
   `mise run`.
-- Tasks from remote sources (`git::`, `oci::` or URL includes) and tasks
-  defined in global or system config cannot list secrets.
+- 来自远程来源（`git::`、`oci::` 或 URL 包含项）的任务不能列出密钥。
 - A task file or a `[tasks]` entry that lists secrets requires its config to be
   trusted, even though plain task definitions do not.
 
@@ -345,11 +342,13 @@ from receiving secrets that nobody asked for; a script can unset it itself.
 
 ### 来自个人 fnox 配置的密钥 {#personal-keys}
 
-fnox 会将其全局配置（`~/.config/fnox/config.toml`，由 `fnox set --global` 写入）应用于每个项目，也会读取上级目录（包括主目录）中的 `fnox.toml`。其中定义的密钥属于你个人，而非项目；值插入了此类密钥的项目密钥（例如 `default = "x-${MY_KEY}"`）也属于个人密钥。项目不能授权使用这两类密钥：
+fnox 会将全局配置（`~/.config/fnox/config.toml`，即 `fnox set --global` 的写入位置）加入每个项目，也会读取父目录（含主目录）中的 `fnox.toml`。这些位置定义的键属于你自己，引用了该键的项目密钥也按你的键处理（`default = "x-${MY_KEY}"`）：
 
-- 任务的 `secrets` 列表或 <span v-pre>`{{ secrets.NAME }}`</span> 引用了此类密钥时会报错，且不会解析任何密钥。
-- `--secrets-all` 会排除此类密钥。
-- `mise run --secrets NAME` 和 `mise x --secrets NAME` 仍会提供该密钥，因为这是你主动指定的。
+- 任务如果在 `secrets` 列表或 <span v-pre>`{{ secrets.NAME }}`</span> 引用中指定此类键，会像使用任何其他键一样获得它。项目任务和全局配置中的任务均适用。
+- `--secrets-all` 会跳过这些键。因此，请求全部密钥时只会获得项目中的键，个人键所用提供程序即使未登录，也不会导致运行失败。
+- `mise run --secrets NAME` 和 `mise x --secrets NAME` 可以将这个键提供给未列出它的任务。
+
+这一规则控制密钥的提供范围。项目任务是以你的身份执行的项目代码，仍然可以直接向 fnox 请求该键。
 
 若要将密钥归项目所有，请在项目的 `fnox.toml` 中定义。只有当 fnox 在 `fnox env --json --describe` 的 `source` 字段中报告来源时，mise 才能判断密钥来源；使用较旧的 fnox 时，所有密钥都会视为项目密钥。
 
@@ -373,11 +372,10 @@ MISE_DEBUG=1 mise run deploy          # 查看 mise 如何调用 fnox 以及守�
 ```
 
 | Message contains                                              | What to do                                                                                                                       |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `unknown secret X`                                            | The key is not in fnox's profile. Check `mise secrets ls`, the spelling, and the profile.                                        |
 | `--secrets after the task name`                               | Put mise flags before the task name: `mise run --secrets X deploy`.                                                              |
 | `X is a file secret (as_file = true)`                         | `mise x` cannot give files. Use a task (`mise run`) or `fnox exec -- <command>`.                                                 |
-| `X comes from your own fnox config`                           | 在项目的 `fnox.toml` 中定义它，或主动指定：`mise run --secrets X <task>`。详见[个人密钥](#personal-keys)。 |
 | `X cannot be injected`                                        | fnox sets `env = false` for it. Read it with `fnox get X`, or set `env = "exec"` in `fnox.toml`.                                 |
 | `is not a valid environment variable name`                    | Use names matching `[A-Za-z_][A-Za-z0-9_]*`.                                                                                     |
 | `secrets = true is not supported`                             | List key names: `secrets = ["DEPLOY_KEY"]`.                                                                                      |
@@ -385,7 +383,6 @@ MISE_DEBUG=1 mise run deploy          # 查看 mise 如何调用 fnox 以及守�
 | `wildcards are not supported`                                 | List each key.                                                                                                                   |
 | `secrets is not allowed in [task_templates.<t>]`              | Move `secrets` to each task.                                                                                                     |
 | `comes from a remote source`                                  | Remote tasks cannot list secrets. Copy the task into your project.                                                               |
-| `which is not project config`                                 | Global and system config cannot list secrets. Move the task into the project.                                                    |
 | `but it was started by`                                       | Run the task directly: `mise run <task>`. After an interrupted shell hook, open a new shell or `unset __MISE_SECRETS_DENIED`.    |
 | `X is both a secret and a mise env var`                       | Keep one: move the default into `fnox.toml` or rename the mise variable.                                                         |
 | `secret name PATH is reserved by mise`                        | Names mise uses itself cannot be granted.                                                                                        |
@@ -399,7 +396,7 @@ MISE_DEBUG=1 mise run deploy          # 查看 mise 如何调用 fnox 以及守�
 [`mise secrets ls`](/cli/secrets/ls.html) 会显示现有密钥以及列出它们的任务，但不会显示密钥值。
 
 ```text
-fnox · profile dev · ~/src/app (mise.toml) · fnox 1.43.0 · daemon: running (protocol 7)
+fnox · profile dev · ~/src/app (mise.toml) · fnox 1.50.0 · daemon: running (protocol 8)
 KEY                ENV    FILE  SCOPES     TASKS   DESCRIPTION
 AWS_ACCESS_KEY_ID  -      no    run, exec          (lease aws)
 DATABASE_URL       true   no    run, exec  deploy  app database
@@ -411,7 +408,7 @@ SIGNING_KEY        false  no    -                  release signing key
 标题行写入 stderr，表格写入 stdout。标题行末尾会显示 fnox 守护进程状态：`daemon: running (protocol N)`、`daemon: not running`、`daemon: disabled`、`daemon: not responding`、`daemon: socket <path> is not owned by you`，或 fnox 版本过旧而无法报告时的 `daemon: not used (...)`。只有 fnox 报告已启用守护进程时，mise 才会向其请求数据；mise 不会启动守护进程。
 
 | 列          | 含义                                                                    |
-| ----------- | ----------------------------------------------------------------------- |
+| ----------- | ------------------------------------------------------------------------- |
 | KEY         | 密钥或租约键的名称                                                       |
 | ENV         | fnox 的 `env` 设置：`true`、`exec`、`false`；租约键为 `-`                 |
 | FILE        | fnox 以文件提供值时为 `yes`                                             |
@@ -431,8 +428,8 @@ SIGNING_KEY        false  no    -                  release signing key
     "declared_in": ["/home/me/src/app/mise.toml"],
     "profile": "dev",
     "tool": {
-      "path": "/home/me/.local/share/mise/installs/fnox/1.43.0/fnox",
-      "version": "1.43.0"
+      "path": "/home/me/.local/share/mise/installs/fnox/1.50.0/fnox",
+      "version": "1.50.0"
     }
   },
   "keys": [

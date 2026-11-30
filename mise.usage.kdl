@@ -9,7 +9,7 @@ source_code_link_template #"""
 {%- set path = path | replace(from="bootstrap/dotfiles", to="dotfiles") -%}
 {%- endif -%}
 {%- if path == "daemons/providers" or path is starting_with(pat="daemons/providers/") -%}
-{%- set path = "daemons/providers.rs" -%}
+{%- set path = "daemons/provider_commands.rs" -%}
 {%- elif path == "daemons" or path is starting_with(pat="daemons/") -%}
 {%- set path = "cli/daemons.rs" -%}
 {%- elif path == "dotfiles/history" -%}
@@ -211,7 +211,7 @@ complete installed_tool run="mise ls -i | awk '{print $1}' | uniq"
 complete plugin run="mise plugins --core --user"
 complete prefix run="mise ls-remote -- {{words[PREV] | shell_quote}}"
 complete setting run="mise settings --complete" descriptions=#true
-complete task run="mise tasks ls --complete" descriptions=#true
+complete task run="mise tasks ls --complete --complete-word {{words[CURRENT] | shell_quote}}" descriptions=#true
 complete tool run="mise search --complete -- {{words[CURRENT] | shell_quote}}" descriptions=#true
 complete env_var run="mise set --complete | awk '{print $1\"=\"}'"
 complete env_key run="mise set --complete"
@@ -470,6 +470,38 @@ cmd asdf hide=#true help="[internal] simulates asdf for plugins that call \"asdf
     arg "[ARGS]…" help="all arguments" required=#false double_dash=automatic var=#true
     complete args type=command_args
 }
+cmd audit help="Check tool versions for known vulnerabilities" effect=read {
+    long_help #"""
+Check tool versions for known vulnerabilities
+
+Looks up each tool version the current config uses in the OSV.dev
+vulnerability database and lists the advisories that affect it. Exits
+with status 1 when it finds any. Run `mise upgrade --vulnerable` to
+upgrade only the affected tools.
+
+Package registry tools (npm, pipx, cargo, gem, go, dotnet) are looked up
+by package name. Tools released from GitHub (github, aqua, packslip) are
+looked up by repository and release tag, and Go programs also as Go
+modules. Of the core tools, go, node, python, deno, bun and erlang are
+covered. Other tools are listed as not checked.
+"""#
+    flag "-J --json" help="Output in JSON format"
+    flag --no-header help="Do not print the table header"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[TOOL@VERSION]…" help="Tools to check, such as `node` or `node@20`" help_long=#"""
+Tools to check, such as `node` or `node@20`
+
+Checks every tool in the current config when omitted.
+"""# required=#false var=#true
+    example #"""
+mise audit
+Tool        Version  ID                   Severity  Fixed    Summary
+npm:lodash  4.17.15  GHSA-35jh-r3h4-6jhm  high      4.17.21  Command Injection in lodash
+go          1.22.0   GO-2024-2887         -         1.22.4   Unexpected behavior from Is methods for IPv4-mapped IPv6 addresses in net/netip
+"""# help="Check every tool in the current config"
+    example "mise audit node python" help="Check only some tools"
+    example "mise audit --json" help="Print the advisories as JSON"
+}
 cmd backends help="Manage backends" effect=read {
     alias b backend backend-list
     long_help #"""
@@ -725,6 +757,13 @@ Also fast-forwards a checkout that `--from` or `--adopt` reuses. Without either,
 Upgrade installed packages and tools as well as installing missing ones
 
 In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `--bump`) after installing. Package pins and tool version ranges are respected. Does not update mise itself, repositories, or container images, and does not restart services; see `--update` for repositories and `mise self-update` for mise.
+"""#
+    }
+    flag --self-update help="Update mise itself first, then run the bootstrap with the new version" {
+        long_help #"""
+Update mise itself first, then run the bootstrap with the new version
+
+Runs `mise self-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `--upgrade` to update mise, then every package and tool. Skipped by `--dry-run`, and for a subcommand.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -1177,7 +1216,7 @@ See https://mise.jdx.dev/dotfiles/sync.html
                 long_help #"""
 Connect an origin repository
 
-Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise shows the sync mode and the tracked files before you confirm, then runs the first sync. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
+Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
 """#
@@ -1193,15 +1232,15 @@ Reconnecting a repository this machine already follows keeps that connection's b
                     long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no automatic network calls: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
 """#
                     arg <MODE>
                 }
-                flag "-y --yes" help="Skip the confirmation prompt"
+                flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
                 flag "-h --help" help="Print help" action=help builtin=#true
                 arg <URL> help="The repository URL (any Git URL; use a private repository)"
                 example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
-                example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect without automatic network activity"
+                example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
             }
             example "mise dot origin" help="Show the connected repository"
             example "mise dot origin set git@github.com:you/dotfiles.git" help="Connect a repository"
@@ -1374,7 +1413,7 @@ The watcher does this on its own in `sync` and `fetch-only` mode (the `history.s
             long_help #"""
 Track a file or directory in place
 
-Adds a `[dotfiles]` entry with `mode = "track"` to your global config: the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
+Adds a `[dotfiles]` entry with `mode = "track"` to your global config (or to the `write_targets.dotfiles` file when that setting is set): the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
 
 `--os` and `--profile` declare a variant: machines that match the platform or config environment keep their own version of the file, so a Mac and a Linux machine can have different contents at the same path. `--machine` gives every machine its own version instead, for files such as a monitor layout that should never be applied on another machine.
 
@@ -1692,7 +1731,8 @@ Install or remove packages to match `[bootstrap.packages]`
 
 Installs each configured package that is missing or does not match its
 declared version, and removes packages declared `state = "absent"` on the
-managers that support removal (pacman, scoop, snap, and zypper). On other
+managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+when it layers packages with rpm-ostree). On other
 managers, an installed package declared absent is left in place with a
 warning; `apply` fails for it only when you pass `--manager` or name the
 package.
@@ -1714,7 +1754,7 @@ or pass `--manager`, an unavailable manager is an error instead of a skip.
                 long_help #"""
 Refresh package manager metadata first, where the manager supports it
 
-For example, apt runs `apt-get update` and dnf adds `--refresh`. brew, brew-cask, flatpak, flatpak-user, macos-app, mas, and snap ignore this flag.
+For example, apt runs `apt-get update` and dnf adds `--refresh`. brew, brew-cask, choco, flatpak, flatpak-user, macos-app, mas, and snap ignore this flag.
 """#
             }
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -3393,7 +3433,7 @@ See https://mise.jdx.dev/dotfiles/sync.html
             long_help #"""
 Connect an origin repository
 
-Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise shows the sync mode and the tracked files before you confirm, then runs the first sync. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
+Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
 """#
@@ -3409,15 +3449,15 @@ Reconnecting a repository this machine already follows keeps that connection's b
                 long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no automatic network calls: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
 """#
                 arg <MODE>
             }
-            flag "-y --yes" help="Skip the confirmation prompt"
+            flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
             flag "-h --help" help="Print help" action=help builtin=#true
             arg <URL> help="The repository URL (any Git URL; use a private repository)"
             example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
-            example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect without automatic network activity"
+            example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
         }
         example "mise dot origin" help="Show the connected repository"
         example "mise dot origin set git@github.com:you/dotfiles.git" help="Connect a repository"
@@ -3590,7 +3630,7 @@ The watcher does this on its own in `sync` and `fetch-only` mode (the `history.s
         long_help #"""
 Track a file or directory in place
 
-Adds a `[dotfiles]` entry with `mode = "track"` to your global config: the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
+Adds a `[dotfiles]` entry with `mode = "track"` to your global config (or to the `write_targets.dotfiles` file when that setting is set): the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
 
 `--os` and `--profile` declare a variant: machines that match the platform or config environment keep their own version of the file, so a Mac and a Linux machine can have different contents at the same path. `--machine` gives every machine its own version instead, for files such as a monitor layout that should never be applied on another machine.
 
@@ -3834,6 +3874,12 @@ Put the command after `--`, or pass a shell command string with `-c`. Missing
 tools are installed first unless the `exec_auto_install` or `auto_install`
 setting is off; when you name tools, only those are installed. The --allow-* and
 --deny-* flags sandbox the command; see https://mise.jdx.dev/sandboxing.html.
+
+By default, `PATH` entries that come before mise's shims directory stay ahead of mise's
+tool directories in the command's environment. `mise exec -- node` looks the
+program up with mise's tools first, but a child that searches `PATH` itself,
+such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
+`activate_aggressive` to put mise's tool directories first for that run.
 """#
     flag "-c --command" help="Command string to run through a shell (supports pipes and redirection)" conflicts=COMMAND {
         arg <COMMAND>
@@ -3863,6 +3909,15 @@ and Windows runs the command without network restrictions. See
 https://mise.jdx.dev/sandboxing.html#access-to-particular-hosts
 """#
         arg <HOST>
+    }
+    flag --allow-connect-port help="Allow outbound TCP connections to PORT on any IP address (Linux 6.7 or later)" var=#true {
+        long_help #"""
+Allow outbound TCP connections to PORT on any IP address (Linux 6.7 or later)
+
+Blocks TCP connections to other ports and creation of other IP sockets.
+Repeat to allow multiple ports. Conflicts with --deny-net and --deny-all.
+"""#
+        arg <PORT>
     }
     flag --allow-read help="Allow reads from PATH (implies --deny-read for everything else)" var=#true {
         arg <PATH>
@@ -4777,15 +4832,15 @@ cmd local hide=#true help="Set or show local tool versions (deprecated; use `mis
 Set or show local tool versions (deprecated; use `mise use`)
 
 Writes `mise.toml` in the current directory, or an existing `.tool-versions`
-there when there is no `mise.toml`. Set MISE_USE_TOML=0 to create
+there when there is no `mise.toml`. The deprecated MISE_USE_TOML=0 creates
 `.tool-versions` instead. Use `mise global` for the global config.
 """#
     flag "-p --parent" help="Use the nearest `mise.toml` in this or a parent directory" {
         long_help #"""
 Use the nearest `mise.toml` in this or a parent directory
 
-By default, only the current directory is used. With MISE_USE_TOML=0, a
-`.tool-versions` file also counts.
+By default, only the current directory is used. With the deprecated
+MISE_USE_TOML=0, a `.tool-versions` file also counts.
 """#
     }
     flag --fuzzy help="Save the version as written, such as `24`" overrides=--pin {
@@ -4845,7 +4900,17 @@ Values below 1 are treated as 1.
 """#
         arg <JOBS>
     }
-    flag "-n --dry-run" help="Show what would change, without writing anything"
+    flag "-n --dry-run" help="Show what would change, without writing anything" {
+        long_help #"""
+Show what would change, without writing anything
+
+Resolves every tool on every platform as `mise lock` would, then lists
+each platform entry as a new entry, a version change, a new platform,
+the fields it would fill or change (such as a missing checksum), or
+unchanged. Like `mise lock`, it may download artifacts to compute
+checksums.
+"""#
+    }
     flag "-p --platform" help="Platforms to lock, comma-separated, such as `linux-x64,macos-arm64`" var=#true {
         long_help #"""
 Platforms to lock, comma-separated, such as `linux-x64,macos-arm64`
@@ -4904,8 +4969,8 @@ Upgrade lockfiles to the latest format
 mise keeps an existing lockfile at its format version during normal updates,
 so collaborators on an older mise can still read it. This flag rewrites it in
 the newest format, which adds request bindings, dependency-graph sidecars,
-and packslip repository IDs. It processes every configured tool and cannot be
-combined with tool arguments. See
+packslip repository IDs, and npm source repositories. It processes every
+configured tool and cannot be combined with tool arguments. See
 https://mise.jdx.dev/dev-tools/mise-lock-reference.html#format-versions.
 """#
     }
@@ -4923,6 +4988,26 @@ Paths are relative to the current directory when they are inside it,
 and absolute otherwise, such as the sidecars of a symlinked lockfile.
 Combine with `--json` for machine-readable output, or with `--local`
 and `--global` to choose the lockfiles.
+"""#
+    }
+    flag --check help="Check that the lockfile is up to date, without changing it" {
+        long_help #"""
+Check that the lockfile is up to date, without changing it
+
+Reads each lockfile in scope and fails, listing each problem, when a
+locked install (`mise install --locked`) would reject it: a configured
+tool or tool stub whose request no longer matches a locked version, a
+platform entry without the URL or checksum the install needs, or a
+dependency graph that is missing, was edited, or does not describe the
+locked package. It checks the platforms `mise lock` would lock (see
+`--platform`) and the scopes `locked_scopes` enforces. It runs offline
+and writes nothing: remote task includes are skipped, and a remote
+config include is read from its cache, failing when it was never
+fetched. Each platform entry lists the provenance type recorded when
+the lockfile was generated (such as `github-attestations`), `checksum
+only`, or `none`. A locked install may check only the recorded checksum
+(see `locked_verify_provenance`). Combine with `--json` for one object
+per platform entry.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -5121,7 +5206,7 @@ It offers:
 - quick fixes that replace an unknown key or task name with the suggested one, and rewrite a deprecated key to its replacement when the schema names one
 - formatting, as `mise fmt` does
 - semantic tokens, which color task, tool and env var names, env directives, deprecated keys and the `{{ }}` and `{% %}` of templates
-- for tasks: completion of task names in `depends`, `depends_post`, `wait_for` and `run = [{ task = "..." }]` (and of templates in `extends`), hover with the task's description and command, go to definition, find references, and rename together with every reference in the file
+- for tasks: completion of task names in `depends`, `depends_post`, `wait_for` and the `{ task = "..." }` and `{ tasks = [...] }` entries of `run` and `run_windows` (and of templates in `extends`), hover with the task's description and command, go to definition, find references, and rename together with every reference in the file
 
 Tasks come from the open file, the configs in the directories above it and the TOML files their `[task_config] includes` name.
 
@@ -5129,9 +5214,9 @@ A client that runs another TOML server beside this one can switch features off w
 
 The server only parses a config. It never renders templates or runs anything, so opening an untrusted file is safe.
 
-A mise that predates this command runs a task named `lsp` instead, so a client that needs to know whether the command exists can check that `mise help lsp` prints `Usage: mise lsp`.
+A client that needs to know whether the installed mise has this command can check that `mise help lsp` prints `Usage: mise lsp`.
 
-See https://mise.jdx.dev/ide-integration.html for editor configuration.
+See https://mise.jdx.dev/lsp.html for editor configuration.
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
     example "mise lsp" help="Start the server; an editor's LSP configuration runs this command"
@@ -5627,7 +5712,7 @@ Pass a name that the registry or a `[plugins]` entry knows, a name and a
 URL, or only a URL. With only a URL, the plugin is named after the
 repository without an `asdf-`, `mise-`, or `vfox-` prefix. Pass several names
 to install several plugins. Prefix a name with `vfox:`, `vfox-backend:`,
-`package:`, or `asdf:` to choose the plugin type.
+`package:`, `bootstrap-settings:`, or `asdf:` to choose the plugin type.
 
 A Git URL may end in `#ref` to select a plugin commit, tag, or branch. This
 selects the plugin code, separately from the tool version `mise use` installs.
@@ -5735,9 +5820,10 @@ backends in order.
 Remove an installed plugin
 
 Installed tool versions are kept unless you pass `--purge`, which also
-removes a tool plugin's installs, downloads, and cache. `--purge` does not
-remove the tools of a backend plugin (`<plugin>:<tool>`); uninstall those
-first with `mise uninstall --all <plugin>:<tool>`.
+removes the plugin's installs, downloads, and cache. For a backend plugin,
+`--purge` removes those of every `<plugin>:<tool>` tool that is installed or
+configured. It skips a tool whose directory another tool also uses, with a
+warning.
 """#
         flag "-a --all" help="Remove all plugins" conflicts=PLUGIN
         flag "-p --purge" help="Also remove a tool plugin's installs, downloads, and cache"
@@ -5882,11 +5968,18 @@ deleted. Versions that a running process was started from are kept, so a
 long-running program keeps its files.
 
 It also forgets tracked, trusted, and ignored config files that no longer
-exist. Pass `--tools` or `--configs` to do only one of the two. List the
+exist; without it, mise forgets a missing tracked file a week after its last
+use, and one unused for `prune.forget_unused_after`. Pass `--tools` or `--configs` to do only one of the two. List the
 versions it would delete with `mise ls --prunable`.
+
+Versions in the system installs directory (see `mise install --system`) are
+left alone unless you pass `--system`, which prunes that directory instead of
+your own. mise only knows the config files your user has loaded, so preview
+with `--dry-run` first: another user's project may need a version that none
+of them names.
 """#
     flag "-n --dry-run" help="Show what would change without changing anything"
-    flag --configs help="Only forget tracked, trusted, and ignored config files that no longer exist"
+    flag --configs help="Only forget tracked, trusted, and ignored config files that no longer exist" conflicts=--system
     flag --dry-run-code help="Like --dry-run, but exit with code 1 if there are tools to prune" {
         long_help #"""
 Like --dry-run, but exit with code 1 if there are tools to prune
@@ -5895,6 +5988,13 @@ Use it in scripts that check whether tools need pruning.
 """#
     }
     flag --monorepo help="Placeholder for future monorepo pruning; `mise prune --monorepo` is not implemented yet." hide=#true
+    flag --system help="Delete unused versions from the system installs directory instead of your own" {
+        long_help #"""
+Delete unused versions from the system installs directory instead of your own
+
+A version is kept when a config file your user has loaded, such as the system config, still selects it, or when a process you can inspect runs from it. Config files of other users are not known. mise uses `sudo` when it cannot write to the directory. Implies `--tools`.
+"""#
+    }
     flag --tools help="Only delete unused tool versions"
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[INSTALLED_TOOL]…" help="Prune only these tools" required=#false var=#true
@@ -5904,6 +6004,7 @@ mise node@20.0.0 is prunable: node is required at 20.19.5 by ~/src/app/mise.toml
 mise node@20.0.0 [dryrun]  remove ~/.local/share/mise/installs/node/20.0.0, ~/.cache/mise/node/20.0.0
 """# help="Preview what would be deleted and why"
     example "mise prune --tools node" help="Delete unused node versions only"
+    example "mise prune --system --dry-run" help="Preview unused versions in the system installs directory"
 }
 cmd __publish-system-install hide=#true help="[internal] publish a staged system installation as root" effect=destructive {
     long_help #"""
@@ -6047,7 +6148,9 @@ Combines with the other source flags. Alone, ignores committed changes. Needs th
         long_help #"""
 Run the tasks at another git revision, in a temporary worktree
 
-Checks REV out into a detached `git worktree` under mise's temporary directory, with its submodules, and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+
+REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
 
 The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `--yes`.
 """#
@@ -6062,6 +6165,22 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
         arg <CMD>
     }
     flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
+    flag --global help="Open the task picker with only the global tasks" {
+        long_help #"""
+Open the task picker with only the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
+"""#
+        conflicts "--affected" "--tag" "--no-global"
+    }
+    flag --no-global help="Open the task picker without the global tasks" {
+        long_help #"""
+Open the task picker without the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
+"""#
+        conflicts "--affected" "--tag" "--global"
+    }
     flag --multi help="Open the task picker as a checklist and run every task you check" {
         long_help #"""
 Open the task picker as a checklist and run every task you check
@@ -6992,6 +7111,9 @@ Removed in mise 2027.7.0.
     flag "-x --extended" help="Show all columns"
     flag "-a --all" help="Include tasks from every project in the monorepo, not only the current directory's hierarchy"
     flag --complete help="Display tasks for usage completion" hide=#true
+    flag --complete-word help="The word being completed, so `--complete` offers only the spellings that fit it" hide=#true {
+        arg <WORD>
+    }
     flag --hidden help="Show hidden tasks"
     flag --name-only help="Print only task names, one per line (for fzf and similar tools)" {
         conflicts "--json" "--extended" "--usage"
@@ -7241,6 +7363,9 @@ Removed in mise 2027.7.0.
         flag "-x --extended" help="Show all columns"
         flag "-a --all" help="Include tasks from every project in the monorepo, not only the current directory's hierarchy"
         flag --complete help="Display tasks for usage completion" hide=#true
+        flag --complete-word help="The word being completed, so `--complete` offers only the spellings that fit it" hide=#true {
+            arg <WORD>
+        }
         flag --hidden help="Show hidden tasks"
         flag --name-only help="Print only task names, one per line (for fzf and similar tools)" {
             conflicts "--json" "--extended" "--usage"
@@ -7334,7 +7459,9 @@ Combines with the other source flags. Alone, ignores committed changes. Needs th
             long_help #"""
 Run the tasks at another git revision, in a temporary worktree
 
-Checks REV out into a detached `git worktree` under mise's temporary directory, with its submodules, and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+
+REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
 
 The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `--yes`.
 """#
@@ -7349,6 +7476,22 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
             arg <CMD>
         }
         flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
+        flag --global help="Open the task picker with only the global tasks" {
+            long_help #"""
+Open the task picker with only the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
+"""#
+            conflicts "--affected" "--tag" "--no-global"
+        }
+        flag --no-global help="Open the task picker without the global tasks" {
+            long_help #"""
+Open the task picker without the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
+"""#
+            conflicts "--affected" "--tag" "--global"
+        }
         flag --multi help="Open the task picker as a checklist and run every task you check" {
             long_help #"""
 Open the task picker as a checklist and run every task you check
@@ -7916,14 +8059,17 @@ cmd trust help="Mark a config file as trusted" effect=write {
 Mark a config file as trusted
 
 Trust lets mise load the parts of a config file that can run code or change
-your environment. Without it, mise prompts, skips the file, or fails with an
+your environment. A mise command you type in a terminal, with stdin, stdout
+and stderr all on it, trusts the project's config for you and says so, unless
+paranoid mode's `config` category is on or the config belongs to another
+account. Otherwise mise prompts, skips the file, or fails with an
 untrusted-config error when it cannot prompt.
 
 A file with no template syntax that contains only `min_version`, `[tools]`
 entries with plain version strings (or arrays of them), and `[tasks]` in
 which no task lists `secrets` does not need trust unless paranoid mode is on.
-Commands that run project code (`mise run`, task shorthand such as
-`mise build`, `mise install`, `mise exec`, `mise watch`, and
+Commands that run project code (`mise run`, the `mise <task>` shorthand,
+`mise install`, `mise exec`, `mise watch`, and
 `mise daemons start|restart|register`) trust their active config
 automatically.
 
@@ -7933,7 +8079,9 @@ setting), which have trust of their own. Give a file's path to trust only
 that file.
 
 Trusting a config file in a repository's main checkout also trusts the same
-path in its git worktrees. Paranoid mode (https://mise.jdx.dev/paranoid.html)
+path in its git worktrees. `--worktrees` trusts it in every checkout of the
+repository instead, from any of them, which is how worktrees of a bare
+repository share trust. Paranoid mode (https://mise.jdx.dev/paranoid.html)
 turns off automatic and worktree trust and requires trust, tied to the
 file's contents, for every config outside the global and system config.
 See https://mise.jdx.dev/security.html#configuration-trust
@@ -7955,10 +8103,19 @@ Does not trust or untrust any files.
 """#
     }
     flag --untrust help="Remove explicit trust for this config"
+    flag --worktrees help="Trust this config in every checkout of its git repository" {
+        long_help #"""
+Trust this config in every checkout of its git repository
+
+Covers the same path in the main checkout and in every linked worktree, including worktrees created later and worktrees of a bare repository. A config at another path in a worktree still needs its own trust. With `--untrust`, removes this grant. Not available in paranoid mode, which ties trust to each file's contents.
+"""#
+        conflicts "--all" "--ignore" "--show"
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[CONFIG_FILE]" help="The config file whose trust status to change" required=#false
     example "mise trust" help="Trust the nearest untrusted config in this directory or a parent, and in paranoid mode the env files it reads"
     example "mise trust ~/src/app/mise.toml" help="Trust a specific file"
+    example "mise trust --worktrees" help="Trust the nearest config here in every worktree of this git repository"
     example "mise trust --show" help="List configs here and above with their trust status"
     complete config_file type=path
 }
@@ -8108,6 +8265,9 @@ are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
 The version you upgraded from is removed after the `upgrade.prune_after`
 setting's grace period unless a tracked config or tool stub still uses it.
 Pass `--prune` to remove it now or `--no-prune` to keep it.
+A replaced system install that needs `sudo` to remove is kept instead,
+because later commands never prompt for a password; pass `--prune` or run
+`mise prune --system` to remove it.
 """#
     after_long_help "\u{1b}[1m\u{1b}[4mDeprecation:\u{1b}[22m\u{1b}[24m\n\nThe `-l` shorthand for `--bump` is deprecated and will be removed in mise 2027.8.5.\nUse `-b` or `--bump` instead.\n\nThe `--local` flag is deprecated in favor of `--no-global`. mise warns about it from\n2027.1.0 and removes it in 2027.7.0."
     flag "-b --bump" help="Upgrade past the configured range to the newest release, and update the config to match" {
@@ -8132,6 +8292,13 @@ With --bump, write the resolved version instead of keeping the request's precisi
     flag "-n --dry-run" help="Show what would change without changing anything"
     flag "-x --exclude" help="Tools to exclude from upgrading, such as go python" var=#true {
         arg <INSTALLED_TOOL>
+    }
+    flag --vulnerable help="Only upgrade tools with a known vulnerability" {
+        long_help #"""
+Only upgrade tools with a known vulnerability
+
+Looks up the installed versions in OSV.dev, as `mise audit` does, and upgrades only the affected tools: within their configured range, or to the newest release with `--bump`. Warns about affected tools that have no newer version to upgrade to, and about upgrades that are still affected.
+"""#
     }
     flag --dry-run-code help="Like --dry-run, but exit with code 1 if there are outdated tools" {
         long_help #"""
@@ -8214,6 +8381,7 @@ Upgrades every configured tool when omitted.
     example "mise upgrade --dry-run" help="Show what would be upgraded"
     example "mise upgrade --exclude go" help="Upgrade everything except go"
     example "mise upgrade --interactive" help="Choose tools from a menu"
+    example "mise upgrade --vulnerable" help="Upgrade only tools with a known vulnerability (see `mise audit`)"
     example "mise upgrade --global claude" help="Upgrade claude within the global config's request, leaving project config alone"
 }
 cmd usage hide=#true help="Generate a usage CLI spec" effect=read {
@@ -8455,6 +8623,8 @@ cmd watch help="Run tasks and rerun them when files change" unknown_flags=value 
 Run tasks and rerun them when files change
 
 Runs the tasks with `mise run` under watchexec, then reruns them whenever one of their `sources` changes, including the sources of their dependencies unless you pass `--skip-deps`. When no selected task declares `sources`, watchexec watches the current directory. With no task, runs the `default` task.
+
+Several tasks separated by `:::` share one watcher and one `mise run`. A change that matches any of their sources runs all of them again, each subject to its usual up-to-date check, and `--restart` restarts them all. A change while they are running is ignored unless you set `--restart`, `--signal` or `--on-busy-update`. To watch tasks independently, run a separate `mise watch` for each, for example from a wrapper task.
 
 Choose what to watch with `--watch`, `--exts`, and `--filter`, and use `--print-events` to see what triggered a run. Arguments for the task go after `--`. Requires watchexec, which `mise use -g watchexec` installs.
 
@@ -9094,6 +9264,26 @@ mise which node --version
 """# help="Show the version that provides it"
 }
 config {
+    prop offline optional=#true type=bool help="Check that the lockfile is up to date, without changing it" long_help=#"""
+Check that the lockfile is up to date, without changing it
+
+Reads each lockfile in scope and fails, listing each problem, when a
+locked install (`mise install --locked`) would reject it: a configured
+tool or tool stub whose request no longer matches a locked version, a
+platform entry without the URL or checksum the install needs, or a
+dependency graph that is missing, was edited, or does not describe the
+locked package. It checks the platforms `mise lock` would lock (see
+`--platform`) and the scopes `locked_scopes` enforces. It runs offline
+and writes nothing: remote task includes are skipped, and a remote
+config include is read from its cache, failing when it was never
+fetched. Each platform entry lists the provenance type recorded when
+the lockfile was generated (such as `github-attestations`), `checksum
+only`, or `none`. A locked install may check only the recorded checksum
+(see `locked_verify_provenance`). Combine with `--json` for one object
+per platform entry.
+"""# {
+        cli "--check"
+    }
     prop task.remote_no_cache optional=#true type=bool env=MISE_TASK_REMOTE_NO_CACHE help="Do not use the cache for remote tasks" {
         cli "--no-cache"
     }

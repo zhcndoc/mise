@@ -22,7 +22,7 @@ use crate::task::has_any_usage_spec;
 use crate::task::run_report::{RunReport, RunReportWriter, TaskReportStatus};
 use crate::task::task_executor::TaskRunContext;
 use crate::task::task_helpers::task_needs_permit;
-use crate::task::task_list::{get_task_lists, resolve_depends};
+use crate::task::task_list::{GlobalTasks, Picker, get_task_lists, resolve_depends};
 use crate::task::task_output::TaskOutput;
 use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
 use crate::task::task_scheduler::RunLoopHooks;
@@ -183,11 +183,17 @@ pub(crate) struct Run {
 
     /// Run the tasks at another git revision, in a temporary worktree
     ///
-    /// Checks REV out into a detached `git worktree` under mise's temporary
-    /// directory, with its submodules, and runs the tasks there with that
-    /// revision's own config and tasks. The worktree is removed afterwards,
-    /// also when a task fails or is interrupted. Ignored files such as build
-    /// caches are not there; use `--at-setup` to prepare them.
+    /// Checks REV out into a detached `git worktree` under mise's state
+    /// directory and runs the tasks there with that revision's own config and
+    /// tasks. The worktree is removed afterwards, also when a task fails or is
+    /// interrupted. Ignored files such as build caches are not there; use
+    /// `--at-setup` to prepare them.
+    ///
+    /// REV's submodules are initialized only when the directory mise runs
+    /// from, or one above it in the repository, is trusted in the main
+    /// checkout, or a config REV has there is, such as a `conf.d` folder,
+    /// since their URLs are REV's to choose. In paranoid mode they are not
+    /// initialized, not even for config trusted by `trusted_config_paths`.
     ///
     /// The config at REV is trusted only if the repository's main checkout
     /// is; it is never trusted on its own, by a prompt, or by `--yes`.
@@ -206,6 +212,21 @@ pub(crate) struct Run {
     /// Open the task picker with tasks from every project in the monorepo
     #[usage(long, conflicts = ["task", "affected"])]
     pub all: bool,
+
+    /// Open the task picker with only the global tasks
+    ///
+    /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
+    /// and the global task directory, `~/.config/mise/tasks`.
+    #[usage(long, conflicts = ["task", "affected", "tag", "no_global"])]
+    pub global: bool,
+
+    /// Open the task picker without the global tasks
+    ///
+    /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
+    /// and the global task directory, `~/.config/mise/tasks`.
+    /// Combine with `--all` or `--multi` to filter those pickers too.
+    #[usage(long, conflicts = ["task", "affected", "tag", "global"])]
+    pub no_global: bool,
 
     /// Open the task picker as a checklist and run every task you check
     ///
@@ -679,7 +700,7 @@ async fn get_affected_task_list(
         .collect::<BTreeSet<_>>();
 
     let args = affected_task_args(args);
-    let mut tasks = get_task_lists(config, &args, true, only, false, false).await?;
+    let mut tasks = get_task_lists(config, &args, true, only, None).await?;
     // Restrict only the task-pattern matches. `Run::run` calls `resolve_depends`
     // after this returns, so prerequisites from unaffected projects remain intact.
     tasks.retain(|task| {
@@ -714,7 +735,7 @@ async fn get_source_affected_task_list(
     use crate::task::task_affected::affected_task_reasons;
 
     let mut repos = crate::task::task_affected::AffectedRepos::new(&revisions, config)?;
-    let mut tasks = get_task_lists(config, args, true, only, false, false).await?;
+    let mut tasks = get_task_lists(config, args, true, only, None).await?;
     // As in a monorepo, finding no tagged task is not an error.
     keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
     // As in a monorepo, only the pattern matches are filtered: `Run::run` resolves their
@@ -955,6 +976,22 @@ fn display_affected_text(text: &str) -> String {
 }
 
 impl Run {
+    /// How the task picker opens, when a flag asks for it instead of a named task
+    fn picker(&self) -> Option<Picker> {
+        let globals = if self.global {
+            GlobalTasks::Only
+        } else if self.no_global {
+            GlobalTasks::Exclude
+        } else {
+            GlobalTasks::Include
+        };
+        (self.all || self.multi || globals != GlobalTasks::Include).then_some(Picker {
+            all: self.all,
+            multi: self.multi,
+            globals,
+        })
+    }
+
     /// The parser leaves `--help` to the task, so `mise run --help` arrives here as a task name.
     /// It prints this command's own help and runs nothing the project defines.
     pub(crate) fn only_prints_help(&self) -> bool {
@@ -1053,7 +1090,7 @@ impl Run {
                 )
                 .collect_vec();
 
-            let mut task_list = get_task_lists(&config, &args, false, false, false, false).await?;
+            let mut task_list = get_task_lists(&config, &args, false, false, None).await?;
             // Help is for the task `--tag` would run.
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
 
@@ -1098,7 +1135,7 @@ impl Run {
         self.tmpdir = tmpdir.path().to_path_buf();
 
         // Build args list - don't include args_last yet, they'll be added after task resolution
-        let args = if self.all {
+        let args = if self.picker().is_some() {
             vec![]
         } else {
             once(task).chain(self.args.clone()).collect_vec()
@@ -1127,7 +1164,7 @@ impl Run {
             )
             .await?
         } else {
-            get_task_lists(&config, &args, true, self.skip_deps, self.all, self.multi).await?
+            get_task_lists(&config, &args, true, self.skip_deps, self.picker()).await?
         };
         if !self.affected {
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
@@ -1200,7 +1237,11 @@ impl Run {
                 crate::config::untrusted_task_reached(&config, task_list.clone(), self.skip_deps)
                     .await?
         {
-            return Err(crate::errors::Error::UntrustedConfig(task.config_source.clone()).into());
+            return Err(crate::errors::Error::UntrustedConfig(
+                task.config_source.clone(),
+                crate::errors::Untrusted::NotTrusted,
+            )
+            .into());
         }
         time!("run get_task_lists");
 
@@ -1403,7 +1444,6 @@ impl Run {
         let telemetry = self.telemetry.clone();
         let run_report = self.run_report.clone();
         let task_history = self.task_history.clone();
-        let history_config = config.clone();
         let result = if let Some(timeout) = timeout {
             let run = self.parallelize_tasks(config, execution_tasks, previewed_tools);
             tokio::pin!(run);
@@ -1421,9 +1461,9 @@ impl Run {
                     }
                     // History is marked cancelled first too, in memory; the arguments are
                     // redacted with every secret registered so far.
-                    let cancelled = task_history.as_ref().map(|history| {
-                        history.take_cancelled(|arg| history_arg(&history_config, arg))
-                    });
+                    let cancelled = task_history
+                        .as_ref()
+                        .map(|history| history.take_cancelled(history_arg));
                     RUN_TIMED_OUT.store(true, Ordering::SeqCst);
                     crate::cmd::CmdLineRunner::terminate_all().await;
                     if let (Some(history), Some(runs)) = (task_history, cancelled) {
@@ -1855,7 +1895,7 @@ impl Run {
             // this one answer, so they never disagree about a run.
             let stopped = cancelled || (ctrlc::is_cancelled() && !panicked);
             if let (Some(history), Some(id)) = (&this.task_history, history_run) {
-                finish_task_run(history, &ctx.config, &task, id, &result, panicked, stopped).await;
+                finish_task_run(history, &task, id, &result, panicked, stopped).await;
             }
             if let (Some(report), Some(id)) = (&this.run_report, report_id) {
                 let (status, exit_code) = report_status(&result, panicked, stopped);
@@ -2092,9 +2132,12 @@ impl Run {
                     deny_env: self.deny_env,
                     deny_process: false,
                     deny_temp_write: false,
+                    deny_temp_read: false,
                     allow_read: self.allow_read.clone(),
                     allow_write: self.allow_write.clone(),
+                    allow_list_dirs: vec![],
                     allow_net: self.allow_net.clone(),
+                    allow_connect_port: vec![],
                     allow_unix: self.allow_unix.clone(),
                     allow_env: self.allow_env.clone(),
                     pass_through_env: vec![],
@@ -2194,7 +2237,7 @@ impl Run {
         use crate::file;
         use crate::ui;
         if self.task_cache.enabled() && task.cache.as_ref().is_some_and(|cache| cache.enabled) {
-            Settings::get().ensure_experimental("task artifact caching")?;
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_CACHE.what)?;
         }
         if task.rust_cache.as_ref().is_some_and(|cache| cache.enabled) {
             deprecated_at!(
@@ -2205,7 +2248,8 @@ impl Run {
             );
         }
         if !task.pass_through_env.is_empty() {
-            Settings::get().ensure_experimental("task environment pass-through")?;
+            Settings::get()
+                .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
         }
         if let Some(path) = &task.file
             && path.exists()
@@ -2280,20 +2324,19 @@ fn start_task_run(
     Some(history.start(&task.name, task.args.clone(), env_resolved))
 }
 
-/// Task arguments as history stores them: URL credentials removed, as terminal output does,
-/// then the registered secrets.
-fn history_args(config: &Config, task: &Task) -> Vec<String> {
-    task.args.iter().map(|a| history_arg(config, a)).collect()
+/// Task arguments as history stores them: URL credentials and registered secrets removed, as
+/// terminal output does, both found in the argument as written.
+fn history_args(task: &Task) -> Vec<String> {
+    task.args.iter().map(|a| history_arg(a)).collect()
 }
 
-fn history_arg(config: &Config, arg: &str) -> String {
-    config.redact(&mise_util::redactions::redact_url_userinfo_in_arg(arg))
+fn history_arg(arg: &str) -> String {
+    mise_util::redactions::redact_output_in_arg(arg)
 }
 
 /// Record how a started task ended.
 async fn finish_task_run(
     history: &Arc<crate::task::task_history::TaskHistory>,
-    config: &Config,
     task: &Task,
     id: crate::task::task_history::PendingRunId,
     result: &Result<crate::task::task_executor::TaskRunOutcome>,
@@ -2302,7 +2345,7 @@ async fn finish_task_run(
 ) {
     let (status, exit_code) = history_status(result, panicked, cancelled);
     // Redacted again now that the task's own env has registered its secrets.
-    let args = history_args(config, task);
+    let args = history_args(task);
     let history = history.clone();
     // The write takes a file lock, so it stays off the async workers.
     if let Err(err) =
@@ -2441,6 +2484,22 @@ fn render_usage_help(spec: &usage::Spec, args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// History matches a secret that is a whole URL in the argument as
+    /// written, before its query token is marked.
+    #[test]
+    fn history_hides_an_argument_that_is_a_registered_url() {
+        let url = "https://history-host-3b9a.example/private?token=T&path=HIDDEN";
+        {
+            let mut redactor = mise_util::redactions::GLOBAL_REDACTOR.lock().unwrap();
+            *redactor = redactor.with_additional([url.to_string()]);
+        }
+        assert_eq!(history_arg(url), "[redacted]");
+        assert_eq!(
+            history_arg("https://other.example/x?token=T&ref=main"),
+            "https://other.example/x?token=[redacted]&ref=main"
+        );
+    }
 
     #[test]
     fn test_panic_payload_message_from_static_str() {

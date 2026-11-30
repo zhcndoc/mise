@@ -59,13 +59,13 @@ mise run build ::: test ::: lint
 
 | 变量                                                                    | 用途                                                                                                                                                   |
 | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`                                           | 两种信号共用的 OTLP 端点，例如 `http://localhost:4318`。                                                                                               |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`                                    | 跟踪信息的端点。优先于通用端点。                                                                                                                       |
-| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`                                      | 日志的端点。优先于通用端点。                                                                                                                           |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | 两种信号共用的 OTLP 基础 URL，例如 `http://localhost:4318`。mise 会追加 `/v1/traces` 或 `/v1/logs`。 |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | 跟踪的完整 URL，例如 `http://localhost:4318/v1/traces`，按原样使用，优先于通用端点。 |
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | 日志的完整 URL，按原样使用，优先于通用端点。 |
 | `OTEL_EXPORTER_OTLP_HEADERS`                                            | 导出请求使用的请求头，以逗号分隔的 `key=value` 对表示，例如用于身份验证。                                                                               |
 | `OTEL_EXPORTER_OTLP_TRACES_HEADERS`                                     | 跟踪导出使用的请求头。优先于通用请求头。                                                                                                               |
 | `OTEL_EXPORTER_OTLP_LOGS_HEADERS`                                       | 日志导出使用的请求头。优先于通用请求头。                                                                                                               |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`                                           | `http/protobuf`（默认值）或 `http/json`。不支持 gRPC。                                                                                                 |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf`（默认）或 `http/json`。设置 `grpc` 或其他值时会使用 `http/protobuf`，因为不支持 gRPC。 |
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`                                    | 跟踪导出使用的协议。优先于通用协议。                                                                                                                   |
 | `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL`                                      | 日志导出使用的协议。优先于通用协议。                                                                                                                   |
 | `OTEL_EXPORTER_OTLP_TIMEOUT`（`..._TRACES_TIMEOUT`、`..._LOGS_TIMEOUT`） | 导出请求超时时间，单位为毫秒。mise 默认为 3 秒，因此即使采集器无法连接，`mise run` 的结束时间最多也只会延后 3 秒。                                    |
@@ -84,7 +84,7 @@ export OTEL_RESOURCE_ATTRIBUTES="deployment.environment=staging,team.name=platfo
 
 ## 跟踪结构
 
-每次 `mise run` 都会创建一条跟踪记录。根跨度覆盖整个运行过程，初始化跨度覆盖任务开始前的工作，每个任务则各有一个跨度。配置根目录与当前运行项目不同的任务（例如其他 monorepo 项目或父目录配置中的任务）会归到代表该配置根目录的跨度下：
+每次 `mise run` 创建一条跟踪，[加入调用方的跟踪](#trace-propagation)时除外。根 span 覆盖整个运行，初始化 span 覆盖任务启动前的工作，各任务也有自己的 span。配置根目录与运行所在项目不同时（例如任务属于 monorepo 的另一项目或父目录配置），任务会归入对应配置根目录的 span：
 
 ```text
 mise run //packages/frontend:lint …       ← root span
@@ -101,7 +101,7 @@ mise run //packages/frontend:lint …       ← root span
 └── //:deploy                             ← task span (direct child of root)
 ```
 
-根跨度以你指定任务的完整解析名称命名。任务跨度使用任务的完整名称及其参数，例如 `//:deploy prod`。如果运行过程获取了[远程任务](/tasks/toml-tasks.html#remote-tasks)，还会出现一个 `fetch tasks` 初始化跨度。mise 对项目的命名方式请参阅 [Monorepo 任务](/tasks/monorepo.html)。
+根 span 使用所请求任务解析出的完整名称。任务 span 使用任务完整名称和参数，例如 `//:deploy prod`。需要获取[远程任务](/tasks/toml-tasks.html#remote-tasks)的运行还包含 `fetch tasks` 初始化 span。分组 span 使用配置根目录相对于项目根目录的路径，配置根目录位于项目外时使用目录名。项目命名方式详见 [Monorepo 任务](/tasks/monorepo.html)。
 
 根跨度的属性为 `mise.span_type = "run"`，初始化跨度为 `"setup"`，分组跨度则包含 `"monorepo_group"` 和 `mise.config_root`（即该组的配置根目录）。任务跨度没有 `mise.span_type` 属性。
 
@@ -135,9 +135,13 @@ mise 开始处理任务时，任务跨度就会启动。因此，从跨度开始
 
 `--timeout` 超时后，mise 会将根跨度标记为 `Error` 并立即刷新导出。此时仍在运行的任务不会被导出。
 
+<a id="trace-propagation"></a>
+
 ## 跟踪上下文传播
 
 mise 会按照 [OpenTelemetry 环境载体](https://opentelemetry.io/docs/specs/otel/context/env-carriers/)规范，通过 `TRACEPARENT` 和 `TRACESTATE` 环境变量向每个任务传递跟踪上下文。嵌套运行的 `mise run` 会加入同一条跟踪记录；任务启动的程序只要已使用 OpenTelemetry 插桩（任何语言均可），其跨度就会直接归到该任务跨度下，无需额外设置。
+
+mise 从自己的环境中读取相同变量。如果启动 `mise run` 的进程（如已添加观测的 CI 步骤）设置了有效的 `TRACEPARENT`，运行的根 span 会成为该 span 的子项，加入原跟踪。
 
 ## 日志
 
@@ -149,10 +153,10 @@ mise 会按照 [OpenTelemetry 环境载体](https://opentelemetry.io/docs/specs/
 
 ### 导出内容
 
-mise 会在所有逐行读取输出的模式下导出任务输出：`prefix`、`keep-order`、`timed`、`replacing`、`interleave` 和 `quiet`。`silent` 模式、[静默](/tasks/task-configuration.html#silent)任务的输出，以及使用 `--raw` 时的输出都不会导出。
+mise 会导出逐行读取输出的各类[输出样式](/tasks/running-tasks.html#output)中的内容，包括 `prefix`、`keep-order`、`timed`、`replacing`、`summary` 和 `interleave`。`silent` 样式、任务[静默](/tasks/task-configuration.html#silent)的输出流、`raw` 或 `interactive` 任务以及 `--raw` 下的输出不会导出。mise 会跳过空行。对于进度条通过回车符反复改写的行，只导出最终文本。
 
 ::: warning
-启用日志导出后，`interleave` 和 `quiet` 模式的任务会使用管道而非终端，以便 mise 读取每一行。这可能会影响缓冲、颜色、进度条、提示符以及其他会检查 TTY 的行为。使用 `--raw` 运行此类任务可以保留终端行为，但其输出不会导出。
+开启日志导出时，`interleave` 样式的任务使用管道，以便 mise 逐行读取。这可能改变缓冲、颜色、进度条、提示以及其他检查 TTY 的行为。可用 `--raw` 让任务继续使用终端，此时不会导出其输出。
 :::
 
 ### 嵌套的 `mise run`

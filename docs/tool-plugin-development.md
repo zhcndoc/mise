@@ -233,7 +233,9 @@ extracts the file into the install directory. It extracts `.tar.gz`, `.tgz`,
 如果归档中只有一个顶层目录，该目录的内容会成为安装目录。若归档包含指向安装目录之外的符号链接，则会被拒绝。其他文件会被移动到安装目录并标记为可执行。若未设置 `url`，mise 不会下载任何内容，而 `PostInstall`
 does the install, as in a build from source.
 
-### 需要身份验证的下载
+mise 还会调用 `PreInstall`，为 `mise.lock` 记录其他平台的下载 URL。此时 `RUNTIME` 描述的是目标平台，因此应根据 `RUNTIME` 构造 URL，不要在此钩子中探测主机环境或安装任何内容。
+
+#### 需要身份验证的下载 {#authenticated-downloads}
 
 如果下载文件需要 token，请在 `url` 旁返回一个 `headers` 表：
 
@@ -251,9 +253,7 @@ function PLUGIN:PreInstall(ctx)
 end
 ```
 
-mise 只会将这些标头发送到 `url` 的来源地址（协议、主机和端口）。重定向到其他来源地址时，mise 会移除标头，这适用于 GitHub 等服务的签名存储 URL。配置了 [`url_replacements`](/url-replacements) 的镜像不会收到这些标头。`headers` 中的 `Authorization` 优先于 netrc 和自动使用的 GitHub token。标头值不会写入调试输出或 `mise.lock`。mise 会携带这些标头下载文件，因此校验和、重试及 `mise lock` 仍可正常工作。
-
-mise 还会调用 `PreInstall`，为 `mise.lock` 记录其他平台的下载 URL。此时 `RUNTIME` 描述的是目标平台，因此应根据 `RUNTIME` 构造 URL，不要在此钩子中探测主机环境或安装任何内容。
+mise 只会将这些标头发送到 `url` 的来源地址（协议、主机和端口）。重定向到其他来源地址时，mise 会移除标头，这适用于 GitHub 等服务的签名存储 URL。配置了 [`url_replacements`](/url-replacements.html) 的镜像不会收到这些标头。`headers` 中的 `Authorization` 优先于 netrc 和自动使用的 GitHub token。标头值不会写入调试输出或 `mise.lock`。mise 会携带这些标头下载文件，因此校验和、重试及 `mise lock` 仍可正常工作。
 
 #### 校验下载内容 {#verify-downloads}
 
@@ -340,7 +340,7 @@ function PLUGIN:EnvKeys(ctx)
 end
 ```
 
-`mise.cache` 是 mise 扩展的模块，因此如果插件也要在 vfox CLI 或较旧版本的 mise 中运行，请使用 `pcall` 加载它。
+`mise.cache` 由 mise 扩展提供。如果插件也在 vfox CLI 上运行，请用 `pcall` 加载。
 
 ### PostInstall {#postinstall-hook}
 
@@ -446,9 +446,9 @@ PLUGIN = {
 }
 ```
 
-当项目配置了所列工具时，mise 会先于插件本身安装这些工具，并在钩子通过 `cmd.exec` 和 `os.execute` 运行的命令中将其加入 `PATH`，但 `io.popen` 不会获得这些工具。安装工具时，这些命令也可以读取标记为 `tools = true` 的 `[env]` 值。`depends` 不会选择版本，也不会安装项目未配置的工具；未配置的工具仍可能从现有 `PATH` 中找到。不要在此列出插件自身的工具。
+项目配置了列表中的工具时，mise 会先安装它，再安装此插件提供的工具，并将它加入通过 `cmd.exec`、`os.execute` 和 `io.popen` 运行的钩子命令的 `PATH`。安装工具时，这些命令也可以访问标为 `tools = true` 的 `[env]` 值。`depends` 不会选择版本，也不会安装项目未配置的工具。未配置的工具仍可从已有的 `PATH` 中找到。请勿将插件自身提供的工具列入依赖。
 
-用户可以通过 [`depends` 工具选项](/dev-tools/#tool-dependencies)添加更多依赖；mise 会合并两份列表。后端插件也以相同方式声明 `depends`。
+用户可以通过 [`depends` 工具选项](/dev-tools/tool-options.html#tool-dependencies)添加更多依赖；mise 会合并两份列表。后端插件也以相同方式声明 `depends`。
 
 ### 系统依赖 {#system-dependencies}
 
@@ -496,17 +496,9 @@ PLUGIN = {
   satisfied when it cannot read one.
 - `optional`: a short reason, such as `"wxWidgets GUI"`. A missing optional
   dependency prints one line and never prompts or fails the install.
-- `packages`: the package that provides the dependency, for each package
-  manager that has one. Keys are any package manager mise knows, such as
-  `brew`, `brew-cask`, `apt`, `dnf`, `zypper`, `pacman`, `aur`, `apk`, `nix`,
-  `choco`, `flatpak`, `flatpak-user`, `mas`, `scoop`, `snap`, `winget`, or an installed package
-  manager plugin's name. mise uses the first available manager that has an
-  entry. For a list of names, `apt` installs the first one it offers, and the
-  other managers use the first entry.
+- `packages` 指定各包管理器中提供该依赖的软件包。键可以是 mise 识别的任一包管理器，例如 `brew`、`brew-cask`、`apt`、`dnf`、`zypper`、`pacman`、`aur`、`apk`、`nix`、`choco`、`flatpak`、`flatpak-user`、`macports`、`mas`、`scoop`、`snap`、`winget`，或已安装的包管理器插件名。mise 使用第一个可用且具有条目的包管理器。如果提供了多个包名，`apt` 安装其中第一个它提供的包，其他管理器使用列表中的第一项。
 
-A passing check is enough: mise does not care how the dependency was installed,
-and uses `packages` only to install what is missing. Older mise versions ignore
-`systemDependencies`.
+检查通过即可，mise 无需知道依赖是如何安装的。它只根据 `packages` 安装缺失的内容。
 
 ## Tool options {#tool-options}
 
@@ -534,18 +526,11 @@ function PLUGIN:PreInstall(ctx)
 end
 ```
 
-安装、环境和卸载钩子以及它们运行的命令，也可以通过环境变量读取各个选项。变量名由 `MISE_TOOL_OPTS__` 和大写的选项名组成，例如 `MISE_TOOL_OPTS__BUNDLED`。数组和表会以 TOML 语法表示。`ctx.options` 出现以前编写的插件会读取这些变量；新插件应使用 `ctx.options`。用户配置选项的方法参见[插件](/plugins.html#tool-options)。
+安装、环境和卸载钩子及其运行的命令，也可以通过环境变量读取各选项。变量名由 `MISE_TOOL_OPTS__` 加上大写的键组成，例如 `MISE_TOOL_OPTS__BUNDLED`。数组和表以 TOML 语法表示。在 Lua 中优先使用 `ctx.options`，在钩子运行的命令中则使用这些变量。用户设置选项的方法见[插件](/plugins.html#tool-options)。
 
 ## 测试 {#testing-your-plugin}
 
-请使用单独的测试项目，并为插件选择一个不会覆盖你日常使用工具的名称：
-
-```sh
-mise plugins link example ./mise-example
-mise ls-remote example
-mise use example@1.10.0
-mise exec -- example --version
-```
+请在独立的测试项目中运行[快速开始](#quick-start)中的命令，使用不会替换你正在使用的工具的插件名称。
 
 测试版本文件时，请使用另一个空项目，不要在 `[tools]` 中配置该工具，这样版本才会由版本文件决定：
 
@@ -595,9 +580,6 @@ isolated test setup.
 - mise installs only the main download from `PreInstall` and ignores
   `addition` entries. Install extra components in `PostInstall`, or declare
   them as tool dependencies.
-- mise ignores `headers` in `PreInstall`'s result. It applies its own
-  [`url_replacements`](/url-replacements.html) and
-  [`netrc`](/configuration/settings.html#netrc) settings to the download.
 - mise does not read `minRuntimeVersion`.
 - mise ignores `note` in the results of `Available` and `PreInstall`.
 - `ctx.args` is always empty.

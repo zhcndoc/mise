@@ -571,9 +571,8 @@ mod tests {
         let template = TaskTemplate {
             cache: Some(TaskCacheConfig {
                 enabled: true,
-                audit: false,
                 env: vec!["PROFILE".to_string()],
-                command_inputs: vec![],
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -598,6 +597,7 @@ mod tests {
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -607,6 +607,7 @@ mod tests {
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };

@@ -18,7 +18,7 @@ mise bootstrap packages apply --manager brew-cask --dry-run
 mise bootstrap packages apply --manager brew-cask
 ```
 
-如果软件厂商提供的下载没有对应 cask，请使用 [`macos-app`](/bootstrap/packages/macos-app.html)。要安装命令行 formula，请使用 [`brew`](/bootstrap/packages/brew.html)。
+要安装供应商提供且没有 cask 的下载包，或在 Homebrew 前缀属于其他用户时安装应用 cask，请使用 [`macos-app`](/bootstrap/packages/macos-app.html)。命令行 formula 请使用 [`brew`](/bootstrap/packages/brew.html)。
 
 ## 支持的平台
 
@@ -183,13 +183,16 @@ mise bootstrap packages prune --manager brew-cask --force
 
 Prune 会列出因上述原因跳过、但传入 `--force` 后会移除的 cask。强制清理会移除 mise 记录安装的应用、二进制文件、字体和补全文件（但不会移除当前已指向其他位置的链接），以及 cask 的 Caskroom 目录。cask 自身安装步骤创建的内容（例如特权辅助程序或启动代理）会保留。`--force` 不会移除由 Homebrew 安装的 cask、没有 mise 收据的 cask、中断的安装，或与其他 cask 共用的文件。
 
-Deleting a `brew-cask:` entry does not uninstall the cask until you prune.
+删除 `brew-cask:` 条目后，cask 仍处于安装状态。运行 prune 可移除符合条件的 cask。
+
+prune 会保留从 `.pkg` 安装的 cask，即使传入 `--force` 也是如此。请参照供应商的卸载说明移除相应软件。
 
 ## 故障排除
 
 | 现象                                                   | 处理方法                                                                                                         |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `already exists and is not owned`                      | 移除现有应用后重新运行 `apply`；如果内容一致，可设置 `adopt = true`；也可以在 mise 之外管理该应用。               |
 | `cannot adopt ...: existing artifact is not identical` | 已安装的应用与当前构建不同。移除它以安装 cask 提供的构建，或删除对应条目。                                      |
 | `unsupported artifact type`                            | mise 无法安装此 cask。请使用 Homebrew 安装，或删除对应条目。                                                     |
 | 升级后应用失去权限                                     | 在“系统设置”的“隐私与安全性”中重新授予这些权限。                                                               |
+| `owned by ... mise will not change the ownership` | Homebrew 前缀属于其他用户。只有应用包的 cask 可以通过 `macos-app` 的 `cask` 声明，也可以使用该用户的 brew。 |

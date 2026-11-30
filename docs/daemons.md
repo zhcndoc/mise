@@ -6,50 +6,67 @@ description: 使用 mise 和 pitchfork 为项目运行数据库、消息代理�
 
 Daemon 是会在多条命令之间持续运行的进程，例如数据库、消息代理或开发服务器。在 `mise.toml` 中声明 daemon 后，mise 会安装所需工具并提供项目环境；[pitchfork](https://pitchfork.jdx.dev/) 则负责监管进程和检查其就绪状态。
 
+守护进程属于项目。可以通过 `mise daemons start` 启动，任务也可以启动所需的进程，每个 worktree 都可以有独立实例。如果希望程序从登录时就开始在机器上运行，不受当前项目影响，请在 `[bootstrap.services]` 中声明[用户服务](/bootstrap/services.html#user-services)。
+
 ::: warning 实验性功能
 Daemon 功能可能在任何版本中发生变化。请在 `[settings]` 下设置 `experimental = true` 启用。
 :::
 
-## 要求 {#requirements}
-
-- 在 `[settings]` 下设置 `experimental = true`，或设置环境变量 `MISE_EXPERIMENTAL=1`。若要使用[随 shell 自动启动和停止](#automatic-start-and-stop)，请在全局配置中启用。
-- 安装 pitchfork。运行 `mise daemons start`、`restart`、`register`，或运行带有 `daemons` 的任务时，如果缺少 pitchfork，mise 会自动安装 `[tools]` 请求的版本；若未指定，则安装最新版本。Shell hook 不会安装工具，因此要启用自动启动和停止，请先安装 pitchfork，例如运行 `mise use -g pitchfork`。
-- 项目配置文件。`mise daemons` 命令必须在项目目录中运行。
-- 关闭[安全模式](/security.html#safe-mode)。安全模式会忽略项目 daemon 声明，并阻止运行 `mise daemons` 命令。
-
-mise 要求 pitchfork 2.25.0 或更高版本。部分功能需要更新的版本：
-
-| 功能                                                                                                          | pitchfork 最低版本 |
-| ------------------------------------------------------------------------------------------------------------- | ----------------- |
-| Daemon、服务预设及设置 `daemons` 的任务                                                                         | 2.25.0            |
-| [稳定 URL](/daemons/worktrees.html#stable-urls-per-worktree)（`proxy`、`proxy_tls`）                           | 2.26.0            |
-| [`proxy_idle_timeout`](/daemons/worktrees.html#stop-idle-daemons)                                             | 2.27.0            |
-| [以任务运行的 daemon](#daemons-that-run-a-task)                                                                  | 2.28.0            |
-| 在 [Windows](/daemons/presets.html#windows) 上正常停止 PostgreSQL                                                | 2.29.0            |
-| 在 [`run`](#use-env-and-vars-in-run) 中使用 <code v-pre>{{ env.NAME }}</code> 和 <code v-pre>{{ vars.NAME }}</code> | 2.30.0            |
-
 ## 快速开始 {#quick-start}
 
-以下示例为 Node.js 项目配置持久化 PostgreSQL 数据库。将其添加到项目的 `mise.toml`：
+在项目的 `mise.toml` 中声明守护进程。下面用[服务预设](/daemons/presets.html)配置 PostgreSQL 数据库：
 
 ```toml
 [settings]
 experimental = true
 
-[tools]
-node = "24"
-
 [daemons]
 postgres = "18"
+```
+
+在项目目录中启动：
+
+```sh
+mise daemons start
+```
+
+如果缺少 PostgreSQL 或 pitchfork，mise 会先安装它们，随后启动数据库并等待就绪。`mise daemons` 会列出项目的守护进程及其状态。预设会将 `DATABASE_URL` 等连接变量提供给 `mise env`、`mise exec` 和任务，并在运行之间保留数据库数据。
+
+要让任务按需启动数据库，请在任务中添加 `daemons`：
+
+```toml
+[tools]
+node = "24"
 
 [tasks.dev]
 daemons = "postgres"
 run = "npm run dev"
 ```
 
-运行 `mise run dev`。mise 会安装缺失的工具、启动 PostgreSQL、等待其就绪，然后运行应用程序的 `dev` 脚本。预设会导出连接变量（包括 `DATABASE_URL`），并在多次运行之间保留数据库数据。
+`mise run dev` 会在 PostgreSQL 尚未运行时启动它，等待就绪，再执行应用的 `dev` 脚本。
 
 任务退出后 PostgreSQL 会继续运行，后续运行会复用它。不再需要时，运行 `mise daemons stop postgres` 停止；也可以[随 shell 自动启动和停止](#automatic-start-and-stop)。
+
+## 要求 {#requirements}
+
+- 在 `[settings]` 下设置 `experimental = true`，或设置 `MISE_EXPERIMENTAL=1`。
+- pitchfork 2.25.0 或更高版本。若尚未安装，`mise daemons start`、`restart`、`register` 以及对带有 `daemons` 的任务运行 `mise run` 时，都会安装 pitchfork。优先采用 `[tools]` 请求的版本，否则安装最新版。
+- 项目配置文件。`mise daemons` 命令必须在项目目录中运行。
+- 关闭[安全模式](/security.html#safe-mode)。安全模式会忽略项目 daemon 声明，并阻止运行 `mise daemons` 命令。
+
+随 shell [自动启动和停止](#automatic-start-and-stop)所需的其他条件见对应章节。
+
+部分功能需要更新版本的 pitchfork：
+
+| 功能                                                                                                          | pitchfork 最低版本 |
+| -------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| Daemon、服务预设及设置 `daemons` 的任务                                                                         | 2.25.0            |
+| [稳定 URL](/daemons/worktrees.html#stable-urls-per-worktree)（`proxy`、`proxy_tls`）                           | 2.26.0            |
+| [`proxy_idle_timeout`](/daemons/worktrees.html#stop-idle-daemons)                                             | 2.27.0            |
+| [以任务运行的 daemon](#daemons-that-run-a-task)                                                                  | 2.28.0            |
+| 在 [Windows](/daemons/presets.html#windows) 上正常停止 PostgreSQL                                                | 2.29.0            |
+| 在 [`run`](#use-env-and-vars-in-run) 中使用 <code v-pre>{{ env.NAME }}</code> 和 <code v-pre>{{ vars.NAME }}</code> | 2.30.0            |
+| [项目引用](/daemons/sharing.html#environment-and-lifecycle)的 <code v-pre>{{ daemons.NAME.url }}</code> | 2.36.0 |
 
 ## 声明 daemon {#declare-a-daemon}
 
@@ -94,9 +111,6 @@ Daemon 名称可以包含 ASCII 字母、数字、`.`、`_` 和 `-`，但不能�
 `run` 命令可以读取 [`[env]`](/environments/) 中的 `{{ env.NAME }}` 和 [`[vars]`](/configuration/vars.html) 中的 `{{ vars.NAME }}`，并使用 mise [模板](/templates.html)过滤器（例如 `quote`）。pitchfork 自身的变量（例如 `{{ port }}` 和 `{{ url }}`）也可使用。这些值会在 daemon 启动时渲染，因此 `[env]` 的值不会写入生成的 pitchfork 文件。只有 `run` 会以此方式渲染。
 :::
 
-现在 mise 会在 `mise x` 中运行 `ready_cmd` 和 `health_cmd`，因此它们可以看到项目工具和 `[env]`，除非守护进程设置 `mise = false`。
-它们也可以是参数数组，pitchfork 2.30.0 及更高版本会在不使用 shell 的情况下运行数组。
-
 ```toml
 [env]
 AUDIENCE = "world"
@@ -111,14 +125,14 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 ## Daemon 配置键 {#daemon-keys}
 
 | Key                    | Forms                           | Meaning                                                                                                                                                                                                            |
-| ---------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| ---------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `run`                  | custom, preset                  | Shell command for the long-running process. On a preset, it replaces the preset's command.                                                                                                                         |
 | `task`, `args`         | task                            | A mise task to run as the process, and the arguments passed to it. See [Run a task as a daemon](#daemons-that-run-a-task).                                                                                         |
 | `image`                | container                       | 要通过 Docker 或 Podman 运行的容器镜像。详见[容器守护进程](/daemons/containers.html)，其中还介绍了 `command`、`container_port`、`ports`、`volumes`、`data_mount`、`runtime` 和 `runtime_args`。 |
 | `preset`, `version`    | preset                          | A [service preset](/daemons/presets.html) and the version request for its tool.                                                                                                                                    |
 | `tool`                 | preset                          | Installs the server from a different tool than the preset's default.                                                                                                                                               |
 | `options`              | preset                          | [Preset options](/daemons/presets.html#preset-options), such as `options.database`.                                                                                                                                |
-| `port`                 | custom, task, container, preset | 固定端口、`"auto"` 或 `{ auto = true, base = 3000 }`。单独使用 `"auto"` 仅适用于预设；自定义或任务守护进程需要设置 `base`。详见[端口](/daemons/worktrees.html#ports)。 |
+| `port` | 自定义、任务、容器、预设 | 固定端口、`"auto"` 或 `{ auto = true, base = 3000 }`。单独使用 `"auto"` 仅适用于预设，其他类型使用自动端口时需要 `base`。详见[端口](/daemons/worktrees.html#ports)。 |
 | `ports`                | custom, task, preset, container | 覆盖预设的[命名端口](/daemons/worktrees.html#named-ports)、容器的[映射端口](/daemons/containers.html#several-ports)，或自定义 daemon 的[命名端口](/daemons/worktrees.html#named-ports-on-custom-daemons)。 |
 | `init`                 | custom, task, container, preset | 进程启动前运行的[设置命令](#setup-before-the-process-starts)。 |
 | `mise`                 | custom, task, container         | 设为 `false` 时，进程及其初始化命令不会使用项目工具环境。 |
@@ -252,7 +266,7 @@ eval "$(mise hook-env --force --shell-pid $$ -s zsh)"   # use -s bash in Bash
 mise hook-env --force --shell-pid $fish_pid -s fish | source   # Fish
 ```
 
-强制执行 hook 与 `mise daemons start` 一样，也会重新挂接已由 pitchfork 分离的生成配置。安全模式或禁用 hook 时不会启动任何内容。如果 mise 提示自动启动和停止功能需要更新 shell 集成，请重启 shell。
+与 `mise daemons start` 一样，强制运行钩子也会重新挂接已通过 pitchfork 分离的生成配置。安全模式下或停用钩子时，守护进程不会启动。如果 mise 打印 `[daemons] auto lifecycle requires updated shell activation`，请重启 shell。
 
 拥有自身 `auto` 设置的 pitchfork daemon 也会共用这些 shell 会话。详见 pitchfork 的 [shell hook 指南](https://pitchfork.jdx.dev/guides/shell-hook)。
 
@@ -305,7 +319,7 @@ mise 会将组及其完整 daemon ID 写入生成的 pitchfork 配置，因此 `
 
 在 Windows 上，pitchfork 使用 `cmd /C` 运行 `run` 和 `init` 命令。请按 cmd 语法编写：省略 cmd 不支持的 `exec`，并注意 `quote` 过滤器会按 cmd 而非 POSIX shell 的规则处理引号。没有 `init` 的[任务型 daemon](#daemons-that-run-a-task)无需 shell，因此其 `args` 无需改动；使用 `init` 时，请将初始化步骤写成 cmd 命令。
 
-[服务预设](/daemons/presets.html#windows)和[共享服务器 provider](/daemons/sharing.html#shared-server-providers)各有其 Windows 限制。随 shell 自动启动和停止则需要 Bash、Zsh 或 Fish。
+[服务预设](/daemons/presets.html#windows)在 Windows 上有各自的限制。[容器守护进程](/daemons/containers.html#limitations)和[共享服务器提供商](/daemons/sharing.html#shared-server-providers)不支持 Windows。随 shell 启停需要 Bash、Zsh 或 Fish。
 
 ## 后续步骤 {#next-steps}
 

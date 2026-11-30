@@ -68,6 +68,8 @@ mise exec -- node --version
 3. 后端会解析[版本请求](/dev-tools/versions.html)，例如 `24` 或 `latest`。mise 会先复用匹配的已安装版本，然后才查找更新版本；也可通过[锁文件](/dev-tools/mise-lock.html)固定解析结果。
 4. mise 会将所选工具加入命令、任务或 Shell 的 `PATH`。`mise exec` 和 `mise run` 会先安装缺失的工具。
 
+每个版本只会安装一次，存放在 `~/.local/share/mise/installs/<tool>/<version>`。选择该版本的项目都使用同一份安装，详见[目录](/directories.html#local-share-mise-installs)。
+
 mise 也会读取 `.tool-versions` 文件。要读取 `.nvmrc`、`.python-version` 等其他工具使用的版本文件，必须启用[惯用版本文件](/dev-tools/versions.html#idiomatic-version-files)。如果你从 asdf 迁移而来，请参阅[从 asdf 迁移](/dev-tools/comparison-to-asdf.html)。运行 `mise config ls` 可查看某个目录中生效的配置文件。
 
 ## Shell、编辑器和脚本 {#shells-editors-and-scripts}
@@ -113,6 +115,8 @@ node = { version = "24", auto_update = "6h" }
 
 `auto_update = true` 会按照 [`tool_update.check_duration`](/configuration/settings.html#tool_update.check_duration) 指定的间隔检查更新。也可以用 `"6h"` 这样的时长为该工具单独设置间隔。小于一小时的间隔会自动提升为一小时。
 
+要在更新工具前将 mise 更新到最新版，请同时设置 [`tool_update.self_update_first`](/configuration/settings.html#tool_update.self_update_first) 和 [`self_update.auto`](/configuration/settings.html#self_update.auto)。此后每次自动更新会先更新 mise。若该步骤失败，则跳过工具更新，错误可在 `mise doctor` 中查看。
+
 如果不想逐个标记工具，而要更新全局配置中的所有工具，可将 [`tool_update.global_auto`](/configuration/settings.html#tool_update.global_auto) 设为 `true` 或一个间隔。工具自身的 `auto_update` 设置优先级更高，因此可用 `auto_update = false` 将其排除：
 
 ```toml [~/.config/mise/config.toml]
@@ -136,6 +140,8 @@ python = { version = "3.13", auto_update = false }
 node = { version = "24", auto_update = "6h", minimum_release_age = "3d" }
 ```
 
+### 更新时机和范围 {#automatic-update-rules}
+
 - 只能在全局配置中启用此功能，项目配置不能启用。如果项目为某个工具设置了自己的版本，则在该项目中运行时不会更新它。
 - 启动工具时只会检查正在运行的工具：`mise exec -- npm test` 不会更新 `claude`。在已激活的 Shell 中，提示符出现时会检查所有已启用且间隔已到的工具。任务不会更新工具。
 - `node = "24.11.1"` 这样的确切版本不会自动更新。如果全局锁文件（`mise lock --global`）固定了该工具，更新时会将锁文件条目改为新版本。项目配置和锁文件绝不会被修改。
@@ -143,6 +149,8 @@ node = { version = "24", auto_update = "6h", minimum_release_age = "3d" }
 - 离线、在 CI 中或设置了 `locked = true` 时，不会运行更新。
 - 旧版本会按照 `mise upgrade` 后相同的计划清理。
 - 如果工具上次更新失败，`mise doctor` 会显示错误。
+
+### 定期更新 {#scheduled-tool-updates}
 
 如果希望按计划检查更新，让工具即使在没有使用 Shell 时也保持最新，可在全局配置中声明 `tool-update` 服务，然后运行 `mise bootstrap services apply`：
 
@@ -167,6 +175,8 @@ builtin = "tool-update"
 
 [`mise prune`](/cli/prune.html) 会删除所有已使用过的配置文件和已运行过的工具存根都不再需要的版本。mise 会将这些文件记录在 `~/.local/state/mise/tracked-configs` 和 `tracked-stubs` 中。正在运行的进程已启动的版本会保留。运行 `mise ls --prunable` 或 `mise prune --dry-run` 可预览待删除内容。
 
+已记录的文件一旦删除，就会立即失去对其工具版本的保护。如果文件没有恢复，mise 会在一周后移除记录，运行 `mise prune` 则立即移除。在 [`prune.forget_unused_after`](/configuration/settings.html#prune.forget_unused_after)（默认 90 天）内没有 mise 命令加载或运行过的文件，记录也会被移除。之后回到该项目时，下次运行 mise 会重新记录它。期间如果有工具被清理，请在项目中运行 `mise install` 重新安装。
+
 ## 自动安装 {#auto-install-mechanisms}
 
 如果缺少已配置的工具，mise 可以自动安装，而不是直接失败。将 [`auto_install`](/configuration/settings.html#auto_install) 设为 `false` 会关闭下表中的前四种情况；[`auto_install_disable_tools`](/configuration/settings.html#auto_install_disable_tools) 可列出要跳过自动安装的工具。延迟安装工具仍会在首次使用时安装。
@@ -183,141 +193,17 @@ builtin = "tool-update"
 
 ## 工具选项 {#tool-options}
 
-要设置选项，请将工具写成表格，而不是版本字符串。除非某一行注明了支持的后端，下列选项适用于任何工具条目。后端专属选项（例如 GitHub 的 `matching`）列于各个[后端页面](/dev-tools/backends/)中。
+要为工具设置选项，请用表代替版本字符串。`os`、`depends` 和 `postinstall` 等选项适用于所有工具，其他选项由各工具的后端提供：
 
-| 选项                  | 作用                                                                                                                                                                                                                                                                                              |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`             | [版本请求](/dev-tools/versions.html)。对于[其他类型的请求](/dev-tools/versions.html#scopes)，可改用 `prefix`、`ref` 或 `path`。                                                                                                                                                                    |
-| `os`                  | 仅在指定平台安装和使用工具；参阅[按操作系统选择工具](#os-specific-tools)。                                                                                                                                                                                                                         |
-| `depends`             | 先安装这些工具；参阅[工具依赖项](#tool-dependencies)。                                                                                                                                                                                                                                            |
-| `install_env`         | 为安装工具的命令（构建脚本、软件包管理器、插件钩子）及其 `postinstall` 设置环境变量。解析和下载工具时，mise 也会读取其中的 GitHub、GitLab 和 Forgejo 令牌变量；参阅[令牌](/dev-tools/github-tokens.html)。                                                                                          |
-| `postinstall`         | 工具安装后运行的命令；参阅[工具安装后命令](#tool-postinstall-commands)。                                                                                                                                                                                                                          |
-| `lazy`、`lazy_bins`   | 首次运行工具命令时才安装；参阅[延迟安装工具](/dev-tools/shims.html#lazy-tools)。                                                                                                                                                                                                                  |
-| `auto_update`         | 仅在全局配置中使用；运行工具前先更新；参阅[自动更新工具](#automatic-tool-updates)。                                                                                                                                                                                                                |
-| `minimum_release_age` | 仅选择至少在指定时长前发布的版本（后端提供发行日期时）；参阅[最低发行间隔](/security.html#minimum-release-age)。                                                                                                                                                                                  |
-| `prerelease`          | 在 `mise ls-remote` 和解析 `latest` 或版本前缀时包含预发行版。除核心 `java` 插件外，所有后端都支持；参阅 [`prereleases`](/configuration/settings.html#prereleases)。                                                                                                                               |
-| `version_order`       | 对 aqua、github、gitlab、forgejo 和 http 工具按 `semver` 或 `source` 排序；参阅[版本排序](/dev-tools/versions.html#version-ordering)。                                                                                                                                                             |
-
-mise 的 HTTP 客户端不会从 `install_env` 读取代理变量，因此请在启动 mise 的环境中设置 `HTTPS_PROXY` 等变量。
-
-### 行内或表格语法 {#table-format}
-
-简短选项可以写在一行中；工具有多个选项时请使用表格。以下两种写法等价：
-
-::: code-group
-
-```toml [Inline]
+```toml [mise.toml]
 [tools]
+# install ripgrep only on Linux and macOS
 ripgrep = { version = "15", os = ["linux", "macos"] }
-```
-
-```toml [Table]
-[tools.ripgrep]
-version = "15"
-os = ["linux", "macos"]
-```
-
-:::
-
-mise 支持 TOML 1.1，因此行内表格可以跨多行，并以逗号结尾。对于嵌套选项（例如 HTTP 后端的按平台 `platforms`），可以使用点分隔键，也可以为每个平台单独写一行：
-
-```toml [mise.toml]
-[tools."http:my-tool"]
-version = "1.0.0"
-platforms.macos-arm64.url = "https://example.com/my-tool-macos-arm64.tar.gz"
-platforms.linux-x64.url = "https://example.com/my-tool-linux-x64.tar.gz"
-```
-
-校验和与可执行文件选择方式请参阅 [HTTP 后端](/dev-tools/backends/http.html)。
-
-### 命令行选项 {#on-the-command-line}
-
-在版本号前将选项附加到工具名称后，并用逗号分隔。请将参数括起来，避免 Shell 展开方括号：
-
-```sh
-mise use 'github:jqlang/jq[version_prefix=jq-,rename_exe=jq]@1.8.2'
-```
-
-`mise install` 和 `mise exec` 也支持相同语法。`mise use` 会将选项写入 `mise.toml`：
-
-```toml [mise.toml]
-[tools]
-"github:jqlang/jq" = { version = "1.8.2", version_prefix = "jq-", rename_exe = "jq" }
-```
-
-`mise use --tool-option KEY=VALUE` 会为后面指定的工具设置选项。`mise use --tool-option mr_boxington=true rust mr-boxington` 会为 `rust` 设置此选项，并添加该选项所需的 `mr-boxington` 工具；参阅[使用 Mr Boxington 缓存 Cargo 构建](/lang/rust.html#share-cargo-builds-with-mr-boxington)。
-
-### 工具选项中的变量 {#templates-in-tool-configuration}
-
-版本和选项值可以使用[模板](/templates.html)引用环境变量和 [`vars`](/configuration/vars.html)，包括 `[env]` 通过 `_.source`、`_.file` 或环境模块加载的值。例如，将 Go 安装指向公司的模块代理：
-
-```toml [mise.toml]
-[vars]
-goproxy = "https://goproxy.example.com"
-
-[tools]
-go = "1.27"
-"go:github.com/mikefarah/yq/v4" = { version = "latest", install_env = { GOPROXY = "{{ vars.goproxy }}" } }
-```
-
-### 按操作系统选择工具 {#os-specific-tools}
-
-设置 `os` 可让工具仅在某些平台上安装和使用。在其他平台上，mise 会跳过该工具：
-
-```toml [mise.toml]
-[tools]
-# 仅限 Linux 和 macOS
-ripgrep = { version = "latest", os = ["linux", "macos"] }
-
-# 仅限 Windows
-"github:PowerShell/PowerShell" = { version = "latest", os = ["windows"] }
-
-# Linux，以及搭载 Apple 芯片的 macOS
-hk = { version = "latest", os = ["linux", "macos/arm64"] }
-```
-
-可选值为 `linux`、`macos`（或 `darwin`）、`windows`（或 `win`）和 `unix`（除 Windows 外的所有平台）。可以添加架构来缩小范围，例如 `macos/arm64` 或 `linux/x64`；架构可写为 `arm64`（或 `aarch64`）和 `x64`（或 `x86_64`、`amd64`）。未指定架构时，该值匹配平台上的所有架构。
-
-### 工具依赖项 {#tool-dependencies}
-
-`depends` 会让一个工具等待其他工具安装完成。如果某个工具的安装过程或 `postinstall` 需要运行后端本身并不依赖的其他工具，可使用此选项：
-
-```toml [mise.toml]
-[tools]
-node = "24"
-# postinstall 会运行 npm，因此必须先完成 node 的安装
-# github:example/acme 是占位值
-"github:example/acme" = { version = "1.2.3", depends = ["node"], postinstall = "npm install --prefix ~/.acme acme-plugins" }
-```
-
-`depends` 接受单个工具名称或列表。它只控制安装顺序，不会添加或安装所列工具。每个工具都必须在 `[tools]` 中配置并先行安装，或已经位于 `PATH` 上。安装依赖它们的工具及运行其 `postinstall` 时，所列工具会加入 `PATH`。插件作者应通过 `PLUGIN.depends` 声明插件自身的依赖；参阅[工具插件开发](/tool-plugin-development.html#depends)。
-
-### 工具安装后命令 {#tool-postinstall-commands}
-
-`postinstall` 会在该工具安装后运行命令。它与 [`[hooks].postinstall`](/hooks.html) 钩子不同，后者会在一次完整的 `mise install` 结束后运行一次：
-
-```toml [mise.toml]
-[tools]
+# run a command each time mise installs a Node.js version
 node = { version = "24", postinstall = "corepack enable" }
 ```
 
-默认情况下，此命令仅在 mise 安装或修复工具时运行；安装失败后不会运行，使用 `--dry-run` 时也不会运行。要让它在每次 `mise install` 和 `mise use` 时运行（即使该版本已经安装），请设置 `when = "always"`：
-
-```toml [mise.toml]
-[tools]
-node = { version = "24", postinstall = { run = "corepack enable", when = "always" } }
-```
-
-此命令运行时，工具的 `bin` 目录和[依赖项](#tool-dependencies)会加入 `PATH`，并可使用工具的 `install_env` 和项目的 `[env]` 值。以下模板会先完成渲染：<code v-pre>{{ tools.ripgrep.path }}</code>。命令还会收到以下环境变量：
-
-- `MISE_TOOL_NAME`：工具的简写名称，例如 `node`。
-- `MISE_TOOL_VERSION`：已安装的版本，例如 `24.11.1`。
-- `MISE_TOOL_INSTALL_PATH`：工具的安装目录。
-- `MISE_CONFIG_FILE`：声明该工具的配置文件。
-- `MISE_CONFIG_ROOT`：该文件的[配置根目录](/configuration.html#config-root)。
-- `MISE_PROJECT_ROOT`：当前项目根目录；没有活动项目时则为配置根目录。
-
-`postinstall` 执行失败会导致安装失败。
+[工具选项](/dev-tools/tool-options.html)列出了所有工具通用的选项，并介绍命令行写法、模板、工具依赖，以及遇到后端不支持的选项时 mise 的处理方式。各后端专用选项见对应的[后端页面](/dev-tools/backends/)。
 
 ## 系统级安装 {#system-installations}
 
@@ -328,3 +214,14 @@ node = { version = "24", postinstall = { run = "corepack enable", when = "always
 mise 会在一段时间内复用工具的远程版本列表：安装时最长复用到工具的
 [`minimum_release_age`](/configuration/settings.html#minimum_release_age)，报告最新版本时则按
 [`fetch_remote_versions_cache`](/configuration/settings.html#fetch_remote_versions_cache) 设置复用。运行 `mise cache clear <tool>` 可刷新列表。另请参阅[缓存](/cache-behavior.html)；若激活导致 Shell 提示符变慢，请参阅[Shell 提示符缓慢](/troubleshooting.html#slow-shell-prompts)。
+
+## 后续步骤 {#next-steps}
+
+- [版本请求和版本文件](/dev-tools/versions.html)介绍请求语法、版本解析及 `.tool-versions`、`.nvmrc` 等文件。
+- [注册表](/registry.html)列出 mise 识别的工具简称。[后端](/dev-tools/backends/)介绍如何安装没有简称的工具，例如 `github:owner/repo`。
+- [核心工具](/core-tools.html)汇总了 Node.js、Python、Go 等由 mise 自行安装的语言指南。
+- [锁文件](/dev-tools/mise-lock.html)记录解析后的版本和校验和，使所有人都能获得相同的构建。
+- [Shims](/dev-tools/shims.html)介绍编辑器等不访问已激活 shell 的程序，以及延迟安装工具和命令包装器。
+- [Git 托管平台令牌](/dev-tools/github-tokens.html)介绍 GitHub 的速率限制及如何从私有仓库安装。
+- [工具别名](/dev-tools/aliases.html)可以将工具名指向另一个后端，或为版本请求命名。
+- [工具桩](/dev-tools/tool-stubs.html)是提交到仓库的可执行文件，各自安装并运行一个工具。

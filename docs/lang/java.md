@@ -36,13 +36,9 @@ mise exec -- javac -version
 jdk.java.net 为该发行版发布的最后一个版本（此时 `java@21` 对应 21.0.2）。请在共享配置中指定
 供应商，确保所有机器解析到相同的构建。
 
-默认供应商变更后，已安装的 OpenJDK 构建仍可继续使用；直接运行 `mise lock` 会按新的默认设置再次
-锁定该版本，因此其他尚未安装它的机器也会从锁文件安装相同的 OpenJDK 构建。如果本机没有该构建，
-锁文件中记录的 `shorthand_vendor = "openjdk"` 项将不再匹配：`mise install --locked` 会失败，
-而直接运行 `mise lock` 或 `mise install` 则会将该项替换为最新匹配的 Temurin 构建。若要保留原
-有固定版本，请设置 `java.shorthand_vendor = "openjdk"`。`mise lock --bump java` 始终会更新到
-最新匹配的 Temurin 构建。有些发行版（如 Java 12）没有 Temurin 构建，请指定供应商请求，例如
-`openjdk-12`。
+`mise.lock` 会记录解析未指定供应商的请求时使用的 `java.shorthand_vendor`，仅在设置仍为该值时条目才匹配。如果条目在 `openjdk` 下生成、当前设置为 `temurin`，`mise install --locked` 会失败。直接运行 `mise lock` 或 `mise install` 会将条目替换为最新的匹配 Temurin 构建。如果 OpenJDK 构建仍已安装，则会继续使用它，直接运行 `mise lock` 也会再次锁定该构建，使未安装它的机器按锁文件安装相同构建。`mise lock --bump java` 始终切换到最新的匹配 Temurin 构建。若要保留该条目的有效性，请设置 `java.shorthand_vendor = "openjdk"`。
+
+Temurin 没有为某些发行版（例如 Java 12）发布构建。请在请求这些版本时指定供应商，例如 `openjdk-12`。
 
 供应商名称还可以包含变体，例如 `temurin-jre`、`zulu-javafx`、`zulu-crac` 和
 `liberica-nik-openjdk`。在 Alpine 等 musl 系统上，mise 会以常用名称列出供应商的 musl 构建。
@@ -66,14 +62,7 @@ mise settings add idiomatic_version_file_enable_tools java
 `.java-version` 中不带供应商的版本号（例如 `21`）也会像其他请求一样使用
 `java.shorthand_vendor`。
 
-对于 `.sdkmanrc`，mise 会将 SDKMAN 的供应商标识映射为 mise 名称。例如，`21.0.9-tem` 会转换为
-`temurin-21.0.9`，`21.0.9-amzn` 会转换为 `corretto-21.0.9`。由于 Azul 的版本号规则，
-`11.0.12-zulu` 只会映射到主版本号 `zulu-11`。
-
-mise 无法转换以下 SDKMAN 标识：`bisheng`（华为毕昇，旧标识为 `bsg`）、`graal`（Oracle
-GraalVM）、`jbr`（JetBrains Runtime）和 `nik`（Liberica NIK）。请改为在 `mise.toml` 中填写
-mise 名称，例如 `java = "oracle-graalvm-21"`、`java = "jetbrains-21"` 或
-`java = "liberica-nik-openjdk21"`。mise 不提供毕昇。
+对于 `.sdkmanrc`，mise 会安装 SDKMAN 指定的同一构建，包括构建号以及 JavaFX 或 CRaC 变体。例如，`21.0.13.1-fx+5-librca` 对应 `liberica-javafx-21.0.13.1+5`，`26.0.2.0+11.1-amzn` 对应 `corretto-26.0.2.11.1`，`8.0.512.0-fx+9-zulu` 对应 Java 8.0.512 的 Zulu JavaFX 构建 `zulu-javafx-8.98.0.111`。如果 mise 没有完全匹配该标识符的构建，安装会失败。此时请在 `mise.toml` 中使用 mise 的名称，例如 `java = "temurin-21"`。mise 暂不提供 BiSheng。
 
 ## 使用其他位置已安装的 JDK {#using-unsupported-versions}
 
@@ -144,6 +133,8 @@ JDK 主目录列表。Gradle 不会递归搜索这些目录，因此请填写实
 最终使用哪个候选项仍由构建中声明的工具链要求决定。修改工具链配置后，请先运行
 `mise exec -- ./gradlew --stop` 停止正在运行的守护进程，再重新检查。
 
+<a id="how-mise-installs-java"></a>
+
 ## mise 如何安装 Java
 
 mise 会从 `mise-java.jdx.dev` 读取供应商构建目录，下载所选供应商的压缩包，并在目录提供校验和
@@ -164,7 +155,7 @@ mise 会从 `mise-java.jdx.dev` 读取供应商构建目录，下载所选供应
 java = { version = "openjdk-28", release_type = "ea" }
 ```
 
-`install_env` 和 `postinstall` 等通用选项的用法参见[工具选项](/dev-tools/#tool-options)。
+`install_env` 和 `postinstall` 等通用选项的用法参见[工具选项](/dev-tools/tool-options.html)。
 `install_env` 会传递给 `java -version` 检查和 `postinstall` 命令，但不会用于下载过程。若要
 通过代理下载，请在运行 mise 的环境中设置 `https_proxy`（参见[常见问题](/faq.html#how-do-i-use-mise-with-http-proxies)）。
 

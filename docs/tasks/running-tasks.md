@@ -19,9 +19,7 @@ mise run build
 
 ### `mise run` 简写形式 {#mise-run-shorthand}
 
-`mise run build`、`mise r build`、`mise tasks run build` 和 `mise build` 都会运行 `build` 任务。
-最后一种形式仅在任务名称未与 mise 命令重名时有效；后续 mise 版本也可能添加同名命令。因此，脚本和
-文档中请使用 `mise run build`。交互使用时，可设置 `alias mr='mise run'` 等 Shell 别名来减少输入。
+`mise run build`、`mise r build`、`mise tasks run build` 和 `mise build`<!-- cli: skip --> 都会运行 `build` 任务。最后一种写法只在任务名与 mise 命令不重名时可用，而新版 mise 可能新增同名命令，因此脚本和文档中请使用 `mise run build`。交互使用时可设置 `alias mr='mise run'` 等 shell 别名，减少输入。
 
 ### 运行默认任务
 
@@ -52,6 +50,12 @@ mise run build arg1 arg2 ::: test arg3 arg4
 mise run --multi
 ```
 
+选择器也会列出全局任务，包括全局配置（如 `~/.config/mise/config.toml`）中定义的任务，以及 `~/.config/mise/tasks` 中的可执行任务。`--no-global` 只列出项目自己的任务，`--global` 只列出全局任务。两者都可与 `--all` 和 `--multi` 一起使用。
+
+```sh
+mise run --no-global
+```
+
 ## 按名称选择任务
 
 可使用冒号分隔的组名为相关任务命名，例如 `test:unit` 和 `test:e2e`，这样就能用同一个模式选择它们。
@@ -69,7 +73,7 @@ run = "cargo test --lib"
 `mise run` 和 `depends` 等任务依赖项都接受 glob 模式：
 
 | 模式             | 匹配内容                              |
-| ---------------- | ------------------------------------- |
+| ---------------- | --------------------------------------------- |
 | `?`              | 一个字符                              |
 | `*`              | 一个冒号分组内的任意字符              |
 | `**`             | 任意数量的完整分组                    |
@@ -123,7 +127,7 @@ run = "./e2e/run"
 ```sh
 mise run --tag lint                # clippy and shellcheck
 mise run --tag lint --tag test     # every task tagged lint or test
-mise run --tag slow 'test:*'      # test:e2e, the only test:* task tagged slow
+mise run --tag slow 'test:*'       # test:e2e, the only test:* task tagged slow
 mise tasks ls --tag lint           # list them instead
 ```
 
@@ -142,7 +146,7 @@ mise run build --release
 mise 会根据任务类型转发额外参数：
 
 - 如果 `run` 是数组，参数只会传给最后一个元素。
-- 对于内联命令，mise 会将参数追加到命令末尾，并按 Shell 语法加引号。
+- 对于行内命令，mise 按 shell 的规则引用参数后追加到命令。`fish` 使用 fish 的规则，Unix 上其他程序使用 POSIX shell 的规则。
 - [shebang 脚本](/tasks/toml-tasks.html#shell-shebang)或文件任务会将参数作为脚本参数接收，例如 Bash 中的 `$1` 和 `$@`。
 
 请将 mise 自身的标志放在任务名称之前，例如 `mise run --silent build`。任务名称之后的所有内容都属于
@@ -169,6 +173,8 @@ mise 会根据任务类型转发额外参数：
 
 A task's own [`timeout`](/tasks/task-configuration.html#timeout) still limits
 its commands when you pass `--timeout`.
+
+[`mise run` 参考](/cli/run.html)列出了其余选项，包括为 TOML 任务指定 shell 的 `--shell`、跳过 [`[deps]` 提供程序](/dev-tools/deps.html)的 `--no-deps`、限制任务等待 [`lock`](/tasks/task-configuration.html#lock) 时长的 `--lock-timeout`，以及[沙箱](/sandboxing.html)、[密钥](/tasks/task-configuration.html#secrets)和[构件缓存](/tasks/caching.html)的选项。
 
 ### When a task fails
 
@@ -227,7 +233,7 @@ failed tasks and exits with a non-zero status.
 `tasks` 会按启动顺序列出运行计划中的所有任务，包括依赖项，随后列出尚未启动的任务。任务的 `status` 为以下值之一：
 
 | 状态          | 含义                                                                                                       |
-| ------------ | ---------------------------------------------------------------------------------------------------------- |
+| ----------- | ------------------------------------------------------------------------------------------------------------- |
 | `passed`     | 已运行并以状态码 0 退出。                                                                                  |
 | `failed`     | 已运行但未成功，或启动失败。`exit_code` 为其退出状态；没有退出状态时为 `null`。                               |
 | `cancelled`  | mise 停止了任务：因为 Ctrl-C、`--timeout` 或其他任务失败。                                                 |
@@ -360,13 +366,19 @@ mise run --affected 'test:*'
 mise run --affected --affected-explain --dry-run 'test:*'
 ```
 
-如果任务的配置文件或 `file` 指定的脚本发生变更，任务也会被视为受影响。任务目录及其 `sources` 前置目录中的符号链接会跟随解析，因为 Git 会以各文件自身的路径报告变更。字面列出的 source 若是符号链接，也会匹配其目标；但匹配到链接的 glob 只会匹配链接名称。要捕获目标内容的变化，请列出目标路径或直接列出该链接。发生变更的子模块会被视为一组位于子模块路径下的变更文件，因此 `sources` 会像匹配普通目录一样匹配子模块内部内容。mise 只能检查已初始化的子模块：未检出的子模块在 Git 中只会显示其路径，因此请将该路径本身（例如 `sub`）加入 `sources`，以捕获子模块变更。mise 会比较父仓库在 merge base 和 head 所记录的子模块提交；只有子模块已检出到该 head 时，才会将其工作区变更加入比较；即使子模块记录的提交未改变，其中未跟踪的文件也会计入。从子模块内部运行时，`--affected` 会比较该子模块自身的历史记录。嵌套在项目中的独立检出目录（例如被忽略的克隆）会根据自身变更计算。
-
-没有 `sources` 的任务可能读取任何文件，因此只要发生任何变更，mise 就会运行该任务。没有变更时，`--affected` 不会运行任何任务。所选任务的依赖项仍会运行，且所有任务仍会执行常规的[最新状态检查](#skip-tasks-that-are-up-to-date)；添加 `--force` 可强制运行。
+如果变更的是定义任务的配置文件或其 `file` 指定的脚本，该任务也会受到影响。没有 `sources` 的任务可能读取任何文件，因此只要有变更，mise 就会运行它。没有变更时，`--affected` 不会运行任何任务。选中任务的依赖仍会运行，各任务也仍会进行常规的[是否为最新检查](#skip-tasks-that-are-up-to-date)。若要强制运行它们，请传入 `--force`。
 
 mise 会像单体仓库中一样计算变更：比较 `--affected-base`（默认为 `HEAD~1`）与 `--affected-head`（默认为 `HEAD`）之间的提交，并在 head 已检出的情况下纳入未提交和未跟踪文件。`--affected-committed`、`--affected-uncommitted` 和 `--affected-untracked` 可缩小比较范围；`--affected-json` 会输出所选任务及原因（`changed-source`、`task-config`、`task-file`、`no-sources`，或适用于使用 <span v-pre>`{{ usage.* }}`</span> 的 source 的 `argument-sources`）。CI 中修订版的选择方式详见[运行受影响任务](/tasks/workspace-graph.html#affected-tasks)。
 
 在单体仓库根目录（`monorepo_root = true`）下，`--affected` 会改为选择[项目](/tasks/workspace-graph.html#affected-tasks)，并在每个受影响项目中运行匹配的任务。
+
+### `sources` 中的符号链接与子模块 {#affected-symlinks-and-submodules}
+
+mise 会跟随任务目录和任务 `sources` 各上级目录中的符号链接，因为 Git 按文件各自的路径报告变更。若来源用字面路径指定符号链接，也会匹配它的目标。通过通配模式匹配链接时，只会匹配链接的名称。要捕获目标的编辑，请列出目标或写出链接的字面路径。
+
+变更过的子模块会将其发生变化的文件计入子模块路径之下，`sources` 像匹配其他目录一样匹配它们。mise 只能检查已初始化的子模块。未检出时，Git 只报告子模块路径，因此请将路径本身（例如 `sub`）加入 `sources`。mise 会比较父仓库在合并基线和头部为子模块记录的提交。只有子模块检出到头部记录的提交时，才会将其工作区纳入。即使记录的提交没有变更，该子模块中的未跟踪文件也会计入。
+
+在子模块中运行 `--affected` 时，会比较该子模块自己的历史。嵌套在项目中的独立检出目录（例如被忽略的克隆）也会计算自己的变更。
 
 ## 查看任务耗时
 
@@ -380,7 +392,7 @@ lint   8     0       6.05s   5.87s   ok
 test   10    2       62.04s  58.30s  failed
 ```
 
-中位数只统计已执行且成功的运行记录。它代表任务的典型成本，便于用户或代理在决定运行哪些检查前，了解各项检查是否耗时。`--json` 会为脚本输出相同数据：
+中位数只统计实际执行且成功的运行，代表任务的典型开销。用户或智能体在选择要运行哪些检查前，可以据此找出耗时的任务。`--json` 会输出相同数据供脚本使用：
 
 ```sh
 mise tasks history --summary --json | jq -r '.[] | "\(.task) \(.median_ms)"'
@@ -443,10 +455,10 @@ mise run --at main test
 mise run --at HEAD~1 bench > before.txt
 ```
 
-mise 会在临时目录中将 REV 检出为分离的 [`git worktree`](https://git-scm.com/docs/git-worktree)，使用该修订版自身的配置、任务和工具运行任务，之后删除此 worktree。即使任务失败、因 `--timeout` 超时或你按下 Ctrl-C，也会清理 worktree。命令以任务的退出状态结束。当前检出目录中的未提交更改不会参与运行：REV 必须是一个提交。
+mise 会在状态目录下创建分离 HEAD 的 [`git worktree`](https://git-scm.com/docs/git-worktree) 并检出 REV，然后使用该修订版自己的配置、任务和工具运行任务。结束后会移除 worktree，任务失败、超时（`--timeout`）或按下 Ctrl-C 时也会清理。进程以任务的状态退出。REV 是提交，当前检出目录中的未提交变更不参与运行。
 
 - 任务会在仓库根目录下与当前 mise 工作目录相同的相对目录中运行。worktree 目录使用当前检出目录的名称。
-- 子模块会初始化到 REV，并使用现有克隆作为参考，因此只会获取缺少的对象。Git 钩子不会运行，包括当前检出目录中的钩子和 REV 仓库中的钩子。
+- 子模块初始化到 REV 所指定的状态，以现有克隆为参考，只获取其中缺少的对象。只有当前检出目录中运行位置或仓库内某个上级目录受信任，或者 REV 在该位置包含受信任的配置（如 `conf.d` 目录），才会初始化，因为子模块 URL 由 REV 决定。偏执模式下不会初始化子模块，即使配置通过 `trusted_config_paths` 获得信任。当前检出目录及 REV 仓库中的 Git 钩子均不会运行。
 - 忽略的文件不会出现在新 worktree 中，例如 `target/`、`node_modules/` 或 `.env`。传入 `--at-setup CMD` 可进行准备。该命令会在任务启动前，以普通 shell 命令形式在 worktree 中与 mise 工作目录相对应的位置运行（不是任务的 `dir`），不会使用 mise 环境。`MISE_RUN_AT_SOURCE` 会设为当前检出目录，`MISE_RUN_AT_REV` 会设为该提交；任务运行时也会获得这两个变量：
 
   ```sh
@@ -457,7 +469,7 @@ mise 会在临时目录中将 REV 检出为分离的 [`git worktree`](https://gi
 
 - 如果在一次 `--at` 运行中（即设置了 `MISE_RUN_AT_REV` 时）再次运行 `mise run --at`，命令会被拒绝。
 
-- 配置会从 worktree 中查找，因此当前检出目录上层（全局配置除外）的 `mise.toml` 不会生效。
+- 仅在 worktree 内查找配置。因此，检出目录或 worktree 上方的 `mise.toml` 均不生效，全局配置除外。只有你可以读取该 worktree 的目录。
 
 - 任务所需的[守护进程](/daemons.html)会像普通 `mise run` 一样在运行结束后继续运行，但其项目目录会随 worktree 一起删除。`mise daemons prune` 会停止这些守护进程并删除其状态。
 

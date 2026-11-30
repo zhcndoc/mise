@@ -15,9 +15,7 @@ socialDescription: packslip 发行版中与工具版本匹配的 man 手册、�
 `MANPATH`。这既适用于已激活的 Shell，也适用于 `mise exec`、`mise run` 和 `mise env` 创建的环境。
 切换项目时会使用相应版本的手册。
 
-mise 会将这些手册保存在工具安装目录下的 `.mise-packslip/man`，并将该目录加到现有 `MANPATH` 的
-开头。如果之前没有设置 `MANPATH`，mise 会保留操作系统默认的手册目录。若工具由 mise 2026.9.3
-或更早版本安装，请重新安装一次（`mise install --force TOOL@VERSION`）以设置其 man 手册。
+mise 将这些手册页保存在工具安装目录的 `.mise-packslip/man` 下，并将该目录放到现有 `MANPATH` 的最前面。如果原先未设置 `MANPATH`，mise 仍会保留操作系统默认的手册页位置。如果发行版声明了手册页而安装中没有 `.mise-packslip/man` 目录，请重新安装一次（`mise install --force TOOL@VERSION`）。
 
 Man 手册可以来自发行压缩包、单独签名的发行制品，或发行版本对应的源码仓库。`tool.1` 这类文件会
 放到 `man1` 目录中，也支持 `tool.5.gz` 这类压缩手册。mise 不会安装需要通过生成器命令（`exec`）
@@ -40,6 +38,8 @@ mise exec -- hk --version
 随后输入 `hk` 并按 Tab。hk 自带原生补全脚本，无需额外设置或安装 `usage`。mise 会在 Shell 中注册
 加载器，并仅在补全命令时读取发布者提供的脚本。切换项目或工具版本时会选用匹配的补全；离开项目
 后则会移除相应注册项。
+
+在 zsh 中，注册补全需要 `compdef`。如果尚未定义，激活时会自行运行 `compinit -i`。如果插件管理器会延迟运行 `compinit`（例如 zinit），可以将 [`packslip.compinit`](/configuration/settings.html#packslip.compinit) 设为 `false`，mise 会等到 `compdef` 可用时再注册。
 
 <a id="manual-setup-without-shell-activation"></a>
 
@@ -101,10 +101,7 @@ mise skills sync --dir .agents/skills
 这些是指向当前启用工具版本安装目录的符号链接，并非可移植副本，因此不应提交到版本库；请让每位
 开发者在自己的机器上运行 sync。mise 会在同一目录的 `.mise-skills.json` 中记录由它管理的链接。
 
-在 Git 仓库中，sync 会将这些链接和 `.mise-skills.json` 写入仓库的 `.git/info/exclude`，并在标记为
-`mise skills` 的区块中持续更新。该文件仅属于当前克隆，因此仓库内容不会更改，`git status` 也不会
-提示提交这些链接。在 Git 仓库之外，以及通过链接创建的 `git worktree` 中（它会与其他工作树共用
-此文件），sync 不会执行此操作。
+在 Git 仓库中，同步会在 `.git/info/exclude` 中维护一个标记为 `mise skills` 的区块，列出这些链接和 `.mise-skills.json`。该文件属于当前克隆，因此仓库内容不会更改，`git status` 也不会把链接列为可提交文件。仓库外以及链接的 `git worktree` 中不会执行此步骤，后者与其他 worktree 共享该文件。同步只写入 `.git` 目录或 `.git/modules` 下的子模块目录。如果 `.git` 是符号链接或指向另一个目录，或者 `info/exclude` 是链接，都会跳过。
 
 该目录也可以包含手动编写的技能：mise 不会改动用户创建的目录或无关链接；遇到名称冲突时会报告并
 跳过，Git 仍会跟踪它们。工具版本更改后再次运行 sync，即可更新链接。
@@ -151,12 +148,7 @@ mise skills sync --dir .agents/skills --prune
 | [`skills.prune`](/configuration/settings.html#skills.prune)         | `false` | Remove stale mise-owned links during sync.                         |
 | [`packslip.exec`](/configuration/settings.html#packslip.exec)       | `false` | Run the installed tool to generate a resource during installation. |
 
-A skill can come from the artifact, a separate signed asset, or the source
-repository at the release commit, and fetching it does not run the tool. A
-separate asset must match its signed digest, and a mismatch is a verification
-failure. A skill offered only as an `exec` command is generated during
-installation when `packslip.exec` is on; that command runs the newly installed
-executable and must print `SKILL.md` content.
+技能可以来自构件、单独签名的资源，或源仓库的发行提交。获取技能时不会运行工具。单独资源必须匹配其签名摘要，否则验证失败。源仓库的技能目录最多允许 1024 项，文件、子目录以及 mise 跳过的符号链接和子模块均计入。更大的目录不会获取。仅以 `exec` 命令提供的技能会在启用 `packslip.exec` 时于安装过程中生成。该命令运行刚安装的可执行文件，并必须输出 `SKILL.md` 内容。
 
 Turning off `skills.fetch` skips fetching from then on. It does not delete
 skills already fetched or existing links; run sync with `--prune` to remove
@@ -197,7 +189,7 @@ full selection rules for publishers.
 | 补全文件已存在                                 | 使用 `--force` 替换前，先检查现有文件。                                                                                                                                                 |
 | 脚本有输出，但按 Tab 无法补全                  | 确认 mise 已激活，且此项目启用了该工具。手动设置时，请按 `--install` 打印的说明操作。usage 派生的补全由 mise 自行处理。                                                               |
 | 补全生成失败                                   | 检查发布者的命令能否在时限和大小限制内生成非空输出。若生成器有问题，请报告给发布者。                                                                                                     |
-| 找不到 man 手册                               | 确认工具已启用（`mise ls --current`），且其发行版声明了 man 手册。若工具由 mise 2026.9.3 或更早版本安装，请重新安装。                                                                    |
+| 找不到手册页 | 检查工具是否已激活（`mise ls --current`），以及其发行版是否声明了手册页。如果安装中没有 `.mise-packslip/man` 目录，请重新安装工具。 |
 | 未列出任何技能                                 | 检查 `mise skills ls`、当前启用版本，以及其清单是否声明技能。检查 `skills.fetch`；仅由 exec 提供的技能还要求安装时启用 `packslip.exec`。                                              |
 | 技能链接被跳过                                 | 检查冲突路径；mise 不会改动用户拥有的文件和目录。                                                                                                                                       |
 | 链接仍指向旧版本                               | 运行 `mise skills sync`，或为后续安装启用 `skills.auto_sync`。                                                                                                                          |

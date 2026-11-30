@@ -7,7 +7,7 @@ description: "将 .envrc 设置迁移到 mise.toml，并从已交由 mise 管理
 进入目录时，mise 会设置环境变量、加载 dotenv 文件并添加 `PATH` 条目，因此项目可不再依赖 [direnv](https://direnv.net) 完成这些工作。将 `.envrc` 中的设置移到 `mise.toml`，然后移除 direnv hook。
 
 ::: warning Unsupported
-不支持同时运行 direnv 和 mise。进入目录时，两者都会修改环境，其 shell hook 对应添加、恢复或移除哪些 `PATH` 条目也可能互相冲突。这类兼容性问题不视为 mise 缺陷，也不接受用于支持 direnv 兼容性的 pull request。
+mise 不支持与 direnv 一起运行。两者都会在进入目录时更改环境，shell 钩子可能对要添加、恢复或移除的 `PATH` 条目作出不同处理。两者的兼容性问题不作为 mise 的缺陷受理。
 :::
 
 ## 你需要 direnv 吗？ {#do-you-need-direnv}

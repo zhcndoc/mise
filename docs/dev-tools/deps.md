@@ -59,17 +59,17 @@ disable = ["npm"]
 每个内置提供程序都预设了源文件、输出和安装命令：
 
 | 提供程序        | 源文件                                                 | 受跟踪的输出                     | 默认命令                                                       |
-| --------------- | ------------------------------------------------------ | -------------------------------- | -------------------------------------------------------------- |
+| --------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------- |
 | `npm`           | `package.json`、`package-lock.json`                    | `node_modules/`                  | `npm install`                                                  |
 | `yarn`          | `package.json`、`yarn.lock`                            | `node_modules/`                  | `yarn install`                                                 |
-| `pnpm`          | `package.json`、`pnpm-lock.yaml`                       | `node_modules/`                  | `pnpm install`                                                 |
+| `pnpm` | `package.json`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、工作区成员的 `package.json` | `node_modules/` | `pnpm install` |
 | `bun`           | `package.json`、`bun.lock` 或 `bun.lockb`              | `node_modules/`                  | `bun install`                                                  |
 | `deno`          | `deno.json`、`deno.jsonc`、`package.json`、`deno.lock` | 可选的 `node_modules/`           | `deno install`                                                 |
-| `aube`          | `package.json`、`aube-lock.yaml`                       | `node_modules/`                  | `aube install`                                                  |
+| `aube` | `package.json`、`aube-lock.yaml`、`aube-workspace.yaml`、`pnpm-workspace.yaml`、工作区成员的 `package.json` | `node_modules/` | `aube install` |
 | `go`            | `go.mod`、`go.sum`                                     | 可选的 `vendor/`                 | 如果存在 `vendor/`，则为 `go mod vendor`，否则为 `go mod download` |
 | `pip`           | `requirements.txt`                                     | 可选的 `.venv/`                  | `pip install -r requirements.txt`                              |
 | `poetry`        | `pyproject.toml`、`poetry.lock`                        | 可选的 `.venv/`                  | `poetry install`                                                |
-| `uv`            | `pyproject.toml`、`uv.lock`                            | 可选的 `.venv/`                  | `uv sync`                                                       |
+| `uv` | `pyproject.toml`、`uv.lock`、工作区成员的 `pyproject.toml` | 可选的 `.venv/` | `uv sync` |
 | `bundler`       | `Gemfile`、`Gemfile.lock`                              | 可选的 `vendor/bundle/`          | `bundle install`                                                |
 | `composer`      | `composer.json`、`composer.lock`                       | `vendor/`                        | `composer install`                                              |
 | `dart`          | `pubspec.yaml`、`pubspec.lock`                         | `.dart_tool/package_config.json` | `dart pub get`                                                  |
@@ -188,7 +188,7 @@ mise exec --no-deps -- npm test
 在[已激活的 shell](/shell-setup.html)中，`auto = true` 的提供程序过期时，mise 会列出提供程序名称和过期原因并发出警告：
 
 ```text
-mise WARN  deps: npm (package-lock.json changed) — run `mise deps`
+mise WARN  deps: npm (package-lock.json changed); run `mise deps`
 ```
 
 要关闭此警告，请将 [`status.show_deps_stale`](/configuration/settings.html#status.show_deps_stale) 设为 `false`：

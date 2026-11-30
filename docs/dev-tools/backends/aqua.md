@@ -73,17 +73,22 @@ aqua.registries = [
 mise 会自行实现校验和、GitHub 构件证明、Cosign、SLSA 和 Minisign 验证，因此不需要安装这些工具的 CLI。具体执行哪些检查，取决于软件包配方中的声明。
 
 | 方法                         | 所需的发布者或注册表元数据                                                                    |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| 校验和                       | 注册表元数据、校验和文件、发布 API 或锁定文件中的预期摘要。                |
-| GitHub 构件证明              | 用于标识预期工作流的注册表证明配置。                                    |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | Cosign                       | 受支持的公钥或签名包配置；不会执行任意 Cosign CLI 参数。 |
 | SLSA                         | 注册表来源证明配置和发布者的来源证明构件。                               |
 | Minisign                     | 签名和预期公钥。                                                                   |
 | SLSA                         | 注册表来源证明配置（包含 `signer_identity` 和 `signer_issuer`），以及发布者的来源证明构件。 |
+| Minisign | 签名和预期的公钥。 |
+
+如果 Minisign 签名的可信注释包含文件名（`file:<name>`，`minisign -S` 默认写入），该名称必须与 mise 下载的文件一致。如果各发行版的文件名包含其版本号，例如 `tool-2.0.0.tar.gz`，下载主机就无法用其他发行版的文件和签名冒充请求的版本。此检查无法区分发布同名文件的不同发行版，也会接受没有 `file:` 字段的签名。
+
+配方声明校验和文件时，如果该文件无法下载或未列出相应构件，`mise install` 会拒绝该构件。`mise lock` 也会对每个锁定平台检查，除非已验证的签名或证明覆盖该构件。设置 [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode) 后，mise 会发出警告并记录不带校验和的条目，在安装时检查校验和文件本身。
 
 `aqua.*` 验证[设置](#settings)默认均已启用。部分检查还可以通过全局设置控制，例如 [`github_attestations`](/configuration/settings.html#github_attestations) 或 [`slsa`](/configuration/settings.html#slsa)。
 
-发布中存在 GitHub 制品证明时，会验证 aqua 配方中的对应声明。若发布没有证明，仍会通过其他检查后安装；但如果 mise 注册表在工具的 `aqua:` 后端中设置了 [`attestations_since`](/contributing/registry.html#required-attestations)，则从该版本开始，缺少证明会被视为可能发生降级，导致 `mise install` 和 `mise lock` 失败。更早版本以及非语义化版本不受影响。
+如果发行版提供配方所声明的 GitHub 构件证明，mise 会验证它。没有证明时，其他检查通过即可安装。如果 mise 注册表为工具的 `aqua:` 后端设置了 [`attestations_since`](/contributing/registry.html#required-attestations)，从该版本起缺少证明会被视为可能的降级，导致 `mise install` 和 `mise lock` 失败。`0.72` 等只包含点分隔数字的版本按数字比较。旧版本以及 `nightly` 等频道或引用不受影响。
+
+如果证明指定了标签（例如 GitHub 的发行版证明，或由标签启动的工作流所生成的构建来源证明），且 mise 知道该版本的发行标签，两者必须一致。这样可避免旧发行版的资源和证明被用于验证较新版本。
 
 The SLSA signer fields are the exact Fulcio certificate URI subject and OIDC
 issuer. Packages whose recipe has no signer skip SLSA and may use another check.
@@ -94,7 +99,7 @@ To supply one, see
 
 ## 工具选项
 
-在 `[tools]` 中该工具的条目下设置以下选项。所有后端通用的选项（例如 `install_env` 和 `depends`）请参阅[工具选项](/dev-tools/#tool-options)。
+在 `[tools]` 中该工具的条目下设置以下选项。所有后端通用的选项（例如 `install_env` 和 `depends`）请参阅[工具选项](/dev-tools/tool-options.html)。
 
 ### `symlink_bins`
 
@@ -107,7 +112,7 @@ To supply one, see
 
 注册表中的 `aws-cli` 短名称已默认启用此选项。mise 会链接配方 `files` 字段列出的可执行文件（aws-cli 对应 `aws` 和 `aws_completer`）；如果配方没有列出文件，则链接软件包的主可执行文件。
 
-在 Windows 上，`.mise-bins` 中的条目是副本。如果程序会在自身可执行文件旁查找 DLL 或数据文件，它会转而在 `.mise-bins` 中查找，因此 `mise x` 和通过它运行的 shim 会直接启动已安装的原始文件。像 `mise activate` 这样的 shell 如果自行从 `PATH` 中找到副本，仍会运行该副本。每个副本在安装时都会记录其源文件，因此对于由旧版 mise 安装的工具，请重新安装（`mise install --force`）以应用此行为。
+在 Windows 上，`.mise-bins` 中的条目是文件副本。程序在可执行文件旁边查找 DLL 或数据时，本会到 `.mise-bins` 中查找。因此，`mise x` 和通过它运行的 shims 会启动实际安装的文件。shell 自行从 `PATH` 找到副本时（例如使用 `mise activate` 时）仍会运行副本。每个副本都会记录安装时的来源文件。如果 `mise x` 仍运行副本，请用 `mise install --force` 重新安装工具。
 
 ### `vars`
 

@@ -198,8 +198,7 @@ show_tools = false
 - 它的[配置根目录](#config-root)是主目录，也可以通过
   [`global_config_root`](/configuration/settings.html#global_config_root).
 - 此处会忽略 `[secrets.*]` 和 `[daemons_settings]`，而 `[daemon_providers]` 仅允许在此处使用。
-- [`global_config_file`](/configuration/settings.html#global_config_file)
-  （`MISE_GLOBAL_CONFIG_FILE`）会将这些文件替换为单个文件。mise 不会将其旁边的 `MISE_ENV` 变体（例如 `mise.ci.toml`）或 `.local` 文件作为全局配置加载；如果该文件位于项目逐级查找配置时会经过的目录中，这些文件仍可作为项目配置加载，因此若要使用某个变体，请直接指定该文件。此设置也会关闭[全局覆盖文件](#override-file)。它不会阻止主目录下的项目加载 `~/.config/mise/config.toml` 作为项目配置；若要跳过该文件，请将其加入 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)。
+- [`global_config_file`](/configuration/settings.html#global_config_file)（`MISE_GLOBAL_CONFIG_FILE`）用一个文件替代上述所有文件。同目录下的 `MISE_ENV` 变体（如 `mise.ci.toml`）或 `.local` 文件不会作为全局配置加载。要使用变体，请直接指定该文件。如果项目向上查找配置时经过该目录，这些文件仍可作为项目配置加载。此设置也会停用[覆盖文件](#override-file)。主目录下的项目仍会将 `~/.config/mise/config.toml` 作为项目配置加载。可将该路径加入 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths) 来跳过它。
 
 系统配置适用于机器上的所有用户，优先级最低。它位于 `/etc/mise`
 （[`MISE_SYSTEM_CONFIG_DIR`](/directories.html#system-config)），支持与全局配置目录相同的文件名，
@@ -227,16 +226,16 @@ run = "my-lint --strict"
 
 使用此文件后，即使项目的 `mise.toml` 或 `mise.local.toml` 设置了相同的值，`AWS_PROFILE`、`node` 工具请求、`jobs` 和 `lint` 任务仍以此文件中的值为准。override 文件未提及的值仍来自项目配置和其他全局配置。
 
-override 层级适用于全局配置接受的所有配置段，包括 `[env]`、`[vars]`、`[tools]`、`[tasks]`、`[settings]`、hooks 等。各配置段仍按[各配置段的合并方式](#merge-behavior-by-section)合并；override 文件只是在合并时拥有最高优先级。override 文件属于全局配置，因此会按路径被[信任](/cli/trust.html)，并受其他全局配置的相同限制。
+覆盖层适用于全局配置接受的所有节，包括 `[env]`、`[vars]`、`[tools]`、`[tasks]`、`[settings]`、钩子等。各节按[各节的合并方式](#merge-behavior-by-section)所述规则合并，覆盖文件的优先级最高。它属于全局配置，因此按路径[受信任](/cli/trust.html)，并受其他全局配置的同等限制。
 
 ### 生效文件
 
 mise 会从 `~/.config/mise`（[`MISE_CONFIG_DIR`](/directories.html#config-mise)）读取以下文件，表格按优先级从低到高排列：
 
 | 文件                         | 加载条件                              |
-| ---------------------------- | ------------------------------------- |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `config.override.toml`       | 始终加载。                            |
-| `config.<env>.override.toml` | `<env>` 位于 `MISE_ENV`（或 `-E`）中时。 |
+| `config.<env>.override.toml` | 当 `<env>` 出现在 `MISE_ENV`（或 `-E`）中，或者是已启用的[平台环境](/configuration/environments.html#platform-environments)时。 |
 
 环境专用文件的优先级高于基础 override 文件。如果有多个环境，例如 `MISE_ENV=dev,test`，后面的环境优先级高于前面的环境，与其他[配置环境](/configuration/environments.html)相同。整个 override 层级的优先级高于所有项目配置，包括项目的 `mise.<env>.toml` 和 `mise.local.toml` 文件。
 
@@ -248,7 +247,7 @@ mise 会从 `~/.config/mise`（[`MISE_CONFIG_DIR`](/directories.html#config-mise
 
 [`mise config ls`](/cli/config/ls.html) 会在 `Tier` 列中用 `override` 标记 override 文件；`mise config ls --json` 则会添加 `"override": true`，以便查看哪些配置的优先级高于项目配置。[`mise doctor`](/cli/doctor.html) 也会在 `config_files` 列表中标记这些文件。
 
-override 文件永远不会成为默认写入目标。`mise use`、`mise set`、`mise settings set`、`mise trust` 以及[写入目标文件](#target-file-for-write-operations)中列出的其他命令，仍会写入原来的文件。若要写入 override 文件，请传入 `--override`；该选项不能与 `--global` 或 `--path` 同时使用：
+覆盖文件不会成为默认写入目标。`mise use`、`mise set`、`mise settings set`、`mise trust` 和[ mise 写入哪个文件](#target-file-for-write-operations)中列出的其他命令，按该节的规则选择文件。要写入覆盖文件，请传入 `--override`，该参数与 `--global` 和 `--path` 冲突：
 
 ```sh
 mise set --override AWS_PROFILE=personal   # config.override.toml
@@ -307,9 +306,7 @@ packages = "~/.config/mise/conf.d/20-packages.toml"
 dotfiles = "~/.config/mise/conf.d/30-dotfiles.toml"
 ```
 
-通过 `mise use --global`、`mise bootstrap packages use --global`、
-`mise bootstrap packages import --global` 和 `mise dotfiles add`（默认写入全局配置）新增的声明，会写入这些目标文件。
-目标必须指向 mise 会从全局配置目录加载的文件，可以是绝对路径、以 `~/` 开头的路径，也可以相对于设置该目标的配置文件的 [`config_root`](/configuration.html#config-root) 解析，与其他路径设置相同。`config.toml`、`mise.toml` 和 `conf.d` 配置片段都符合要求；`~/.config/mise/tools.toml` 这类不会被加载的路径会被拒绝。
+之后，`mise use --global`、`mise bootstrap packages use --global`、`mise bootstrap packages import --global`、`mise dotfiles add`（默认写入全局配置）和 `mise dotfiles track` 的新声明都会写入这些文件。目标必须是 mise 会从全局配置目录加载的文件，即 `config.toml`、`mise.toml` 或 `conf.d` 配置片段。`~/.config/mise/tools.toml` 之类的路径不会加载，因此 mise 会拒绝。
 
 对于全局配置文件，`config_root` 是你的主目录。若要避免依赖配置目录的位置，可使用[模板](/templates.html)。<code v-pre>{{ config_source | dirname }}</code> 表示设置目标的文件所在目录：
 
@@ -331,20 +328,22 @@ mise 会先读取此文件，再读取任何 `mise.toml`，因此在 `mise.toml`
 env = ["development"]
 ```
 
-此文件只接受以下键：
-[`env`](/configuration/settings.html#env),
-[`auto_env`](/configuration/settings.html#auto_env),
-[`env_conf_d`](/configuration/settings.html#env_conf_d),
-[`ceiling_paths`](/configuration/settings.html#ceiling_paths),
-[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths),
-[`override_config_filenames`](/configuration/settings.html#override_config_filenames),
-以及
-[`override_tool_versions_filenames`](/configuration/settings.html#override_tool_versions_filenames).
-其 JSON Schema 位于
-[schema/miserc.json](https://github.com/jdx/mise/blob/main/schema/miserc.json).
-`ignored_config_paths` 中的相对路径以 `.miserc.toml` 所在目录为基准解析。
+它只接受以下键：
+[`env`](/configuration/settings.html#env)、
+[`auto_env`](/configuration/settings.html#auto_env)、
+[`env_conf_d`](/configuration/settings.html#env_conf_d)、
+[`env_sets`](/configuration/settings.html#env_sets)、
+[`ceiling_paths`](/configuration/settings.html#ceiling_paths)、
+[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)、
+[`override_config_filenames`](/configuration/settings.html#override_config_filenames)
+和
+[`override_tool_versions_filenames`](/configuration/settings.html#override_tool_versions_filenames)。
+其 JSON Schema 为 [schema/miserc.json](https://github.com/jdx/mise/blob/main/schema/miserc.json)。
+`ignored_config_paths` 中的相对路径以 `.miserc.toml` 文件所在目录为基准。
 
-`env` 中保存的是名称，因此包含路径分隔符的名称会被 mise 忽略。绝对路径或包含 `..` 的覆盖文件名也会被忽略：它们只能选择 mise 已经搜索的目录中的文件。
+`env` 保存的是名称，mise 会忽略含有路径分隔符的名称。覆盖文件名如果是绝对路径或包含 `..`，也会被忽略。这两项只能选择 mise 已搜索的目录中的文件。从当前目录找到的配置中，覆盖文件名还必须是不带目录的文件名。`override_config_filenames` 中的名称必须以 `.toml` 结尾，`override_tool_versions_filenames` 中的名称必须以 `tool-versions` 结尾。其他名称请在 `~/.config/mise/miserc.toml` 中设置。
+
+从当前目录找到的 `.miserc.toml` 无需信任即可加载。每次运行命令时，mise 都会在搜索的各目录中查找每个选定环境的文件和每个覆盖文件名。因此，这类文件的 `env` 和每个覆盖文件名列表只取前 64 项。这类文件的全部 `env_sets` 合计至多可指定 64 个环境，超出限制的集合会被忽略。mise 会针对被忽略的内容发出警告。全局和系统文件、`MISE_ENV` 以及 `-E` 不受此限。
 
 ### Where mise looks for .miserc.toml {#miserc-locations}
 
@@ -358,6 +357,12 @@ env = ["development"]
 
 A file overrides only the keys it sets; the others keep their inherited values.
 `env` 会替换继承的列表，`env = []` 会清空该列表，但有一个例外：从当前目录查找的文件无法移除 `~/.config/mise/miserc.local.toml`、`~/.config/mise/miserc.toml` 或 `/etc/mise/miserc.toml` 选择的环境。这些名称会按各自原有顺序保留在列表中，并排在项目环境之前，因此项目无法关闭从全局环境加载的基线设置，例如 `paranoid = true`。项目的 `env_conf_d` 同样只对项目目录生效：`~/.config/mise/conf.d` 和 `/etc/mise/conf.d` 中的片段仍遵循全局和系统配置。`-E` 标志以及 `MISE_ENV`、`MISE_ENV_CONF_D` 等环境变量会覆盖所有 `.miserc.toml` 文件。
+
+从当前目录找到的文件通过 `env`、`env_sets` 或 `auto_env` 添加或开启的环境只会选择项目文件。`~/.config/mise` 和 `/etc/mise` 中的文件（例如 `config.ci.toml`）遵循全局和系统的 `miserc.toml`、`-E`、`MISE_ENV` 及 `MISE_AUTO_ENV`。这些文件无需授予信任，并且可以设置 `yes` 或 `paranoid`，因此项目无法决定是否加载其中任何一个。
+
+另一个例外是 `ignored_config_paths`。从当前目录找到的文件只能在从全局、系统和父目录文件继承的列表中追加条目。因此，被忽略路径下的检出目录不能通过 `ignored_config_paths = []` 恢复加载自身。全局和系统文件的列表仍会互相覆盖，`MISE_IGNORED_CONFIG_PATHS` 会覆盖所有列表。
+
+从当前目录找到的文件中，`env` 和 `env_sets` 的环境名只允许包含字母、数字、`_`、`-` 和 `.`，并且必须以字母或数字开头。这些名称会以 `mise_env` 传入每个配置的模板，因此 mise 会忽略其他名称并发出警告。可用 `-E`、`MISE_ENV` 或 `~/.config/mise/miserc.toml` 来选择这类环境。
 
 ### 个人与整台机器的环境选择
 
@@ -417,8 +422,8 @@ _.source = "scripts/env.sh"
 ## 顶层键 {#top-level-keys}
 
 | 键                                  | 用途                                                                    | 文档                                                                 |
-| ----------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `[tools]`                           | 工具版本及各工具的选项                                                  | [开发工具](/dev-tools/)、[工具选项](/dev-tools/#tool-options)        |
+| ----------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `[tools]`                           | 工具版本及各工具的选项                                                  | [开发工具](/dev-tools/)、[工具选项](/dev-tools/tool-options.html)        |
 | `[tool_config]`                     | 此配置根目录所声明工具的策略                                            | [`[tool_config]`](#tool-config)                                    |
 | `[tool_alias]`                      | 工具的自定义版本名称                                                    | [工具别名](/dev-tools/aliases.html)                                 |
 | `[plugins]`                         | 插件仓库 URL 和本地插件路径                                             | [`[plugins]`](#plugins)                                            |
@@ -546,12 +551,7 @@ include 使用包含文件的信任状态。进入未受信任的项目时，项
 也不会获取 include。信任该文件后，被包含内容便会在相同信任状态下执行；这与 `git pull` 后发生变化的 `mise.toml` 一样。
 在[偏执模式](/paranoid.html#remote-includes)下，include 必须固定到提交 SHA 或 OCI 摘要；本地 include 会报错，因为其内容不在该文件的信任哈希范围内。
 
-A local include 每次加载时都会重新读取，不会缓存。mise 会将远程被包含文件缓存在 `MISE_CACHE_DIR` 下；固定到提交 SHA 或
-OCI 摘要的文件不会重新获取。若缓存副本的年龄超过
-[`fetch_remote_versions_cache`](/configuration/settings.html#fetch_remote_versions_cache).
-`mise install`、`mise use` 和 `mise upgrade` 等命令会刷新分支、标签或 OCI 标签。Shell 激活、`mise exec`、`mise env`、`mise ls`、
-shims 和[离线模式](/configuration/settings.html#offline)始终使用缓存副本。如果刷新失败，或返回的文件无法被当前 mise 加载，mise 会发出警告并保留缓存副本；
-若没有缓存，则会报错。`mise cache clear` 会强制重新获取。
+每次加载时都会读取本地包含文件，无需缓存。mise 将各远程包含文件缓存到 `MISE_CACHE_DIR`，提交 SHA 和 OCI 摘要固定的内容只获取一次。对于分支、标签或 OCI 标签，缓存副本的存放时间超过 [`fetch_remote_versions_cache`](/configuration/settings.html#fetch_remote_versions_cache) 后，`mise install`、`mise use` 和 `mise upgrade` 等命令会刷新它。shell 激活、`mise exec`、`mise env`、`mise ls`、shims 及[离线模式](/configuration/settings.html#offline)始终使用缓存副本。刷新失败或返回的文件无法由当前 mise 加载时，mise 会发出警告并保留缓存副本。没有缓存时会报错。离线时，尚未获取过的包含文件也会报错。`mise cache clear` 可以强制重新获取。
 
 ### `min_version` {#minimum-mise-version}
 

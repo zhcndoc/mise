@@ -24,6 +24,12 @@ tools are installed first unless the `exec_auto_install` or `auto_install`
 setting is off; when you name tools, only those are installed. The --allow-*and
 --deny-* flags sandbox the command; see <https://mise.jdx.dev/sandboxing.html>.
 
+By default, `PATH` entries that come before mise's shims directory stay ahead of mise's
+tool directories in the command's environment. `mise exec -- node` looks the
+program up with mise's tools first, but a child that searches `PATH` itself,
+such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
+`activate_aggressive` to put mise's tool directories first for that run.
+
 ## Arguments
 - **`[TOOL@VERSION]…`** — Tools to add or override, such as `node@24 python@3.13`
 - **`[-- COMMAND]…`** — Executable and arguments to run directly, after `--`
@@ -43,6 +49,10 @@ setting is off; when you name tools, only those are installed. The --allow-*and
   Per-host filtering does not work: Linux and macOS exit with an error,
   and Windows runs the command without network restrictions. See
   <https://mise.jdx.dev/sandboxing.html#access-to-particular-hosts>
+- **`--allow-connect-port <PORT>`** — Allow outbound TCP connections to PORT on any IP address (Linux 6.7 or later)
+
+  Blocks TCP connections to other ports and creation of other IP sockets.
+  Repeat to allow multiple ports. Conflicts with --deny-net and --deny-all.
 - **`--allow-unix <PATH>`** — 允许连接 PATH 指定的 Unix socket；PATH 为目录时，允许连接其下所有 socket（其他 socket 会由隐含的 `--deny-unix` 禁止）
 
   沙箱内创建的抽象 socket 仍可访问。仅支持 Linux 7.1 或更高版本。

@@ -178,3 +178,10 @@ version = "2"
 - PostgreSQL 不允许以管理员权限运行。请勿从提升权限的命令提示符或以管理员身份运行的 supervisor 启动它。
 - Windows 会为 Hyper-V 和 WSL 保留一些端口范围。使用 `netsh interface ipv4 show excludedportrange protocol=tcp` 列出这些范围；如果预设端口落在其中，请将 `port` 或 `ports` 设为其他值。
 - Windows 上无法使用[共享服务器 provider](/daemons/sharing.html#shared-server-providers)。
+
+## 后续步骤 {#next-steps}
+
+- [端口、URL 和 worktree](/daemons/worktrees.html)介绍如何为各 Git worktree 分配独立的预设端口。
+- [跨项目共享守护进程](/daemons/sharing.html)介绍如何让所有检出目录共用一个 PostgreSQL、CockroachDB 或 NATS 服务器。
+- [数据与清理](/daemons/data.html)介绍如何查找、移动和重置预设数据。
+- [容器守护进程](/daemons/containers.html)介绍如何从镜像运行没有预设的服务器。

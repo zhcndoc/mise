@@ -55,13 +55,7 @@ build instead.
 
 ## How mise installs Swift
 
-mise downloads the toolchain from `download.swift.org`. On Linux it verifies
-the archive's OpenPGP signature ([`swift.gpg_verify`](/lang/swift.html#swift.gpg_verify)) and
-extracts it. On macOS it expands swift.org's installer package with `pkgutil`
-into mise's install directory; this toolchain is separate from the Swift that
-ships with Xcode. mise then links the `swift*` and `sourcekit*` executables into
-the install's `bin` directory and runs `swift --version` to check it. mise sets
-no Swift environment variables.
+mise 从 `download.swift.org` 下载工具链。在 Linux 上，它先验证归档的 OpenPGP 签名（[`swift.gpg_verify`](/lang/swift.html#swift.gpg_verify)），核对签名归档对应的发行版和构建是否与请求一致，再进行解包。在 macOS 上，它使用 `pkgutil` 将 swift.org 的安装包解到 mise 的安装目录，这套工具链独立于 Xcode 自带的 Swift。随后 mise 将 `swift*` 和 `sourcekit*` 可执行文件链接到安装的 `bin` 目录，并运行 `swift --version` 检查。mise 不设置 Swift 环境变量。
 
 ## Troubleshooting
 
@@ -114,7 +108,7 @@ Sets environment variables for the `swift --version` check mise runs after
 installing, for `pkgutil` on macOS, and for `postinstall` commands. It does not
 affect the download. Its main use is the library workaround in
 [Missing shared libraries](#when-no-build-matches-your-distribution). Other
-generic options are described in [tool options](/dev-tools/#tool-options).
+generic options are described in [tool options](/dev-tools/tool-options.html).
 
 ## Further reading
 

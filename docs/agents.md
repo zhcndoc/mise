@@ -9,7 +9,7 @@ Claude Code 或 Codex 等编程代理会在非交互式 shell 中运行每条命
 
 这两种方式都可行，但各有代价。包装每条命令很繁琐，代理也容易忘记。shims 会根据命令运行时所在目录解析工具；如果当前目录的配置没有选择某个工具，就会报错 `No version is set for shim`。
 
-mise 没有专门针对代理的模式。它现有的功能已经够用：`mise hook-env` 是 `mise activate` 在每次提示符出现前运行的命令，而且无需提示符也能使用。让代理在每条命令前运行它，就能获得与已激活的交互式 shell 相同的 `PATH` 和环境变量。
+`mise activate` 在每次显示提示符前运行 `mise hook-env`，这个命令也可以在没有提示符的环境中运行。让智能体在每条命令前运行它，就能获得与已激活的交互式 shell 相同的 `PATH` 和环境变量。
 
 ## Claude Code {#claude-code}
 
@@ -65,6 +65,14 @@ Codex 默认通过登录 shell 运行命令，因此登录配置文件中的工�
 代理经常在 Git worktree 中工作，例如 `.claude/worktrees/<name>`。`hook-env` 无需针对每个 worktree 单独设置，因为它会读取命令实际运行目录中的配置。shims 更容易在这里遇到问题：worktree 通常使用自己的配置解析工具，因此更容易出现 `No version is set for shim`。
 
 已安装的工具位于 mise 数据目录中，而不是 worktree 里，因此新 worktree 无需重新安装工具。
+
+## mise 在智能体中如何调整输出 {#agent-detection}
+
+mise 通过 `CLAUDECODE` 或 `CODEX_SANDBOX` 等环境变量识别编程智能体，也支持通用的 `AI_AGENT`。识别结果只影响输出方式，命令获得的工具和变量保持原样：
+
+- 与 CI 一样，进度会逐行追加输出，无需反复重绘进度条。
+- 输出长度不受终端宽度限制。
+- 隐藏提示和新版本通知。
 
 ## 相关内容
 

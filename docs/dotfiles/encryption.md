@@ -173,10 +173,16 @@ mise 还会读取远程仓库尚未包含的版本；如果某一行看起来像
 `_TOKEN`、`_SECRET` 或 `_PASSWORD` 结尾名称的内容。错误只会指出文件、行号和保存版本，不会显示
 机密值。超过 1 MiB 的文件和二进制文件不会读取。
 
-从当前文件中删除机密并不能解决问题，因为较早版本仍保留该值，而加密仅保护之后的保存记录。请轮换
-机密、[从历史记录中移除明文](#remove-plaintext-from-history)，并在再次保存文件前启用加密。若仍要
-发布，可使用 [`--allow-plaintext-history`](#allow-plaintext-history)；该选项会同时跳过此检查和加密
-检查。远程仓库已有的版本不会再次读取。此扫描仅能拦截明显情况，不能证明版本中不含机密。
+早期版本仍包含密钥，因此从文件中删除密钥无法补救。加密文件也只能保护之后保存的版本。请轮换密钥，[从历史中移除明文](#remove-plaintext-from-history)，并在再次保存前加密文件。如果确实要发布，可使用 [`--allow-plaintext-history`](#allow-plaintext-history) 跳过此检查和加密检查。origin 已有的版本不会重新读取。
+
+如果扫描将无害值（例如应用配置中的占位符）标为可疑，可在全局配置的 [`history.allow_secret_values`](/configuration/settings.html#history.allow_secret_values) 中列出该值，继续使用扫描：
+
+```toml [~/.config/mise/config.toml]
+[settings.history]
+allow_secret_values = ["ctx7_api_key"]
+```
+
+此后，扫描只会在该值作为完整值出现时忽略它。出现在键名或较长值的一部分中时仍会扫描。如果同一行还含有其他可疑值，仍会拒绝，且加密检查照常进行。扫描可以发现明显情况，无法保证某个版本不含密钥。
 
 ### 允许明文历史 {#allow-plaintext-history}
 

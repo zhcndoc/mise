@@ -87,6 +87,9 @@ resource-level changes.
 - **`--upgrade`** — Upgrade installed packages and tools as well as installing missing ones
 
   packages 阶段会在安装后执行相当于 `mise bootstrap packages upgrade` 的操作；tools 阶段会在安装后执行 `mise upgrade`（不带 `--bump`）。软件包固定版本和工具版本范围均会生效。此选项不会更新 mise 自身、软件仓库或容器镜像，也不会重启服务；更新软件仓库请参阅 `--update`，更新 mise 请参阅 `mise self-update`。
+- **`--self-update`** — Update mise itself first, then run the bootstrap with the new version
+
+  Runs `mise self-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `--upgrade` to update mise, then every package and tool. Skipped by `--dry-run`, and for a subcommand.
 - **`-h --help`** — Print help
 
 ## Examples

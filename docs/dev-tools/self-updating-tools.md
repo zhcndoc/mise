@@ -1,13 +1,11 @@
 ---
-description: 了解会自我更新的工具（例如编程代理）如何通过 mise 检查并安装更新，以及如何将运行中的会话切换到新版本。
+description: "通过 mise 更新带有自更新功能的工具（如编程智能体），并将正在运行的会话迁移到新版本。"
 socialDescription: 通过 mise 更新工具，并将运行中的会话切换到新版本。
 ---
 
 # 自动更新工具
 
-This page is for authors of tools that update themselves, such as coding
-agents, editors, and long-running CLIs. When mise installed your tool, update
-it through mise instead of your own updater.
+如果你编写的工具可以自行更新，例如编程智能体、编辑器或长时间运行的 CLI，请让通过 mise 安装的副本使用 mise 更新。工具可识别 mise 安装，向 mise 查询更新，由 mise 安装新版本，再使用新版本重启正在运行的会话。
 
 A built-in updater doesn't know about mise's install directory. It either
 writes the new version over the files in `installs/<tool>/<version>/`, so the
@@ -60,13 +58,7 @@ mise outdated --global claude --json
 }
 ```
 
-An entry for the tool means a newer version is available within the global
-config's request; `{}` means it is up to date, or that the global config
-doesn't list the tool. `--global` checks the request in
-the user's global config even inside a project that sets its own version, which
-is the request `mise upgrade --global` moves. Show your own "update available"
-notice from this answer rather than from your release server, so it agrees with
-what mise will install.
+出现工具条目表示全局配置的请求范围内有较新版本。`{}` 表示已是最新版本，或全局配置未列出该工具。即使在指定了自身版本的项目中，`--global` 也会检查用户全局配置中的请求，这正是 `mise upgrade --global` 更新的请求。工具应根据这个结果显示更新通知，以便与 mise 实际安装的版本一致。仍受用户 `minimum_release_age` 限制的发行版不会列出，请遵守该时限。
 
 ## Install the update
 
@@ -112,12 +104,3 @@ processes the new session starts (MCP servers, hooks, subagents) get the new
 
 Guard against loops: if the version you land on is the one you left, don't
 switch again.
-
-## Summary
-
-- Don't write into mise's install directories, and don't install a second copy
-  of the tool.
-- Check with `mise outdated --global <tool> --json`, and update with
-  `mise upgrade --global <tool>`.
-- Don't bypass `minimum_release_age`: it is the user's security policy.
-- Switch sessions with `mise x -- <tool> <resume arguments>` at a safe point.

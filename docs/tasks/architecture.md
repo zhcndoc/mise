@@ -24,7 +24,7 @@ graph TD
 
 - 所有前置任务成功后，任务才会启动。
 - 依赖图中互不依赖的任务会并行运行，最多达到 `--jobs` 指定的数量（即[`jobs`](/configuration/settings.html#jobs)设置）。
-- 多个任务共同依赖的任务只会运行一次。
+- 多个任务依赖同一个任务时，只要请求的参数和 `env` 相同，它就只运行一次。`build` 和 `build --release` 是两次独立运行。
 - 如果依赖图中存在循环，mise 会在任何任务运行前拒绝执行。
 - 任务失败会停止本次运行，其依赖任务不会启动；传入 `--continue-on-error` 时除外。详见[任务失败时的处理](/tasks/running-tasks.html#when-a-task-fails)。
 

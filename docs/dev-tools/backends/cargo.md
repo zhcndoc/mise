@@ -75,15 +75,10 @@ mise uses the first method that applies:
    cargo-binstall with its compile strategy turned off. When cargo-binstall
    reports that no prebuilt binary exists (exit code 94), mise runs
    `cargo install` instead. Other cargo-binstall errors fail the install.
-4. If cargo-binstall is not installed and
-   [`cargo.binstall_native = true`](/dev-tools/backends/cargo.html#cargo.binstall_native), mise tries its own
-   prebuilt-binary installer and runs `cargo install` when it finds no binary.
+4. 如果未安装 cargo-binstall，且设置了 [`cargo.binstall_native = true`](/dev-tools/backends/cargo.html#cargo.binstall_native)，mise 会尝试使用自带的预构建二进制文件安装器。找不到预构建文件时会运行 `cargo install`。该安装器只读取 crates.io。如果设置了 [`cargo.registry_name`](/dev-tools/backends/cargo.html#cargo.registry_name)，或 Cargo 配置将 `registry.default`（或 `CARGO_REGISTRY_DEFAULT`）设为 `crates-io` 以外的注册表，或替换了 crates.io 来源，mise 会跳过该安装器。crate 的 `pkg-url` 必须使用 `https`，其他协议的 crate 通过 `cargo install` 构建。[`url_replacements`](/url-replacements.html) 仍适用于该 URL，如果有规则将它改为 `http`，则通过 `http` 下载二进制文件。如果 crate 在 `package.metadata.binstall.signing` 中声明了 Minisign 密钥，签名无法用该密钥验证时，mise 会改用 `cargo install`。
 5. Otherwise mise runs `cargo install`.
 
-Set [`cargo.binstall_only = true`](/dev-tools/backends/cargo.html#cargo.binstall_only) to fail instead of
-building from source; options that need a source build then fail too. Set
-`cargo.binstall = false` to always build. A prebuilt binary ignores your Cargo
-build configuration, so turn binstall off when that configuration must apply.
+设置 [`cargo.binstall_only = true`](/dev-tools/backends/cargo.html#cargo.binstall_only) 后，无法安装预构建二进制文件时会直接失败，此时需要从源码构建的选项也会失败。Git 来源仍通过 `cargo install --git` 构建。若要始终从源码构建，请设置 `cargo.binstall = false`。预构建二进制文件不会应用你的 Cargo 构建配置，需要该配置时请关闭 binstall。
 
 By default, mise also stops cargo-binstall from using the third-party
 [cargo-quickinstall](https://github.com/cargo-bins/cargo-quickinstall) artifact
@@ -95,13 +90,9 @@ it. mise's own installer never uses quickinstall.
 
 Set these on the tool's entry in `[tools]`, or inline, as in
 `'cargo:eza[locked=false]'`. Options every backend accepts are described under
-[tool options](/dev-tools/#tool-options).
+[tool options](/dev-tools/tool-options.html).
 
-mise records the `features`, `default-features`, `bin`, `crate` and `locked`
-values with each installed version. Changing one reinstalls that version instead
-of reusing a binary built with other options. Feature names are normalized, so
-reordering them or switching between a string and an array does not trigger a
-reinstall.
+mise 会为每个已安装的版本记录 `features`、`default-features`、`bin`、`rename_exe`、`crate` 和 `locked`。更改其中一项将重新安装该版本，避免复用其他选项构建的文件。特性名称会被规范化，仅调整顺序或在字符串与数组之间切换不会触发重新安装。
 
 | Option                     | Passed as               | Skips cargo-binstall |
 | -------------------------- | ----------------------- | -------------------- |
@@ -147,6 +138,8 @@ Install one executable from a crate that has several:
 "cargo:sqlx-cli" = { version = "latest", bin = "sqlx" }
 ```
 
+这里仅 `bin` 支持按平台指定。请在 `platforms.<os>-<arch>` 下设置，参见[行内或表语法](/dev-tools/tool-options.html#table-format)。
+
 ### `rename_exe`
 
 重命名已安装的可执行文件，例如避免与 `PATH` 上的其他工具冲突：
@@ -158,6 +151,8 @@ crate = "wit-cli"
 bin = "wit"
 rename_exe = "wit-lsp"
 ```
+
+如果 crate 安装多个可执行文件，可以像 [github 后端的 `rename_exe`](/dev-tools/backends/github.html#rename-exe) 一样，用表将文件名或通配模式映射到新名称。
 
 ### `crate`
 

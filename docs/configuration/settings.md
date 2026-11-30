@@ -59,11 +59,11 @@ sets it:
 1. A command-line flag, such as `--jobs` or `--yes` (see
    [global flags](/cli/#global-flags))
 2. The setting's environment variable, such as `MISE_JOBS`
-3. `[settings]` in project config, starting with the file nearest the current
-   directory; `mise.local.toml` wins over `mise.toml` in the same directory
-4. `[settings]` in the global config, `~/.config/mise/config.toml`
-5. `[settings]` in the system config, `/etc/mise/config.toml`
-6. The default
+3. [全局覆盖文件](/configuration.html#override-file) `~/.config/mise/config.override.toml` 中的 `[settings]`
+4. 项目配置中的 `[settings]`，优先使用最靠近当前目录的文件。同一目录内，`mise.local.toml` 优先于 `mise.toml`
+5. 全局配置 `~/.config/mise/config.toml` 中的 `[settings]`
+6. 系统配置 `/etc/mise/config.toml` 中的 `[settings]`
+7. 默认值
 
 [`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes) is the
 exception: it combines the lists from every config file, and its environment
@@ -100,16 +100,7 @@ environment variable.
 
 ### Settings read before config files {#early-initialization}
 
-Settings with the <Badge type="info" text="miserc" /> badge decide which config
-files mise loads, so mise reads them before any `mise.toml`: [`env`](/configuration/settings.html#env),
-[`auto_env`](/configuration/settings.html#auto_env), [`env_conf_d`](/configuration/settings.html#env_conf_d),
-[`ceiling_paths`](/configuration/settings.html#ceiling_paths),
-[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths),
-[`override_config_filenames`](/configuration/settings.html#override_config_filenames) and
-[`override_tool_versions_filenames`](/configuration/settings.html#override_tool_versions_filenames). Set
-them in a [`.miserc.toml` file](/configuration.html#miserc), without a
-`[settings]` table, or with their environment variables. `env` also has the
-`-E`/`--env` flag.
+标有 <Badge type="info" text="miserc" /> 的设置决定 mise 加载哪些配置文件，因此 mise 会先于任何 `mise.toml` 读取它们。包括 [`env`](/configuration/settings.html#env)、[`auto_env`](/configuration/settings.html#auto_env)、[`env_conf_d`](/configuration/settings.html#env_conf_d)、[`env_sets`](/configuration/settings.html#env_sets)、[`ceiling_paths`](/configuration/settings.html#ceiling_paths)、[`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)、[`override_config_filenames`](/configuration/settings.html#override_config_filenames) 和 [`override_tool_versions_filenames`](/configuration/settings.html#override_tool_versions_filenames)。请直接在 [`.miserc.toml` 文件](/configuration.html#miserc)中设置，无需 `[settings]` 表，也可以使用相应环境变量。`env` 还支持 `-E` 或 `--env`。
 
 ```toml [.miserc.toml]
 env = ["development"]

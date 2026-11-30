@@ -9,7 +9,7 @@ socialDescription: "将 dotfiles 目录树作为组部署，并为每台机器�
 
 ## 定义组 {#define-a-group}
 
-使用 `[dotfile_groups.<name>]` 配置表声明一个组，并指定其 `root`：
+使用 `[dotfile_groups.<name>]` 表声明一个组：
 
 ```toml
 [dotfile_groups.zsh]
@@ -23,13 +23,13 @@ dot_prefix = true
 exclude = ["README.md"]
 ```
 
-mise 会遍历根目录，并将每个文件部署到目标目录下的相同路径。相对的 `root` 路径始终以 [`dotfiles.root`](/configuration/settings.html#dotfiles.root) 为基准，而不是以声明该组的配置文件所在目录为基准。组名可以包含字母、数字、`-`、`_` 和 `.`。如果更靠近当前目录的配置文件定义了同名组，其配置表会整体替换原组。
+mise 遍历组的源目录，将每个文件部署到目标目录下相同的相对路径。表中省略 `root` 时，会部署与组同名的目录，因此没有 `root` 的 `[dotfile_groups.zsh]` 也会读取 `~/.dotfiles/zsh`。相对 `root` 路径始终以 [`dotfiles.root`](/configuration/settings.html#dotfiles.root) 为基准。组名可以包含字母、数字、`-`、`_` 和 `.`。更具体的配置文件定义同名组时，其表会替换整个组。
 
 ### 组键 {#group-keys}
 
 | Key          | Default        | Meaning                                                                                                                                                                           |
 | ------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `root`       | (required)     | The directory tree to deploy. A relative path starts at `dotfiles.root`.                                                                                                          |
+| `root` | 组名 | 要部署的目录树。相对路径以 `dotfiles.root` 为基准。 |
 | `target`     | `~`            | The directory the tree deploys into.                                                                                                                                              |
 | `mode`       | `symlink-each` | `symlink-each` links each file, `copy` copies each file, and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`.               |
 | `exclude`    |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                      |
@@ -80,13 +80,39 @@ dot_prefix = true
 - An entry that walks a directory inherits the group's `dot_prefix` and
   `manifest`, and the group's `exclude` patterns that contain no `/`, unless
   it sets its own.
-- Every entry, including each target its `variants` name, must lie inside the
-  group's target, and cannot be the target itself. An entry beneath another
-  walking entry is cut out of that one too. An entry beneath a directory
-  linked as a whole would change a file in the root itself, so mise reports it
-  as a conflict before anything is written.
+- 条目的目标以及 `variants` 指定的各个目标，都不能是组的目标目录或其上级目录。如果条目位于另一个会遍历目录的条目下，也会从后者的遍历中排除。如果条目位于作为整体链接的目录下，它会更改源目录中的文件，因此 mise 会在写入前报告冲突。
 
 要将条目放入组中，请在 `[dotfile_groups.<name>.entries]` 下声明；在 `[dotfiles]` 条目中设置 `group` 键无效。
+
+### 目标目录之外的条目 {#entries-outside-the-target}
+
+条目可以部署到组目标目录以外的位置，因此一个软件包的文件即使分散在多处，也可归入同一个组。例如，在 Windows 上，VS Code 从 `~/AppData/Roaming/Code` 读取设置，而某个扩展读取 `~/.crossnote`：
+
+```toml
+[dotfile_groups.vscode]
+root = "vscode/.config"
+target = "~/AppData/Roaming"
+
+[dotfile_groups.vscode.entries]
+"~/.crossnote" = { source = "crossnote", mode = "symlink" }
+```
+
+mise 会遍历 `vscode/.config/Code`，将文件部署到 `~/AppData/Roaming/Code`，再将 `~/.crossnote` 链接到 `vscode/.config/crossnote`，遍历时会跳过后者。
+
+- 目标目录以外的条目没有对应的树内路径，因此需要设置 `source`。`absent` 等不需要来源的模式除外。
+- 该条目和其他组条目一样，只在选中该组时应用。`mise dot unapply --group` 和 `mise dot apply --prune` 会将其随组内其他内容一并移除。
+
+如果只想部署单独声明的条目，请排除源目录顶层的所有内容。`/` 将模式锚定在树的顶层，不会影响另行遍历目录的条目：
+
+```toml
+[dotfile_groups.vscode]
+root = "vscode"
+exclude = ["/*"]
+
+[dotfile_groups.vscode.entries]
+"~/AppData/Roaming/Code/User/settings.json" = ".config/Code/User/settings.json"
+"~/.crossnote" = ".config/crossnote"
+```
 
 ### 组中的编辑项 {#group-edits}
 
@@ -102,7 +128,7 @@ root = "common"
 
 - 编辑项仅在选中该组时生效。选择其他组的机器不会修改此文件。
 - 相对 `source` 路径与组中其他条目一样，以组根目录为基准；未设置来源的 `merge` 会读取根目录中同一路径的文件。遍历目录的组不会重复部署编辑项读取或修改的文件。
-- 被编辑的文件必须位于组的目标目录内。编辑项可使用 `[dotfiles]` 编辑项支持的键；如果设置了仅供整文件条目使用的键（例如 `mode`），mise 会发出警告并忽略整个组。
+- 要编辑的文件可以位于组的目标目录之外，此时 `merge` 需要设置 `source`。编辑使用与 `[dotfiles]` 相同的键。若使用整文件条目专用的键（如 `mode`），mise 会发出警告并忽略整个组。
 - 取消选择该组会停止应用编辑项，但会保留它写入的文件内容。`mise dot unapply --group` 只会移除该组部署的文件；若要移除编辑项的代码块或行，请在组仍被选中时运行 `mise dot unapply <path>`。
 
 ## Select groups {#selecting-groups}
@@ -117,6 +143,8 @@ dotfile_groups = ["home", "zsh"]
 ```
 
 更靠近当前目录的配置文件中的组列表会替换其他列表。无论机器选择了哪些组，`[dotfiles]` 条目都会应用；组中的条目（包括其[编辑项](#group-edits)）则仅在该组被选中时应用。
+
+两个已选组不能部署到同一个目标文件；一个组也不能将目录整体链接，而另一个组又在其中放置文件。出现任一情况时，mise 会在写入前报告冲突并指出相关组名。
 
 ### 无需配置表的组 {#groups-without-a-table}
 
@@ -134,9 +162,14 @@ dotfile_groups = ["home", "zsh"]
 dotfile_groups = ["kitty", "nvim", "zsh"]
 ```
 
-`~/.config/kitty/kitty.conf` 会链接到 `~/.dotfiles/kitty/.config/kitty/kitty.conf`，其他文件也以此类推。只有当组需要额外设置（例如 `entries`、`dot_prefix` 或其他 `target`）时才需编写配置表；配置表会替换该组的默认设置。这类组只在某个列表选中它们时存在。如果列表中的名称既未声明，也不是目录，mise 会发出警告。
+`~/.config/kitty/kitty.conf` 会链接到 `~/.dotfiles/kitty/.config/kitty/kitty.conf`，其他文件依此类推。只有当组需要 `entries`、`dot_prefix` 或其他 `target` 等设置时，才需要编写表。表只需包含有差异的设置，`root` 仍默认指同名目录：
 
-两个已选组不能部署到同一个目标文件；一个组也不能将目录整体链接，而另一个组又在其中放置文件。出现任一情况时，mise 会在写入前报告冲突并指出相关组名。
+```toml
+[dotfile_groups.kitty]
+exclude = ["README.md"]
+```
+
+未通过表声明的组只在列表选中时存在。已声明的组即使没有设置列表也会应用。如果列表中指定的名称既未声明也没有对应目录，mise 会发出警告。
 
 ## 取消选择并移除组 {#deselecting-and-removing-groups}
 
@@ -150,13 +183,14 @@ mise bootstrap --prune-dotfiles  # 在初始化流程中执行相同操作
 mise dot unapply --group work    # 移除一个组的文件
 ```
 
-`--prune` 和 `unapply --group` 仅会在链接仍指向 mise 创建时的源文件时移除链接；对于复制的文件，仅当其内容仍与 mise 写入时相同才会移除。若文件已被修改，它们会保留文件并显示警告；添加 `--force` 也可移除已更改的副本。清空的目录会被逐级删除，最多删除到部署文件的组或条目的目标目录。`unapply --group` 不要求该组仍处于选中或已声明状态。`--prune` 会在移除任何内容前请求确认，除非传入 `--yes`。它会处理所有组，因此不接受目标参数。
+`--prune` 和 `unapply --group` 仅在链接仍指向 mise 部署的来源时移除它，也只在副本内容与 mise 写入时相同时移除副本。手动修改过的内容会保留，并发出警告。传入 `--force` 可移除改动过的副本。命令清空由 mise 创建的目录后，会向上移除这些空目录，最远到部署该文件的组或条目的目标位置。你手动创建的目录即使为空也会保留。旧版 mise 部署的目标，会在升级后首次用 `mise dot apply` 应用目标处的条目时开始跟踪，即使无需更改也是如此。未选中的组不会应用，所以其目标尚未跟踪。在此之前，命令会移除因操作而变空的目录。开始跟踪后，已经包含 mise 所部署内容的目录会被视为由 mise 管理。
+无论组是否仍被选中或声明，都可以使用 `unapply --group`。除非传入 `--yes`，`--prune` 会在移除前询问。它覆盖所有组，因此不接收目标参数。
 
 这两个命令会将文件与 mise 上次写入的内容比较，而不是与当前源文件比较，因此修改组根目录不会阻止 `unapply --group` 移除未改动的副本。如果路径经过已链接的目录（例如整个目录已作为链接部署），或位于 `dotfiles.root` 内，即使使用 `--force` 也不会移除该路径，因此不会删除源文件。
 
 ## 向组中添加文件 {#adding-files-to-a-group}
 
-[`mise dot add`](/cli/dotfiles/add.html) 会将组目标目录中的文件收录到组根目录，不会写入条目。在使用 `dot_prefix` 的组中，源文件会获得 `dot-` 前缀。上例中的两个组都会部署到 `~`，因此添加新文件时请指定组名：
+[`mise dot add`](/cli/dotfiles/add.html) 将组目标中的文件收录到组的源目录，无需写入条目。在 `dot_prefix` 组中，来源使用 `dot-` 文件名。[定义组](#define-a-group)中的 `zsh` 和 `home` 都部署到 `~`。添加新文件时，请指定它所属的组：
 
 ```sh
 mise dot add --group home ~/.config/starship.toml   # -> ~/.dotfiles/home/dot-config/starship.toml
@@ -184,3 +218,9 @@ group always links file by file; to link a directory as a whole, add a
 `symlink` [group entry](#group-entries) for it.
 
 要将机器从 Stow 迁移过来，请选择相同的软件包并运行 `mise dot apply`；无需先取消 Stow 链接。如果 Stow 曾将整个目录链接（例如将 `~/.config/kitty` 链接到 `~/.dotfiles/kitty/.config/kitty`），`mise dot status` 会报告该链接，而 apply 会将其替换为真实目录，并在其中逐个链接文件。如果链接指向组根目录中的其他位置，即使传入 `--force` 也会拒绝操作，因为沿该链接写入会修改根目录中的文件。
+
+## 另请参阅 {#see-also}
+
+- [受管理文件](/dotfiles/managed.html)介绍组条目与 `[dotfiles]` 共用的模式、模板、权限及冲突规则。
+- [编辑文件的一部分](/dotfiles/edits.html)介绍组可声明的代码块、单行和合并编辑。
+- [Dotfiles 参考](/dotfiles/reference.html)列出各条目键和状态。

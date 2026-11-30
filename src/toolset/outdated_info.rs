@@ -1,6 +1,8 @@
-use crate::semver::{chunkify_version, semver_precedence_cmp, split_version_prefix};
+use crate::semver::{
+    build_metadata_is_older, chunkify_version, semver_precedence_cmp, split_version_prefix,
+};
 use crate::toolset::{ResolveOptions, ToolRequest, ToolSource, ToolVersion};
-use crate::{Result, backend::ABackend, config::Config};
+use crate::{Result, backend::ABackend, backend::options::VersionOrder, config::Config};
 use serde::Serialize;
 use std::{
     cmp::Ordering,
@@ -45,7 +47,8 @@ impl OutdatedInfo {
         let current = Self::current_version(config, &t, &tv)?;
         let oi = Self {
             source: tv.request.source().clone(),
-            name: tv.ba().short.to_string(),
+            // Only printed, so it leaves out the credentials of a URL.
+            name: crate::toolset::install_state::state_short(&tv.ba().short).into_owned(),
             current,
             requested: tv.request.version(),
             tool_request: tv.request.clone(),
@@ -60,7 +63,7 @@ impl OutdatedInfo {
         Ok(oi)
     }
 
-    fn current_version(
+    pub fn current_version(
         config: &Arc<Config>,
         backend: &ABackend,
         tv: &ToolVersion,
@@ -137,7 +140,14 @@ impl OutdatedInfo {
             };
             latest_query = prefix.clone().unwrap_or_else(|| "latest".to_string());
             // For bumps and installed-but-inactive tools (`--no-source`), use backend latest.
-            t.latest_version(config, prefix, opts.before_date).await
+            t.latest_version_with_selection_options(
+                config,
+                prefix,
+                &tv.request.options(),
+                opts.before_date,
+                false,
+            )
+            .await
         } else {
             latest_query = tv.request.version();
             tv.latest_version_with_opts(config, opts)
@@ -161,7 +171,12 @@ impl OutdatedInfo {
             oi.tool_request = ToolRequest::new_with_options(backend, &oi.latest, options, source)?;
             oi.tool_request.set_lockfile_scope(lockfile_scope);
         }
-        let unordered = t.versions_are_unordered(&oi.tool_version.request.version());
+        // Release dates, not version numbers, say which release is newer under
+        // `version_order = "published_at"`, so a differing candidate is an update
+        // even when its version number is lower.
+        let unordered = t.versions_are_unordered(&oi.tool_version.request.version())
+            || t.version_order(&oi.tool_request.options())
+                .is_ok_and(|order| order == VersionOrder::PublishedAt);
         if oi
             .current
             .as_ref()
@@ -540,6 +555,9 @@ fn is_up_to_date(unordered: bool, current: &str, latest: &str) -> bool {
 /// Uses SemVer precedence when possible, then the general version comparison;
 /// versions that cannot be ordered are considered outdated when they differ.
 pub fn is_outdated_version(current: &str, latest: &str) -> bool {
+    if build_metadata_is_older(current, latest) {
+        return true;
+    }
     if let Some(ordering) = semver_precedence_cmp(current, latest) {
         return ordering == Ordering::Less;
     }
@@ -554,6 +572,14 @@ pub fn is_outdated_version(current: &str, latest: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn published_at_treats_a_lower_version_as_an_update() {
+        // Ordered by version, 2.0.0 is current; ordered by publication, 1.9.1 is newer.
+        assert!(is_up_to_date(false, "2.0.0", "1.9.1"));
+        assert!(!is_up_to_date(true, "2.0.0", "1.9.1"));
+        assert!(is_up_to_date(true, "1.9.1", "1.9.1"));
+    }
+
     use pretty_assertions::assert_eq;
     use std::sync::Arc;
     use test_log::test;

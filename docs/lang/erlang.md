@@ -37,7 +37,8 @@ mise 不会读取 Erlang 专属版本文件。请在 `mise.toml` 或 `.tool-vers
 | Ubuntu 20.04、22.04 和 24.04 (x64, arm64)，包括 GitHub Actions       | 使用 `builds.hex.pm` 上的 [Bob](https://github.com/hexpm/bob#erlang-builds) 预编译构建       |
 | 其他 Linux 发行版，以及 Alpine 等 musl 系统                           | 使用 kerl 从源码编译                                                                          |
 
-将 [`erlang.compile`](/lang/erlang.html#erlang.compile) 设为 `true` 可始终从源码构建；设为 `false` 则在没有预编译构建时直接报错，而不进行编译。mise 不会设置 Erlang 环境变量；安装目录中的 `bin` 会加入 `PATH`。
+将 [`erlang.compile`](/lang/erlang.html#erlang.compile) 设为 `true` 可始终从源码构建，设为 `false` 则会在没有预编译构建时直接失败。如果 [`mise.lock`](/dev-tools/mise-lock.html) 固定了预编译构建的校验和，而 mise 找不到该构建，安装也会失败。此时可设置 `erlang.compile = true` 从源码构建。
+mise 不设置 Erlang 环境变量，安装目录的 `bin` 会加入 `PATH`。
 
 在 Linux 上，mise 会读取 `/etc/os-release` 来识别 Ubuntu 发行版。在 GitHub Actions 的 Ubuntu runner 上，mise 会读取 runner 的 `ImageOS`（`ubuntu20`、`ubuntu22` 或 `ubuntu24`）；但如果某个镜像只设置了通用值 `Linux`，则会改为读取 `/etc/os-release`。如果没有适用的预编译构建，[`mise lock`](/cli/lock.html) 会记录 Erlang/OTP 源码归档，使所有使用锁文件的机器都编译相同的发行版。如果在 macOS 或 Windows 上运行 `mise lock` 并解析 Linux 平台，它会记录 Bob 的 Ubuntu 24.04 构建。
 
@@ -45,7 +46,7 @@ mise 不会读取 Erlang 专属版本文件。请在 `mise.toml` 或 `.tool-vers
 
 如果已安装名为 `erlang` 的插件，它会优先于内置安装器。如果 mise 的行为与本文描述不符，请检查 [`mise plugins ls`](/cli/plugins/ls.html)，并参阅[选择其他实现](/core-tools.html#selecting-another-implementation)。
 
-### 在其他发行版上使用 Bob 的 Ubuntu 构建 {#bobs-ubuntu-builds-on-other-distributions}
+### 在其他发行版上使用 Bob 的 Ubuntu 构建 {#bob-s-ubuntu-builds-on-other-distributions}
 
 Bob 的构建面向 Ubuntu，但也可能在系统库兼容的其他 glibc Linux 发行版上运行。Ubuntu 26.04 目前不会被自动识别。设置 [`erlang.precompiled_os`](/lang/erlang.html#erlang.precompiled_os) 可指定 Bob 的一个目标版本：
 
@@ -71,7 +72,7 @@ mise 会自行设置 `KERL_BASE_DIR`、`KERL_DOWNLOAD_DIR` 和 `KERL_BUILD_BACKE
 
 ## 工具选项 {#tool-options}
 
-Erlang 没有专属选项。`install_env` 会传递给 kerl 源码构建、Linux 预编译构建的安装步骤以及 `postinstall` 命令。其他通用选项请参阅[工具选项](/dev-tools/#tool-options)。
+Erlang 没有专属选项。`install_env` 会传递给 kerl 源码构建、Linux 预编译构建的安装步骤以及 `postinstall` 命令。其他通用选项请参阅[工具选项](/dev-tools/tool-options.html)。
 
 ## 设置 {#settings}
 

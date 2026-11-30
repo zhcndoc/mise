@@ -14,9 +14,8 @@ for `ripgrep`, are alternate names built into the [registry](/registry.html);
 you do not define them. For command shortcuts such as `alias ll='ls -la'`, see
 [Shell aliases](/shell-aliases.html).
 
-::: warning Renamed configuration key
-`[alias]` was renamed to `[tool_alias]`. The old key still works but is
-deprecated and prints a warning.
+::: warning 已弃用的键
+`[alias]` 是 `[tool_alias]` 已弃用的名称。mise 仍会读取它并发出警告。
 :::
 
 ## Backend aliases {#aliased-backends}

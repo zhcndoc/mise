@@ -65,10 +65,10 @@ prefix:
 - `lib/mise/.disable-self-update` (the AUR `mise-bin` package uses this one)
 - `lib64/mise/.disable-self-update`
 
-## WinGet
+## WinGet {#winget}
 
-mise 会根据可执行文件路径识别 WinGet 安装：按用户安装时位于 `...\Microsoft\WinGet\Packages\` 或 `...\Microsoft\WinGet\Links\`；按计算机范围安装时位于 `C:\Program Files\WinGet\Packages\` 或 `...\Links\`，
-并关闭自更新，因为替换由 WinGet 管理的二进制文件会导致 WinGet 无法更新或移除该软件包。mise 会提示改为运行 `winget upgrade jdx.mise`。设置 `MISE_SELF_UPDATE_AVAILABLE=true` 可重新启用自更新。
+mise 会按可执行文件路径识别 WinGet 安装并关闭自更新。替换由 WinGet 管理的二进制文件会导致 WinGet 无法更新或移除该软件包。按用户安装的路径是 `...\Microsoft\WinGet\Packages\` 或 `...\Microsoft\WinGet\Links\`，按机器安装的路径是 `C:\Program Files\WinGet\Packages\` 或 `...\Links\`。mise 会提示用户运行 `winget upgrade jdx.mise`。
+设置 `MISE_SELF_UPDATE_AVAILABLE=true` 可重新启用自更新。
 
 ## Ship update instructions {#ship-update-instructions}
 

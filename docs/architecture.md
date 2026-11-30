@@ -23,9 +23,9 @@ outline: [2, 3]
 | `mise-daemons`            | Daemon declarations, ports, presets, and the supervisor runtime (the toolset glue stays in `src/daemons/`) |
 | `mise-oci`                | The OCI registry client, layers, and image layout (the image builder stays in `src/oci/`)                  |
 | `mise-system`             | The bootstrap, dotfiles, and history modules                                                               |
-| `mise-config`             | The `mise.toml` declaration types, so far for `[bootstrap]`, `[dotfiles]`, and `[history]`                 |
+| `mise-config` | `mise.toml` 中大部分配置节的声明类型，以及 `schema/` 中 JSON Schema 的生成器 |
 | `mise-system-packages`    | System package manager drivers: apt, dnf, brew, brew-cask, and more                                        |
-| `mise-ui`                 | Progress reports, prompts, and themes for the terminal                                                     |
+| `mise-ui` | 终端中的进度、提示、表格和主题 |
 | `mise-settings`           | The `Settings` types, generated from `settings.toml`, and the process-wide settings cache                  |
 | `vfox`                    | The embedded Lua runtime and the hook and module interfaces for vfox plugins                               |
 | `aqua-registry`           | Parsing, package lookup, and cache formats for aqua registries                                             |
@@ -49,7 +49,7 @@ outline: [2, 3]
 | 各命令会修改的内容                        | `src/cli/command_effects.rs`                                                                                       |                                                  |
 | 配置发现、加载和合并                      | `src/config/`；`config_file/` 包含 `MiseToml`、`ToolVersions` 和 `IdiomaticVersionFile`                            | [mise.toml](/configuration.html)                 |
 | 设置                                      | `settings.toml` 生成到 `crates/mise-settings`；加载、信任和 CLI 标志位于 `src/config/settings.rs`                | [设置](/configuration/settings.html)             |
-| 配置文件 schema                           | `schema/mise.json`                                                                                                 | [mise.toml](/configuration.html)                 |
+| 配置文件 schema | `schema/mise.json`，根据 `crates/mise-config` 中的声明类型[生成](#generated-files) | [mise.toml](/configuration.html) |
 | 工具请求、解析和安装状态                  | `src/toolset/`                                                                                                     | [开发工具](/dev-tools/)                          |
 | 后端                                      | `src/backend/`；`Backend` trait 位于 `mod.rs`，`BackendType` 位于 `backend_type.rs`                                | [后端](/dev-tools/backends/)                     |
 | 内置工具                                  | `src/plugins/core/`                                                                                                | [内置工具](/core-tools.html)                      |
@@ -63,7 +63,7 @@ outline: [2, 3]
 | 模板                                      | `crates/mise-util/src/tera.rs`，并通过 `src/tera.rs` 重新导出                                                     | [Tera 模板](/templates.html)                      |
 | 任务                                      | `src/task/`                                                                                                        | [任务](/tasks/)                                   |
 | 远程任务缓存                              | `crates/mise-cache-core`                                                                                           | [远程任务缓存](/tasks/remote-cache.html)          |
-| Bootstrap 和主机软件包                   | `src/cli/bootstrap.rs`、`crates/mise-system`（软件包位于 `crates/mise-system-packages`）、`crates/mise-bootstrap` | [Bootstrap](/bootstrap.html)                      |
+| 机器初始化和系统软件包 | `src/cli/bootstrap.rs`、`src/system/` 以及 `mise-system`、`mise-system-packages` 和 `mise-bootstrap` crate | [机器初始化](/bootstrap.html) |
 | Dotfiles                                  | `src/cli/dotfiles/`、`crates/mise-system/src/managed_files.rs`、`crates/mise-system/src/history/`                  | [Dotfiles](/dotfiles.html)                        |
 | 守护进程                                  | `src/daemons/`（工具集集成代码）、`crates/mise-daemons`                                                            | [守护进程](/daemons.html)                          |
 | 项目依赖                                  | `src/deps/`                                                                                                        | [项目依赖](/dev-tools/deps.html)                  |

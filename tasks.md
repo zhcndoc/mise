@@ -124,6 +124,12 @@ Type-check and test the landing-page showreel
 
 自动修复代码检查问题。
 
+## `lint:clippy`
+
+- **Usage:** `lint:clippy`
+
+Run Clippy with the flags CI uses
+
 ## `lint:hk`
 
 - **用法：** `lint:hk`
@@ -252,6 +258,12 @@ Type-check and test the landing-page showreel
 - **用法：** `test:coverage`
 
 运行所有测试并生成覆盖率报告。
+
+## `test:crates-standalone`
+
+- **Usage:** `test:crates-standalone`
+
+Check that each workspace crate compiles on its own
 
 ## `test:e2e`
 

@@ -14,7 +14,7 @@ socialDescription: 了解 mise 如何查找、验证和选择 packslip 发行版
 ## 项目发现
 
 | 项目形式                           | mise 查找的位置                                                        |
-| ---------------------------------- | ----------------------------------------------------------------------- |
+| ------------------------------------ | ----------------------------------------------------------------------- |
 | `github.com/owner/repo`            | 携带 `packslip.sigstore.json` 的 GitHub releases。                      |
 | `github.com/owner/repo/tools/mytool` | 该仓库的 releases，使用 `packslip.tools-mytool.sigstore.json`。 |
 | `tool.example.com`                 | `https://tool.example.com/.well-known/packslip.json`。                 |
@@ -32,7 +32,13 @@ packslip 格式要求使用语义化版本，其中也包括 `2026.9.1` 这样�
 
 在 GitHub 上发现发行版时，mise 会从 `v1.2.3`、`mytool-v1.2.3` 或 `v4.1`（按 `4.1.0` 处理）等 tag 中读取版本。不对应任何版本的 tag 必须在签名列表中显式映射。安装时，manifest 中的版本必须与 tag 或列表条目一致。
 
+### 签名的发行版列表 {#signed-release-lists}
+
+GitHub 仓库可以在默认分支的 `.well-known/packslip.json` 发布补充签名列表，monorepo 中的工具则使用 `.well-known/packslip/<tool>.json`。该列表可以撤回版本、提供软件包 URL 和摘要，或添加发行 API 未返回的版本。
+
 mise 会先从 mise-versions 查询列表，因为大多数仓库没有该文件，且 `raw.githubusercontent.com` 会限制共享 CI runner 的请求频率。当 mise-versions 不可用、未收录该仓库（例如私有仓库），或关闭了 [`use_versions_host`](/configuration/settings.html#use_versions_host) 时，mise 会直接从 GitHub 读取文件。默认分支上的更改大约十分钟内会反映到列表中；无论列表来自哪里，都会经过验证。
+
+mise-versions 返回仓库没有列表时，这个响应没有签名。普通模式会接受该响应。[偏执模式](/paranoid.html#release-lists-from-mise-versions)的 `provenance` 类别会直接查询 GitHub，无法读取 GitHub 时命令失败。
 
 Versions the list omits can still come from GitHub releases; omission does not
 withdraw them. For a domain project, the signed list is the entire release
@@ -41,15 +47,13 @@ it.
 
 ### 签名版本列表
 
-GitHub 仓库可以在默认分支的 `.well-known/packslip.json` 发布补充签名列表；monorepo 中的工具则使用 `.well-known/packslip/<tool>.json`。列表可以撤回版本、提供 bundle URL 和摘要，或补充 release API 中未显示的版本。
-
-列表中未提及的版本仍可能从 GitHub releases 获取；省略版本并不等于撤回。对于域名项目，签名列表就是完整的发行索引。供应商撤回的版本会被排除，即使受信任的 stamper 已批准它也一样。
-
 对于不受约束的 `latest` 请求，mise 会先考虑供应商的签名推荐；如果没有签名指针，则考虑 GitHub 的最新 release。如果没有符合条件的推荐，mise 会选择最高的符合条件的语义化版本。前缀和 channel 请求继续使用其正常的匹配规则；推荐不会改变它们的排序。
 
 发布者可以推荐较旧但仍受支持的版本，即使已有更新的主版本，因此 `latest` 不一定对应列表中的最高版本。
 
 推荐版本必须通过签名、身份、摘要、发行时间、stamper 和主机检查。被策略排除时会发出警告并尝试下一个候选版本。不符合条件的签名推荐会直接回退到语义化版本选择，不再查询 GitHub 的指针。签名或摘要校验失败，以及列表无效、过期、回滚或意外缺失，都会中止解析。
+
+### 缓存与离线使用 {#caching-and-offline-use}
 
 在线版本列表和 `latest` 解析会重新读取策略，以便撤回和信任变更生效。它们会将结果写入 mise 的远程版本缓存。离线时，两者都会使用该缓存；如果缓存为空，则返回没有版本。安装仍会重新检查验证策略。仅有缓存的版本列表不足以进行离线安装：所需的 bundle、artifact 和信任证据也必须可用。
 
@@ -79,13 +83,7 @@ mise 会在两个位置保留信任决策：
 | `packslip/pins.toml` in the [state directory](/directories.html#local-state-mise) | Signers accepted before, signing scheme, vendor or repackager status, whether provenance links were present, forge repository IDs, and release-list state.       |
 | `mise.lock`                                                                       | The project's signer, attestor, and forge-ID commitment beside each platform's artifact URL and checksum, which also applies on another machine's first install. |
 
-For a keyless signer, continuity compares the workflow path without its tag or
-branch ref, so a new release tag of the same workflow is the same signer. A new
-workflow path or key needs an explicit trust decision. A
-[`workflow`](/dev-tools/backends/packslip.html#workflow) list is one: a release
-may move between the workflows it names. A change of signing
-scheme, a change from vendor to repackager, or provenance links that disappear
-can also be refused.
+对于无密钥签名者，连续性检查只比较工作流路径，忽略标签或分支引用。因此，同一工作流的新发行标签仍属于同一签名者。对于密钥，`pins.toml` 中的固定值包含密钥 ID 和完整密钥的指纹，所以携带同一 ID 的其他密钥仍属于不同签名者。`mise.lock` 只记录密钥的 ID。新的工作流路径或密钥需要显式授予信任。[`workflow`](/dev-tools/backends/packslip.html#workflow) 列表可以表达这一选择，发行版可以在列出的工作流之间切换。签名方案发生变更、从供应商切换到重新打包者，或来源证明链接消失时也可能被拒绝。
 
 Deleting `pins.toml` resets local continuity for every recorded project. It is
 not a routine fix for an installation failure, and it does not remove signer

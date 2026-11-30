@@ -13,9 +13,7 @@ Node.js。应用程序依赖项应保留在 `package.json` 中，并通过项目
 
 <span id="dependencies"></span>
 
-mise 使用内置的 aube 包管理器列出并安装 npm 工具，因此此过程不需要 Node.js 或 npm。
-不过，大多数命令行工具以及部分生命周期脚本仍需要 Node.js 才能运行。请将 `node` 添加到
-`[tools]`：mise 会先于 npm 工具安装它，但不会自动为你添加此项。
+使用内嵌安装器时，mise 无需 Node.js 或 npm 即可列出和安装 npm 工具。大多数 CLI 和部分生命周期脚本仍需要 Node.js 才能运行。请在 `[tools]` 中添加 `node`，mise 会先安装它，再安装 npm 工具。
 
 其他安装程序需要单独的可执行文件；参见[选择安装程序](#choosing-an-installer)。
 
@@ -54,9 +52,11 @@ mise use 'npm:git+https://github.com/owner/repo'
 mise use 'npm:github:owner/repo@v1.2.0'
 ```
 
+对于私有仓库，请将凭据保存在 Git 的凭据助手中，避免写进 URL。mise 记录工具及 `mise.lock` 旁的依赖图时会去掉 URL 凭据，但安装目录中的 `package.json` 和 `aube-lock.yaml` 会保留安装所用的 URL，包括其中的凭据。
+
 ### 从 tarball URL 安装
 
-`https://` tarball URL 也可以作为软件包来源，例如 [pkg.pr.new](https://pkg.pr.new) 发布的预览构建。Tarball 没有版本列表，因此 `latest` 表示 URL 当前提供的内容：mise 会使用 tarball SHA-256 摘要的前缀作为版本。`mise outdated` 和 `mise up` 会重新获取 URL 并比较摘要，摘要不同时就会更新。
+也可以用 `https://` tarball URL 作为来源，例如 [pkg.pr.new](https://pkg.pr.new) 的预览构建。tarball 没有版本列表，`latest` 代表该 URL 当前提供的内容。mise 将 tarball 的完整 SHA-256 作为版本。`mise outdated` 和 `mise up` 会重新获取 URL 并比较摘要，摘要与已安装的不同就会更新。
 
 ```toml
 [tools."npm:https://pkg.pr.new/owner/repo/@scope/pkg@343"]
@@ -64,7 +64,9 @@ version = "latest"
 allow_exotic_deps = ["@scope/pkg-linux-x64"]
 ```
 
-整个 URL 都是工具名称，包括路径中的 `@`，因此 `mise use 'npm:https://…/pkg@343'` 不会将 `343` 识别为版本。安装时会下载一次 tarball，将其摘要前缀与版本比较（不同时会失败，直到运行 `mise up`），然后安装该文件；因此即使在检查和安装之间推送了新版本，安装内容也不会变化。软件包名称取自其自身的 `package.json`。
+完整 URL 就是工具名称，包括路径中的 `@`。因此，`mise use 'npm:https://…/pkg@343'` 不会把 `343` 解析为版本。安装时只下载一次 tarball，比较其摘要和版本后安装该文件。如果二者不同，安装会失败，直至运行 `mise up`。这样，检查和安装之间的推送不会改变安装内容。软件包仍使用自己在 `package.json` 中声明的名称。
+
+项目配置中的 tarball URL 若不在 github.com、gitlab.com 或 bitbucket.org 上，就需要[信任](/security.html#what-needs-trust)，因为 mise 下载时会发送 `~/.netrc` 中该主机的登录凭据。在其他主机上使用 `http(s)` Git URL 时同样如此，Git 获取时会使用凭据助手和 `~/.netrc` 登录凭据。
 
 不支持 `http://` URL 和 `checksum` 选项。由于 aube 无法在没有 tarball 的情况下解析其 `optionalDependencies`，`mise.lock` 只会记录 tarball URL 的版本，不记录依赖关系图。使用嵌入式 aube 或 `aube_cli` 时，若 tarball 本身依赖其他 URL（例如按平台划分的 `optionalDependencies`），需要通过 [`allow_exotic_deps`](#allow-exotic-deps) 允许这些依赖。请像上例一样列出需要的依赖名称，不要设为 `true`，否则会豁免整个依赖图；npm、pnpm 和 Bun 不会执行此检查。
 
@@ -83,9 +85,7 @@ mise 通过 HTTP 从注册表读取软件包元数据，内置 aube 也从该注
 
 ## 锁定依赖项 {#dependency-locking}
 
-使用内置 aube 安装程序时，`mise.lock` 会记录每个 npm 工具的完整依赖关系图（锁文件格式为
-2 或更高版本，新锁文件均使用此格式）。创建锁文件，或升级旧版 mise 写入的锁文件，然后
-按锁文件安装：
+使用内嵌的 aube 安装器时，`mise.lock` 会记录每个 npm 工具的完整依赖图。这需要锁文件格式 2 或更高版本。`mise lock --upgrade` 会创建锁文件，或将已有锁文件升级到当前格式，此后可按锁文件安装：
 
 ```sh
 mise lock --upgrade
@@ -182,8 +182,8 @@ aube 的[信任策略文档](https://aube.sh/security#trust-policy)。
 
 信任策略会读取发布的证明元数据结构，但不会验证签名包。默认情况下，mise 会验证它（[`npm.provenance`](/configuration/settings.html#npm.provenance)；即使该项关闭，[`paranoid`](/configuration/settings.html#paranoid) 的 `provenance` 类别也会启用验证）。mise 会验证 npm 为工具自身软件包发布的 Sigstore 来源证明。证明中必须包含与安装锁定值相同的 sha512 完整性摘要；aube 会在解压前对每个 tarball 进行核对。
 
-未发布来源证明的软件包，以及未提供来源证明的私有注册表，仍可像关闭此设置时一样安装；但如果 `mise.lock` 固定了工具的[来源仓库](/dev-tools/mise-lock-reference.html#npm-package-provenance)，停止发布来源证明的软件包就会安装失败。不会检查依赖项。只有内置的 aube 软件包管理器支持此功能；使用其他 [`npm.package_manager`](/configuration/settings.html#npm.package_manager) 时，安装不会进行来源证明检查。设置了 `checksum` 选项的工具会安装已下载的归档；除非锁定，否则没有来源证明可验证。启用偏执模式的 `provenance` 类别后，上述两种安装都会失败，而不会跳过验证；通过其他软件包管理器安装且 `mise.lock` 条目固定了来源仓库的工具也会失败。
-设置 `npm.provenance = false` 可跳过验证，但偏执模式的 `provenance` 类别启用时仍会执行验证。
+如果软件包未发布来源证明，或私有注册表未提供证明，安装行为与关闭该设置时相同。如果 `mise.lock` 固定了工具的[来源证明仓库](/dev-tools/mise-lock-reference.html#npm-package-provenance)，软件包停止发布证明后就无法安装。依赖包不在检查范围。只有内嵌的 aube 包管理器支持此验证，使用其他 [`npm.package_manager`](/configuration/settings.html#npm.package_manager) 时不会检查。如果 `package.json` 通过[校验和后缀](/lang/node.html#package-manager-versions-in-package-json)固定包管理器，下载的安装归档不会提供可验证的来源证明，除非该包管理器已锁定。在偏执模式的 `provenance` 类别开启时，上述两类未经检查的安装会直接失败，使用其他包管理器安装已在 `mise.lock` 中固定来源证明仓库的工具也会失败。
+设置 `npm.provenance = false` 可以跳过验证，但偏执模式的 `provenance` 类别开启时仍会验证。
 
 ### Low-download and new packages
 
@@ -296,7 +296,7 @@ Socket 未将 mise 或 aube 列为受支持的软件包管理器，因此不保�
 使用 [`npm.package_manager`](/dev-tools/backends/npm.html#npm.package_manager) 选择安装程序：
 
 | 设置             | 安装程序                                             | 是否需要单独的可执行文件 |
-| ---------------- | ---------------------------------------------------- | ------------------------ |
+| ---------------- | ------------------------------------------------- | ---------------------------- |
 | `auto`（默认）   | 内置 aube；`npm.shell_out = true` 时使用 npm          | 仅使用 npm 时需要        |
 | `aube`           | 内置 aube                                            | 否                       |
 | `aube_cli`       | `aube add --global`                                  | `aube`                   |
@@ -318,7 +318,7 @@ npm.package_manager = "pnpm"
 
 可以在 `[tools]` 中的工具条目里设置这些选项，也可以像
 `'npm:some-tool[allow_low_downloads=true]'` 一样内联设置。所有后端都接受的选项请参见
-[工具选项](/dev-tools/#tool-options)。
+[工具选项](/dev-tools/tool-options.html)。
 
 | 选项                    | 适用的安装程序                                      | 说明                                                                                                                                 |
 | ----------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -331,6 +331,7 @@ npm.package_manager = "pnpm"
 | `bun_args`              | Bun                                                 | 传递给 `bun install --global` 的额外参数                                                                                             |
 | `npm_args`              | npm                                                 | 传递给 `npm install -g` 的额外参数                                                                                                   |
 | `install_env`           | `aube_cli`、pnpm、Bun、npm                          | 安装程序的环境变量；见下文                                                                                                           |
+| `node` | 内嵌 aube | 使用指定的、由 mise 管理的 Node 运行工具的可执行文件，见下文 |
 
 ### `aube_args`、`pnpm_args`、`bun_args` 和 `npm_args`
 
@@ -363,6 +364,21 @@ npm.package_manager = "npm"
 "npm:some-tool" = { version = "latest", install_env = { NODE_OPTIONS = "--max-old-space-size=4096" } }
 ```
 
+### `node`
+
+可以为 CLI 固定独立于项目的 Node 版本。未设置时，npm 可执行文件通过 `#!/usr/bin/env node` 启动，使用 `PATH` 中的 `node`。因此，固定了旧版 Node 的项目可能导致全局安装的 CLI 无法运行。
+
+```toml
+[tools]
+"npm:@earendil-works/pi-coding-agent" = { version = "0.86.1", node = "26" }
+```
+
+mise 会在安装工具时一并安装所选的 Node，并在工具的启动程序中写入该 Node 的绝对路径。CLI 启动的进程仍会通过 `PATH` 找到项目的 `node`。只要还有工具使用这份 Node，`mise prune` 就会保留它。
+
+- 只有内嵌的 aube 安装器能绑定可执行文件。使用其他 `npm.package_manager` 时，此选项会报错。
+- 安装工具时就会确定绑定。设置了 `node` 的工具与未设置时的同版本工具分别安装，每个 `node` 值也都有自己的副本。因此，两个项目可以独立固定不同的 Node。更改 `node` 会安装新副本。旧副本不再使用后，`mise prune` 会将其移除。若有符合相同请求的新版 Node，则会在下次重新安装时生效。
+- 所选 Node 目前尚未记录在 `mise.lock` 中，所以锁定模式（`--locked`、`locked = true` 或 `tool_config.locked`）会拒绝此选项。
+
 ## 设置
 
 <script setup>
@@ -373,8 +389,8 @@ import Settings from '/components/settings.vue';
 ## 故障排除 {#troubleshooting}
 
 | 症状                                                    | 处理方法                                                                                                                       |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| CLI 启动时提示缺少 `node`                               | 将 `node` 添加到 `[tools]`；内置安装程序不会自动为项目添加运行时。                                                              |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| CLI 启动时找不到 `node` | 将 `node` 添加到 `[tools]`，或设置工具的 [`node`](#node) 选项。 |
 | 缺少原生依赖项                                          | 其构建脚本未运行。通过 [`allow_builds`](#build-scripts-and-supply-chain-checks) 仅批准该软件包。                              |
 | 版本列表可正常读取，但安装失败                          | 检查所选安装程序，以及它是否能读取注册表和凭据。                                                                               |
 | aube 因信任、下载量或来源问题拒绝安装软件包             | 阅读错误信息，再查看[供应链检查](#build-scripts-and-supply-chain-checks)下对应的章节。                                        |

@@ -65,13 +65,7 @@ applied on the others. Track them with a
 [`machine` variant](/dotfiles/history.html#machine-variants) so each machine
 keeps its own version.
 
-mise prints a preview of the connection and then connects. Without `--sync`,
-it asks which sync mode to use first, because `sync` lets the origin write your
-live files. With `--sync sync`, the
-watcher pushes saved changes and periodically fetches and applies changes from
-other machines. mise uses the repository's default branch unless you pass
-`--branch`; a repository with no branches gets `main`, which the first push
-creates.
+mise 会先打印连接预览，再连接并执行首次同步。在所有模式下，首次同步都会拉取内容。除 `fetch-only` 外，它也会推送保存的检查点，所以即使选择 `manual`，连接时也会共享已保存的内容。之后，使用 `--sync sync` 时，监视程序会推送保存的变更，并定期获取和应用来自其他机器的变更。其他模式见[选择同步模式](#choose-a-sync-mode)。mise 默认使用仓库的默认分支，可通过 `--branch` 指定其他分支。仓库没有分支时，会在首次推送中创建 `main`。
 
 mise writes the connection to `[history.origin]` in your
 `~/.config/mise/config.local.toml`, so it stays on this machine, and the mode
@@ -126,7 +120,7 @@ mise exec gh -- gh auth setup-git --hostname github.com
 | `manual`     | 继续在本地保存。只有运行 `mise dot sync` 和 `mise dot pull` 时才交换并应用更改。                                                                                                                                                 |
 | `fetch-only` | 获取远端更改，但绝不推送；只有运行 `mise dot pull` 时才应用传入的更改。                                                                                                                                                           |
 
-连接时可以使用 `--sync manual`、`--sync sync` 或 `--sync fetch-only` 选择模式；之后也可以通过 `mise settings history.sync=manual` 更改。如果没有指定 `--sync`，`origin set` 会询问是否启用自动共享；选择否时会使用 `manual`。指定 `--yes` 时会使用已配置的模式，默认是 `sync`，因此在脚本中请明确传入 `--sync`。
+连接时可用 `--sync manual`、`--sync sync` 或 `--sync fetch-only` 选择模式，之后也可通过 `mise settings history.sync=manual` 修改。不传 `--sync` 时，`origin set` 会询问是否开启自动共享，因为 `sync` 允许 origin 写入本地文件。拒绝时选择 `manual`。使用 `--yes` 时采用当前配置的模式，默认是 `sync`。因此，在脚本中请显式传入 `--sync`。
 
 ## 立即同步 {#sync-immediately}
 
@@ -138,6 +132,8 @@ mise dot pull
 ```
 
 [`mise dot sync`](/cli/dotfiles/sync.html) 会获取远端更改，并在 `fetch-only` 模式之外推送已保存的提交。它不会更改你的文件。[`mise dot pull`](/cli/dotfiles/pull.html) 会将已获取的更改写入受跟踪文件。在 `sync` 模式下，如果不想等到下次定时运行，可以手动执行这些命令。哪些情况下还需要运行 `mise dot apply`，参见[拉取与应用](#pull-and-apply)。
+
+`mise dot sync --fetch-only` 在任何模式下都只获取内容，不推送。`mise dot pull --dry-run` 仅显示预计写入的内容。如果脚本需要在 origin 无法访问时继续执行，可让 `mise dot sync --best-effort` 发出警告后继续。
 
 每次推送都会包含所有累积的提交，包括在 `manual` 模式下创建的中间保存。等待手动保存或监视器延迟保存的文件，会使用其最近一次保存的内容。
 
@@ -221,7 +217,7 @@ mise dot pull --keep-local ~/.zshrc
 
 mise 会记录每项决定，只有所有冲突都解决后才应用传入文件。继续前，它会再次检查计划；如果出现更新的本地或远端编辑，相应决定可能失效，这时需要重新选择。
 
-无效的传入配置或不安全的本地路径也会阻止整批更改；`mise dot status` 和 `mise doctor` 会指出相关路径和最近一次成功应用的记录。有些冲突不能通过 `pull` 解决，例如跟踪或加密设置更改、未激活的平台变体，或存在多个 Git 合并基点的历史记录。对于这些冲突，`status` 会打印 Git 命令，供你在单独克隆的仓库中运行。
+传入配置无效、本地路径不安全，或你检出目录中存在涉及受跟踪路径的已暂存 Git 变更（请先提交或取消暂存），都会阻止整批应用。`mise dot status` 和 `mise doctor` 会列出相关路径及上次成功应用的信息。有些冲突无法通过 `pull` 解决，例如跟踪或加密设置有变化、平台变体未启用，或者历史有多个 Git 合并基线。此时 `status` 会打印可在另一份克隆中运行的 Git 命令。
 
 ### 冲突通知 {#conflict-notifications}
 
@@ -246,10 +242,11 @@ mise settings history.notify=false
 
 ```toml
 [history]
+git_name = "{hostname}"
 git_email = "mise@{hostname}"
 ```
 
-创建提交时，mise 会将 `{hostname}` 替换为机器的主机名，因此在 `work-mbp.local` 上保存时会使用 `mise <mise@work-mbp.local>`。此设置也适用于监视器提交和 mise 创建的合并提交。该值也可以是固定的电子邮件地址。它只影响新提交；已有提交会保留原有身份。
+mise 创建提交时会用机器的主机名替换 `{hostname}`，因此在 `work-mbp.local` 上保存时会使用 `work-mbp.local <mise@work-mbp.local>`。GitHub 等平台的提交列表会显示名称，因此通过 `git_name` 即可识别机器。监视程序创建的提交和 mise 创建的合并提交也遵循这一规则。两个值也可使用固定文本，例如自己的姓名和邮箱。设置只用于新提交，已有提交保留原来的身份。
 
 ## 从使用符号链接的 dotfiles 仓库迁移 {#move-from-a-symlinked-repository}
 
@@ -281,6 +278,8 @@ mise dot origin set <url> --branch mise-history
 ## Resolve unrelated histories {#resolve-unrelated-histories}
 
 如果本地检查点与 origin 分支没有共同的 Git 历史，`mise dot origin set` 和 `mise dot sync` 会拒绝合并。即使文件内容完全相同，也不会替换任一方的历史记录。重试前，请先选择要保留哪一方的历史。
+
+如果本地历史从未包含受跟踪文件，就没有需要保留的内容。此时 `origin set` 会丢弃本地历史并采用 origin 的历史。
 
 ### 保留本地检查点 {#keep-local-checkpoints}
 
@@ -318,4 +317,4 @@ Git 会将受跟踪路径存储为相对于 `home/` 或 `config/` 的路径，�
 
 ### 混用不同 mise 版本 {#mixed-mise-versions}
 
-共享历史的所有机器都应运行当前版本的 mise。受跟踪目录中每条目的 `include` 和 `exclude` 列表要求 mise 2026.9.13 或更新版本；`allow_plaintext` 要求 2026.9.16 或更新版本。旧版本会拒绝使用这些选项的共享设置。2026.9.13 及更高版本写入的检查点采用较旧版本无法回滚的格式。
+所有共享历史的机器应运行相同的 mise 发行版，并一起升级。如果一台机器无法识别共享配置中的内容，例如新版新增的跟踪键，就会拒绝传入配置，跳过整批应用。

@@ -49,7 +49,7 @@ machine nexus.example.com
 
 ## 工具选项
 
-请在 `[tools]` 中的工具条目下设置这些选项，也可以内联指定，例如 `'dotnet:GitVersion.Tool[prerelease=true]'`。所有后端均接受的选项见[工具选项](/dev-tools/#tool-options)。
+请在 `[tools]` 中的工具条目下设置这些选项，也可以内联指定，例如 `'dotnet:GitVersion.Tool[prerelease=true]'`。所有后端均接受的选项见[工具选项](/dev-tools/tool-options.html)。
 
 ### `install_env`
 

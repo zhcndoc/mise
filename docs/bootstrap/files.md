@@ -11,6 +11,17 @@ socialDescription: "写入系统文件和目录并指定内容、所有者、用
 
 这些配置部分适用于 Linux 和 macOS。在 Windows 上，只要有任何适用条目，`mise bootstrap`、`mise bootstrap plan` 和 [`mise bootstrap files`](/cli/bootstrap/files.html) 就会失败。因此，共享配置中的条目应使用 [`os` 选择器](#choose-platforms)，例如 `unix`。
 
+`[dotfiles]` 中的 `mode` 决定了文件的部署方式，因此部分操作使用不同的写法：
+
+| 操作 | `[bootstrap.files]` | `[dotfiles]` |
+| ------------------------------ | -------------------------------- | ---------------------- |
+| 设置权限 | `mode = "0600"` 或 `permissions` | `permissions = "0600"` |
+| 渲染模板 | `template = true` | `mode = "template"` |
+| 移除文件 | `state = "absent"` | `mode = "absent"` |
+| 在文件为空时移除它 | `remove_empty = true` | `remove_empty = true` |
+| 设置所有者或用户组 | `owner`、`group` | 不支持 |
+| 链接到仓库中的文件 | 不支持 | `mode = "symlink"` |
+
 <a id="choose-platforms"></a>
 
 ## 示例
@@ -50,7 +61,7 @@ fs.inotify.max_user_watches = 524288
 
 相对路径形式的 `source` 会从声明该条目的配置文件所在目录解析；以 `~/` 开头的 `source` 则从你的主目录解析。
 
-目标路径必须是绝对路径或以 `~/` 开头。mise 不会管理 `/` 本身。未设置 `source` 或 `content` 的文件只会管理其[权限](#permissions-without-content)。
+目标必须是绝对路径，或以 `~/` 开头。mise 拒绝管理 `/` 本身。如果文件声明未设置 `source`、`content` 或 [`block`](#blocks)，mise 只管理该文件的[权限](#permissions-without-content)。
 
 ### 将内容渲染为模板
 
@@ -68,7 +79,7 @@ written_to = {{ target }}
 """
 ```
 
-文件模板可以使用 `vars`、`env`、<code v-pre>{{ target }}</code>（目标路径）和 <code v-pre>{{ config_root }}</code>。此处的 `config_root` 是声明配置文件所在目录，例如 `.mise/config.toml` 对应 `.mise/`，全局配置则对应 `~/.config/mise`。这与 [systemd 单元](/bootstrap/systemd.html)、[LaunchAgents](/bootstrap/launchd.html) 和 [Compose 项目](/bootstrap/compose.html)不同；在这些配置中，`config_root` 指配置根目录，即项目目录，或全局配置中的 `MISE_GLOBAL_CONFIG_ROOT`（默认为 `$HOME`）。
+文件模板可以使用 `vars`、`env`、<code v-pre>{{ target }}</code>（目标路径）、<code v-pre>{{ bootstrap.host }}</code>（正在配置的机器，见[各主机的值](/bootstrap/remote.html#per-host-values)）以及 <code v-pre>{{ config_root }}</code>。这里的 `config_root` 是包含该声明的配置文件所在的目录，例如 `.mise/config.toml` 对应 `.mise/`，全局配置对应 `~/.config/mise`。[systemd 单元](/bootstrap/systemd.html)、[LaunchAgents](/bootstrap/launchd.html)和 [Compose 项目](/bootstrap/compose.html)中的 `config_root` 指配置根目录，也就是项目目录或全局配置的 `MISE_GLOBAL_CONFIG_ROOT`（默认为 `$HOME`）。
 
 模板可以使用 <code v-pre>{{ secret(name="api_token") }}</code> 读取已声明的[密钥输入](/bootstrap/secrets.html)。密钥值不会出现在计划、试运行、状态输出或 mise 特权辅助程序的输出中。对于包含凭据的文件，请设置 `mode = "0600"`，并指定只有服务账户或 root 才能读取的所有者。哪些 bootstrap 值会作为模板处理，以及哪些位置可以使用 `exec()`，参见 [bootstrap 中的模板](/bootstrap.html#templates)。
 
@@ -90,6 +101,32 @@ content = """
 
 设置 `proxy_host` 后，mise 会写入文件。将其设为 `""` 后，下次应用配置时会删除文件：计划会显示 `absent (template rendered empty)`，并像其他更改一样触发 `notify`。但如果目标实际是目录，mise 仍会拒绝删除。如果模板所需的密钥不可用，mise 就无法判断模板是否为空，因此状态会报告该文件为 `unknown`（未检查），mise 会保留文件，而应用操作会失败。该条目仍会被验证为一个存在的文件，因此它的父目录不能声明为不存在。
 
+## 在他人管理的文件中维护代码块 {#blocks}
+
+若只需管理文件的一部分并保留其余内容，例如 `/etc/hosts` 中的一组行或 `/etc/ssh/sshd_config` 中的设置块，请设置 `block` 和 `id`，而不是 `source` 或 `content`：
+
+```toml
+[bootstrap.files."/etc/hosts"]
+id = "dev"
+block = """
+127.0.0.1 dev.local
+127.0.0.1 api.local
+"""
+```
+
+mise 会在文件中保留由 `id` 命名的两条标记注释：
+
+```text
+# >>> mise:dev >>> managed by mise — do not edit between markers
+127.0.0.1 dev.local
+127.0.0.1 api.local
+# <<< mise:dev <<<
+```
+
+应用时，mise 会替换标记之间的内容。标记缺失时会追加代码块，文件不存在时则会创建只含该代码块的文件。标记外的内容会保留。已有文件会保留所有者和权限模式，除非条目另有声明。mise 新建的文件在未声明 `mode` 时使用 `0644`。与其他系统文件一样，只有在当前用户无权更改时才会通过 `sudo` 执行。标记注释默认为 `#`，也可根据文件扩展名使用其他注释形式，例如 `.js` 使用 `//`，`.lua` 使用 `--`。Dotfiles 代码块使用同样的标记，详见[代码块编辑](/dotfiles/edits.html#blocks)。
+
+`block` 也可以使用 `template = true`、`os`、`notify`、`owner`、`group` 和 `mode`。它不能与 `source`、`content`、`replace`、`remove_empty` 或 `state = "absent"` 同时使用。一个条目只能维护一个代码块，因此每个文件只能有一个代码块。若要删除代码块，请手动移除其中的行和标记。
+
 ## 创建目录
 
 声明目录时，mise 会像 `mkdir -p` 一样创建缺失的父目录。声明的所有者、用户组和权限模式只应用于该目录；mise 沿途创建的父目录使用操作系统默认设置。如果父目录也需要指定所有者或权限模式，请单独声明。
@@ -98,7 +135,7 @@ content = """
 
 ## 选择平台
 
-在文件或目录上设置 `os`，可以只在符合条件的机器上管理它。该设置可以接受一个选择器，也可以接受选择器列表。选择器可以是操作系统（`linux`、`macos` 或 `windows`），也可以是适用于所有非 Windows 平台的 `unix`，并可选地附加架构，例如 `linux/x64` 或 `macos/arm64`。可使用与[特定操作系统工具](/dev-tools/#os-specific-tools)相同的名称，因此 `darwin`、`win` 和 `aarch64` 等别名也可用。
+在文件或目录上设置 `os`，可以只在符合条件的机器上管理它。该设置可以接受一个选择器，也可以接受选择器列表。选择器可以是操作系统（`linux`、`macos` 或 `windows`），也可以是适用于所有非 Windows 平台的 `unix`，并可选地附加架构，例如 `linux/x64` 或 `macos/arm64`。可使用与[特定操作系统工具](/dev-tools/tool-options.html#os-specific-tools)相同的名称，因此 `darwin`、`win` 和 `aarch64` 等别名也可用。
 
 ```toml
 [bootstrap.files."/etc/docker/daemon.json"]
@@ -139,32 +176,6 @@ owner = "root"
 当 mise 更改文件权限时会触发 `notify`。
 
 更改你拥有的文件权限时，会以你的身份运行。声明了 `owner` 或 `group`，或要更改其他用户拥有的文件权限时，则以 root 身份运行。在 Linux 和 macOS 上，即使文件所有者无法读取文件，也可以不使用 `sudo` 更改其权限；其他 Unix 系统可能会通过 `sudo` 重试该操作。如果 root 操作需要经过不受信任的符号链接（参见[mise 如何应用更改](#how-mise-applies-changes)），应用操作会发出警告并保留仅管理权限的文件，而不会失败。
-
-## 在他人管理的文件中维护代码块 {#blocks}
-
-若只需管理文件的一部分并保留其余内容，例如 `/etc/hosts` 中的一组行或 `/etc/ssh/sshd_config` 中的设置块，请设置 `block` 和 `id`，而不是 `source` 或 `content`：
-
-```toml
-[bootstrap.files."/etc/hosts"]
-id = "dev"
-block = """
-127.0.0.1 dev.local
-127.0.0.1 api.local
-"""
-```
-
-mise 会在文件中保留由 `id` 命名的两条标记注释：
-
-```text
-# >>> mise:dev >>> managed by mise — do not edit between markers
-127.0.0.1 dev.local
-127.0.0.1 api.local
-# <<< mise:dev <<<
-```
-
-应用时会替换标记之间的内容；若缺少标记，则会追加代码块；若文件不存在，则会创建仅含该代码块的文件。标记之外的内容保持不变；除非条目声明了所有者和权限模式，否则现有文件的所有者和权限模式也会保留。与其他系统文件一样，只有当前用户无权修改时才会通过 `sudo` 执行。标记注释默认使用 `#`；如果文件扩展名对应其他注释符号，则会使用相应符号，例如 `.js` 使用 `//`，`.lua` 使用 `--`。Dotfiles 代码块也使用相同标记；详情参见[块编辑](/dotfiles/edits.html#blocks)。
-
-`block` 也可以使用 `template = true`、`os`、`notify`、`owner`、`group` 和 `mode`。它不能与 `source`、`content`、`replace`、`remove_empty` 或 `state = "absent"` 同时使用。一个条目只能维护一个代码块，因此每个文件只能有一个代码块。若要删除代码块，请手动移除其中的行和标记。
 
 ## 在软件包前应用文件 {#files-before-packages}
 
@@ -270,11 +281,14 @@ mise 会比较内容、类型、权限模式、所有者和用户组，只更改
 | -------------- | ----------- | --------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `source`       | 文件        | 读取文件内容的源路径                                                          |                                                           |
 | `content`      | 文件        | 内联内容                                                                      |                                                           |
+| `block` | 文件 | 标记注释之间的内容，需同时设置 `id`。参见[代码块](#blocks) | |
+| `id` | 文件 | 文件标记注释中的名称，不能含空白，需同时设置 `block` | |
 | `template`     | 文件        | `true` 表示将内容作为模板渲染                                                  | `false`                                                   |
 | `remove_empty` | 文件        | `true` 表示模板渲染结果为空时删除目标；需要设置 `template`                     | `false`                                                   |
 | `owner`        | 两者        | 用户名                                                                        | 不管理                                                    |
 | `group`        | 两者        | 用户组名称                                                                    | 不管理                                                    |
 | `mode`         | 两者        | 八进制字符串，例如 `"0640"`                                                  | 有内容的文件为 `"0644"`，目录为 `"0755"`               |
+| `permissions` | 两者 | 与 `[dotfiles]` 一样，它是 `mode` 的别名。二者任选其一 | |
 | `state`        | 两者        | `"present"` 或 `"absent"`                                                   | `"present"`                                              |
 | `recursive`    | 目录        | `true` 表示删除目录内容；仅适用于 `state = "absent"`                         | `false`                                                   |
 | `replace`      | 两者        | `true` 表示替换类型不同的路径                                                  | `false`                                                   |
@@ -282,7 +296,7 @@ mise 会比较内容、类型、权限模式、所有者和用户组，只更改
 | `os`           | 两者        | 单个选择器或选择器列表                                                        | 所有平台                                                  |
 | `notify`       | 两者        | `[bootstrap.services]` 中的系统服务名称                                       | `[]`                                                      |
 
-不存在的文件不能设置 `source`、`content` 或 `remove_empty`。文件未设置 `source` 或 `content`，且也没有设置 `mode`、`owner` 或 `group` 时，会报错。
+声明为移除的文件不能设置 `source`、`content`、`block` 或 `remove_empty`。文件如果未设置 `source`、`content` 或 `block`，则必须至少设置 `mode`、`owner` 或 `group` 中的一项。
 
 ### JSON 输出
 

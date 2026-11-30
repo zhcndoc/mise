@@ -94,7 +94,7 @@ mise ERROR Invalid choice for arg environment: qa, expected one of dev, staging,
 
 ### 文件任务中的注释语法 {#file-task-headers}
 
-在文件任务中，`#USAGE` 行用于编写 usage 规范，`#MISE` 行以 TOML 格式设置任务属性。注释符可以是 `#`、`//` 或 `::`，后面允许有空格。关键字也可以加方括号：`#USAGE`、`# USAGE`、`// USAGE` 和 `# [USAGE]` 均有效，因此格式化工具插入空格也不会导致失效。[文件任务](/tasks/file-tasks.html#configure-with-mise-comments)一节介绍了 `#MISE` 行。
+文件任务的 `#USAGE` 行保存 usage 规范，`#MISE` 行以 TOML 保存任务属性。注释标记可以是 `#`、`//`、`--` 或 `::`，其后允许空白。关键字也可加方括号。`#USAGE`、`# USAGE`、`// USAGE` 和 `# [USAGE]` 均有效，因此添加空格的格式化工具不会破坏这些行。`#MISE` 行详见[文件任务](/tasks/file-tasks.html#configure-with-mise-comments)。
 
 ## 规范速查
 
@@ -118,6 +118,7 @@ mise ERROR Invalid choice for arg environment: qa, expected one of dev, staging,
 | `double_dash="required"`                           | Accept the argument's values only after `--`                                              |
 | `arg "<file>"`, `arg "<dir>"`                      | An argument named `file` or `path` completes file names; `dir` completes directories      |
 | `complete "user" run="mycli users"`                | Complete the `user` argument or flag from a command's output, one value per line          |
+| `cmd "staging" { … }` | 拥有独立参数和标志的子命令，详见[子命令](#subcommands) |
 
 Properties can also go in a block, one per line, as `choices` and `long_help`
 do in the next example. See the [usage spec](https://usage.jdx.dev/spec/) for
@@ -317,6 +318,39 @@ run = 'publish --api-key "${usage_api_key?}"'
 ```
 
 除非设置了 `API_KEY` 或在命令行传入密钥，否则 `mise run publish` 会因 `Missing required arg: <api-key>` 而失败。运行 `mise run publish --help` 时，参数旁会显示 `[env: API_KEY]`。文件任务的 `#USAGE` 行也使用相同语法。
+
+## 子命令 {#subcommands}
+
+`cmd` 块为任务定义带有独立参数和标志的子命令。mise 将选中的子命令名称设为 `usage_cmd`，模板中则通过 <span v-pre>`{{ usage.cmd }}`</span> 访问：
+
+```mise-toml [mise.toml]
+[tasks.deploy]
+description = "Deploy the application"
+usage = '''
+flag "--dry-run" help="Print what would happen" global=#true
+cmd "staging" help="Deploy to staging" {
+  arg "<version>"
+}
+cmd "production" help="Deploy to production" {
+  alias "prod"
+  arg "<version>"
+  flag "--approve"
+}
+'''
+run = 'echo "cmd=$usage_cmd version=$usage_version approve=${usage_approve:-false}"'
+```
+
+```sh
+mise run deploy staging v1.0
+# cmd=staging version=v1.0 approve=false
+
+mise run deploy prod v2.0 --approve
+# cmd=production version=v2.0 approve=true
+```
+
+即使通过别名选中子命令，`usage_cmd` 中也会保存其原名。在 `cmd` 块之外声明的标志，需要设置 `global=#true` 才能写在子命令之后，例如 `mise run deploy staging v1.0 --dry-run`。在块内声明的标志仅属于该子命令，因此 `mise run deploy staging v1.0 --approve` 会报错。
+
+子命令可以省略。`mise run deploy` 仍会运行任务，此时 `usage_cmd` 为空。如果任务必须指定子命令，请在脚本中检查这种情况。`mise run deploy --help` 会列出子命令。
 
 ## 在任务间共享选项 {#shared-flags}
 

@@ -29,9 +29,22 @@ uv = "0.12"
 `sudo mise install --system` 虽然可用，但会以 root 身份执行整个安装过程，可能在你的主目录中留下归 root 所有的文件。mise 检测到这种情况时会发出警告。请以普通用户身份运行 mise，让它自行调用 `sudo`。直接以 root 身份运行 mise（例如在容器构建中）也受支持。
 :::
 
+## 移除未使用的系统安装 {#remove-unused-system-installs}
+
+`mise prune` 只会移除个人安装目录中的版本。要从系统安装目录中移除任何配置文件都未使用的版本，请运行：
+
+```sh
+mise prune --system --dry-run
+mise prune --system
+```
+
+与安装一样，当你无权写入目录时，移除操作使用 `sudo`。mise 只知道当前用户已加载的配置文件，包括系统配置，因此请使用配置中选中了系统工具的账户运行。仍在使用被移除版本的其他用户需要重新安装该版本。
+
+`mise upgrade` 替换系统安装后，旧版本会在 [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after) 宽限期结束后像用户安装一样被移除。如果移除需要 `sudo`，mise 会保留旧版本，因为清理是在之后的命令中运行的，不能询问密码。可用 `mise upgrade --prune` 在升级时移除，或之后使用 `mise prune --system`。
+
 ## 支持的后端 {#supported-backends}
 
-需要提权时，mise 支持通过 `aqua`、`github`、`gitlab`、`forgejo`、`http` 和 `s3` 后端安装工具。工具移出临时目录并放到最终位置后仍须正常工作，而且不能设置工具级 [`postinstall`](/dev-tools/#tool-postinstall-commands) 命令。安装目录内部的符号链接会保留；指向目录外部的符号链接会被拒绝。
+需要提权时，mise 支持通过 `aqua`、`github`、`gitlab`、`forgejo`、`http` 和 `s3` 后端安装工具。工具移出临时目录并放到最终位置后仍须正常工作，而且不能设置工具级 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令。安装目录内部的符号链接会保留；指向目录外部的符号链接会被拒绝。
 
 `packslip`、`npm` 等其他后端、核心工具，以及会记录自身安装路径的工具（例如 Python 虚拟环境）都要求目标目录可由当前用户写入。如果目标目录本身可写，或 mise 以 root 身份运行并直接安装，则不受这些限制。
 
@@ -50,7 +63,7 @@ uv = "0.12"
 
 发行版可以保留系统配置，同时将所有工具存储在用户主目录中。例如，Omarchy 可使用以下设置：
 
-```toml
+```toml [/etc/mise/config.toml]
 [settings]
 system_installs_dir = "~/.local/share/mise/installs"
 shims_dir = "~/.local/share/mise/shims"

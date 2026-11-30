@@ -48,7 +48,7 @@ Unix shebang 最多只能向解释器传递一个参数，因此 `env -S` 会将
 | `url`、`checksum`、`size` | 无                                                           | 在所有平台上使用的 HTTP 下载信息                                |
 | `[platforms.<os>-<arch>]` | 无                                                           | 各平台对应的 `url`、`checksum`、`size` 和 `bin`                 |
 
-其他键会作为[工具选项](/dev-tools/#tool-options)传给后端。例如，以下存根会从 GitHub CLI 的发行版中安装工具：
+其他键会作为[工具选项](/dev-tools/tool-options.html)传给后端。例如，以下存根会从 GitHub CLI 的发行版中安装工具：
 
 ```toml [bin/gh]
 #!/usr/bin/env -S mise tool-stub
@@ -178,7 +178,7 @@ mise generate tool-stub ./bin/node --lock
 与 `mise.toml` 一样，存根会保留其版本请求（`24`），而 `mise.lock` 会为锁文件中已有的平台（或新锁文件中的默认平台）记录解析后的版本。如果存根上方找不到项目配置，`--lock` 将失败。
 
 ```toml [mise.lock]
-lockfile_version = 4
+lockfile_version = 5
 tool-stubs = ["bin/node"]
 
 [[tools.node]]

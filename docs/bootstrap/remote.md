@@ -56,6 +56,7 @@ mise_env = ["linux", "cache"]
 | `identity_file`     | 主机条目                       | SSH 私钥                                                                    |
 | `ssh_options`       | 主机条目                       | OpenSSH `-o` 选项，例如 `ServerAliveInterval=30`                            |
 | `tags`              | 主机条目                       | 供 `--tag` 选择的标签                                                       |
+| `vars` | `[bootstrap.remote]` 或某台主机 | 主机模板使用的值，详见[各主机的值](#per-host-values) |
 | `source`            | `[bootstrap.remote]` 或主机条目 | 要发送的本地项目目录                                                        |
 | `exclude`           | `[bootstrap.remote]` 或主机条目 | 从发送内容中排除的匹配模式                                                 |
 | `copy_link`         | `[bootstrap.remote]` 或主机条目 | 将指定符号链接作为其目标发送                                                |
@@ -70,12 +71,56 @@ mise_env = ["linux", "cache"]
 
 * 相对路径形式的 `source`、`identity_file` 和 `mise_bin`，相对于声明它们的配置文件解析。
 * 顶层的 `source`、`mise_env`、`install_mise`、`copy_link` 和 `copy_links` 是同一配置文件中所声明主机的默认值。除 `copy_link` 会在默认值上追加外，主机自身的值会替换默认值。设置 `install_mise = false` 可让某台主机不采用默认值。
+- 顶层 `vars` 为同一配置文件中声明的主机提供默认值。主机的 `vars` 会逐键覆盖默认值。
 * 每个已加载配置文件中的顶层 `exclude` 模式都会应用于所有主机，包括 `--host` 指定的目标。因此，即使主机清单位于全局配置中，项目也可以添加用于排除密钥文件的模式。主机自己的 `exclude` 会在这些规则上追加。
 * 如果两个配置文件声明了同名主机，则以位置更靠近项目的配置为准。
-* `mise_env` 会作为 `MISE_ENV` 传给主机上的 `mise bootstrap`。`--remote-env <ENV>` 会为所有选中的主机替换该值。
+- `mise_env` 会作为 `MISE_ENV` 传给主机上的 `mise bootstrap`。`--remote-env <ENV>` 会覆盖所有选定主机的这个值。若两者都未设置，mise 会清除主机继承的 `MISE_ENV`、`MISE_PROFILE` 和 `MISE_ENVIRONMENT`，由主机自己的 [miserc](/configuration/environments.html) 选择环境。显式设置 `mise_env = []` 表示不选择任何环境。
 * mise 只检查你选中的主机，并会在建立任何连接之前，应用命令行覆盖项后检查所有目标。未选中的过期条目不会阻止运行；被选中的无效条目也不会导致部分主机已经执行、部分主机尚未执行的情况。
 
 主机上运行的 `mise bootstrap` 会忽略 `[bootstrap.remote]`，因此主机不会继续对其他主机执行 bootstrap。
+
+## 各主机的值 {#per-host-values}
+
+主机上的 bootstrap 模板可以通过 <code v-pre>{{ bootstrap.host }}</code> 读取当次运行对应的清单条目，使同一份配置能针对不同机器采用不同值。以下两台 Mac mini 使用不同的登录用户，各自的 SSH 守护进程只允许相应用户登录：
+
+```toml
+[bootstrap.remote.hosts.mini-1]
+host = "mini-1.lan"
+user = "admin"
+tags = ["ci"]
+
+[bootstrap.remote.hosts.mini-2]
+host = "mini-2.lan"
+user = "jdx"
+tags = ["ci"]
+vars = { ssh_port = 2222 }
+
+[bootstrap.files."/etc/ssh/sshd_config.d/100-ci.conf"]
+template = true
+mode = "0644"
+owner = "root"
+content = """
+AllowUsers {{ bootstrap.host.user }}
+{% if bootstrap.host.vars.ssh_port is defined %}Port {{ bootstrap.host.vars.ssh_port }}
+{% endif %}"""
+```
+
+| 值 | 在远程主机上 | 在本机运行 `mise bootstrap` |
+| --------------------------------------------------------- | ----------------------------------------------- | --------------------------- |
+| <code v-pre>{{ bootstrap.host.name }}</code> | 清单名称或 `--host` 指定的目标 | 本机主机名 |
+| <code v-pre>{{ bootstrap.host.host }}</code> | 清单中的 `host` | 本机主机名 |
+| <code v-pre>{{ bootstrap.host.hostname }}</code> | 远程主机自己的主机名 | 本机主机名 |
+| <code v-pre>{{ bootstrap.host.user }}</code> | 清单中的 `user` 或运行 mise 的用户 | 运行 mise 的用户 |
+| <code v-pre>{{ bootstrap.host.port }}</code> | 已设置的 SSH 端口 | 未设置 |
+| <code v-pre>{{ bootstrap.host.tags }}</code> | 清单中的 `tags` | 空列表 |
+| <code v-pre>{{ bootstrap.host.vars.&lt;name&gt; }}</code> | 主机 `vars` 覆盖顶层 `vars` 后的值 | 未设置 |
+| <code v-pre>{{ bootstrap.host.remote }}</code> | `true` | `false` |
+
+命令行上的 `--port` 也会覆盖表中来自清单的端口。使用 `--host` 指定的目标没有标签或 `vars`。`vars` 可以保存任何 TOML 值。模板读取主机缺少的变量时会渲染失败。如果配置还要在本机或缺少该变量的主机上运行，请通过 `is defined` 判断变量是否存在，或通过 `default(value=...)` 提供默认值。
+
+所有 [bootstrap 模板](/bootstrap.html#templates)都支持 `bootstrap.host`，包括设有 `template = true` 的文件内容、钩子、单元、代理、Compose 项目、仓库路径和 dotfiles 模板。打包进 [OCI 镜像](/dev-tools/mise-oci.html)层的 dotfiles 除外。镜像会在构建机器之外的机器上运行，因此没有 `bootstrap.host`。主机上的 `mise bootstrap` 也会通过 `MISE_BOOTSTRAP_HOST` 环境变量接收 JSON 格式的清单条目，钩子和 `bootstrap` 任务因而可以从环境中读取它，例如使用 `jq -r .user`。
+
+mise 将清单作为远程命令中的单个带引号参数发送，主机上的 shell 因此不会解析其中的值。初始化运行期间，主机的进程列表可以看到这些值。凭据请使用[密钥输入](/bootstrap/secrets.html)。
 
 ## 选择主机 {#selecting-hosts}
 
@@ -183,7 +228,17 @@ mise 会安装原本要暂存的可执行文件，然后使用该文件运行 bo
 mise 不会使用 sudo 安装自身，因此 SSH 用户必须对安装路径具有写入权限；例如，要安装到 `/usr/local/bin/mise`，该用户必须拥有对应目录。其他拥有目录写入权限的人也可以替换该用户使用的 `mise`，因此应确保只有该用户可以写入目录。仅当主机上有 `sha256sum` 或 `shasum` 时，mise 才会检查已安装文件的摘要，而且检查无法覆盖之后发生的更改。若不设置 `install_mise`，mise 会改为暂存到私有的 `mktemp -d` 目录中。
 :::
 
-安装 mise 不会自动将其所在目录加入主机的 `PATH`；如果登录 shell 的 `PATH` 不包含该目录，mise 会发出警告。许多 Linux 发行版默认会将 `~/.local/bin` 加入 `PATH`，macOS 则不会。依赖 [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html) 之前，请先在主机的 shell 启动文件中添加该目录，例如使用 [`[dotfiles]` 行条目](/bootstrap/shell.html#put-mise-on-path-first)；激活配置块会按名称调用 `mise`。
+安装 mise 不会将其目录加入主机的 `PATH`。初始化会用完整路径调用已安装的可执行文件，因此无需这一步，但在新终端中按名称运行 `mise`、通过 `ssh host mise` 调用，或使用 [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html) 配置时需要设置 `PATH`。许多 Linux 发行版默认将 `~/.local/bin` 加入 `PATH`，macOS 默认没有。
+
+mise 不会为此修改主机的 shell 启动文件。初始化结束后，它会从 SSH 用户的登录 shell 读取 `PATH`。如果本次运行安装或替换了 mise，而该 `PATH` 缺少安装目录，mise 会发出警告，并为 shell 首先读取的启动文件提供一个 [`[dotfiles]` 单行条目](/dotfiles/edits.html#lines)。在默认使用 zsh 的 Mac 上：
+
+```text
+WARN  /Users/admin/.local/bin/mise is not on mac-mini's login PATH, so `mise` by name does not find it there; add /Users/admin/.local/bin to PATH in the login shell's startup file, for example with this entry in the bootstrap config:
+[dotfiles]
+"~/.zshenv/mise-path" = { line = 'export PATH="$HOME/.local/bin:$PATH"' }
+```
+
+将该条目加入远程主机使用的配置。下一次运行会在检查前应用它，警告随之消失。如果发现同一个可执行文件已安装，mise 只在调试输出中报告缺少的目录，因此每次安装只会发出一次警告。对于 bash，条目使用登录 shell 实际读取的 `~/.bash_profile`、`~/.bash_login` 或 `~/.profile`。对于 fish，使用 `~/.config/fish/config.fish`。当这些文件的位置受 `ZDOTDIR` 或 `XDG_CONFIG_HOME` 影响，或路径包含条目无法引用的字符时，警告只会指出要添加的目录。手写同样的条目可参考[先将 mise 加入 PATH](/bootstrap/shell.html#put-mise-on-path-first)。
 
 ## 选项与密钥 {#bootstrap-controls-and-secrets}
 
@@ -199,7 +254,7 @@ mise bootstrap remote cache --prompt-secrets
 mise bootstrap remote cache --remote-env linux,server
 ```
 
-mise 不会将本机环境复制到主机。本机的 `-E` 只会改变 mise 读取哪些本地配置文件；主机会加载 `mise_env` 或 `--remote-env` 中指定的环境。本机设置的[密钥输入](/bootstrap/secrets.html)也不会在主机上可用。需要交互操作时，请使用 `--prompt-secrets`，或者确保主机上可以获取这些值。
+本地环境不会复制到远程主机。本地 `-E` 只影响 mise 读取的本地配置文件。主机会加载 `mise_env` 或 `--remote-env` 指定的环境，两者都未设置时使用主机自己的 miserc 中的 `env`。本机设置的[密钥输入](/bootstrap/secrets.html)在远程也不可用。有人值守时可以使用 `--prompt-secrets`，也可以在主机上提供这些值。
 
 ## 在主机上接管配置仓库 {#private-configuration-repositories}
 
@@ -278,7 +333,34 @@ mise bootstrap remote --host devbox --install-mise --adopt you/setup --dry-run
 2. 使用 `mktemp` 创建私有的 `/tmp/mise-bootstrap.*` 暂存目录。
 3. 在本机打包源目录并解压到暂存目录；如果使用 `--adopt`，则发送仓库 bundle。
 4. 按上述说明暂存或安装 mise。
-5. 在暂存项目或接管的配置中运行 `mise bootstrap`。
+5. 从暂存项目或接管的配置运行 `mise bootstrap`。从暂存项目运行时，配置查找止于暂存目录，不会加载目标主机 `/tmp` 中其他用户留下的 `mise.toml`。钩子和任务在暂存项目中启动，只有 SSH 用户可以读取该目录，参见[以其他账户运行命令](#run-commands-as-another-account)。使用 `--adopt` 时，正式运行会在主机的全局配置目录中启动它们。
 6. 移除暂存目录；即使 bootstrap 失败也会移除，除非指定 `--keep-staging`。
 
 在 Unix 上，针对同一主机运行的所有命令会共用一个 OpenSSH 控制连接。终端无人操作时，mise 会设置 `BatchMode=yes`，因此需要密码时会直接失败，而不会一直等待。在有人操作的终端中，bootstrap 会获得 TTY，因此 SSH、sudo、确认和 `--prompt-secrets` 提示都可以正常交互。mise 不会放宽 OpenSSH 的主机密钥检查。
+
+### 以其他账户运行命令 {#run-commands-as-another-account}
+
+暂存目录仅对 SSH 用户开放（权限模式为 `0700`）。未使用 `--adopt` 时，钩子和 `bootstrap` 任务从其中的暂存项目启动。使用 `--adopt` 时，正式运行会从主机的全局配置目录启动它们，该目录通常也只对 SSH 用户开放。当钩子或任务以其他账户执行命令（例如 `sudo -u mise-ci ...`）时，该账户无法读取命令的起始目录，许多程序会因此失败。在 macOS 上，`rustup-init` 会停止并显示：
+
+```text
+error: Unable to proceed. Could not locate working directory.: Permission denied (os error 13)
+```
+
+切换账户前，先进入对方可读取的目录。在钩子中先运行 `cd`：
+
+```toml
+[bootstrap.hooks.post-tools]
+run = "cd / && sudo -u mise-ci -H rustup-init -y"
+```
+
+任务也可设置 [`dir`](/tasks/task-configuration.html#dir)：
+
+```toml
+[tasks.bootstrap]
+dir = "/"
+run = "sudo -u mise-ci -H rustup-init -y"
+```
+
+如果命令需要读取项目文件，例如任务运行的脚本，切换后的账户也无法读取它们。可以复制所需文件到该账户有权读取的位置，或以 SSH 用户身份运行命令。
+
+mise 将暂存目录设为私有。它位于主机的共享 `/tmp` 下，存放暂存配置及其使用的文件、可能包含解密后配置的初始化预览，以及钩子和任务在运行时写入项目的内容。如果开放暂存目录，主机上的所有账户都能访问这些内容。`--exclude` 可以从归档中排除文件，但无法排除初始化期间写入该目录的内容。

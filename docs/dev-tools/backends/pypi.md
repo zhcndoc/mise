@@ -54,7 +54,7 @@ PyPI 软件包使用 `pypi:black`；其 GitHub 仓库使用 `pypi:psf/black`。�
 要求可能不同。
 
 | 源                      | 示例                                             |
-| ----------------------- | ------------------------------------------------ |
+| ------------------------ | ----------------------------------------------------- |
 | PyPI 最新版本           | `pypi:black`                                    |
 | PyPI 特定版本           | `pypi:black@24.3.0`                             |
 | GitHub 最新发行版       | `pypi:psf/black`                                |
@@ -64,6 +64,8 @@ PyPI 软件包使用 `pypi:black`；其 GitHub 仓库使用 `pypi:psf/black`。�
 | Git 子目录              | `pypi:git+https://github.com/o/repo#subdirectory=cli` |
 
 不支持其他形式，包括直接使用 HTTPS 压缩包 URL。
+
+项目配置中的 `http(s)` Git URL 若不在 github.com、gitlab.com 或 bitbucket.org 上，就需要[信任](/security.html#what-needs-trust)，因为 Git 获取时会使用该主机的凭据助手和 `~/.netrc` 登录凭据。
 
 对于 GitHub 来源，`latest` 会选择最新的 GitHub 发行版；仅当仓库没有发行版时才会从默认分支
 安装。对于其他 Git URL，`latest` 会将默认分支的 HEAD 解析为提交。也可以明确指定分支、标签或
@@ -87,6 +89,8 @@ mise use 'pypi:runpantheon/ltui#subdirectory=jtui@main'
 如果仓库的发行版本早于该子目录，请固定分支或提交。使用 [`extras`](#extras) 时，mise 会根据
 子目录推测发行包名称；若名称不同，请设置 [`package_name`](/dev-tools/backends/pypi.html#package-name)。
 
+## 锁定依赖项 {#dependency-locking}
+
 使用 uv 0.12.10 或更高版本时，`mise lock` 会记录每个工具的完整依赖关系图，包括 wheel 哈希及
 Python 和平台标记；`mise install --locked` 会直接重放该关系图，不再重新解析。请创建锁文件或
 升级仅锁定版本的锁文件，然后安装：
@@ -109,6 +113,8 @@ mise install --locked
 ```sh
 mise lock --bump pypi:black
 ```
+
+设置[最低发布时长](#minimum-release-age)后，uv 会将解析时使用的截止时间写入 `uv.lock`（`exclude-newer`）。如果 `--bump` 再次选中同一组包，mise 会保留已有的依赖图及其截止时间。因此，只有依赖变更时，`mise.lock` 和附属文件才会变更。
 
 也可以使用 uv 检查或编辑旁文件。以下示例针对默认旁文件布局中锁定为 Black 24.10.0 的工具：
 
@@ -164,6 +170,8 @@ keyring_provider = "subprocess"
 registry_url = "https://VssSessionToken@pkgs.dev.azure.com/org/project/_packaging/feed/pypi/simple/{}/"
 ```
 
+<a id="minimum-release-age"></a>
+
 ## 最低发行时长
 
 mise 解析依赖关系图时， [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 会筛选该工具的依赖项；
@@ -189,7 +197,7 @@ uv = "0.12.10"
 [`uvx_args`](/dev-tools/backends/pypi.html#uvx-args) 中传入自己的 `--python`。pipx 使用自身的默认解释器；
 若要指定版本，请在 [`pipx_args`](/dev-tools/backends/pypi.html#pipx-args) 中传入 `--python`。
 
-若要让某个工具使用独立于默认 Python 的版本，请将其 `python` 选项设为数字形式的 CPython 次版本号或精确补丁版本号。mise 会将该运行时解析并安装为工具的私有依赖，不会把 Python 添加到 Shell 的活动工具中。所选运行时会作为普通的 `python` 条目记录在同一锁文件范围内，因此使用锁定安装前请先提交更新后的锁文件。这需要支持 PyPI 工具 `python` 选项的 mise 版本。
+若要让某个工具独立于默认 Python，请将其 `python` 选项设为 CPython 的数字次版本或确切的补丁版本。mise 会解析并安装该运行时，作为工具的私有依赖。此 Python 不会加入 shell 的已激活工具。选中的运行时会作为普通 `python` 条目记录到相同范围的锁文件。使用锁定安装前，请先提交更新后的锁文件。
 
 ```toml
 [tools]
@@ -251,7 +259,7 @@ ansible = { version = "latest", uvx = false, expose = [], pipx_args = "--include
 
 可在 `[tools]` 中的工具条目上设置这些选项，也可以像
 `'pypi:psf/black[extras=jupyter]@latest'` 这样直接写在工具标识中。所有后端通用的选项请参阅
-[工具选项](/dev-tools/#tool-options)。
+[工具选项](/dev-tools/tool-options.html)。
 
 | 选项                     | 安装器                    |
 | ------------------------ | ------------------------- |
@@ -263,6 +271,8 @@ ansible = { version = "latest", uvx = false, expose = [], pipx_args = "--include
 | `with`                   | uv                        |
 | `expose`                 | uv 0.8.5 或更新版本       |
 | `dependency_prereleases` | uv                        |
+| `indexes` | uv、依赖图 |
+| `sources` | uv、依赖图 |
 | `python`                 | uv 和 pipx                |
 | `uvx_args`               | uv，仅锁定版本的安装      |
 | `uvx`                    | 设为 `false` 时选择 pipx  |
@@ -373,6 +383,25 @@ uv，在锁定依赖关系图和仅锁定版本的安装中都会生效。
 "pypi:azure-cli" = { version = "latest", dependency_prereleases = "allow" }
 ```
 
+### `indexes` 和 `sources` {#indexes-and-sources}
+
+可将单个软件包固定到特定索引，效果与 uv 的 [`tool.uv.index`](https://docs.astral.sh/uv/concepts/indexes/#defining-an-index) 和 [`tool.uv.sources`](https://docs.astral.sh/uv/concepts/indexes/#pinning-a-package-to-an-index) 相同。`registry_url` 会替换整个依赖图的索引，而这两个选项只将指定的软件包发往私有索引，从而避免在那里查询公开依赖。
+
+- `indexes` 是 `{ name, url, explicit, exclude-newer }` 表的数组。名称必须唯一，只能使用 ASCII 字母、数字、连字符和下划线。`explicit = true` 让 uv 只为固定到该索引的软件包查询该索引。`exclude-newer = false` 会豁免该索引的 [`minimum_release_age`](#minimum-release-age) 检查，与 uv 的[索引级 `exclude-newer`](https://docs.astral.sh/uv/concepts/indexes/#configuring-exclude-newer-for-an-index) 相同。可用于未提供上传时间的索引，例如 GitLab 的 PEP 503 HTML 索引。否则 uv 会将其所有发行版视为晚于截止时间，导致依赖图无法解析。此选项只接受 `false`，如需设置截止时间，请使用 `minimum_release_age`。
+- `sources` 是以 `package = { index = "name" }` 形式编写的表。软件包必须是工具本身，或是其 [`with`](#with) 或 [`expose`](#expose) 中指定的依赖，`index` 必须指定 `indexes` 中的条目。若工具固定到自己的索引，其 `requires-python` 会从该索引读取。需要验证身份的索引可能会拒绝读取，uv 会使用自己的 `UV_INDEX_*` 变量，这时可用 `python` 选择解释器。
+
+```toml
+[tools."pypi:zensical"]
+version = "0.1.1"
+with = ["my-zensical-theme==1.2.3"]
+indexes = [{ name = "private", url = "https://pypi.example.com/simple/", explicit = true }]
+sources = { my-zensical-theme = { index = "private" } }
+```
+
+uv 从工具依赖图的项目文件中读取这些选项，因此需要 uv 和依赖图。`mise lock` 会写入依赖图，启用锁文件时 `mise install` 也会生成它。设置了这些选项的工具不能只按版本安装，也不能与 `uvx = false`、`uvx_args` 或 `pipx_args` 同用。索引 URL 会记录到锁文件，因此不得包含凭据或查询字符串。请使用 uv 的[环境变量](https://docs.astral.sh/uv/concepts/indexes/#providing-credentials)提供凭据。例如，名为 `private` 的索引可使用 `UV_INDEX_PRIVATE_USERNAME` 和 `UV_INDEX_PRIVATE_PASSWORD`，在 `install_env` 或环境中设置。
+
+mise 不会从注册表读取固定索引的 `with` 包的 Python 要求，以免将包名发给注册表。如果该包支持的 Python 范围比工具窄，请设置 [`python`](#choosing-python)，使依赖图能够为该版本解析。
+
 ### `uvx_args`
 
 仅锁定版本安装时，传给 `uv tool install` 的附加参数。它们不能与依赖关系图同时使用；如果满足
@@ -408,9 +437,9 @@ import Settings from '/components/settings.vue';
 ## 故障排除
 
 | 提示                                                                     | 处理方法                                                                                  |
-| ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
 | `<tool> has no uv dependency graph; run mise lock`                       | 锁文件中没有该工具的依赖关系图。运行 `mise lock`，然后重新安装。                           |
-| `semantic options (with, expose, and dependency_prereleases) require uv` | 将 `uv` 加入 `[tools]`，并确认没有设置 `uvx = false` 或 `pypi.uvx = false`。               |
+| `semantic options (with, expose, dependency_prereleases, indexes, and sources) require uv` | 将 `uv` 加入 `[tools]`，并确认没有设置 `uvx = false` 或 `pypi.uvx = false`。               |
 | `pipx is required to install <tool> but was not found`                   | 将 `pipx` 加入 `[tools]`；若工具未设置 `uvx = false`，也可以添加 `uv`。                    |
 | Python 更改后工具无法运行                                                 | 重新安装工具；参阅 [Python 升级](#python-upgrades)。                                       |
 

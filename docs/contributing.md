@@ -1,5 +1,5 @@
 ---
-description: "mise 不接受外部 pull request。了解如何报告错误、提出更改请求，以及供维护者参考的构建、测试和文档说明。"
+description: "了解如何报告问题、提出变更建议，以及如何构建、测试和编写 mise 文档。mise 不接受外部拉取请求。"
 outline: [2, 3]
 ---
 
@@ -7,11 +7,9 @@ outline: [2, 3]
 
 mise 不接受外部 pull request，GitHub 也不允许维护团队以外的人创建 PR。请在 [Issues](https://github.com/jdx/mise/issues) 报告缺陷，并在 [Discussions](https://github.com/jdx/mise/discussions) 分享问题、想法和功能请求。
 
-在 Issues 或 Discussions 中提交的缺陷报告，只应描述你在使用 mise 时遇到的问题。请说明你想做什么、运行了什么命令、相关配置以及实际结果。通过阅读源码或让代理搜索代码发现的问题报告会被关闭。
+Issues 或 Discussions 中的常规缺陷报告只受理实际使用 mise 时遇到的问题。请说明想完成的操作、运行的命令、有关配置及实际结果。通过阅读源码或让智能体搜索代码发现的常规问题会被关闭。
 
-本页其余内容是维护者关于构建、测试和编写 mise 文档的参考，也适用于希望从源码构建 mise 的读者。
-
-## 社区参与 {#community-participation}
+安全问题（包括阅读源码时发现的问题）请按[报告漏洞](https://mise.jdx.dev/security.html#reporting-a-vulnerability)中的流程提交。
 
 可以使用 AI 协助撰写 Discussion、Issue 或回复。发布前请先审核，并以如下格式添加说明：
 
@@ -19,11 +17,13 @@ mise 不接受外部 pull request，GitHub 也不允许维护团队以外的人�
 *AI-assisted — Tool: <tool>; model: <provider>/<model>; version: <version-or-unavailable>.*
 ```
 
+本页其余内容是维护者关于构建、测试和编写 mise 文档的参考，也适用于希望从源码构建 mise 的读者。
+
 ## 维护者的 pull request
 
 维护者提交 PR 时，以及代理代为提交 PR 时，请先确认：
 
-1. CI 全部通过，包括 `mise run lint` 不会运行的 [Clippy](#clippy)。
+1. CI 通过，包括 [Clippy](#clippy) 检查。`mise run lint` 会运行 Clippy，pre-commit 钩子不会。
 2. 标题符合 [PR 标题格式](#pull-request-titles-and-descriptions)，且描述说明了用户可见的变化。标题和描述都会用于发布说明。
 3. 已处理所有自动化 AI 评审意见。
 4. 生成文件和快照已与生成它们的改动一并提交。详见[生成文件](/architecture.html#generated-files)。
@@ -111,10 +111,11 @@ eval "$(@mise activate zsh)"
 | 任务                          | 别名            | 说明                                                                  |
 | ----------------------------- | --------------- | -------------------------------------------------------------------- |
 | `mise run build`              | `b`             | Debug 构建；Windows 上不启用全部功能                                  |
-| `mise run lint`               |                 | 运行 hk 检查；不运行 Clippy                                           |
+| `mise run lint` | | hk 检查和 [Clippy](#clippy)（`lint:clippy`） |
 | `mise run lint-fix`           | `fix`、`format`  | 应用 hk 自动修复                                                      |
-| `mise run test:unit`          |                 | `cargo test --all-features`                                          |
+| `mise run test:unit`          |                 | `cargo test --all-features --workspace`                              |
 | `mise run test:e2e <pattern>` | `e`、`e2e`      | 构建后运行所选的 [E2E 测试](#e2e-tests)                              |
+| `mise run test:crates-standalone` | | 像 crates.io 构建时一样，对工作区中的每个 crate 单独运行 `cargo check` |
 | `mise run snapshots`          |                 | 接受所有已更改的 insta 快照并删除不再引用的快照                       |
 | `mise run render`              |                 | 重新生成所有[生成文件](/architecture.html#generated-files)             |
 | `mise run docs`                |                 | 启动文档开发服务器                                                    |
@@ -122,13 +123,11 @@ eval "$(@mise activate zsh)"
 | `mise run perf`                |                 | Release 构建并运行指令数基准测试                                      |
 | `mise run clean`               |                 | `cargo clean`                                                        |
 
-`mise run test`（别名 `t`）会先运行单元测试，再不带参数运行 `test:e2e`；此时不会选中任何 E2E 测试。运行 `mise run test:e2e --all` 可执行整套测试。`mise run ci` 会运行 `lint-fix`、`build` 和 `test`，与 CI 实际执行的流程不同。`mise run release-plz` 在 GitHub Actions 之外会拒绝运行。
+`mise run test`（别名 `t`）先运行单元测试，再运行 `mise run test:e2e --all`，涵盖除 `*_slow` 外的所有端到端测试。`mise run ci` 会运行 `lint-fix`、`build` 和 `test`，CI 本身采用不同的流程。`mise run release-plz` 只能在 GitHub Actions 中运行。
 
 ## Lint 和格式化 {#linting-and-formatting}
 
-[`hk.pkl`](https://github.com/jdx/mise/blob/main/hk.pkl) configures oxfmt,
-markdownlint, taplo, ShellCheck, shfmt, stylua, lua-language-server,
-`cargo fmt`, `cargo check`, and JSON schema validation.
+[`hk.pkl`](https://github.com/jdx/mise/blob/main/hk.pkl) 配置了 oxfmt、markdownlint、taplo、tombi、ShellCheck、shfmt、stylua、lua-language-server、jactionlint、`cargo fmt`、`cargo check`、JSON Schema 验证，以及 `docs/public/llms.txt` 和文档的一致性检查。
 
 ```sh
 mise run lint               # check every file
@@ -136,17 +135,24 @@ mise run lint-fix           # apply the fixes that can be automated
 mise exec -- hk check --pr  # check only the files your branch changed
 ```
 
-`hk install --mise` 会安装 Git pre-commit hook，运行相同的自动修复，并在运行期间暂存工作区中未暂存的改动。在 Windows 上，`lint-fix` 只运行 Clippy、oxfmt 和 `cargo fmt`。
+`hk install --mise` 将相同的修复步骤装为 Git pre-commit 钩子，运行期间会暂存未加入索引的改动。钩子只运行 hk 步骤，Clippy 由其他命令运行。Windows 上的 `lint-fix` 只运行 Clippy、oxfmt 和 `cargo fmt`。
 
 ### Clippy {#clippy}
 
-CI 会运行 Clippy 并将警告视为错误，而 `mise run lint` 不会运行它。推送 Rust 改动前，请运行：
+CI 运行 Clippy 时会将警告视为错误。`mise run lint` 通过 `lint:clippy` 任务运行相同命令。由于需要几分钟，pre-commit 钩子不会运行它。推送 Rust 改动前，可以运行 `mise run lint` 或单独运行 Clippy：
 
 ```sh
-cargo clippy --workspace --all-features --all-targets -- -D warnings
+mise run lint:clippy
 ```
 
-CI 还会使用默认功能并在 Windows 上运行 Clippy。请通过修改代码修复警告，不要添加 `#[allow(clippy::...)]`、`#[expect(clippy::...)]`、设为 `allow` 的 Cargo lint 级别或 `-A clippy::...`。如果修复需要预先重构，请先单独提交该重构的 PR。`clippy.toml` 禁止使用 `std::env::vars`、`std::env::args` 和 `std::process::exit`，并会在提示中说明应改用什么。
+在 Linux 和 macOS 上，它会执行 CI lint 作业中的两条命令：
+
+```sh
+cargo clippy --ignore-rust-version -- -D warnings
+cargo clippy --all-features --all-targets --ignore-rust-version -- -D warnings
+```
+
+在 Windows 上，它会执行 CI 的 `windows-lint` 作业命令 `cargo clippy --workspace --all-targets --ignore-rust-version -- -D warnings`。`#[cfg]` 会让 Linux 上的 Clippy 看不到 Windows 专用代码，因此要由 CI 检查，或直接在 Windows 上运行此任务。请修改代码消除警告。不要添加 `#[allow(clippy::...)]`、`#[expect(clippy::...)]`、设为 `allow` 的 Cargo lint 级别或 `-A clippy::...`。若修复前需要重构，请先将重构放在单独的 PR 中。`clippy.toml` 禁用 `std::env::vars`、`std::env::args` 和 `std::process::exit`，报错会说明应使用哪个替代项。
 
 ## 测试 {#testing}
 
@@ -161,7 +167,9 @@ cargo test --all-features module_name -- --nocapture
 mise --cd crates/vfox run test   # the vfox crate
 ```
 
-单元测试在同一进程中逐个运行：`.cargo/config.toml` 将 `RUST_TEST_THREADS=1`。`src/testing.rs` 中的 `mise::testing::init` 会设置 `test/` 下共用的 fixture 目录和进程环境。库测试从 `src/test.rs` 调用它，二进制测试则从 `src/main.rs` 的 `test` 模块调用。测试更改设置或环境变量时，请使用现有 guard（例如 `SettingsGuard` 和 `EnvVarGuard`），避免改动泄漏到后续测试。
+`cargo test` 在同一进程中逐个运行单元测试，`.cargo/config.toml` 设置 `RUST_TEST_THREADS=1`。`src/testing.rs` 中的 `mise::testing::init` 会将 `test/` 下的测试数据复制到测试使用的主目录 `test/home/0`，并配置进程环境。库的测试从 `src/test.rs` 调用它，二进制文件的测试从 `src/main.rs` 中的 `test` 模块调用它。
+
+`cargo nextest run --all-features` 更快，每项测试各用一个进程，每个 CPU 同时运行一个。各进程使用独立的主目录 `test/home/<slot>`，并发的测试无需共享文件。测试更改设置或环境变量时，请使用现有的守卫（如 `SettingsGuard` 和 `EnvVarGuard`），避免改动影响后续测试。
 
 `mise run test:shuffle` 会随机打乱单元测试顺序，以发现依赖执行顺序的测试。该任务需要 nightly 工具链（`cargo +nightly`），不必更改默认工具链。
 
@@ -181,27 +189,19 @@ mise run test:e2e --all              # every test except *_slow ones
 TEST_ALL=1 mise run test:e2e --all   # including *_slow tests
 ```
 
-The wrapper reduces each argument to its file name and does not anchor the
-pattern. `e2e/cli/test_version` therefore also runs `test_version_order`,
-`test_version_range`, and `test_version_update_hint`, and `e2e/tasks` runs every
-test whose name contains `tasks`, not the tests in that directory. With no
-arguments, it runs nothing. Check the `PASS:` lines to see which tests ran.
+包装程序将各参数简化为文件名，按未锚定的模式匹配。因此，`e2e/cli/test_version` 还会运行 `test_version_order`、`test_version_range` 和 `test_version_update_hint`。`e2e/tasks` 会运行所有名称包含 `tasks` 的测试。没有参数时不会运行测试。有参数却找不到匹配项时会报 `No test matches`。查看 `PASS:` 行可确认实际运行了哪些测试。
 
-通过的测试会输出一行，包含耗时和通过的断言数，例如 `PASS: cli/test_version (2s, 4 assertions)`。失败的测试会输出其全部内容，运行结束时显示 `E2E: ran 3 tests (2 passed, 1 failed)` 以及失败测试名称。设置 `E2E_SHOW_PASSING_LOGS=1` 也可显示通过测试的输出。输出按测试给定顺序打印，每个测试及其之前的测试全部完成后才会显示，而不是边运行边输出。
+通过的测试会输出一行，显示耗时和通过的断言数，例如 `PASS: cli/test_version (2s, 4 assertions)`。失败的测试会打印全部输出，运行结束时会显示 `E2E: ran 3 tests (2 passed, 1 failed), skipped 0 tests` 以及失败的测试名。将 `E2E_SHOW_PASSING_LOGS=1` 可同时查看通过测试的输出。输出按传入的测试顺序打印，等该项及前面的测试都结束后才会打印。
 
 `--all` runs up to four tests at a time; set `E2E_JOBS` to change that, or to
 run selected tests in parallel. `TEST_TRANCHE` and `TEST_TRANCHE_COUNT` split
 the full suite, as CI does.
 
-Each test runs in a fresh working directory with its own `HOME`, mise
-directories, and trusted config path, with `MISE_EXPERIMENTAL=1` set and your
-`target/debug` first on `PATH`. The host still has to provide the shells,
-compilers, and services a test uses. `MISE_E2E_DOCKER=1` runs each test inside
-`ghcr.io/jdx/mise:e2e`, the image CI runs the E2E tests in, which has those
-packages; it needs a Linux build of mise. Set `MISE_GITHUB_TOKEN` or
-`GITHUB_TOKEN` for tests that call the GitHub API; the harness passes them
-through. When a test fails, the harness keeps its directory and prints the
-path.
+测试在 300 秒内（`*_slow` 测试为 900 秒）未完成时，会与启动的所有进程一起被终止并判为失败，同时打印已产生的输出和当时仍在运行的进程。设置 `E2E_TEST_TIMEOUT_SECONDS` 或 `E2E_SLOW_TEST_TIMEOUT_SECONDS` 可以修改时限，设为 `0` 可停用时限。测试在独立进程组中运行，没有标准输入，可以通过中断运行来停止它。和 CI 一样，`E2E_MAX_ATTEMPTS` 会重试普通失败的测试，超时的测试直接结束。
+
+每项测试都在新的工作目录中运行，使用各自的 `HOME`、mise 目录和受信任的配置路径，并设置 `MISE_EXPERIMENTAL=1`，将 `target/debug` 放在 `PATH` 首位。测试使用该调试版本。如果缺少 `target/debug/mise`，会报错并提示运行 `mise run build`。要测试其他二进制文件（如发行版构建），请将路径设为 `MISE_E2E_BIN`，文件名必须是 `mise`。
+
+宿主机仍需提供测试使用的 shell、编译器和服务。`MISE_E2E_DOCKER=1` 让各测试在 `ghcr.io/jdx/mise:e2e` 中运行。该镜像与 CI 运行端到端测试时使用的相同，已含所需软件包，需要 Linux 版的 mise 构建。依次运行的测试共享容器。每次进入下一项测试前，测试框架都会终止上一次留下的进程，并清空 `/tmp`、`/root` 和 `/home`，遇到测试失败时会移除容器。可以用 `MISE_E2E_DOCKER_REUSE=0` 为每项测试分配独立容器。调用 GitHub API 的测试可设置 `MISE_GITHUB_TOKEN` 或 `GITHUB_TOKEN`，测试框架会转发它。测试失败时，框架会保留测试目录并打印其路径。
 
 Do not run files under `e2e/` directly or make them executable.
 
@@ -310,7 +310,7 @@ mise run render:help         # docs/.vitepress/cli_commands.ts
 mise run test:unit
 ```
 
-`render:usage` 会先删除 `docs/cli/` 再重新生成。如果任务中途失败，请先运行 `git restore docs/cli`，再重试。
+`render:usage` 在临时目录中生成页面，所有步骤通过后才替换 `docs/cli/`。生成失败时仍可使用原来的 `docs/cli/`。
 
 ### 编写 CLI 帮助文本 {#writing-cli-help}
 
@@ -364,18 +364,20 @@ mise run docs:build  # production build that checks every internal link and anch
 
 在 `docs/.vitepress/sidebar.ts` 中添加新页面。移动页面时，需要在 `docs/.vitepress/redirects.mjs` 中添加 `pageRedirects` 条目；将章节移到其他页面时，需要在 `docs/.vitepress/anchor-redirects.mjs` 中添加 `anchorRedirects` 条目。指南中的[移动或重命名页面](https://github.com/jdx/mise/blob/main/docs/README.md#move-or-rename-a-page)一节介绍了标题和标签的处理方式。
 
-修改页面标题、导语或页面列表后，以及 rebase 后，都要运行 `mise run render:llms`。该命令会构建 mise 并先渲染 CLI 页面；若只有 Markdown 页面发生变化，则运行 `mise exec node -- node docs/.vitepress/llms.ts`，只重新生成索引。
+修改页面标题、导语或页面列表后，以及执行 rebase 后，都请运行 `mise run render:llms`。它会先构建 mise 并生成 CLI 页面。如果只修改了 Markdown 页面，可通过 `mise exec node -- node docs/.vitepress/llms.ts` 仅重建索引。索引过期会导致 `mise run lint` 失败，`mise run lint-fix` 会重新生成索引。
+
+单元测试 `cargo test -p mise --bin mise docs_commands` 会依据 usage 规范检查 `docs/` 和 `README.md` 中 shell 代码块、未指定语言的代码块及行内代码中的每条 `mise ...` 命令，发现不存在的子命令或参数时会失败。它检查实际调用 `mise` 的命令，包括位于提示符、`sudo` 或 `env` 之后的命令，作为参数传给其他程序的 `mise` 则会跳过。输出代码块请使用 `text` 语言。Windows 上此测试会直接通过，请在 Linux 或 macOS 上运行。以 `mise` 开头但无需输入的文本（例如 mise 打印的消息）需要使用 `<!-- cli: skip -->` 注释。可将它单独放在代码块或标题上方一行，或紧接行内代码放置，中间不留空格。修改 `docs/cli/` 中的页面时，请先修正命令帮助，再运行 `mise run render`。
 
 ## Pull request 标题与描述 {#pull-request-titles-and-descriptions}
 
-PR 标题遵循 [Conventional Commits](https://www.conventionalcommits.org/)。`conventional-commits` workflow 会在 PR 创建、编辑、重新打开或更新时检查标题。PR 使用 squash 合并，因此 CI 不会检查中间提交说明，但它们也应采用相同格式。
+PR 标题遵循 [Conventional Commits](https://www.conventionalcommits.org/)。CI 不检查标题，请自行按格式编写。PR 会合并为一个提交，因此中间提交的消息同样不检查，但也应使用相同格式。
 
 ```text
 <type>[(scope)][!]: <description>
 ```
 
 | 类型       | 用途                                                            |
-| ---------- | --------------------------------------------------------------- |
+| ---------- | ------------------------------------------------------------- |
 | `feat`     | 新增面向用户的功能                                              |
 | `fix`      | 修复 mise 行为缺陷，不用于 CI、文档或基础设施问题               |
 | `perf`     | 性能改进                                                        |
@@ -389,7 +391,7 @@ PR 标题遵循 [Conventional Commits](https://www.conventionalcommits.org/)。`
 | `ci`       | CI 和自动化                                                     |
 | `revert`   | 撤销先前的更改                                                  |
 
-scope 应按受影响的命令（`install`、`use`、`exec`、`activate`）或子系统（`config`、`backend`、`env`、`task`、`vfox`、`python`、`github`、`schema`、`doctor`、`shim`、`deps`、`ci`）填写。任务运行器应使用 `task`，不要用 `run`。
+变更的作用域采用受影响的命令（`install`、`use`、`exec`、`activate`）或子系统（`config`、`backend`、`env`、`task`、`vfox`、`python`、`github`、`release`、`completions`、`http`、`schema`、`doctor`、`shim`、`core`、`deps`、`ci`）。任务运行器的作用域为 `task`，避免写成 `run`。
 
 描述以小写字母或 `CLI`、`PGO` 这样的缩写开头，并使用祈使语气，例如写 `add`，不要写 `added`。破坏性更改应在类型或 scope 后添加 `!`。
 
@@ -424,7 +426,7 @@ registry: add twg (http:twg)
 
 在 `Cargo.toml` 中使用满足需求的最宽松版本约束：例如使用 `"1"` 而不是 `"1.2.3"`；对于尚未达到 1.0 的 crate，使用 `"0.12"`。常规依赖更新只应修改 `Cargo.lock`。运行 `cargo update -p <crate> --precise <version>`，并从 lockfile 中移除无关改动。
 
-CI 会使用以下工具检查依赖，而项目的 `mise.toml` 不会安装它们。具体参数见 [test-impl.yml](https://github.com/jdx/mise/blob/main/.github/workflows/test-impl.yml)。
+CI 使用这些工具检查依赖。`mise.toml` 将 cargo-deny 列为延迟安装的工具，首次运行时 `mise x` 会安装它。cargo-machete 和 cargo-msrv 需要自行安装。确切的参数见 [test-impl.yml](https://github.com/jdx/mise/blob/main/.github/workflows/test-impl.yml)。
 
 ```sh
 mise x -- cargo-deny check       # advisories, bans, licenses, and allowed sources
@@ -464,7 +466,7 @@ mise 如何选择后端，请参阅[后端](/dev-tools/backends/)。
 
 ## CI 与发布 {#ci-and-releases}
 
-CI 会在 Linux、macOS 和 Windows 上构建并测试，在 Linux 上按批次并行运行完整 E2E 套件，同时检查 Clippy、依赖、最低 Rust 版本和 PR 标题。`registry/` 下的改动还会针对新增或修改的条目运行 `mise test-tool`。
+CI 会在 Linux、macOS 和 Windows 上构建并测试，在 Linux 上分组并行运行整套端到端测试，并检查 Clippy、依赖和最低 Rust 版本。`registry/` 有变更时，还会对新增或修改的条目运行 `mise test-tool`。
 
 mise 版本采用 CalVer（`YYYY.M.PATCH`），发布流程由自动化完成。每次推送到 `main` 以及每天一次，release-plz workflow 都会创建发布 PR；该 PR 合并后即发布新版本。不要在本地运行 `mise run release-plz`。
 

@@ -28,7 +28,7 @@ mise.run、Windows [PowerShell 脚本](#windows-script)、packslip 和 [GitHub R
 curl -fsSL https://mise.run | sh
 ```
 
-脚本会将可执行文件安装到 `~/.local/bin/mise`。该目录无需预先位于 `PATH` 中：[启用 mise](/shell-setup.html)后，mise 会自行将其目录加入 `PATH`。若要指定其他路径（其父目录必须允许当前用户写入）：
+脚本需要 `curl` 或 `wget`、`tar`，以及 `shasum` 或 `sha256sum`。它会将可执行文件安装到 `~/.local/bin/mise`。[激活 mise](/shell-setup.html) 后，mise 会将自己的目录加入 `PATH`，因此无需提前设置该路径。要选择其他路径，请确保当前用户可写入其父目录：
 
 ```sh
 curl -fsSL https://mise.run | MISE_INSTALL_PATH="$HOME/bin/mise" sh
@@ -72,14 +72,14 @@ curl -fsSL https://mise.run/fish | sh
 脚本读取以下环境变量，而非 TOML 设置：
 
 | 变量                                   | 作用                                                                                                                                                            |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MISE_INSTALL_PATH`                    | 可执行文件路径，默认为 `~/.local/bin/mise`。                                                                                                                    |
 | `MISE_VERSION`                         | 要安装的发行版，例如 `v2026.10.4`。设置后会跳过发行时间延迟。                                                                                                  |
 | `MISE_SELF_UPDATE_MINIMUM_RELEASE_AGE` | 跳过新于指定时间的版本：整数加 `s`、`m`、`h`、`d` 或 `w`，例如 `7d`；`0s` 表示不延迟。未设置时依次回退到 `MISE_MINIMUM_RELEASE_AGE` 和 `24h`。                 |
 | `MISE_INSTALL_SKIP_IF_EXISTS`          | 设为 `1` 时，如果安装路径中的可执行文件已是所选版本，则跳过下载。                                                                                               |
 | `MISE_INSTALL_MUSL`                    | 设为 `1` 时，安装静态 musl 构建版本。                                                                                                                          |
 | `MISE_INSTALL_OS`、`MISE_INSTALL_ARCH` | 覆盖自动检测的平台，例如设为 `MISE_INSTALL_ARCH=x64` 可在 Apple silicon 上安装 Intel 构建版本。架构值追加 `-musl` 可安装 musl 版本。                            |
-| `MISE_INSTALL_EXT`                     | 归档格式，可选 `tar.zst` 或 `tar.gz`。检测到 `zstd` 时默认为 `tar.zst`。                                                                                       |
+| `MISE_INSTALL_EXT` | 归档格式，可选 `tar.zst` 或 `tar.gz`。已安装 `zstd` 且 `tar` 支持读取时（bsdtar 或 GNU tar 1.31 及以上版本），默认采用 `tar.zst`。其他情况采用 `tar.gz`。 |
 | `MISE_INSTALL_FROM_GITHUB`             | 设为 `1` 时，仅从 GitHub Releases 下载，不会先尝试 mise.jdx.dev。                                                                                                 |
 | `MISE_INSTALL_HELP`                    | 设为 `0` 时，安装后不显示激活提示。                                                                                                                             |
 | `MISE_DEBUG`、`MISE_QUIET`             | 设为 `1` 时，分别显示调试信息或仅显示错误。                                                                                                                     |
@@ -114,6 +114,10 @@ sh ./install.sh
 - `linux-armv7-musl`
 
 除了这些版本，[GitHub Releases](#github-releases) 还提供 `windows-x64` 和 `windows-arm64`。
+
+::: warning FreeBSD 构建仅在编译成功时提供
+如果编译成功，发行版也会包含面向 FreeBSD 13 或更新版本的 `freebsd-x64` 构建。该构建通过交叉编译生成，mise 的测试不会运行它。构建失败时，发行版仍会发布。安装脚本不会自动选择它，请从 [GitHub Releases](https://github.com/jdx/mise/releases) 下载，或[用 Cargo 从源码构建](#cargo)。`mise self-update` 可以更新这个构建，但目标发行版没有 FreeBSD 构建时会失败。如遇问题，请在 [Discussion](https://github.com/jdx/mise/discussions) 中报告。
+:::
 
 `linux-x64`、`linux-arm64` 和 `linux-armv7` 构建版本采用动态链接，需要 glibc 2.18 或更新版本。`-musl` 构建版本是静态链接，不依赖 glibc；可用于 Alpine Linux 等 musl 系统，也可用于 glibc 版本较旧的系统。
 
@@ -315,13 +319,19 @@ irm https://mise.run/powershell | iex
 该脚本只需要 PowerShell 5.1 或更新版本，无需 POSIX Shell。它会将官方发行版安装到 `~\.local\bin`，并把 `mise-shim.exe` 放在 `mise.exe` 旁边；安装前会使用 GitHub Releases 发布的 `SHASUMS256.txt` 校验 zip 文件。脚本会将该目录添加到当前用户的 `Path`（无需管理员权限）。再次运行即可升级 mise。在 MSYS2 或 Git Bash 中，请通过
 `powershell.exe -NoProfile -Command "irm https://mise.run/powershell | iex"`.
 
+与[安装脚本](#mise-run)一样，未设置 `MISE_VERSION` 时，它会选择运行前至少 24 小时发布的最新稳定版。它读取以下环境变量：
+
 | 变量                       | 作用                                                         |
-| -------------------------- | ------------------------------------------------------------ |
-| `MISE_VERSION`             | 安装指定版本，而非最新版本                                   |
-| `MISE_INSTALL_PATH`        | `mise.exe` 的路径（默认为 `~\.local\bin\mise.exe`）         |
-| `MISE_INSTALL_MODIFY_PATH` | 设为 `0` 时不修改当前用户的 `Path`                           |
-| `MISE_INSTALL_SHIMS_PATH`  | 设为 `1` 时也将 shims 目录添加到当前用户的 `Path`            |
-| `MISE_INSTALL_FROM_GITHUB` | 设为 `1` 时从 GitHub Releases 下载，而不是 mise.jdx.dev       |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `MISE_VERSION`                         | 要安装的发行版，例如 `2026.10.4`。设置后会跳过发行时间延迟。                                                                                                  |
+| `MISE_SELF_UPDATE_MINIMUM_RELEASE_AGE` | 跳过比指定时长更新的发行版，例如 `7d`，用 `0s` 则不限。默认回退到 `MISE_MINIMUM_RELEASE_AGE`，再回退到 `24h`。 |
+| `MISE_INSTALL_PATH` | `mise.exe` 的路径。默认为 `~\.local\bin\mise.exe`。 |
+| `MISE_INSTALL_ARCH` | 使用 `x64` 或 `arm64` 覆盖自动检测的架构。 |
+| `MISE_INSTALL_MODIFY_PATH` | 设为 `0` 可保留用户 `Path` 的原有值。 |
+| `MISE_INSTALL_SHIMS_PATH` | 设为 `1` 时，还会把 shims 目录加入用户 `Path`。 |
+| `MISE_INSTALL_FROM_GITHUB`             | 设为 `1` 时，仅从 GitHub Releases 下载，不会先尝试 mise.jdx.dev。                                                                                                 |
+| `MISE_INSTALL_HELP`                    | 设为 `0` 时，安装后不显示激活提示。                                                                                                                             |
+| `MISE_DEBUG`、`MISE_QUIET` | 设为 `1` 时，分别输出额外信息或仅输出错误。 |
 
 ### winget {#windows-winget}
 
@@ -361,6 +371,8 @@ choco install mise
 ```
 
 哈希值必须与 `SHASUMS256.txt` 中 `./mise-v2026.10.4-windows-x64.zip` 对应的值一致；PowerShell 会以大写形式输出哈希值。如果已安装 `minisign`，也可以按照[手动下载](#github-releases)一节中的说明验证 `SHASUMS256.txt` 的签名。然后解压 `mise\bin` 目录，其中包含 `mise.exe` 和 `mise-shim.exe`，并将该目录加入 `Path`。请将这两个文件放在一起：mise 会复制 `mise-shim.exe` 来创建 shims。
+
+手动将 `mise.exe` 放到 `Path` 后，还需激活 mise。[PowerShell 脚本](#windows-script)会提醒执行这一步，手动安装时请自行设置 [PowerShell 激活](/shell-setup.html#powershell)，或按 [Windows shell](/shell-setup.html#windows) 的说明将 shims 目录加入 cmd.exe 的 `Path`。
 
 ## 语言包管理器 {#language-package-managers}
 
@@ -437,6 +449,8 @@ mkdir -p ~/.local/bin
 install -m 755 ./mise ~/.local/bin/mise
 ~/.local/bin/mise --version
 ```
+
+然后[在 shell 中激活 mise](/shell-setup.html)，让配置中的工具出现在 `PATH` 上。
 
 ## 验证可执行文件 {#verify-the-executable}
 

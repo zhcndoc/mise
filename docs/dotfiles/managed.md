@@ -22,12 +22,9 @@ socialDescription: "从你维护的来源链接、复制或渲染 dotfiles。"
 
 相对 `source` 路径以声明该条目的配置文件所在目录为起点。例如，`~/.config/mise/config.toml` 中的 `source = "ssh/config"` 指向 `~/.config/mise/ssh/config`。像上例 `~/.config/nvim` 条目这样的字符串值表示来源，并使用 [`dotfiles.default_mode`](/configuration/settings.html#dotfiles.default_mode) 指定的模式。
 
-To check your work, preview with `mise dot apply --dry-run` (add `--verbose`
-to see content diffs) or [`mise dot diff`](/cli/dotfiles/diff.html), apply with
-`mise dot apply`, and confirm with
-[`mise dot status`](/cli/dotfiles/status.html). Apply skips targets that
-already match. `mise dot diff` 会读取配置中声明的所有条目，而不仅是通过 `mise dot add` 创建的条目。它会显示每个将发生变化的目标的差异。如果没有需要更改的内容，整文件条目会显示 `files: all files are applied`，[编辑条目](/dotfiles/edits.html)会显示 `edits: all edits are applied`；`track` 条目会跳过，因为它们由 [`mise dot history diff`](/cli/dotfiles/history/diff.html) 处理。
-[reference](/dotfiles/reference.html#entry-keys) lists every entry key.
+可先用 `mise dot apply --dry-run`（加上 `--verbose` 可查看内容差异）或 [`mise dot diff`](/cli/dotfiles/diff.html) 预览，再用 `mise dot apply` 应用，最后用 [`mise dot status`](/cli/dotfiles/status.html) 确认。应用会跳过已匹配的目标。[参考](/dotfiles/reference.html#entry-keys)列出了每个条目键。
+
+`mise dot diff` 会读取配置中声明的所有条目，包括通过 `mise dot add` 之外的方式创建的条目。它会打印每个待更改目标的差异。没有差异时，整文件条目显示 `files: all files are applied`，[编辑](/dotfiles/edits.html)显示 `edits: all edits are applied`。`track` 条目会跳过，由 [`mise dot history diff`](/cli/dotfiles/history/diff.html) 检查。
 
 ## 模式 {#modes}
 
@@ -58,6 +55,61 @@ already match. `mise dot diff` 会读取配置中声明的所有条目，而不�
 ::: warning 复制内容不会反向同步
 应用 `copy` 条目会覆盖直接在目标文件中进行的更改。请先使用 `mise dot add` 将更改保存到来源；详见[接管文件并捕获编辑](#capturing-changes)。
 :::
+
+## 接管文件并捕获编辑 {#capturing-changes}
+
+若要开始管理已有文件，请运行 [`mise dot add`](/cli/dotfiles/add.html)：
+
+```sh
+mise dot add ~/.inputrc
+```
+
+mise 会将文件移动到 `dotfiles.root` 下的来源路径（`~/.dotfiles/.inputrc`），在全局配置中添加条目并应用它。默认使用 `symlink` 模式，因此 `~/.inputrc` 会变成指向已移动文件的链接。如果来源位于另一文件系统，mise 会改为复制文件，并保留符号链接和权限。
+
+- `--mode copy` 会在目标处保留普通文件。`--mode` 接受 `symlink`、`symlink-each`、`copy` 或 `template`。
+- `--source <path>` 使用指定来源，而不是 `dotfiles.root` 下的来源。相对路径以当前目录为起点；如果来源位于配置文件所在目录中，条目会记录相对于该目录的路径，否则记录绝对路径。
+- `--no-apply` 会将文件复制到来源位置并写入条目，原始文件可留待审查。来源仍会被写入。如果来源已存在且内容不同，`add` 会用当前文件覆盖它。只有在终端中才会先询问，`--force` 或 `--yes` 可跳过提示。
+- `--dry-run` 打印来源和配置变更，不实际执行。无论内容是否与来源相同，每个存在的目标都会打印一行 `cp`。添加前，请自行比较已有来源与当前文件。
+
+条目会写入全局配置，或写入 [`write_targets.dotfiles`](/configuration/settings.html#write_targets.dotfiles) 指定的文件。使用 `--local` 可写入项目配置，使用 `--path` 可指定其他文件。对于可推断的来源和默认 `symlink` 模式，`add` 会省略相应配置，因此上例会写入 `"~/.inputrc" = {}`。通过 `--mode` 传入的模式总会写入配置。
+
+如果直接编辑了复制模式的目标，请再次对其运行 `mise dot add`，将更改保存回来源：
+
+```sh
+$EDITOR ~/.config/starship.toml
+mise dot add ~/.config/starship.toml
+```
+
+`mise dot add` 不会捕获 `template` 目标，因为渲染后的文件会覆盖来源中的模板代码及其 `exec()` 输出；请改为编辑来源。传入 `--force` 仍会覆盖来源。
+
+`mise dot add --changed` updates the sources of every changed regular file
+managed in `copy` mode, including the files a copy-mode
+[group](/dotfiles/groups.html) discovers in its tree. Each file's config must
+be trusted. It skips other directory copies, symlinks, templates, and inline
+content.
+
+A target inside a [group](/dotfiles/groups.html#adding-files-to-a-group)'s
+tree is captured into that group's root instead, without a new entry.
+
+[`mise dot edit <target>`](/cli/dotfiles/edit.html) 会在编辑器中打开目标的来源。传入 `--apply` 时，退出编辑器后会应用目标。对于跟踪或[仅管理权限](#permissions)的条目，它会打开文件本身。对于[行内 `content`](#inline-content)、`absent` 条目或没有来源文件的编辑，它会打开声明所在的配置文件。如果目标尚未受管理，它会先询问，再按 `mise dot add --no-apply` 的方式添加它（`--yes` 可跳过询问）。
+
+## Conflicts {#conflicts}
+
+A `symlink` or `symlink-each` entry never replaces a real file or directory
+where a link should go, or a directory where a file should go. Apply stops
+and lists the conflicting paths; `mise dot apply --force` replaces them. A
+real file needs `--force` even when its contents and permissions match the
+source. To keep the file's content instead, [adopt it](#capturing-changes)
+with `mise dot add`. An existing symlink that points elsewhere is repointed
+without `--force`.
+
+`copy`、`template` 或行内 `content` 条目无需 `--force` 即可覆盖目标内容，也会将目标处的符号链接替换为普通文件。如果预期为复制、模板或行内文件的位置已有目录，或预期为目录副本的位置已有文件，仍属于冲突，需要 `--force`。
+
+如果 `apply` 即将覆盖上次由 mise 写入后又被手动编辑过的 `template` 或 `copy` 目标，会先发出警告，你可以把改动转入来源。对于 `copy` 目标，`--dry-run` 和确认列表也会作出标记。mise 未记录的文件（如早于条目创建的文件）不会触发警告。[dotfile 组](/dotfiles/groups.html)之外的目录 `copy` 不逐个记录文件，因此不会检查其文件。更改目标使用的来源前，请检查 `mise dot diff`。
+
+在没有终端的情况下（例如脚本、未使用 `ssh -t` 的 SSH 会话或代理 shell），如果 `copy` 目标与来源内容不同且文件未被[跟踪](/dotfiles/history.html)，`apply` 无法在覆盖前询问确认，因为 `mise dot undo` 无法恢复未跟踪的更改。此时命令会停止并提示使用 `--yes`；传入该选项即可替换内容。已与来源一致的副本和已跟踪文件会直接应用，无需确认。
+
+[Edit entries](/dotfiles/edits.html#conflicts) apply without `--force`.
 
 ## 仅在文件不存在时创建 {#create-if-missing}
 
@@ -219,7 +271,7 @@ mise 会先写入依赖项，再渲染或读取依赖它们的条目。没有设
 "~/.ssh/config" = { permissions = "0600" }
 ```
 
-对于主目录之外的路径，或需要指定所有者和组的路径，请改用 [`[bootstrap.files]`](/bootstrap/files.html#permissions-without-content)。
+如果路径位于主目录之外，或需要设置所有者和用户组，请使用 [`[bootstrap.files]`](/bootstrap/files.html#permissions-without-content)。该配置也接受 `permissions` 作为 `mode` 的别名。
 
 仅权限目标不存在时，应用操作会发出警告并跳过该目标；`status` 会将其计为 `applied`，原因是 `target absent; permissions not applied`，因此 `mise dot status --missing` 不会失败。同一次应用中由其他条目创建的目录仍会设置其权限。mise 不会跟随目标处的符号链接：`status` 会报告该链接，应用操作会发出警告并跳过；如果 mise 运行期间该路径被替换为链接，也会拒绝操作。`mise dot edit` 不会创建缺失的仅权限目标，`mise dot unapply` 也不会移除该目标。
 
@@ -310,6 +362,8 @@ variants = [{ os = "macos" }]
 
 mise 会在源目录中运行 `git ls-files`。被忽略和未跟踪的文件不会受到影响；从索引中移除文件后，下次应用会移除对应的 `symlink-each` 链接。`exclude` 还可以进一步筛选 Git 文件列表。Git manifest 需要目录来源，并使用 `symlink-each` 或 `copy` 模式。
 
+Git 的 `safe.directory` 检查仍然启用。如果来源仓库属于另一用户，需要先将它加入 Git 配置的 `safe.directory`，否则会报错。
+
 ### 可见的来源名称 {#dot-prefix}
 
 在 `symlink-each` 或目录 `copy` 条目中设置 `dot_prefix = true`，可让 dotfiles 仓库中的文件保持可见。与 GNU Stow 的 `--dotfiles` 选项类似，路径中每个名为 `dot-<name>` 的组件都会部署为 `.<name>`，其他名称保持不变：
@@ -345,7 +399,7 @@ variants = [
 ]
 ```
 
-目标变体适用于 `copy`、`symlink`、`symlink-each`、`template` 和 [`absent`](#absent)。每个变体可按 `os` 选择机器（也可指定架构，例如 `os = "macos/arm64"`），按 `profile` 选择机器（即通过 `-E` 或 `MISE_ENV` 选择的[配置环境](/configuration/environments.html)），或设置 `default = true`。匹配项中最具体的变体优先；得分并列会使条目无效；如果机器没有匹配任何变体且未设置默认项，则会跳过该条目。评分规则见[变体选择器参考](/dotfiles/reference.html#variant-selectors)。
+目标变体支持所有部署模式以及[仅管理权限](#permissions)的条目。行内 `content` 的变体只能用于筛选。各变体通过 `os`（可附带架构，如 `os = "macos/arm64"`）、`profile`（由 `-E` 或 `MISE_ENV` 选中的[配置环境](/configuration/environments.html)）或 `default = true` 选择机器。最具体的匹配项优先，多个同等具体的匹配项会使条目无效。没有匹配项且未设置默认项时，该机器会跳过条目。评分规则见[变体选择器](/dotfiles/reference.html#variant-selectors)。
 
 变体中的 `target` 会覆盖表键。每个变体都提供 `target` 时，表键可以使用逻辑名称，如上例所示。否则，表键必须是绝对目标路径或相对于主目录的路径。每个目标都必须是绝对路径或以 `~/` 开头。
 
@@ -408,8 +462,6 @@ variants = [{ profile = "work" }]
 
 `MISE_ENV=ssh` 会跳过 `~/.ssh/work_key`，而 `MISE_ENV=ssh,work` 会创建该链接。
 
-`profile` 可以指定 `MISE_ENV` 列表中任意位置的一个环境名称。
-
 代码块、行和合并编辑不接受 `variants`，dotfile 条目也不接受 `env` 键；若配置了这些键，mise 会发出警告并忽略。若要仅对某种环境组合应用编辑、钩子或其他配置，请为该组合创建独立配置文件，例如 `mise.ssh-work.toml`，并与其他环境一起选择：`MISE_ENV=ssh,work,ssh-work`。
 
 To give a whole set of entries to one operating system, put them in a
@@ -433,64 +485,18 @@ dotfiles.relative_symlinks = true
 
 条目的 `relative` 键会覆盖此设置，且 `relative = true` 只能用于 `symlink` 或 `symlink-each`。启用相对链接后，下次应用会将指向同一来源的绝对链接改为相对链接；关闭此设置时，仍能到达来源的现有相对链接会保留。Windows 会忽略此选项，因为目录链接使用 junction，无法采用相对路径。
 
-## 接管文件并捕获编辑 {#capturing-changes}
+## 从 Git worktree 创建链接 {#main-checkout}
 
-若要开始管理已有文件，请运行 [`mise dot add`](/cli/dotfiles/add.html)：
+从链接的 Git worktree 应用的链接指向该 worktree，移除 worktree 后链接就会失效。在 `symlink` 或 `symlink-each` 条目中设置 `main_checkout = true`，可链接到仓库主检出目录中的同一相对路径：
 
-```sh
-mise dot add ~/.inputrc
+```toml
+[dotfiles]
+"~/.config/mise/config.toml" = { source = "mise.global.toml", main_checkout = true }
 ```
 
-mise 会将文件移动到 `dotfiles.root` 下的来源路径（`~/.dotfiles/.inputrc`），在全局配置中添加条目并应用它。默认使用 `symlink` 模式，因此 `~/.inputrc` 会变成指向已移动文件的链接。如果来源位于另一文件系统，mise 会改为复制文件，并保留符号链接和权限。
+从 `~/src/project` 的链接 worktree `~/src/project-wt` 应用时，此配置会将 `~/.config/mise/config.toml` 链接到 `~/src/project/mise.global.toml`。来源仍按通常方式解析，相对路径以声明所在的配置目录为基准，通配符匹配 worktree 中的文件。之后 mise 会将各路径中的 worktree 替换为主检出目录。链接 worktree 之外的来源会按原路径链接，例如从主检出目录本身应用时。
 
-- `--mode copy` keeps a regular file at the target; `--mode` takes any mode.
-- `--source <path>` 使用指定来源，而不是 `dotfiles.root` 下的来源。相对路径以当前目录为起点；如果来源位于配置文件所在目录中，条目会记录相对于该目录的路径，否则记录绝对路径。
-- `--no-apply` 会将文件复制到来源并写入条目，但不更改原文件，方便先检查两者。它仍会写入来源：如果来源已存在且内容不同，`add` 会用当前文件覆盖来源，并且只会在终端中先询问（`--force` 或 `--yes` 可跳过提示）。对于每个已存在的目标，`--dry-run` 都会打印一条 `cp` 命令，无论其内容是否已与来源一致；因此添加前请自行比较已有来源与当前文件。
-- `--dry-run` prints the source and config changes without making them.
-
-条目会写入全局配置，或写入 [`write_targets.dotfiles`](/configuration/settings.html#write_targets.dotfiles) 指定的文件。使用 `--local` 可写入项目配置，使用 `--path` 可指定其他文件。对于可推断的来源和默认 `symlink` 模式，`add` 会省略相应配置，因此上例会写入 `"~/.inputrc" = {}`。通过 `--mode` 传入的模式总会写入配置。
-
-如果直接编辑了复制模式的目标，请再次对其运行 `mise dot add`，将更改保存回来源：
-
-```sh
-$EDITOR ~/.config/starship.toml
-mise dot add ~/.config/starship.toml
-```
-
-`mise dot add` 不会捕获 `template` 目标，因为渲染后的文件会覆盖来源中的模板代码及其 `exec()` 输出；请改为编辑来源。传入 `--force` 仍会覆盖来源。
-
-`mise dot add --changed` updates the sources of every changed regular file
-managed in `copy` mode, including the files a copy-mode
-[group](/dotfiles/groups.html) discovers in its tree. Each file's config must
-be trusted. It skips other directory copies, symlinks, templates, and inline
-content.
-
-A target inside a [group](/dotfiles/groups.html#adding-files-to-a-group)'s
-tree is captured into that group's root instead, without a new entry.
-
-[`mise dot edit <target>`](/cli/dotfiles/edit.html) opens the target's source
-in your editor, and `--apply` applies the target when the editor exits. For a
-tracked or permissions-only entry it opens the file itself, and for inline
-`content`, an `absent` entry, or an edit without a source file it opens the
-config file that declares it. For a target that is not managed yet, it first
-adds it the way `mise dot add --no-apply` does, after asking (`--yes` skips
-the question).
-
-## Conflicts {#conflicts}
-
-A `symlink` or `symlink-each` entry never replaces a real file or directory
-where a link should go, or a directory where a file should go. Apply stops
-and lists the conflicting paths; `mise dot apply --force` replaces them. A
-real file needs `--force` even when its contents and permissions match the
-source. To keep the file's content instead, [adopt it](#capturing-changes)
-with `mise dot add`. An existing symlink that points elsewhere is repointed
-without `--force`.
-
-`copy`、`template` 或内联 `content` 条目无需 `--force` 即可覆盖目标内容，并会将目标位置的符号链接替换为文件。目录若位于复制、模板或内联文件的目标位置，或文件位于目录复制的目标位置，仍会视为冲突，需要 `--force`。如果 `apply` 即将覆盖自 mise 上次写入后被你修改过的 `template` 或 `copy` 目标，会先发出警告，方便你将修改移入来源。对于 `copy` 目标，试运行和确认清单中也会将其标出。对于 mise 没有记录的文件（例如配置该条目之前就存在的文件），不会发出警告。不属于 [dotfile 组](/dotfiles/groups.html)的目录 `copy` 没有逐文件记录，因此不会检查其中的文件。更改目标来源前，请先运行 `mise dot diff` 检查差异。
-
-在没有终端的情况下（例如脚本、未使用 `ssh -t` 的 SSH 会话或代理 shell），如果 `copy` 目标与来源内容不同且文件未被[跟踪](/dotfiles/history.html)，`apply` 无法在覆盖前询问确认，因为 `mise dot undo` 无法恢复未跟踪的更改。此时命令会停止并提示使用 `--yes`；传入该选项即可替换内容。已与来源一致的副本和已跟踪文件会直接应用，无需确认。
-
-[Edit entries](/dotfiles/edits.html#conflicts) apply without `--force`.
+链接使用主检出目录中的副本，所以来源必须存在于那里。在 worktree 分支新增的文件要进入主检出目录才能链接。mise 从磁盘读取 worktree 的 Git 元数据，无需运行 Git 命令。裸仓库的 worktree 没有主检出目录，mise 会发出警告并按声明的路径链接。
 
 ## Unapply {#unapplying}
 
@@ -511,10 +517,12 @@ mise recorded about earlier applies to decide what each entry owns:
 | `symlink`                               | 仅当链接仍指向配置的来源时，移除该链接。                                                       |
 | `symlink-each`                          | 移除来源到目标的精确链接，包括来源已删除后留下的失效链接；其他文件保留。                         |
 | `copy` 文件、`template`、内联内容        | 仅当文件内容仍匹配时移除。目标已更改时需要 `--force`。                                         |
-| `copy` 目录                             | 逐个移除匹配文件。未托管文件会保留，目录仅在变空后移除。                                       |
+| `copy` 目录 | 逐个移除匹配的文件，保留非托管文件。 |
 | 仅 `permissions`                       | 不移除内容。                                                                                  |
 | `absent`                                | 不移除内容。mise 不会重新创建它已删除的文件。                                                  |
 | 代码块和行编辑                          | 移除带标记的代码块。普通行没有标记，需要 `--force`。合并的键会保留。                            |
+
+`symlink-each` 或 `copy` 目录条目移除文件时，也会移除其目标下由 mise 创建且现在为空的目录。你创建的目录即使为空也会保留。旧版 mise 部署的目标，从升级后第一次通过 `mise dot apply` 应用该处条目时开始跟踪，即使无需更改也是如此。在此之前，因移除操作而变空的目录都会被移除。开始跟踪后，已经包含 mise 所部署内容的目录会被视为由 mise 管理。
 
 移除 `symlink`、`copy`、`template` 或内联 `content` 目标时，mise 创建的父目录也会在变为空目录后随之移除。mise 写入目标前就已存在、包含其他文件或仍被其他条目使用的目录会保留。mise 只会删除物理位置位于主目录内的目录，绝不会删除主目录本身或其外部的内容，也不会通过符号链接父目录越界删除。
 
@@ -524,7 +532,9 @@ mise recorded about earlier applies to decide what each entry owns:
 
 ## 主目录之外的文件 {#root-owned-files}
 
-mise 始终以当前运行用户的身份写入 dotfiles，不会使用 `sudo`。`/etc/hosts` 这类目标只有在 mise 以 root 身份运行时才可用，例如在容器中；否则应用时会因权限错误而失败。普通用户若要管理整个 root 所有的文件，可改在 [`[bootstrap.files]`](/bootstrap/files.html) 下声明；文件系统拒绝更改时，该功能会使用 root 权限重试。代码块和行编辑没有相应的提权机制，因此编辑 `/etc/hosts` 这类 root 所有的文件仍需以 root 身份运行 mise。
+mise 以运行它的用户身份写入 dotfiles，全程不使用 `sudo`。`/etc/hosts` 等目标只有在 mise 以 root 身份运行时才能写入，例如在容器中。否则 apply 会因权限不足而失败。要以普通用户身份管理 root 所有的文件，可以用 [`[bootstrap.files]`](/bootstrap/files.html) 声明。文件系统拒绝更改时，它会以 root 权限重试，并可写入整个文件或只维护其中的[一个代码块](/bootstrap/files.html#blocks)。`[dotfiles]` 的代码块或单行编辑没有这一重试机制，因此编辑 root 所有的文件时仍需以 root 运行 mise。
+
+与 [`[bootstrap.files]`](/bootstrap/files.html) 一样，mise 以 root 运行时，只有符号链接位于 root 所有且其他用户均不可写的目录下，才会沿它访问目标的上级目录。其他作为父目录的符号链接都会被拒绝，因为控制该链接的用户有可能改变 root 写入、编辑或删除的目标文件。`mise dot status` 和 apply 会报告目标路径经过的符号链接，apply 和 unapply 会对该条目报错。请声明解析后的路径。以其他用户运行时，mise 会正常跟随父目录的符号链接，因此 `~/.config` 仍可以是链接。
 
 ## 托管 mise 配置本身 {#self-managing-mise-config}
 
@@ -559,3 +569,10 @@ links needs `--force`. Turning the setting off again changes only what new
 files get: links already in place stay links, and `mise dot unapply` of a
 `symlink-each` entry that holds links needs `--force` unless the setting is
 on.
+
+## 另请参阅 {#see-also}
+
+- [组](/dotfiles/groups.html)可部署目录树并按机器选择其内容。
+- [编辑文件的一部分](/dotfiles/edits.html)介绍如何在无需管理整个文件的情况下编辑代码块、单行或合并键。
+- [Dotfiles 历史](/dotfiles/history.html)保存原位编辑的文件版本。
+- [Dotfiles 参考](/dotfiles/reference.html)列出了各条目键，以及各模式支持的键。

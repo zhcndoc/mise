@@ -119,45 +119,6 @@ port = "auto"
 COCKROACH_CONSOLE = "http://127.0.0.1:{{ env.CRDB_HTTP_PORT }}"
 ```
 
-### 自动端口 {#automatic-ports}
-
-设置 `port = "auto"`，即可在主检出目录和链接的 worktree 中运行相同 daemon，而无需手动分配端口：
-
-```toml
-[daemons.postgres]
-preset = "postgres"
-version = "18"
-port = "auto"
-```
-
-主检出目录使用预设默认端口 `5432`。在链接的 worktree 中，mise 会根据项目根路径计算偏移量。`PGPORT` 和 `DATABASE_URL` 等连接变量会采用解析后的端口，因此应用配置在每个检出目录中都无需更改。
-
-mise 加载配置时就会解析自动端口，因此 daemon 启动前，`mise env` 和 `mise exec` 已会显示这些端口。mise 不会查找空闲端口，也不会在端口被占用时更换端口；详见[端口冲突](#port-conflicts)。
-
-自定义 daemon 没有默认端口，因此请使用表格形式并指定 `base`：
-
-```toml
-[daemons.api]
-run = "exec npm run dev -- --port $API_PORT"
-port = { auto = true, base = 3000 }
-```
-
-mise 会将解析后的端口导出为 `API_PORT`；详见[端口变量](#port-variables)。此示例假设应用的 `dev` 脚本接受 `--port` 参数。主检出目录使用 `3000`，链接的 worktree 使用 `3001` 至 `3511` 范围内的端口。固定的 `ready_port` 不会跟随自动端口变化，因此请省略它，或使用会读取解析后端口的就绪检查。
-
-| 选项     | 含义                                      | 默认值                                                 |
-| -------- | ----------------------------------------- | ------------------------------------------------------ |
-| `auto`   | 启用自动端口，必须设为 `true`。             | 表格形式中必填                                         |
-| `base`   | 主检出目录使用的端口                      | 预设默认端口；自定义 daemon 必填                       |
-| `stride` | worktree 槽位之间的间隔                    | `1`                                                    |
-
-共有 511 个 worktree 槽位。使用默认间隔时，链接的 worktree 中 PostgreSQL 使用 `5433` 至 `5943`，Redis 使用 `6380` 至 `6890`。如果服务会绑定一段连续端口，请将 `stride` 设为该范围的大小，例如 `port = { auto = true, base = 3000, stride = 10 }`。这样不同槽位之间会间隔 10 个端口，但无法避免两个项目分配到同一槽位。如果解析后的端口超过 `65535`，加载配置会失败。
-
-### 端口变量 {#port-variables}
-
-带有整数或自动 `port` 的自定义 daemon 会导出 `<NAME>_PORT`。mise 会将 daemon 名称转成大写，并将标点替换为下划线：`[daemons.api]` 导出 `API_PORT`，`[daemons.web-ui]` 导出 `WEB_UI_PORT`。预设则会使用解析后的端口导出自身连接变量，例如 `PGPORT` 和 `REDIS_URL`。这些变量可通过 `mise env`、`mise exec` 和 daemon 自身的进程环境获取。显式设置的 `[env]` 值优先于这些变量。
-
-如果 daemon 名称以数字开头，或两个名称转换后得到相同变量（`web-ui` 和 `web_ui`），mise 会发出警告，并且不会为它们导出 `<NAME>_PORT` 或 `<NAME>_URL`。Daemon 仍会运行，pitchfork 也仍会在进程中设置 `$PORT`。预设自己的变量优先于派生变量，因此自定义 daemon 的 `<NAME>_PORT` 与预设命名端口变量冲突时，会以预设变量为准。
-
 ### 自定义 daemon 的命名端口 {#named-ports-on-custom-daemons}
 
 `run` 或 `task` daemon 可以声明自己的多个端口，例如会发布多个端口的 Docker Compose 服务栈。每个端口都需要名称；自动分配端口还必须设置 `base`，因为自定义 daemon 没有可供采用的预设默认端口：
@@ -176,6 +137,45 @@ ports.db = { auto = true, base = 5432 }
 APP_PORT = "{{ env.STACK_APP_PORT }}"
 DB_PORT = "{{ env.STACK_DB_PORT }}"
 ```
+
+命名端口与预设中的端口采用相同的冲突检测。
+
+### 自动端口 {#automatic-ports}
+
+设置 `port = "auto"`，即可在主检出目录和链接的 worktree 中运行同一守护进程，无需手动分配端口：
+
+```toml
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+port = "auto"
+```
+
+主检出目录使用预设默认端口 `5432`。在链接的 worktree 中，mise 会根据项目根路径计算并加上偏移量。`PGPORT` 和 `DATABASE_URL` 等连接变量会采用解析后的端口，应用配置因此可直接用于各检出目录。
+
+mise 加载配置时就会解析自动端口，因此守护进程启动前，`mise env` 和 `mise exec` 已会显示这些端口。mise 不会查找空闲端口，也不会在端口被占用时更换端口，详见[端口冲突](#port-conflicts)。
+
+自定义守护进程没有默认端口，因此请使用表形式并指定 `base`：
+
+```toml
+[daemons.api]
+run = "exec npm run dev -- --port $API_PORT"
+port = { auto = true, base = 3000 }
+```
+
+mise 会将解析后的端口导出为 `API_PORT`，详见[端口变量](#port-variables)。此示例假设应用的 `dev` 脚本接受 `--port` 参数。主检出目录使用 `3000`，链接的 worktree 使用 `3001` 至 `3511` 范围内的端口。固定的 `ready_port` 不会随自动端口变化，可以省略它，或使用读取解析后端口的就绪检查。
+
+| 选项 | 含义 | 默认值 |
+| -------- | ----------------------------------------- | ------------------------------------------------------ |
+| `auto` | 启用自动端口，必须为 `true`。 | 表形式中必填 |
+| `base` | 主检出目录使用的端口 | 使用预设默认端口，自定义守护进程必填 |
+| `stride` | worktree 槽位之间的间隔 | `1` |
+
+共有 511 个 worktree 槽位。使用默认间隔时，链接的 worktree 中 PostgreSQL 使用 `5433` 到 `5943`，Redis 使用 `6380` 到 `6890`。如果服务会绑定一段连续端口，请将 `stride` 设置为该范围的大小，例如 `port = { auto = true, base = 3000, stride = 10 }`。不同槽位会间隔 10 个端口，两个项目仍可能分配到同一槽位。若解析后的端口会超过 `65535`，则加载配置失败。
+
+### 端口变量 {#port-variables}
+
+带有整数或自动 `port` 的自定义守护进程会导出 `<NAME>_PORT`。mise 会将守护进程名转为大写，并将标点替换为下划线。`[daemons.api]` 导出 `API_PORT`，`[daemons.web-ui]` 导出 `WEB_UI_PORT`。预设使用解析后的端口导出自己的连接变量，例如 `PGPORT` 和 `REDIS_URL`。可通过 `mise env`、`mise exec` 及守护进程自身的环境读取这些变量。显式设置的 `[env]` 值优先。
 
 命名端口会像预设端口一样参与冲突检查。
 
@@ -246,7 +246,7 @@ APP_BASE_URL = "{{ env.API_URL }}"
 
 如果所有 HTTP 服务都通过这种方式访问彼此，同一项目的多个 worktree 就能同时运行，无需维护端口表。数据库仍使用 `port = "auto"`：代理处理的是 HTTP，而数据库客户端不使用 HTTP，因此所有预设都不会使用代理，并继续导出自身的连接变量，例如 `PGPORT`、`DATABASE_URL` 和 `REDIS_URL`。
 
-未设置 `port` 或设置了 `proxy = false` 的 daemon 不会获得主机名，也不会导出 `<NAME>_URL`。`mise daemons urls` 仍会列出它，但不显示 URL；如果它设置了端口，则会显示端口。
+未设置 `port` 或设置了 `proxy = false` 的守护进程不会获得主机名或这类 `<NAME>_URL`。`mise daemons urls` 仍会列出该进程和已有的端口，URL 列留空。也可以为守护进程声明实际响应的 URL，详见[声明 URL](#declare-a-url)。
 
 ### 单个 daemon 的代理设置 {#per-daemon-proxy-settings}
 
@@ -279,7 +279,28 @@ port = 3000
 proxy_tls = "passthrough"
 ```
 
-这两个键都会原样传递给 pitchfork，并要求 pitchfork 2.26.0 或更高版本。旧版 supervisor 可以启动 daemon，但不会提供对应主机名的服务。
+`proxy_tls` 只适用于由代理路由的守护进程。与 `proxy = false` 同时使用会报错，守护进程未设置 `port` 时也会报错。
+
+这两个键都需要 pitchfork 2.26.0 或更高版本。旧版仍会启动守护进程，但不会为其主机名提供服务。
+
+### 声明 URL {#declare-a-url}
+
+代理未提供服务的守护进程没有主机名，因此调用方无法得知地址和协议。可使用 `url` 声明地址，模板可访问守护进程的 `port`、`ports` 和 `name`：
+
+```toml
+[daemons.cache]
+run = "exec redis-server --port $PORT"
+port = 6380
+proxy = false
+url = "redis://127.0.0.1:{{ port }}/0"
+
+[env]
+REDIS_ENDPOINT = "{{ env.CACHE_URL }}"
+```
+
+mise 会将 `CACHE_URL` 导出为 `redis://127.0.0.1:6380/0`，pitchfork 在自身模板中通过 <code v-pre>{{ daemons.cache.url }}</code> 提供同一个地址。代理提供服务的守护进程会保留主机名。`url` 仅在没有主机名时生效，例如设置了 `proxy = false`、因主机名冲突而撤销了主机名，或守护进程未指定 `port`。指向设有 `url` 的守护进程的 `project` 引用，会以引用名导出 `<NAME>_URL`。
+
+<code v-pre>{{ port }}</code> 是守护进程配置的端口。使用 `auto` 时取解析后的值。mise 只渲染 `port`、`ports` 和 `name`。如果 `url` 读取 `namespace` 等其他变量，pitchfork 的模板仍能处理，但 mise 会发出警告且不会导出 `<NAME>_URL`。`url` 需要 pitchfork 2.36.0 或更高版本。
 
 ### 选择主机名标签 {#choose-hostname-labels}
 
@@ -385,3 +406,9 @@ pitchfork 每隔 `general.interval` 检查空闲 daemon；只有当没有正在�
 mise 会按照 pitchfork 相同的规则生成 URL：协议由 `proxy.https` 决定，顶级域由 `proxy.tld` 决定，只有非标准端口才会显示在 URL 中。mise 从 `/etc/pitchfork/config.toml`、用户文件 `~/.config/pitchfork/config.toml`（如果设置了该变量，则使用 `$PITCHFORK_CONFIG_DIR/config.toml`）和 `PITCHFORK_PROXY_*` 环境变量中读取这些设置；环境变量优先级最高。pitchfork 文件中项目自己的 `[settings.proxy]` 会被忽略。在 pitchfork 的 LAN 模式下（`proxy.lan = true` 或设置了 `proxy.lan_ip`），顶级域为 `local`。
 
 如果没有任何 pitchfork 配置，mise 会使用 pitchfork 默认值：通过 `https://` 和 443 端口访问 `.localhost` 域名。因此即使尚未启用代理，`mise env` 也会导出 URL。请参阅 pitchfork 的[端口管理指南](https://pitchfork.jdx.dev/guides/port-management)启用代理并信任其证书。
+
+## 后续步骤 {#next-steps}
+
+- [搭建开发技术栈](/daemons/development-stack.html)提供启用代理并使用这些端口和 URL 的完整示例。
+- [跨项目共享守护进程](/daemons/sharing.html)介绍如何让各 worktree 共用一个进程或数据库服务器。
+- [数据与清理](/daemons/data.html)介绍如何清理已移除的 worktree 遗留的状态。

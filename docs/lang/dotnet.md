@@ -160,7 +160,7 @@ SDK。从共享根目录卸载某个版本时，只会删除对应的 SDK 或运
 
 若要关闭 .NET CLI 遥测，请改为设置
 [`dotnet.cli_telemetry_optout`](/lang/dotnet.html#dotnet.cli_telemetry_optout)。其他通用选项
-参见[工具选项](/dev-tools/#tool-options)。
+参见[工具选项](/dev-tools/tool-options.html)。
 
 <a id="settings"></a>
 

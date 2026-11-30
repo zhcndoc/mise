@@ -26,6 +26,8 @@ mise bootstrap packages apply --manager dnf
 
 请使用软件包名称，例如 `openssl-devel`，不要使用 capability 或文件路径。mise 会通过 `rpm -q` 查询软件包名称，以检查安装状态。
 
+<a id="package-groups"></a>
+
 ## 软件包组
 
 以 `@` 开头的名称（例如 `"dnf:@development-tools"`）表示 dnf 软件包组。mise 会通过 `dnf group list --installed` 检查，而不是运行 `rpm -q`；使用 `dnf install -y @<group>` 安装，并通过 `dnf group upgrade` 升级。软件包组没有版本，因此请使用 `"latest"`。不支持环境组（`@^name`）。
@@ -44,7 +46,7 @@ caddy = { copr = "@caddy/caddy" }
 "dnf:caddy" = "latest"
 ```
 
-`copr` 使用 `owner/project` 指定项目；群组项目则使用 `@group/project`。`copr:` 前缀可加可不加。条目名称仅用于标识，因此更接近当前目录的配置可以替换同名条目。名称可以包含字母、数字、`_`、`-` 和 `.`。
+`copr` 采用 `owner/project` 格式，组项目采用 `@group/project`，两者都可省略 `copr:` 前缀。条目名称只用于标识，更具体的配置可以覆盖同名条目。名称可以包含字母、数字、`_`、`-` 和 `.`，且不能以 `.` 开头。
 
 mise 会按照 `dnf copr enable` 的方式启用 COPR：下载 COPR 为当前发行版发布的仓库文件，并原样写入 `/etc/yum.repos.d/_copr:copr.fedorainfracloud.org:<owner>:<project>.repo`。群组所有者会以 `group_<name>` 的形式写入该文件。这与 copr 插件使用的文件相同，因此：
 
@@ -73,6 +75,8 @@ mise 会将固定版本以 `name-version` 或 `name-version-release` 的格式�
 
 未传入 `--update` 时，dnf 会在自身缓存过期后刷新元数据。`upgrade` 只处理配置中已安装的软件包。
 
+<a id="fedora-atomic-hosts"></a>
+
 ## Fedora Atomic 主机
 
 从 ostree 镜像启动的主机（Silverblue、Kinoite、Bazzite、Bluefin、secureblue）中，`/usr` 为只读目录，因此无法使用 `dnf install`。mise 会通过 `/run/ostree-booted` 检测这种情况。bootc Containerfile 中的构建并非从镜像启动，因此其中 `dnf` 可以正常运行。
@@ -84,12 +88,13 @@ mise 会将固定版本以 `name-version` 或 `name-version-release` 的格式�
 system_packages.ostree = "layer"
 ```
 
-启用 `layer` 后：
+使用 `layer` 时，只要 `PATH` 中有 `rpm-ostree`，即使没有安装 `dnf`，该管理器也可用：
 
 - `apply` 会在单个 `rpm-ostree install --idempotent --allow-inactive` 事务中安装所有缺失的软件包（每次调用都会生成新的部署）；如果传入 `--update`，会先运行 `rpm-ostree refresh-md`。完成后会提示需要重启。和通常情况一样，此操作会使用 [sudo](/bootstrap/packages/#sudo)。
 - 已为下一次部署请求的软件包会被视为已安装，并显示 `pending reboot`，因此下次运行时不会再次请求安装。
 - 固定版本会发出警告并跳过，因为固定分层软件包版本会妨碍基础镜像更新。
-- `state = "absent"` 会运行 `rpm-ostree uninstall`。
+- [软件包组](#package-groups)会报错，因为 `rpm-ostree` 无法分层安装 dnf 软件包组。
+- 对于请求分层安装的软件包，`state = "absent"` 会运行 `rpm-ostree uninstall`。如果软件包属于基础镜像，则会报错，mise 不会覆盖基础镜像。
 - `upgrade` 会失败并提示运行 `rpm-ostree upgrade`：分层软件包只能与基础镜像一同更新，因此 mise 无法逐个升级。
 
 | 操作（`layer`）      | 命令                                                          |
@@ -100,4 +105,4 @@ system_packages.ostree = "layer"
 
 ## 移除软件包
 
-在使用分层安装的 ostree 主机之外，mise 不会移除 dnf 软件包。删除条目后软件包仍会保持安装；请自行运行 `dnf remove`。
+只有分层安装软件包的 [Fedora Atomic 主机](#fedora-atomic-hosts)支持通过 mise 移除 dnf 软件包。其他主机删除条目后仍会保留该软件包，请自行运行 `dnf remove`。

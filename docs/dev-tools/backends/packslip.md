@@ -34,7 +34,7 @@ mise exec -- hk --version
 在 `packslip:` 后写入项目的主机名和路径，不需要 `https://`。GitHub 项目可以省略主机名：`packslip:jdx/hk` 与 `packslip:github.com/jdx/hk` 指向同一项目。
 
 | 标识符                                       | 来源                              |
-| -------------------------------------------- | --------------------------------- |
+| --------------------------------------------- | ---------------------------------------------- |
 | `packslip:github.com/owner/repo`             | GitHub 仓库的发布内容             |
 | `packslip:github.com/owner/repo/tools/mytool` | GitHub monorepo 中的一个工具       |
 | `packslip:tool.example.com`                  | 发布者托管的签名发布列表           |
@@ -154,13 +154,14 @@ for the details and limits.
 
 ## Tool options
 
-These [tool options](/dev-tools/#tool-options) apply to one entry in `[tools]`.
+These [tool options](/dev-tools/tool-options.html) apply to one entry in `[tools]`.
 The `packslip.exec`, `packslip.stampers`, and `skills.*` settings go under
 `[settings]` instead.
 
 | Option                                                                      | Default                         | Purpose                                                      |
 | --------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------ |
 | [`variant`](#variant)                                                       | No variant                      | Select a publisher-declared alternative build.               |
+| [`libc`](#libc) | 宿主机的 libc | 在 Linux 上选择 glibc 或 musl 构建。 |
 | [`pubkey`](#pubkey)                                                         | Unset                           | Pin a minisign-format public key or public-key file.         |
 | [`identity`, `identity_prefix`, `issuer`](#identity-identity-prefix-issuer) | Derived from a recognized forge | Set the expected keyless signer and OIDC issuer.             |
 | [`workflow`](#workflow)                                                     | Any workflow of the repository  | Pin the repository workflow that signs releases on a tag.    |
@@ -178,6 +179,19 @@ The `packslip.exec`, `packslip.stampers`, and `skills.*` settings go under
 [tools]
 "packslip:github.com/example/tool" = { version = "latest", variant = "fips" }
 ```
+
+### `libc`
+
+在使用 glibc 的 Linux 上，mise 会安装发行版的 glibc 构建。如果该发行版没有 glibc 构建，或构建需要比宿主机更新的 glibc，就改用 musl 构建。要为单个工具选择 libc，请设置 `libc`：
+
+```toml
+[tools]
+"packslip:github.com/jdx/fnox" = { version = "latest", libc = "musl" }
+```
+
+支持 `glibc`（或 `gnu`）和 `musl`。设置后，mise 不会回退到另一种 libc 的构建，且此值优先于设置中的 [`libc = "glibc"`](/configuration/settings.html#libc)。在 musl 平台上无法选择 glibc，包括 Alpine 主机、设置了 `libc = "musl"` 的环境或锁文件中的 `linux-*-musl` 平台。它可与 [`variant`](#variant) 搭配使用。要选择变体的 musl 构建，需设置这两个选项。
+
+该值会写入锁文件，更改后会重新解析工具。要切换已经安装的版本，请运行 `mise install --force`。
 
 ### `pubkey`
 
@@ -259,6 +273,8 @@ this option, the list uses the same policy as release bundles. 对于 GitHub 或
 [tools]
 "packslip:github.com/jdx/hk" = { version = "latest", trust = "vendor" }
 ```
+
+[安全模式](/security.html#safe-mode)下，只有全局或系统配置中工具的 `[tools]` 条目设置此选项时才会生效，因为项目配置在此模式下不受信任。
 
 ### `allow_unlogged` {#allow-unlogged}
 

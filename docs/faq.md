@@ -114,7 +114,7 @@ CLICOLOR_FORCE=1 mise ls | less -R
 
 项目配置文件可能会运行代码：模板可以执行命令，`[env]` 指令和 hooks 可以运行脚本，`postinstall` 等工具选项也会在安装过程中运行。若文件只列出工具版本、`min_version` 和普通任务，mise 会直接加载，无需询问。其他配置会等到你信任文件后才生效，这样克隆仓库并进入目录时不会自动执行其中的代码。检查文件后，运行 [`mise trust`](/cli/trust.html)。
 
-`mise run`、`mise install`、`mise exec`、`mise watch` 以及 `mise daemons start`、`restart` 和 `register` 会自动信任项目配置，因为运行这些命令本身就意味着你决定执行其中的代码。在 CI 中，mise 会将配置视为可信。在 CI 以外，`--yes` 或 `MISE_YES=1` 会自动对信任提示回答“是”，因此只能用于你已检查过的配置。[Paranoid 模式](/paranoid.html)会关闭此自动信任。全局配置 `~/.config/mise/config.toml` 始终无需信任。
+`mise run`、`mise install` 和 `mise exec` 等运行项目代码的命令会[自动信任项目配置](/security.html#implicit-trust)。在 CI 中，mise 会将配置视为受信任。CI 之外，`--yes` 或 `MISE_YES=1` 会对信任提示自动回答同意，因此只应在配置已经过审查时使用。[偏执模式](/paranoid.html)会关闭这种自动信任。全局配置 `~/.config/mise/config.toml` 无需授予信任。
 
 如果 mise 似乎忽略了配置文件：
 
@@ -177,7 +177,9 @@ mise install
 
 该设置仅从环境变量和全局配置读取，不会从项目的 `mise.toml` 读取。
 
-如果完全无法加载证书（例如精简容器中未安装 `ca-certificates`，或 `SSL_CERT_FILE` 指向不存在的文件），mise 会发出警告，并在自己的 HTTP 客户端中信任内置的 Mozilla 根证书副本，例如下载、`mise self-update`、vfox 插件、远程任务缓存和证明查询使用的客户端。Git 操作和 sigstore 信任根更新使用独立客户端，不受此规则影响。请安装 `ca-certificates` 或修正路径，以恢复使用系统信任库。已成功加载的证书不会再补充其他证书，因此能成功加载的证书包仍会像上文所述那样替换系统信任库。此回退适用于 Linux 和 macOS 以外的其他 Unix 系统，且仅限使用 rustls 的发布二进制文件。npm 后端始终会在系统信任库之外额外信任相同的内置根证书。mise 启动的软件包管理器和插件会读取各自的证书设置，例如 node 使用 `NODE_EXTRA_CA_CERTS`，Python requests 使用 `REQUESTS_CA_BUNDLE`。
+如果完全无法加载证书，例如精简容器缺少 `ca-certificates` 包，或 `SSL_CERT_FILE` 指向不存在的文件，mise 会发出警告，并让自带的 HTTP 客户端信任随程序附带的 Mozilla 根证书，用于下载、`mise self-update`、vfox 插件、远程任务缓存和证明查询等。Git 操作和 sigstore 信任根更新使用独立的客户端，不受该回退机制影响。安装 `ca-certificates` 或修复路径后可重新使用系统证书库。如果成功加载了任何证书，mise 不会补充内置证书。成功加载的证书包仍会按上述规则替换系统证书库。此回退适用于 Linux 及 macOS 之外的其他 Unix 系统，并且仅适用于使用 rustls 的发行版二进制文件。
+
+npm 后端除了系统证书库，也始终信任同一份内置根证书。mise 运行的包管理器和插件各自读取证书设置，例如 Node 的 `NODE_EXTRA_CA_CERTS` 或 Python requests 的 `REQUESTS_CA_BUNDLE`。
 
 ## Coming from asdf {#migration}
 
@@ -212,6 +214,18 @@ mise 会读取 `.tool-versions` 文件，因此你可以先在一个项目中试
 ### mise 安全吗？
 
 后端支持时，mise 会校验下载内容；运行项目配置中的代码前会先征求许可；此外还提供安全模式和 paranoid 模式以进一步限制行为。每项检查的范围取决于所用后端。详见[安全](/security.html)，并按照[报告安全漏洞](/security.html#reporting-a-vulnerability)中的说明提交漏洞报告。
+
+### mise 会向服务器回传数据吗？ {#does-mise-phone-home}
+
+不会。mise 不发送分析数据或安装报告。它发出的每个请求都用于获取命令所需的内容：
+
+- **列出和安装工具。** mise 通过 [mise-versions](https://mise-versions.jdx.dev) 列出版本，该服务缓存公开版本列表和 GitHub 发行数据。工具从发布源下载。将 [`use_versions_host`](/configuration/settings.html#use_versions_host) 设为 `false` 后，会从工具各自的来源列出版本。仍有其他请求会访问这些主机。Java 从 `mise-java.jdx.dev` 的目录列出并安装构建（[mise 如何安装 Java](/lang/java.html#how-mise-installs-java)），而 CPython 通过 mise-versions 上的索引列出、安装和锁定预编译构建（[mise 如何安装 Python](/lang/python.html#precompiled-python-binaries)）。
+- **检查 mise 新版本。** `mise version` 和 `mise --version` 每天最多获取一次 `mise.jdx.dev/releases.tsv`，在 CI、AI 智能体下或设置了 [`disable_update_warning`](/configuration/settings.html#disable_update_warning) 时会跳过。`mise doctor` 和 `mise self-update` 也会检查。
+- **主动开启的功能。** `mise patrons` 和 [`registry_floating`](/configuration/settings.html#registry_floating) 会从 `jdx.dev` 和 `mise.jdx.dev` 下载。
+
+与其他 HTTP 请求一样，服务器会看到你的 IP 地址和 User-Agent，后者包含 mise 版本、平台和 shell。mise-versions 记录的内容及保留期限见 [`use_versions_host`](/configuration/settings.html#use_versions_host)。如需离线工作，请参阅 [`offline`](/configuration/settings.html#offline)。
+
+mise 2026.11.14 及更早版本还会报告每次核心工具或注册表工具的安装。可在这些版本中将 [`use_versions_host_track`](/configuration/settings.html#use_versions_host_track) 设为 `false` 来关闭。
 
 ### usage 是什么？
 

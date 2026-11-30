@@ -1,6 +1,7 @@
 use crate::args::ToolArg;
 use crate::cmd::CmdLineRunner;
-use crate::config::{Config, Settings, SettingsExt, env_directive::EnvDirective};
+use crate::config::env_directive::{EnvDirective, Rendered};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::duration;
 use crate::env_diff::EnvDiff;
 use crate::file::{can_execute_directly, display_path, replace_path, strip_utf8_bom};
@@ -10,6 +11,7 @@ use crate::task::TaskArtifactCache;
 use crate::task::task_cache::{
     CommandInput, TaskCacheContext, TaskCacheMissReason, TaskCacheRestore,
 };
+use crate::task::task_cache_sandbox::{self, SandboxUse};
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_helpers::task_gets_keep_order_slot;
 use crate::task::task_list::split_task_spec;
@@ -102,6 +104,9 @@ struct TaskExecContext<'a> {
     secrets: Option<&'a SpawnSecrets>,
     /// Runs under its locked parent's terminal, so it never takes the runtime lock.
     covered: Cover,
+    /// The private temp directory of a task that runs under `cache.sandbox`,
+    /// shared by all of its run entries.
+    sandbox_tmp: Option<&'a Path>,
 }
 
 struct TaskRunEntriesContext<'a> {
@@ -297,8 +302,17 @@ fn display_first_command(script: &str) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 enum InlineArgsStyle {
     PosixCommandText,
+    /// fish takes its arguments in the command text as the POSIX shells do, but not their
+    /// quoting: inside `'...'` it reads `\'` as a quote and `\\` as a backslash. POSIX quoting
+    /// writes a `'` as `'\''` and copies a backslash through, so an argument holding `\'` would
+    /// end its own string there and the rest of it would run as commands.
+    FishCommandText,
     CmdCommandText,
     SeparateArgv,
+    /// An `env` wrapper whose program mise cannot tell, or one that starts cmd, whose quoting is
+    /// for a command line mise hands cmd itself. The shell may read any quoting, so only
+    /// arguments that no shell quotes go in, as they are.
+    Unknown,
 }
 
 /// Whether the shell mise is about to spawn cannot use `dir` as its working directory.
@@ -337,8 +351,45 @@ fn unc_working_dir_error(dir: &Path) -> String {
 }
 
 fn inline_args_style(program: &str, shell_args: &[String]) -> InlineArgsStyle {
-    #[cfg(windows)]
-    {
+    inline_args_style_on(program, shell_args, cfg!(windows))
+}
+
+/// [`inline_args_style`] on Windows or elsewhere, so that the Windows rules are tested anywhere.
+fn inline_args_style_on(program: &str, shell_args: &[String], windows: bool) -> InlineArgsStyle {
+    if !super::task_script_parser::is_env(program) {
+        return launched_shell_args_style(program, shell_args, windows);
+    }
+    // mise starts `env`, and the program `env` starts reads the arguments, so they are quoted for
+    // that program, as the template functions quote theirs.
+    let shell = once(program.to_string())
+        .chain(shell_args.iter().cloned())
+        .collect_vec();
+    let Some(command) = super::task_script_parser::resolve_env(
+        &shell,
+        super::task_script_parser::EnvWords::Separate,
+    ) else {
+        return InlineArgsStyle::Unknown;
+    };
+    let Some((program, shell_args)) = command.split_first() else {
+        return InlineArgsStyle::Unknown;
+    };
+    match launched_shell_args_style(program, shell_args, windows) {
+        // cmd's rules shape the command line mise hands cmd itself, which `env` would get.
+        InlineArgsStyle::CmdCommandText => InlineArgsStyle::Unknown,
+        style => style,
+    }
+}
+
+/// The style for `program` when mise starts it itself.
+fn launched_shell_args_style(
+    program: &str,
+    shell_args: &[String],
+    windows: bool,
+) -> InlineArgsStyle {
+    if crate::path::program_stem(Path::new(program)).as_deref() == Some("fish") {
+        return InlineArgsStyle::FishCommandText;
+    }
+    if windows {
         let runs_command = shell_args
             .iter()
             .any(|f| f.eq_ignore_ascii_case("/c") || f.eq_ignore_ascii_case("/k"));
@@ -349,26 +400,50 @@ fn inline_args_style(program: &str, shell_args: &[String]) -> InlineArgsStyle {
             return InlineArgsStyle::SeparateArgv;
         }
     }
-    #[cfg(not(windows))]
-    let _ = (program, shell_args);
     InlineArgsStyle::PosixCommandText
 }
 
-fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> String {
+/// `script` with `args` appended for `style`. `None` when the style is
+/// [`InlineArgsStyle::Unknown`] and an argument needs quoting in some shell.
+fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> Option<String> {
     let args = match style {
         InlineArgsStyle::PosixCommandText => shell_words::join(args),
+        InlineArgsStyle::FishCommandText => args
+            .iter()
+            .map(|arg| crate::shell::fish_escape(arg.into()))
+            .join(" "),
         InlineArgsStyle::CmdCommandText => args
             .iter()
             .map(|arg| crate::path::quote_arg_for_cmd_body(arg))
             .join(" "),
-        InlineArgsStyle::SeparateArgv => return script.to_string(),
+        InlineArgsStyle::SeparateArgv => return Some(script.to_string()),
+        InlineArgsStyle::Unknown => {
+            if !args
+                .iter()
+                .all(|arg| super::task_script_parser::no_shell_quotes(arg))
+            {
+                return None;
+            }
+            args.join(" ")
+        }
     };
-    match (script.is_empty(), args.is_empty()) {
+    Some(match (script.is_empty(), args.is_empty()) {
         (true, true) => String::new(),
         (true, false) => args,
         (false, true) => script.to_string(),
         (false, false) => format!("{script} {args}"),
-    }
+    })
+}
+
+/// The refusal of a task's arguments when mise cannot tell which shell reads them.
+fn unknown_inline_shell_error(task: &Task, shell: &[String]) -> eyre::Report {
+    eyre!(
+        "task {}: mise cannot tell which program its shell `{}` starts, so it cannot quote the \
+         task's arguments for it. Name the program after `env` and its options, for example \
+         `env bash -c`.",
+        task.name,
+        shell.join(" "),
+    )
 }
 
 /// Push a failure onto `failed`, returning whether an earlier one was already
@@ -609,18 +684,48 @@ impl TaskExecutor {
         &self,
         task: &Task,
         config: &Arc<Config>,
+        sandbox_use: SandboxUse,
     ) -> Result<SandboxConfig> {
+        // Boxed, like the other calls of it and of `task_cache_sandbox::key`:
+        // every caller would otherwise hold this future in its own frame, and
+        // a `run` entry that names tasks loads them from inside those frames,
+        // which in a debug build is close to the size of a worker's stack.
+        Ok(
+            Box::pin(self.build_sandbox_and_output_dirs(task, config, sandbox_use))
+                .await?
+                .0,
+        )
+    }
+
+    /// The task's sandbox, and the output directories `cache.sandbox` makes
+    /// writable, which the caller creates before it starts the task.
+    async fn build_sandbox_and_output_dirs(
+        &self,
+        task: &Task,
+        config: &Arc<Config>,
+        sandbox_use: SandboxUse,
+    ) -> Result<(SandboxConfig, Vec<PathBuf>)> {
         let task_base = task.dir(config).await?;
         let resolve_task_path =
             |p: &PathBuf| -> PathBuf { resolve_task_sandbox_path(p, task_base.as_deref()) };
+        // `cache.sandbox` denies everything the task's cache key does not
+        // cover; the paths it allows are added below.
+        let derived = task_cache_sandbox::enforced(task);
+        if task_cache_sandbox::requested(task) && !derived {
+            warn_once!(
+                "cache.sandbox is only enforced on Linux; cached tasks run outside the sandbox here"
+            );
+        }
         let mut sandbox = SandboxConfig {
-            deny_read: task.deny_all || task.deny_read || self.sandbox.deny_read,
-            deny_write: task.deny_all || task.deny_write || self.sandbox.deny_write,
-            deny_net: task.deny_all || task.deny_net || self.sandbox.deny_net,
-            deny_env: task.deny_all || task.deny_env || self.sandbox.deny_env,
+            deny_read: derived || task.deny_all || task.deny_read || self.sandbox.deny_read,
+            deny_write: derived || task.deny_all || task.deny_write || self.sandbox.deny_write,
+            deny_net: derived || task.deny_all || task.deny_net || self.sandbox.deny_net,
+            deny_env: derived || task.deny_all || task.deny_env || self.sandbox.deny_env,
             deny_unix: task.deny_unix || self.sandbox.deny_unix,
             deny_process: false,
-            deny_temp_write: false,
+            // The task gets a temp directory of its own instead; see `exec_program`.
+            deny_temp_write: derived,
+            deny_temp_read: derived,
             allow_read: task
                 .allow_read
                 .iter()
@@ -633,12 +738,14 @@ impl TaskExecutor {
                 .map(&resolve_task_path)
                 .chain(self.sandbox.allow_write.iter().cloned())
                 .collect(),
+            allow_list_dirs: vec![],
             allow_net: task
                 .allow_net
                 .iter()
                 .chain(self.sandbox.allow_net.iter())
                 .cloned()
                 .collect(),
+            allow_connect_port: vec![],
             allow_unix: task
                 .allow_unix
                 .iter()
@@ -664,6 +771,7 @@ impl TaskExecutor {
                 .flat_map(|cache| &cache.env)
                 .chain(self.sandbox.cache_env.iter())
                 .cloned()
+                .chain(task_cache_sandbox::declared_env_keys(task))
                 .collect(),
             // Filled in by `resolve_paths` below.
             symlinked_allow_paths: vec![],
@@ -679,8 +787,26 @@ impl TaskExecutor {
         .into_iter()
         .flatten()
         .collect();
+        // Resolve what the task and the command line allow before deriving the
+        // rest: `derive` has to compare an output directory with the path a
+        // rule is bound to, however that path was written.
         sandbox.resolve_paths(&project_roots)?;
-        Ok(sandbox)
+        let mut output_dirs = Vec::new();
+        if derived && sandbox_use != SandboxUse::EnvOnly {
+            let paths =
+                task_cache_sandbox::derive(task, config, &sandbox.allow_write, sandbox_use).await?;
+            sandbox.allow_read.extend(paths.read);
+            sandbox.allow_write.extend(paths.write.iter().cloned());
+            sandbox.allow_list_dirs = paths.list;
+            output_dirs = paths.write;
+            // Resolving the derived paths records their replaced spellings
+            // afresh, so keep the ones from the first pass.
+            let mut symlinked = std::mem::take(&mut sandbox.symlinked_allow_paths);
+            sandbox.resolve_paths(&project_roots)?;
+            symlinked.append(&mut sandbox.symlinked_allow_paths);
+            sandbox.symlinked_allow_paths = symlinked;
+        }
+        Ok((sandbox, output_dirs))
     }
 
     pub(crate) fn task_timings(&self, task: Option<&Task>) -> bool {
@@ -724,7 +850,11 @@ impl TaskExecutor {
         // untrusted tasks checks the task it actually resolved.
         if crate::config::runs_only_trusted_tasks() && !crate::config::task_is_trusted(config, task)
         {
-            return Err(crate::errors::Error::UntrustedConfig(task.config_source.clone()).into());
+            return Err(crate::errors::Error::UntrustedConfig(
+                task.config_source.clone(),
+                crate::errors::Untrusted::NotTrusted,
+            )
+            .into());
         }
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();
@@ -860,6 +990,8 @@ impl TaskExecutor {
                     let command_inputs = self
                         .resolve_cache_command_inputs(task, config, &env)
                         .await?;
+                    let sandbox =
+                        Box::pin(task_cache_sandbox::key(task, config, &self.sandbox)).await?;
                     let cache = prepared
                         .finish(TaskCacheContext {
                             task,
@@ -869,6 +1001,7 @@ impl TaskExecutor {
                             declared_env: &task_env,
                             dependency_keys: &dependency_state.cache_keys,
                             command_inputs,
+                            sandbox,
                             explain: self.task_cache_explain || self.task_cache_explain_json,
                             mode: self.task_cache,
                         })
@@ -1043,7 +1176,9 @@ impl TaskExecutor {
             None
         } else {
             let task_env_keys: BTreeSet<String> = task_env.iter().map(|(k, _)| k.clone()).collect();
-            let sandbox = self.build_sandbox_for_task(task, config).await?;
+            let sandbox = self
+                .build_sandbox_for_task(task, config, SandboxUse::EnvOnly)
+                .await?;
             let terminal = TaskTerminal {
                 executor: self,
                 task,
@@ -1195,6 +1330,12 @@ impl TaskExecutor {
             task_env.push((task_lock::LOCKS_ENV.to_string(), locks));
             Some(held)
         };
+        // Under `cache.sandbox` the shared temp directory is closed, so the task
+        // gets one of its own. It lasts for the whole task, so that a later run
+        // entry finds what an earlier one left there, and is removed after it.
+        let sandbox_tmp = task_cache_sandbox::enforced(task)
+            .then(tempfile::tempdir)
+            .transpose()?;
         let exec_ctx = TaskExecContext {
             task,
             env: &env,
@@ -1206,6 +1347,7 @@ impl TaskExecutor {
             otel_span_cx: otel_span_cx.as_ref(),
             secrets: spawn_secrets.as_ref(),
             covered,
+            sandbox_tmp: sandbox_tmp.as_ref().map(tempfile::TempDir::path),
         };
 
         let timer = std::time::Instant::now();
@@ -1233,6 +1375,7 @@ impl TaskExecutor {
                         &task.args,
                         &env,
                         extra_vars.clone(),
+                        self.shell.clone(),
                     )
                     .await?;
 
@@ -1570,11 +1713,12 @@ impl TaskExecutor {
         for mut t in resolve_injected_tasks(config, specs, override_args, self.skip_deps).await? {
             // Apply entry-level env via with_dependency_env (high priority,
             // consistent with depends/depends_post) so it overrides the
-            // sub-task's own declared env.
+            // sub-task's own declared env. The parent rendered the entry's templates, so the
+            // sub-task does not render the result again.
             if let Some(env) = override_env {
                 let env_directives: Vec<EnvDirective> = env
                     .iter()
-                    .map(|(k, v)| EnvDirective::Val(k.clone(), v.clone(), Default::default()))
+                    .map(|(k, v)| EnvDirective::rendered(k.clone(), v.clone(), Rendered::Templates))
                     .collect();
                 t = t.with_dependency_env(&env_directives);
                 if let Some(config_root) = t.config_root.clone() {
@@ -1603,7 +1747,11 @@ impl TaskExecutor {
                 .all()
                 .find(|t| !crate::config::task_is_trusted(config, t))
         {
-            return Err(crate::errors::Error::UntrustedConfig(task.config_source.clone()).into());
+            return Err(crate::errors::Error::UntrustedConfig(
+                task.config_source.clone(),
+                crate::errors::Untrusted::NotTrusted,
+            )
+            .into());
         }
         // Listed now, like the run's own graph, so a task the run then never starts is
         // reported as not run instead of missing.
@@ -1656,8 +1804,11 @@ impl TaskExecutor {
 
         // Pump subgraph into scheduler and signal completion via oneshot when done
         let (done_tx, mut done_rx) = oneshot::channel::<()>();
-        let task_env_directives: Vec<EnvDirective> =
-            task_env.iter().cloned().map(Into::into).collect();
+        // The parent's env is resolved: its values are final text, whatever they look like.
+        let task_env_directives: Vec<EnvDirective> = task_env
+            .iter()
+            .map(|(k, v)| EnvDirective::rendered(k.clone(), v.clone(), Rendered::Final))
+            .collect();
         {
             let sub_deps_clone = sub_deps.clone();
             let sched_tx = sched_tx.clone();
@@ -1843,6 +1994,7 @@ impl TaskExecutor {
                 &shell_args,
                 cmd_verbatim,
                 Some((script, args)),
+                None,
                 ctx,
             )
             .await
@@ -1866,11 +2018,8 @@ impl TaskExecutor {
         }
         let shell = task.shell()?.unwrap_or(self.clone_default_inline_shell()?);
         let (program, shell_args) = task_shell_parts(&shell, "inline shell")?;
-        Ok(append_inline_args(
-            script,
-            args,
-            inline_args_style(program, shell_args),
-        ))
+        append_inline_args(script, args, inline_args_style(program, shell_args))
+            .ok_or_else(|| unknown_inline_shell_error(task, &shell))
     }
 
     /// Assemble `(program, args)` for running `file` under an already-resolved `shell`.
@@ -1918,9 +2067,10 @@ impl TaskExecutor {
         args: &[String],
     ) -> Result<(String, Vec<String>, bool)> {
         let shell = task.shell()?.unwrap_or(self.clone_default_inline_shell()?);
-        let (program, _shell_args) = task_shell_parts(&shell, "inline shell")?;
+        let (program, shell_args) = task_shell_parts(&shell, "inline shell")?;
         trace!("using shell: {}", shell.join(" "));
         let mut full_args = shell.clone();
+        let style = inline_args_style(program, shell_args);
 
         #[cfg(windows)]
         {
@@ -1933,9 +2083,9 @@ impl TaskExecutor {
             // in a single outer quote pair, and use `/s` so cmd strips exactly
             // that pair and runs the rest — inner quotes included — verbatim.
             // See discussion #9355.
-            match inline_args_style(program, _shell_args) {
+            match style {
                 InlineArgsStyle::CmdCommandText => {
-                    let cmd_args = crate::path::cmd_verbatim_args(_shell_args, script, args);
+                    let cmd_args = crate::path::cmd_verbatim_args(shell_args, script, args);
                     return Ok((program.to_string(), cmd_args, true));
                 }
                 InlineArgsStyle::SeparateArgv => {
@@ -1946,7 +2096,9 @@ impl TaskExecutor {
                     full_args.extend(args.iter().cloned());
                     return Ok((program.to_string(), full_args[1..].to_vec(), false));
                 }
-                InlineArgsStyle::PosixCommandText => {}
+                InlineArgsStyle::PosixCommandText
+                | InlineArgsStyle::FishCommandText
+                | InlineArgsStyle::Unknown => {}
             }
         }
 
@@ -1955,11 +2107,10 @@ impl TaskExecutor {
         // as part of the command — the documented behavior for inline TOML
         // scripts — rather than as positional parameters. Passing them as separate
         // argv to `bash -c` on Windows shifted the user's first arg into `$0`.
-        // See #9355.
-        let mut script = script.to_string();
-        if !args.is_empty() {
-            script = format!("{script} {}", shell_words::join(args));
-        }
+        // See #9355. The args are quoted for the shell that reads them, by the same
+        // code that builds the command mise shows.
+        let script = append_inline_args(script, args, style)
+            .ok_or_else(|| unknown_inline_shell_error(task, &shell))?;
         full_args.push(script);
         Ok((program.to_string(), full_args[1..].to_vec(), false))
     }
@@ -1969,13 +2120,7 @@ impl TaskExecutor {
     }
 
     fn clone_default_inline_shell(&self) -> Result<Vec<String>> {
-        if let Some(shell) = &self.shell {
-            let mut shell = crate::path::split_shell_command(shell)?;
-            Settings::get().maybe_no_profile(&mut shell);
-            Ok(shell)
-        } else {
-            Settings::get().default_inline_shell()
-        }
+        inline_shell(self.shell.as_deref())
     }
 
     async fn resolve_cache_command_inputs(
@@ -1989,7 +2134,9 @@ impl TaskExecutor {
             return Ok(Vec::new());
         }
         let root = task_cwd(task, config).await?;
-        let sandbox = self.build_sandbox_for_task(task, config).await?;
+        let sandbox = self
+            .build_sandbox_for_task(task, config, SandboxUse::Probe)
+            .await?;
         let filtered_env = if sandbox.is_active() {
             let mut filtered = sandbox.filter_env(resolved_env);
             // filter_env reads allowed names back from mise's own process
@@ -2101,7 +2248,9 @@ impl TaskExecutor {
     async fn exec(&self, file: &Path, args: &[String], ctx: TaskExecContext<'_>) -> Result<()> {
         if runs_without_a_shell(file) {
             let program = file.display().to_string();
-            return self.exec_program(&program, args, false, None, ctx).await;
+            return self
+                .exec_program(&program, args, false, None, Some(file), ctx)
+                .await;
         }
         // Resolved once, from the file the user wrote, and then used for both decisions below.
         let shell = file_task_shell(file, ctx.task)?;
@@ -2110,7 +2259,8 @@ impl TaskExecutor {
         let shim = ps1_shim(file, &shell)?;
         let script = shim.as_deref().unwrap_or(file);
         let (program, args) = self.get_file_program_and_args(script, &shell, args)?;
-        self.exec_program(&program, &args, false, None, ctx).await
+        self.exec_program(&program, &args, false, None, Some(script), ctx)
+            .await
     }
 
     async fn exec_with_text_file_busy_retry(
@@ -2149,6 +2299,9 @@ impl TaskExecutor {
         args: &[String],
         cmd_verbatim: bool,
         inline: Option<(&str, &[String])>,
+        // The file mise runs, when the task is one: a task file, or the copy
+        // of a `#!` run script. `program` is its interpreter when a shell runs it.
+        script_file: Option<&Path>,
         ctx: TaskExecContext<'_>,
     ) -> Result<()> {
         let TaskExecContext {
@@ -2162,6 +2315,7 @@ impl TaskExecutor {
             otel_span_cx,
             secrets,
             covered: _,
+            sandbox_tmp,
         } = ctx;
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
@@ -2202,7 +2356,23 @@ impl TaskExecutor {
                 );
             }
         }
-        let mut sandbox = self.build_sandbox_for_task(task, &config).await?;
+        let (mut sandbox, output_dirs) =
+            Box::pin(self.build_sandbox_and_output_dirs(task, &config, SandboxUse::Run)).await?;
+        let _created_output_dirs = task_cache_sandbox::CreatedDirs::create(&output_dirs)?;
+        // Under `cache.sandbox` the shared temp directory is closed and the task
+        // writes to its own. A `#!` run script is a file mise wrote to the
+        // shared one, which the task has to read to start, whether it runs
+        // directly or as the argument of a shell. Only that file is added: a
+        // shell outside the system directories needs `allow_read`, which puts
+        // it in the cache key.
+        if let Some(dir) = sandbox_tmp {
+            if let Some(script) = script_file {
+                sandbox
+                    .allow_read
+                    .push(dunce::canonicalize(script).unwrap_or_else(|_| script.to_path_buf()));
+            }
+            sandbox.allow_write.push(dunce::canonicalize(dir)?);
+        }
         if let Some(secrets) = secrets
             && sandbox.effective_deny_read()
         {
@@ -2226,6 +2396,9 @@ impl TaskExecutor {
             // cannot undo this because the runner sets `env` afterwards.
             mise_util::env::strip_inherited_secrets_for_child(&mut filtered, &mut BTreeSet::new());
             strip_inherited_report_file(env, &mut filtered);
+            if let Some(dir) = sandbox_tmp {
+                filtered.insert("TMPDIR".to_string(), dir.to_string_lossy().into_owned());
+            }
             sandbox_env = filtered;
             &sandbox_env
         } else {
@@ -2340,13 +2513,16 @@ impl TaskExecutor {
         let output = self.output(Some(task));
         cmd.with_pass_signals();
 
-        // Only tee output into the OTLP log pipeline when this process will
-        // actually capture it. Under `raw` the child gets the terminal
-        // directly and a fully silenced task discards both streams, so the
-        // observers would never fire — and the claim path would then invite a
-        // nested `mise run` to take over a stream nobody is reading.
+        // Only tee output into the OTLP log pipeline when it is meant to be
+        // seen and this process reads it. Under `raw` the child gets the
+        // terminal directly, so the observers would never fire and the claim
+        // path would invite a nested `mise run` to take over a stream nobody
+        // is reading. The silent style is not exported either, whatever
+        // selected it (`silent = true`, `--silent`, `--output silent`, a
+        // task's `output`, or the `task.output` setting): the task cache and
+        // the task log still pipe its streams, and the observers would fire.
         let forwards_output =
-            self.output_forwarder.is_some() && !raw && !task.silent.suppresses_both();
+            self.output_forwarder.is_some() && !raw && output != TaskOutput::Silent;
         // Holds the claim directory for the lifetime of the command; dropping
         // it cleans up. See `otel::log_claim` for the hand-off protocol.
         // Failing to create it only costs the nested-run hand-off, which is no
@@ -2723,7 +2899,9 @@ impl TaskExecutor {
             eyre::bail!("task {} skip_if must not be empty", task.name);
         }
         let root = task_cwd(task, config).await?;
-        let sandbox = self.build_sandbox_for_task(task, config).await?;
+        let sandbox = self
+            .build_sandbox_for_task(task, config, SandboxUse::Probe)
+            .await?;
         let filtered_env = if sandbox.is_active() {
             let mut filtered = sandbox.filter_env(env);
             // The same strip as for cache command inputs: filter_env reads allowed names back
@@ -2881,14 +3059,14 @@ impl TaskExecutor {
             privilege_problem |= found.iter().any(|p| {
                 matches!(
                     p.kind,
-                    crate::secrets::ProblemKind::Remote
-                        | crate::secrets::ProblemKind::NotProject
-                        | crate::secrets::ProblemKind::Denied
+                    crate::secrets::ProblemKind::Remote | crate::secrets::ProblemKind::Denied
                 )
             });
             if !grant.is_empty() && !self.dry_run {
                 // the sandbox and a plainly declared env var decide before anything runs
-                let sandbox = self.build_sandbox_for_task(task, config).await?;
+                let sandbox = self
+                    .build_sandbox_for_task(task, config, SandboxUse::EnvOnly)
+                    .await?;
                 let declared = env_view.declared_keys(task);
                 found.extend(crate::secrets::sandbox_and_collision_problems(
                     task, &grant, &sandbox, &declared,
@@ -2903,7 +3081,7 @@ impl TaskExecutor {
             return Ok(());
         }
         if !items.is_empty() {
-            Settings::get().ensure_experimental("mise secrets")?;
+            Settings::get().ensure_experimental(mise_config::experimental::SECRETS.what)?;
             Settings::ensure_not_safe("mise secrets")?;
         }
         if !self.dry_run && !privilege_problem {
@@ -3082,6 +3260,10 @@ impl TaskExecutor {
         let task_tool_args_env = crate::shims::task_tool_args_env(&tools)?;
         let ts_build_start = std::time::Instant::now();
 
+        // A task that ran before this one may have installed or removed a
+        // tool, in a process of its own that cannot tell this one.
+        crate::toolset::install_state::forget_installed_checks();
+
         // Remote tasks need tools from the full config hierarchy rather than a
         // config file rooted at their downloaded source.
         let task_cf = if task.is_remote() {
@@ -3132,12 +3314,12 @@ impl TaskExecutor {
                 "0".to_string(),
             );
         }
-        if !crate::env::MISE_ENV.is_empty() {
+        for (key, value) in crate::env::mise_env_for_child() {
             Self::insert_env_excluded_from_nested_mise_diff(
                 &mut env,
                 &mut nested_mise_diff_exclude_keys,
-                "MISE_ENV",
-                crate::env::MISE_ENV.join(","),
+                key,
+                value,
             );
         }
         if let Some(span_cx) = otel_span_cx {
@@ -3426,6 +3608,19 @@ fn shell_from_extension(path: &Path) -> Option<Vec<String>> {
         #[cfg(windows)]
         "vbs" => Some(vec!["cscript".to_string(), "//nologo".to_string()]),
         _ => None,
+    }
+}
+
+/// The shell an inline script runs under when its task sets no `shell`: `mise run --shell`,
+/// else the default inline shell setting.
+pub(super) fn inline_shell(run_shell: Option<&str>) -> Result<Vec<String>> {
+    match run_shell {
+        Some(shell) => {
+            let mut shell = crate::path::split_shell_command(shell)?;
+            Settings::get().maybe_no_profile(&mut shell);
+            Ok(shell)
+        }
+        None => Settings::get().default_inline_shell(),
     }
 }
 
@@ -3915,7 +4110,8 @@ mod tests {
             "echo long_command \\\n  --option1 value1",
             &args,
             InlineArgsStyle::PosixCommandText,
-        );
+        )
+        .unwrap();
         let header = format!("$ {}", display_first_command(&display_script));
         assert_eq!(header, "$ echo long_command --option1 value1 --extra args");
         assert!(!header.contains("\\ "));
@@ -3929,8 +4125,117 @@ mod tests {
                 "echo first\necho last",
                 &args,
                 InlineArgsStyle::PosixCommandText
-            ),
+            )
+            .unwrap(),
             "echo first\necho last 'a with space' second"
+        );
+    }
+
+    #[test]
+    fn test_append_inline_args_uses_fish_quoting() {
+        // POSIX quoting would write the first of these as `'\'\''; touch injected #'`, which
+        // fish reads as the string `''` followed by the command `touch injected`.
+        let args = [
+            r"\'; touch injected #".to_string(),
+            "it's".to_string(),
+            r"C:\dir\".to_string(),
+            "plain".to_string(),
+        ];
+        assert_eq!(
+            append_inline_args("echo", &args, InlineArgsStyle::FishCommandText).unwrap(),
+            r"echo '\\\'; touch injected #' 'it\'s' 'C:\dir\\' plain"
+        );
+    }
+
+    /// When mise cannot tell which program `env` starts, an argument goes in only if no shell
+    /// quotes it, on every OS.
+    #[test]
+    fn test_append_inline_args_refuses_quoting_for_an_unknown_env_shell() {
+        let shell = [
+            "--frobnicate".to_string(),
+            "fish".to_string(),
+            "-c".to_string(),
+        ];
+        for windows in [false, true] {
+            let style = inline_args_style_on("env", &shell, windows);
+            assert_eq!(style, InlineArgsStyle::Unknown, "windows: {windows}");
+            let payload = [r"\'; touch injected #".to_string()];
+            assert_eq!(append_inline_args("echo", &payload, style), None);
+            let plain = ["ok".to_string()];
+            assert_eq!(
+                append_inline_args("echo", &plain, style).as_deref(),
+                Some("echo ok")
+            );
+        }
+    }
+
+    #[test]
+    fn test_inline_args_style_uses_cmd_rules_only_when_mise_starts_cmd() {
+        let flags = ["/d".to_string(), "/s".to_string(), "/c".to_string()];
+        assert_eq!(
+            inline_args_style_on("cmd.exe", &flags, true),
+            InlineArgsStyle::CmdCommandText
+        );
+        // mise starts `env` here, so a command line shaped for cmd would reach `env`.
+        let env_cmd = once("cmd.exe".to_string()).chain(flags).collect_vec();
+        assert_eq!(
+            inline_args_style_on("env", &env_cmd, true),
+            InlineArgsStyle::Unknown
+        );
+        // `env` passes separate arguments through to the program it starts.
+        let env_pwsh = ["pwsh".to_string(), "-Command".to_string()];
+        assert_eq!(
+            inline_args_style_on("env.exe", &env_pwsh, true),
+            InlineArgsStyle::SeparateArgv
+        );
+        let env_bash = ["bash".to_string(), "-c".to_string()];
+        assert_eq!(
+            inline_args_style_on("env.exe", &env_bash, true),
+            InlineArgsStyle::PosixCommandText
+        );
+    }
+
+    #[test]
+    fn test_inline_args_style_knows_fish_from_the_posix_shells() {
+        let flags = ["-c".to_string()];
+        for fish in ["fish", "/usr/bin/fish", "/opt/homebrew/bin/fish"] {
+            assert_eq!(
+                inline_args_style(fish, &flags),
+                InlineArgsStyle::FishCommandText
+            );
+        }
+        for posix in ["sh", "bash", "/bin/zsh"] {
+            assert_eq!(
+                inline_args_style(posix, &flags),
+                InlineArgsStyle::PosixCommandText
+            );
+        }
+        // `env` starts the shell that reads the arguments.
+        let env_fish = ["-S-i".to_string(), "fish".to_string(), "-c".to_string()];
+        assert_eq!(
+            inline_args_style("/usr/bin/env", &env_fish),
+            InlineArgsStyle::FishCommandText
+        );
+        // mise hands `env` each word as an argument, so only an `-S` string is read for quotes,
+        // `$` and `#`: a setting that contains them is a literal value.
+        let env_bash = [
+            "COLOR=#fff".to_string(),
+            "bash".to_string(),
+            "-c".to_string(),
+        ];
+        assert_eq!(
+            inline_args_style("/usr/bin/env", &env_bash),
+            InlineArgsStyle::PosixCommandText
+        );
+        let args = ["a file".to_string()];
+        assert_eq!(
+            append_inline_args("ls", &args, inline_args_style("env", &env_bash)).unwrap(),
+            "ls 'a file'"
+        );
+        let env_split = ["-S".to_string(), "#fff bash".to_string(), "-c".to_string()];
+        assert_eq!(
+            inline_args_style("/usr/bin/env", &env_split),
+            InlineArgsStyle::Unknown
         );
     }
 
@@ -3938,7 +4243,7 @@ mod tests {
     fn test_append_inline_args_uses_cmd_quoting() {
         let args = ["a with space".to_string(), "a&b".to_string()];
         assert_eq!(
-            append_inline_args("echo", &args, InlineArgsStyle::CmdCommandText),
+            append_inline_args("echo", &args, InlineArgsStyle::CmdCommandText).unwrap(),
             r#"echo "a with space" "a&b""#
         );
     }
@@ -3947,7 +4252,7 @@ mod tests {
     fn test_append_inline_args_keeps_separate_argv_off_command_text() {
         let args = ["a with space".to_string()];
         assert_eq!(
-            append_inline_args("Write-Output $args", &args, InlineArgsStyle::SeparateArgv),
+            append_inline_args("Write-Output $args", &args, InlineArgsStyle::SeparateArgv).unwrap(),
             "Write-Output $args"
         );
     }

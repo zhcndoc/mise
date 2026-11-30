@@ -12,21 +12,26 @@ description: "将配置文件标记为受信任"
 将配置文件标记为受信任
 
 Trust lets mise load the parts of a config file that can run code or change
-your environment. Without it, mise prompts, skips the file, or fails with an
+your environment. A mise command you type in a terminal, with stdin, stdout
+and stderr all on it, trusts the project's config for you and says so, unless
+paranoid mode's `config` category is on or the config belongs to another
+account. Otherwise mise prompts, skips the file, or fails with an
 untrusted-config error when it cannot prompt.
 
 A file with no template syntax that contains only `min_version`, `[tools]`
 entries with plain version strings (or arrays of them), and `[tasks]` in
 which no task lists `secrets` does not need trust unless paranoid mode is on.
-Commands that run project code (`mise run`, task shorthand such as
-`mise build`, `mise install`, `mise exec`, `mise watch`, and
+Commands that run project code (`mise run`, the `mise <task>` shorthand,
+`mise install`, `mise exec`, `mise watch`, and
 `mise daemons start|restart|register`) trust their active config
 automatically.
 
 在 paranoid 模式下，不带路径运行 `mise trust` 还会信任配置读取的环境文件和脚本（`env._.file`、`env._.source` 及 `env_file` 设置）；这些文件和脚本各自拥有独立的信任状态。传入文件路径即可只信任该文件。
 
 Trusting a config file in a repository's main checkout also trusts the same
-path in its git worktrees. Paranoid mode (<https://mise.jdx.dev/paranoid.html>)
+path in its git worktrees. `--worktrees` trusts it in every checkout of the
+repository instead, from any of them, which is how worktrees of a bare
+repository share trust. Paranoid mode (<https://mise.jdx.dev/paranoid.html>)
 turns off automatic and worktree trust and requires trust, tied to the
 file's contents, for every config outside the global and system config.
 See <https://mise.jdx.dev/security.html#configuration-trust>
@@ -43,6 +48,9 @@ See <https://mise.jdx.dev/security.html#configuration-trust>
 
   Does not trust or untrust any files.
 - **`--untrust`** — Remove explicit trust for this config
+- **`--worktrees`** — Trust this config in every checkout of its git repository
+
+  Covers the same path in the main checkout and in every linked worktree, including worktrees created later and worktrees of a bare repository. A config at another path in a worktree still needs its own trust. With `--untrust`, removes this grant. Not available in paranoid mode, which ties trust to each file's contents.
 - **`-h --help`** — Print help
 
 ## 示例
@@ -57,6 +65,12 @@ Trust a specific file
 
 ```
 mise trust ~/src/app/mise.toml
+```
+
+Trust the nearest config here in every worktree of this git repository
+
+```
+mise trust --worktrees
 ```
 
 List configs here and above with their trust status

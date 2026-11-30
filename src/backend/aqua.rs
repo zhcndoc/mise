@@ -4,7 +4,10 @@ use crate::backend::{SecurityFeature, VersionInfo};
 
 use crate::args::BackendArg;
 use crate::backend::platform_target::PlatformTarget;
-use crate::backend::static_helpers::{ensure_safe_relative_bin_path, get_filename_from_url};
+use crate::backend::static_helpers::{
+    ensure_safe_relative_bin_path, forget_locked_login, get_filename_from_url, lock_url,
+    resolve_lock_url, with_login_of,
+};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
 use crate::file::{ExtractOptions, ExtractionFormat};
@@ -82,19 +85,9 @@ impl<'a> AquaOptions<'a> {
         self.values.bool("symlink_bins")
     }
 
-    /// The per-tool `libc` option, normalized to `gnu` or `musl`. It makes Linux asset
-    /// selection strict for this tool, like the `libc` setting does for every tool.
+    /// The per-tool `libc` option, normalized to `gnu` or `musl`.
     fn libc(&self) -> Result<Option<&'static str>> {
-        let Some(value) = self.values.raw().opts.get("libc") else {
-            return Ok(None);
-        };
-        match value.as_str() {
-            Some("gnu" | "glibc") => Ok(Some("gnu")),
-            Some("musl") => Ok(Some("musl")),
-            _ => bail!(
-                "invalid aqua `libc` option {value}: expected \"glibc\", \"gnu\", or \"musl\""
-            ),
-        }
+        self.values.libc("aqua")
     }
 
     /// The per-tool `slsa_signer_identity` and `slsa_signer_issuer` options. They supply the
@@ -218,6 +211,20 @@ struct AquaVersion<'a> {
     release_tag: Option<&'a str>,
 }
 
+/// What the lockfile's checksum for this platform stood for before the install
+/// wrote to the entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockedChecksum {
+    /// The lockfile had none; a checksum now in the entry is this install's.
+    Absent,
+    /// It came without its URL, as a lockfile that is not trusted keeps it: it
+    /// pins the bytes and replaces no check.
+    Pinned,
+    /// It stands for a download that was verified when the lockfile was written
+    /// ([`PlatformInfo::has_vouched_checksum`]).
+    Vouched,
+}
+
 struct ResolvedPackage {
     platform_key: String,
     existing_platform: Option<String>,
@@ -296,6 +303,29 @@ impl Backend for AquaBackend {
             .await
             .ok()
             .and_then(|p| p.description.clone())
+    }
+
+    /// By the package's repository, not the aqua package name: `kubernetes/kubectl`
+    /// is released from kubernetes/kubernetes. A version or platform override can name
+    /// another repository, so the package is resolved as an install resolves
+    /// it: by the version's release tag, which picks one override where the
+    /// version alone can match several. Not validated: a release this platform
+    /// can't install still comes from that repository. Finding the tag can
+    /// list the repository's releases, so it is only done when an override
+    /// names another repository.
+    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+        let Ok(pkg) = AQUA_REGISTRY.package(&self.id).await else {
+            return vec![];
+        };
+        let pkg = if pkg.overrides_name_other_repositories() {
+            let Ok(ResolvedPackage { pkg, .. }) = self.resolve_package(tv).await else {
+                return vec![];
+            };
+            pkg
+        } else {
+            pkg
+        };
+        crate::audit::github_queries(&pkg.repo_owner, &pkg.repo_name, &tv.version)
     }
 
     async fn install_operation_count(&self, tv: &ToolVersion, _ctx: &InstallContext) -> usize {
@@ -473,7 +503,10 @@ impl Backend for AquaBackend {
         &self,
         config: &Arc<Config>,
     ) -> Result<Option<VersionInfo>> {
-        let opts = config.get_tool_opts_with_overrides(&self.ba).await?;
+        let opts = config
+            .get_tool_opts_with_overrides(&self.ba)
+            .await?
+            .literal();
         if self.include_prereleases(&opts) {
             return Ok(None);
         }
@@ -573,6 +606,8 @@ impl Backend for AquaBackend {
             } else {
                 tv.version.clone()
             };
+            // mise.lock names the archive without the login of the package's `url`.
+            let url = locked_download_url(&pkg, &v, url);
             (url, existing_url_api.clone(), v, filename, None)
         } else if ctx.locked
             && !tv
@@ -630,12 +665,8 @@ impl Backend for AquaBackend {
             (url, url_api, v.to_string(), filename, digest)
         };
 
-        // A lockfile's URL only hints at `v` (the prefix may not be in it), so
-        // the tag is the one resolved before the URL was read.
-        let release_tag = match validated_url {
-            Some(_) => release_tag,
-            None => selected_release_tag(&pkg, &v, release_tag.as_deref()),
-        };
+        let release_tag =
+            install_release_tag(&pkg, &v, release_tag.as_deref(), validated_url.is_some());
 
         let original_linux_replacement = pkg.replacements.get("linux").cloned();
         pkg = Self::apply_selected_asset_libc_replacement(pkg, os(), &filename);
@@ -655,16 +686,20 @@ impl Backend for AquaBackend {
             .await?;
 
         // Snapshot before any mutation so verify() knows whether the lockfile
-        // originally contained a checksum (vs. one we just wrote from api_digest).
-        let lockfile_has_checksum = tv
-            .lock_platforms
-            .get(&platform_key)
-            .is_some_and(|p| p.checksum.is_some());
+        // originally contained a checksum (vs. one we just wrote from api_digest),
+        // and whether it stands for a verified download: the checksum a lockfile
+        // that is not trusted keeps has no URL until it is filled in below.
+        let locked_checksum = match tv.lock_platforms.get(&platform_key) {
+            Some(p) if p.has_vouched_checksum() => LockedChecksum::Vouched,
+            Some(p) if p.checksum.is_some() => LockedChecksum::Pinned,
+            _ => LockedChecksum::Absent,
+        };
+        let lockfile_has_checksum = locked_checksum != LockedChecksum::Absent;
 
         if validated_url.is_none() {
             let platform_info = tv.lock_platforms.entry(platform_key).or_default();
-            platform_info.url = Some(url.clone());
-            platform_info.url_api = url_api.clone();
+            platform_info.url = Some(lock_url(&url));
+            platform_info.url_api = url_api.as_deref().map(lock_url);
             if let Some(digest) = api_digest.clone()
                 && !lockfile_has_checksum
             {
@@ -681,15 +716,14 @@ impl Backend for AquaBackend {
             v: &v,
             release_tag: release_tag.as_deref(),
         };
-        self.verify(
-            ctx,
-            &mut tv,
-            &pkg,
-            version,
-            &filename,
-            lockfile_has_checksum,
-        )
-        .await?;
+        self.verify(ctx, &mut tv, &pkg, version, &filename, locked_checksum)
+            .await?;
+        if validated_url.is_some() {
+            let archive = tv.download_path().join(&filename);
+            if let Some(info) = tv.lock_platforms.get_mut(&self.get_platform_key()) {
+                forget_locked_login(info, &url, &archive)?;
+            }
+        }
 
         // Advance to extraction operation if applicable
         if needs_extraction(format, &pkg.package_type()) {
@@ -707,7 +741,7 @@ impl Backend for AquaBackend {
     ) -> Result<Vec<PathBuf>> {
         let runtime_path = tv.runtime_path();
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         let opts = AquaOptions::new(&request_options);
         if opts.symlink_bins() || mise_bins_dir.is_dir() {
             return Ok(vec![runtime_path.join(MISE_BINS_DIR)]);
@@ -744,7 +778,9 @@ impl Backend for AquaBackend {
 
         let candidates = match cache
             .get_or_try_init_async(async || {
-                let pkg = self.package_with_version_candidates(tv).await?;
+                // Boxed: only a missing cache entry runs this, and held inline
+                // its 5 KB are moved around on every call that finds one.
+                let pkg = Box::pin(self.package_with_version_candidates(tv)).await?;
                 // Pure: no filesystem reads, so a mid-install call can never
                 // cache a transient-empty result.
                 Self::candidate_bin_paths_for_platform(
@@ -790,7 +826,7 @@ impl Backend for AquaBackend {
         request: &ToolRequest,
         _target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
-        let request_options = request.options();
+        let request_options = request.options().literal();
         AquaOptions::new(&request_options).lockfile_options()
     }
 
@@ -804,7 +840,7 @@ impl Backend for AquaBackend {
     /// another signer requirement asked for, so they are part of the identity.
     /// `symlink_bins` changes the install directory.
     fn install_identity_options(&self, tv: &ToolVersion) -> BTreeMap<String, String> {
-        let request_options = tv.request.options();
+        let request_options = tv.request.options().literal();
         let options = AquaOptions::new(&request_options);
         let mut result = options.lockfile_options().unwrap_or_default();
         for key in super::static_helpers::LISTING_ONLY_OPT_KEYS {
@@ -871,7 +907,7 @@ impl Backend for AquaBackend {
         let pkg = AQUA_REGISTRY.package(&self.id).await?;
         let mut v = tag.clone().unwrap_or_else(|| tv.version.clone());
         let mut v_prefixed = (tag_is_none && !tv.version.starts_with('v')).then(|| format!("v{v}"));
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = AquaOptions::new(&raw_opts);
         let target_libc = Self::target_variant_libc(target, self.tool_libc);
         let pkg = lock_package_for_version(
@@ -930,7 +966,10 @@ impl Backend for AquaBackend {
                     Some(vp) => vec![vp.as_str(), v.as_str()],
                     None => vec![v.as_str()],
                 };
-                let mut result = (None, None, None);
+                let mut result = None;
+                // A release that has the asset, but under a download URL naming another file,
+                // is refused like at install, unless another tag spelling has the asset.
+                let mut refused = None;
                 for candidate in &candidates {
                     let asset_strs = pkg.asset_strs(candidate, target_os, target_arch)?;
                     match self
@@ -939,8 +978,11 @@ impl Backend for AquaBackend {
                     {
                         Ok((url, url_api, digest)) => {
                             v = candidate.to_string();
-                            result = (Some(url), url_api, digest);
+                            result = Some((Some(url), url_api, digest));
                             break;
+                        }
+                        Err(e) if e.downcast_ref::<AssetUrlNamesAnotherFile>().is_some() => {
+                            refused.get_or_insert(e);
                         }
                         Err(e) => {
                             debug!(
@@ -952,7 +994,11 @@ impl Backend for AquaBackend {
                         }
                     }
                 }
-                result
+                match (result, refused) {
+                    (Some(result), _) => result,
+                    (None, Some(e)) => return Err(e),
+                    (None, None) => (None, None, None),
+                }
             }
             AquaPackageType::GithubArchive => (
                 Some(self.github_archive_url(&pkg, &v)),
@@ -993,6 +1039,7 @@ impl Backend for AquaBackend {
                 .is_some_and(crate::versions_host::is_mirrored_asset_api_url);
 
         // Try to get checksum from checksum file if not available from GitHub API
+        let mut checksum_file_error = None;
         let mut checksum = match checksum {
             Some(c) => Some(c),
             None => match self
@@ -1001,10 +1048,7 @@ impl Backend for AquaBackend {
             {
                 Ok(checksum) => checksum,
                 Err(e) => {
-                    warn!(
-                        "[{}] failed to get checksum from checksum file: {e}",
-                        self.ba()
-                    );
+                    checksum_file_error = Some(e);
                     None
                 }
             },
@@ -1123,10 +1167,37 @@ impl Backend for AquaBackend {
                 tv.version
             );
         }
+        if let Some(e) = checksum_file_error {
+            match checksum_file_fallback(
+                verified_at_lock_time && provenance.is_some(),
+                Settings::get().generate_lockfiles(),
+            ) {
+                ChecksumFileFallback::Refuse => bail!(
+                    "could not read the checksum file the aqua registry declares for {} on {}: {e:#}",
+                    self.ba(),
+                    target.to_key()
+                ),
+                ChecksumFileFallback::DropChecksum => checksum = None,
+                ChecksumFileFallback::KeepChecksum => {}
+            }
+            warn!(
+                "[{}] failed to get checksum from checksum file: {e:#}",
+                self.ba()
+            );
+        }
+        // The URLs are recorded without the login of the package's `url`, which
+        // an install puts back ([`locked_download_url`]). An artifact with no
+        // checksum yet is hashed from the URL with the login.
+        let download_url = url.as_deref().and_then(crate::lockfile::LoginUrl::of);
+        let url = match url {
+            Some(url) => Some(resolve_lock_url(&url, None, &mut checksum).await?),
+            None => None,
+        };
         Ok(PlatformInfo {
+            download_url,
             checksum_source: mirror_digest.then_some(ChecksumSource::VersionsHost),
             url,
-            url_api,
+            url_api: url_api.as_deref().map(lock_url),
             checksum,
             provenance,
             github_attestations: None,
@@ -1163,6 +1234,15 @@ impl AquaBackend {
     /// the wrong block would call a tool impossible when it installs fine -- a worse answer than
     /// the optimism it replaces.
     async fn resolve_validated_package(&self, tv: &ToolVersion) -> Result<ResolvedPackage> {
+        let resolved = self.resolve_package(tv).await?;
+        validate(&resolved.pkg, &resolved.v)?;
+        ensure_url_safe_version(&resolved.v)?;
+        Ok(resolved)
+    }
+
+    /// The package, version override and release tag an install of `tv` uses,
+    /// before checking that this platform can install it.
+    async fn resolve_package(&self, tv: &ToolVersion) -> Result<ResolvedPackage> {
         // Check if URL already exists in lockfile platforms first
         // This allows us to skip API calls when lockfile has the URL
         let platform_key = self.get_platform_key();
@@ -1177,12 +1257,20 @@ impl AquaBackend {
             .get(&platform_key)
             .and_then(|asset| asset.url_api.clone());
 
+        let pkg = AQUA_REGISTRY.package(&self.id).await?;
         // Skip get_version_tags() API call if the lockfile URL contains the release tag.
         // Keep the tag for selecting Aqua version overrides, which may be scoped by prefix.
-        let locked_tag = existing_platform
-            .as_deref()
-            .and_then(github_release_tag_from_url);
-        let tag_is_locked = locked_tag.is_some();
+        let raw_opts = tv.request.options().literal();
+        let tool_libc = AquaOptions::new(&raw_opts).libc()?;
+        let locked_tag = existing_platform.as_deref().and_then(|url| {
+            locked_release_tag(
+                &pkg,
+                url,
+                &tv.version,
+                &PlatformTarget::from_current(),
+                tool_libc,
+            )
+        });
         let tag = if let Some(tag) = locked_tag {
             Some(tag)
         } else if existing_platform.is_some() {
@@ -1216,21 +1304,7 @@ impl AquaBackend {
         let mut v = tag.clone().unwrap_or_else(|| tv.version.clone());
         let mut v_prefixed =
             (tag.is_none() && !tv.version.starts_with('v')).then(|| format!("v{v}"));
-        let pkg = AQUA_REGISTRY.package(&self.id).await?;
-        // A listed tag was mapped to the version when it was listed; a locked
-        // URL's tag has to be mapped here, or it could name another release.
-        let current = PlatformTarget::from_current();
-        let tag_names_version = !tag_is_locked
-            || tag.as_deref().is_some_and(|tag| {
-                let (target_os, target_arch) = Self::to_aqua_platform(&current);
-                versioned_package_from_tag(&pkg, tag, target_os, target_arch, None)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|(version, _)| version == tv.version)
-            });
-        let versions = resolved_package_version_candidates(&tv.version, tag.as_deref(), &pkg);
-        let versions = versions.iter().map(|v| v.as_ref()).collect_vec();
-        let pkg = Self::package_with_options_for_pkg(tv, pkg, &versions)?;
+        let pkg = Self::package_for_release(tv, pkg, tag.as_deref())?;
         if let Some(prefix) = &pkg.version_prefix
             && !v.starts_with(prefix)
         {
@@ -1244,10 +1318,8 @@ impl AquaBackend {
                 }
             });
         }
-        validate(&pkg, &v)?;
-        ensure_url_safe_version(&v)?;
         let release_tag = match tag {
-            Some(_) => tag_names_version.then(|| v.clone()),
+            Some(_) => Some(v.clone()),
             None => pkg.version_prefix.is_some().then(|| v.clone()),
         };
 
@@ -1262,12 +1334,25 @@ impl AquaBackend {
         })
     }
 
+    /// The package with the version override for the release `tag`, or for
+    /// the version when its tag is not known. Nothing here checks that this
+    /// platform can install it.
+    fn package_for_release(
+        tv: &ToolVersion,
+        pkg: AquaPackage,
+        tag: Option<&str>,
+    ) -> Result<AquaPackage> {
+        let versions = resolved_package_version_candidates(&tv.version, tag, &pkg);
+        let versions = versions.iter().map(|v| v.as_ref()).collect_vec();
+        Self::package_with_options_for_pkg(tv, pkg, &versions)
+    }
+
     fn package_with_options_for_pkg(
         tv: &ToolVersion,
         pkg: AquaPackage,
         versions: &[&str],
     ) -> Result<AquaPackage> {
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = AquaOptions::new(&raw_opts);
         Self::package_for_target(&PlatformTarget::from_current(), pkg, versions, &opts)
     }
@@ -1366,7 +1451,7 @@ impl AquaBackend {
     /// does. Install and lock run on that copy so every asset they look up, including
     /// checksum, signature and provenance files, agrees on one libc.
     fn with_tool_libc(&self, tv: &ToolVersion) -> Result<Option<Self>> {
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let tool_libc = AquaOptions::new(&raw_opts).libc()?;
         if tool_libc == self.tool_libc {
             return Ok(None);
@@ -1854,8 +1939,13 @@ impl AquaBackend {
                     .as_ref()
                     .filter(|attestations| attestations.enabled != Some(false))
                 {
-                    self.run_github_attestation_check(&artifact_path, pkg, attestations)
-                        .await?
+                    self.run_github_attestation_check(
+                        &artifact_path,
+                        pkg,
+                        attestations,
+                        release_tag,
+                    )
+                    .await?
                 } else {
                     let (checksum_config, attestations) =
                         Self::checksum_github_attestations_config(pkg).wrap_err(
@@ -1865,7 +1955,12 @@ impl AquaBackend {
                         .download_checksum_file(checksum_config, pkg, v, tmp_dir.path(), None)
                         .await?;
                     let status = self
-                        .run_github_attestation_check(&checksum_path, pkg, attestations)
+                        .run_github_attestation_check(
+                            &checksum_path,
+                            pkg,
+                            attestations,
+                            release_tag,
+                        )
                         .await?;
                     if status == GithubAttestationStatus::Verified {
                         self.verify_checksum_file_matches_expected(
@@ -1991,12 +2086,17 @@ impl AquaBackend {
     // --- Shared verification helpers used by both lock-time and install-time ---
 
     /// Run GitHub artifact attestation verification against an already-downloaded artifact.
+    /// An attestation made for a tag other than `release_tag`, when mise knows it, does not
+    /// count: every release of the repository is attested, older ones included.
     async fn run_github_attestation_check(
         &self,
         artifact_path: &Path,
         pkg: &AquaPackage,
         attestations: &AquaGithubArtifactAttestations,
+        release_tag: Option<&str>,
     ) -> Result<GithubAttestationStatus> {
+        let release_tag = release_tag.map(str::to_string);
+        let tags = release_tag.as_slice();
         // The aqua registry stores signer_workflow as a regex pattern (e.g. `\.github/workflows/release\.yaml`).
         // sigstore-verification's verify_attestations() uses plain str::contains(), not regex, so we must
         // unescape regex metacharacter escapes (e.g. `\.` → `.`) before passing the value through.
@@ -2009,13 +2109,16 @@ impl AquaBackend {
         let mut verified_repo = repo.clone();
 
         let mut result = crate::github::sigstore::verify_attestation_with_predicate_type(
-            artifact_path,
-            &pkg.repo_owner,
-            &pkg.repo_name,
-            signer_workflow.as_deref(),
-            predicate_type,
-            None,
-            true,
+            crate::github::sigstore::PredicateAttestationRequest {
+                artifact_path,
+                owner: &pkg.repo_owner,
+                repo: &pkg.repo_name,
+                tags,
+                expected_workflow: signer_workflow.as_deref(),
+                predicate_type,
+                api_url: None,
+                use_versions_host: true,
+            },
         )
         .await;
 
@@ -2037,13 +2140,16 @@ impl AquaBackend {
             );
             verified_repo.clone_from(&canonical_repo);
             result = crate::github::sigstore::verify_attestation_with_predicate_type(
-                artifact_path,
-                canonical_owner,
-                canonical_name,
-                canonical_workflow.as_deref(),
-                predicate_type,
-                None,
-                true,
+                crate::github::sigstore::PredicateAttestationRequest {
+                    artifact_path,
+                    owner: canonical_owner,
+                    repo: canonical_name,
+                    tags,
+                    expected_workflow: canonical_workflow.as_deref(),
+                    predicate_type,
+                    api_url: None,
+                    use_versions_host: true,
+                },
             )
             .await;
         }
@@ -2326,7 +2432,9 @@ impl AquaBackend {
         };
         let data = file::read(check.artifact_path)?;
         let sig = file::read_to_string(&sig_path)?;
-        minisign::verify(
+        // The key signs every release, so the signature must also name this file: otherwise an
+        // older release's archive and its own signature pass as the requested version
+        minisign::verify_for_file(
             &check.config.public_key(
                 check.pkg,
                 check.version,
@@ -2335,6 +2443,7 @@ impl AquaBackend {
             )?,
             &data,
             &sig,
+            check.artifact_filename,
         )?;
         debug!("minisign verified");
         Ok(())
@@ -2728,7 +2837,7 @@ impl AquaBackend {
         if listed != version {
             return None;
         }
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = AquaOptions::new(&raw_opts);
         self.confirm_listed_tag(pkg, &tag, target, &opts)
             .await
@@ -3004,6 +3113,7 @@ impl AquaBackend {
                 gh_release.assets.iter().map(|a| &a.name).join("\n")
             )
         })?;
+        ensure_download_url_names_asset(asset)?;
 
         Ok((
             asset.browser_download_url.to_string(),
@@ -3029,6 +3139,7 @@ impl AquaBackend {
         url.to_string()
     }
 
+    /// Names the tag in full, like the archive URL above. See [`Self::github_content_url`].
     fn github_archive_api_url(&self, pkg: &AquaPackage, v: &str) -> String {
         let mut url = Url::parse(github::API_URL).expect("GitHub API URL should be valid");
         url.path_segments_mut()
@@ -3038,11 +3149,18 @@ impl AquaBackend {
                 pkg.repo_owner.as_str(),
                 pkg.repo_name.as_str(),
                 "tarball",
+                "refs",
+                "tags",
                 v,
             ]);
         url.to_string()
     }
 
+    /// The version is looked up under `refs/tags`, like the archive URL above. In the ref
+    /// position GitHub also resolves a branch, a full ref or a commit id, including the head of
+    /// an unmerged pull request or a commit pushed to a fork. A version can come from a config
+    /// that needs no trust or from the versions host, so it may only select a tag the
+    /// repository's owners created.
     fn github_content_url(&self, pkg: &AquaPackage, v: &str) -> String {
         let mut url = Url::parse("https://raw.githubusercontent.com")
             .expect("GitHub content URL should be valid");
@@ -3050,7 +3168,12 @@ impl AquaBackend {
             let mut segments = url
                 .path_segments_mut()
                 .expect("GitHub content URL should support path segments");
-            segments.extend([pkg.repo_owner.as_str(), pkg.repo_name.as_str()]);
+            segments.extend([
+                pkg.repo_owner.as_str(),
+                pkg.repo_name.as_str(),
+                "refs",
+                "tags",
+            ]);
             segments.extend(v.split('/'));
             segments.extend(pkg.path.as_deref().unwrap().split('/'));
         }
@@ -3071,12 +3194,18 @@ impl AquaBackend {
             ]);
             segments.extend(pkg.path.as_deref().unwrap().split('/'));
         }
-        url.query_pairs_mut().append_pair("ref", v);
+        // Names the tag in full. See [`Self::github_content_url`].
+        url.query_pairs_mut()
+            .append_pair("ref", &format!("refs/tags/{v}"));
         url.to_string()
     }
 
     /// Fetch checksum from a checksum file without downloading the actual tarball.
     /// This is used for cross-platform lockfile generation.
+    ///
+    /// `Ok(None)` means the registry declares no checksum for the artifact. A declared
+    /// checksum file that cannot be found, downloaded or that has no row for the artifact
+    /// is an error, as it is for an install.
     async fn fetch_checksum_from_file(
         &self,
         pkg: &AquaPackage,
@@ -3102,16 +3231,10 @@ impl AquaBackend {
                 let asset_strs = checksum_config.asset_strs(pkg, v, target_os, target_arch)?;
                 // No filename derivation is needed here, so the transport URL is all that
                 // is needed.
-                match self
-                    .github_release_asset_urls_for_target(pkg, v, asset_strs, target)
+                self.github_release_asset_urls_for_target(pkg, v, asset_strs, target)
                     .await
-                {
-                    Ok((_, download_url)) => download_url,
-                    Err(e) => {
-                        debug!("Failed to get checksum file asset: {}", e);
-                        return Ok(None);
-                    }
-                }
+                    .wrap_err("could not find the checksum file in the release")?
+                    .1
             }
             AquaChecksumType::Http => checksum_config.url(pkg, v, target_os, target_arch)?,
         };
@@ -3120,13 +3243,11 @@ impl AquaBackend {
         // `text_with_charset` -> `encoding_rs::Encoding::decode`), so a UTF-16 checksum file is
         // handled here without help — unlike the install path above, which reads from disk. It
         // also detects an HTML body and retries over https, which reading bytes would skip.
-        let checksum_content = match HTTP.get_text(&url).await {
-            Ok(content) => content,
-            Err(e) => {
-                debug!("Failed to download checksum file {}: {}", url, e);
-                return Ok(None);
-            }
-        };
+        let checksum_content = HTTP
+            .get_text(&url)
+            .await
+            // The URL stays out: a private one can carry a token in its query.
+            .wrap_err("could not download the checksum file")?;
 
         // Parse checksum from file content
         let checksum_str =
@@ -3256,10 +3377,12 @@ impl AquaBackend {
         pkg: &AquaPackage,
         version: AquaVersion<'_>,
         filename: &str,
-        lockfile_has_checksum: bool,
+        locked_checksum: LockedChecksum,
     ) -> Result<()> {
         // Reuse checksum-backed provenance, SLSA included: the lockfile asserts it was
         // verified when it was written, so the signer is not needed to install from it.
+        // Only a checksum that still has its URL asserts that; one without it, as an
+        // untrusted lockfile keeps it, is compared below and every check still runs.
         // Still check that the recorded provenance type's setting is enabled —
         // disabling a verification setting with a provenance-bearing lockfile is a downgrade.
         //
@@ -3284,10 +3407,12 @@ impl AquaBackend {
             && required
                 .as_ref()
                 .is_none_or(|required| recorded_provenance.as_ref() == Some(required));
-        let locked_provenance = required.clone().or(recorded_provenance.clone());
-        if lockfile_has_checksum && has_lockfile_integrity && !force_verify {
+        let locked_provenance = required.or(recorded_provenance.clone());
+        let lockfile_has_checksum = locked_checksum != LockedChecksum::Absent;
+        let lockfile_vouches = locked_checksum == LockedChecksum::Vouched;
+        if lockfile_vouches && has_lockfile_integrity && !force_verify {
             self.ensure_provenance_setting_enabled(tv, &platform_key)?;
-        } else if !force_verify && locked_provenance.is_none() && lockfile_has_checksum {
+        } else if !force_verify && locked_provenance.is_none() && lockfile_vouches {
             debug!(
                 "skipping provenance detection for {} \
                  (lockfile has checksum but no provenance)",
@@ -3297,7 +3422,7 @@ impl AquaBackend {
             // Verifying for real needs the expected signer; without one the locked SLSA
             // requirement would be dropped silently.
             Self::ensure_locked_slsa_signer(tv, recorded_provenance.as_ref(), pkg)?;
-            self.verify_provenance(ctx, tv, pkg, version, filename, required)
+            self.verify_provenance(ctx, tv, pkg, version, filename, locked_checksum)
                 .await?;
         }
 
@@ -3330,7 +3455,7 @@ impl AquaBackend {
         pkg: &AquaPackage,
         version: AquaVersion<'_>,
         filename: &str,
-        required: Option<ProvenanceType>,
+        locked_checksum: LockedChecksum,
     ) -> Result<()> {
         let AquaVersion { v, release_tag } = version;
         // Check if the lockfile expects provenance for this platform, then clear it
@@ -3342,7 +3467,9 @@ impl AquaBackend {
             .lock_platforms
             .get_mut(&platform_key)
             .and_then(|pi| pi.provenance.take());
-        let expected = required.or(locked_provenance);
+        let expected = self
+            .registry_required_provenance(tv, pkg)
+            .or(locked_provenance);
         let expected_provenance = expected.as_ref();
 
         // When the lockfile specifies a provenance type, only run that specific mechanism.
@@ -3355,7 +3482,7 @@ impl AquaBackend {
 
         if !skip_attestations
             && let Some(status) = self
-                .verify_github_artifact_attestations(ctx, tv, pkg, v, filename)
+                .verify_github_artifact_attestations(ctx, tv, pkg, v, release_tag, filename)
                 .await?
         {
             match status {
@@ -3415,10 +3542,13 @@ impl AquaBackend {
             && checksum.enabled()
         {
             let platform_key = self.get_platform_key();
-            let needs_checksum = tv
-                .lock_platforms
-                .get(&platform_key)
-                .is_none_or(|pi| pi.checksum.is_none());
+            // A checksum the lockfile pins without vouching for it is held to the
+            // publisher's below, not taken in its place.
+            let needs_checksum = locked_checksum == LockedChecksum::Pinned
+                || tv
+                    .lock_platforms
+                    .get(&platform_key)
+                    .is_none_or(|pi| pi.checksum.is_none());
 
             let checksum_cosign = (!skip_cosign && Settings::get().aqua.cosign)
                 .then(|| Self::checksum_cosign_config(pkg).map(|(_, cosign)| cosign))
@@ -3476,7 +3606,7 @@ impl AquaBackend {
                     .is_some_and(|p| p.is_github_attestations())
             {
                 match self
-                    .run_github_attestation_check(&checksum_path, pkg, attestations)
+                    .run_github_attestation_check(&checksum_path, pkg, attestations, release_tag)
                     .await?
                 {
                     GithubAttestationStatus::Verified => {
@@ -3689,6 +3819,7 @@ impl AquaBackend {
         tv: &ToolVersion,
         pkg: &AquaPackage,
         _v: &str,
+        release_tag: Option<&str>,
         filename: &str,
     ) -> Result<Option<GithubAttestationStatus>> {
         // Check if attestations are enabled via global and aqua-specific settings
@@ -3708,7 +3839,7 @@ impl AquaBackend {
                 .set_message("verify GitHub artifact attestations".to_string());
             let artifact_path = tv.download_path().join(filename);
             match self
-                .run_github_attestation_check(&artifact_path, pkg, github_attestations)
+                .run_github_attestation_check(&artifact_path, pkg, github_attestations, release_tag)
                 .await?
             {
                 GithubAttestationStatus::Verified => {}
@@ -3924,7 +4055,7 @@ impl AquaBackend {
             Self::ensure_binaries_run_on_android(&srcs)?;
         }
 
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let opts = AquaOptions::new(&raw_opts);
         if opts.symlink_bins() || selected_libc_sibling {
             self.create_symlink_bin_dir(tv, &srcs)?;
@@ -4436,6 +4567,25 @@ fn cosign_opt_value<'a>(opts: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|pair| pair[1].as_str())
 }
 
+/// `url`, the archive mise.lock names for `pkg` at `v`, with the login of the
+/// package's own `url` put back when that is a URL on the same server (scheme,
+/// host and port). mise.lock records it without the login ([`lock_url`]), and
+/// an `http` package from a registry that needs one is downloaded from it.
+fn locked_download_url(pkg: &AquaPackage, v: &str, url: String) -> String {
+    if pkg.package_type() != AquaPackageType::Http {
+        return url;
+    }
+    let Ok(template) = pkg.url(v, os(), arch()) else {
+        return url;
+    };
+    match (Url::parse(&url), Url::parse(&template)) {
+        (Ok(locked), Ok(base)) if !base.username().is_empty() || base.password().is_some() => {
+            with_login_of(locked, &base).to_string()
+        }
+        _ => url,
+    }
+}
+
 async fn select_github_download_url(
     private: bool,
     browser_url: &str,
@@ -4613,6 +4763,54 @@ fn github_release_tag_from_url(url: &str) -> Option<String> {
     urlencoding::decode(tag).ok().map(Cow::into_owned)
 }
 
+/// What a lock entry does when the checksum file the registry declares could not vouch for the
+/// artifact.
+#[derive(Debug, PartialEq, Eq)]
+enum ChecksumFileFallback {
+    /// Fail the platform.
+    Refuse,
+    /// Record the entry without a checksum, so the install reads the checksum file itself.
+    DropChecksum,
+    /// Keep the checksum of the artifact that verified provenance covers.
+    KeepChecksum,
+}
+
+/// An install refuses an artifact the declared checksum file does not vouch for, and an install
+/// that finds a checksum in the lockfile does not read the checksum file. Without the file, the
+/// only checksum a lock entry can hold is the hash of whatever the download host served, so only
+/// provenance verified at lock time may stand in for the file. Without it, `generate` mode fails
+/// the platform, and merge mode records the entry without that hash.
+fn checksum_file_fallback(provenance_verified: bool, generate: bool) -> ChecksumFileFallback {
+    match (provenance_verified, generate) {
+        (true, _) => ChecksumFileFallback::KeepChecksum,
+        (false, true) => ChecksumFileFallback::Refuse,
+        (false, false) => ChecksumFileFallback::DropChecksum,
+    }
+}
+
+/// The release tag of a locked URL, when it names the locked version. A listed tag was mapped to
+/// the version when it was listed; a locked URL's tag could name another release, whose override
+/// declares that release's checks, so the recipe is then selected from the version instead. The
+/// tag is mapped for `target` with the libc the install selects the recipe for, the target's and
+/// then the tool's `libc` option, so an override for that libc applies its `version_prefix` here
+/// too.
+fn locked_release_tag(
+    pkg: &AquaPackage,
+    url: &str,
+    version: &str,
+    target: &PlatformTarget,
+    tool_libc: Option<&str>,
+) -> Option<String> {
+    let tag = github_release_tag_from_url(url)?;
+    let (target_os, target_arch) = AquaBackend::to_aqua_platform(target);
+    let target_libc = AquaBackend::target_variant_libc(target, tool_libc);
+    versioned_package_from_tag(pkg, &tag, target_os, target_arch, target_libc.as_deref())
+        .ok()
+        .flatten()
+        .is_some_and(|(tag_version, _)| tag_version == version)
+        .then_some(tag)
+}
+
 fn starts_with_v(s: &str) -> bool {
     s.starts_with('v') || s.starts_with('V')
 }
@@ -4706,10 +4904,26 @@ pub(crate) fn is_install_time_option_key(key: &str) -> bool {
 #[cfg(test)]
 mod tests;
 
+// A monorepo can fill the first tag page entirely with tags from other components.
+fn list_all_github_tags(pkg: &AquaPackage) -> bool {
+    pkg.version_prefix
+        .iter()
+        .chain(
+            pkg.version_overrides
+                .iter()
+                .filter_map(|rule| rule.version_prefix.as_ref()),
+        )
+        .any(|prefix| prefix.contains('/'))
+}
+
 async fn get_tags(pkg: &AquaPackage) -> Result<Vec<String>> {
     if pkg.version_source.as_deref() == Some("github_tag") {
         // Names only: resolving a tag needs no dates.
-        return github::list_tags(&format!("{}/{}", pkg.repo_owner, pkg.repo_name)).await;
+        return github::list_tags(
+            &format!("{}/{}", pkg.repo_owner, pkg.repo_name),
+            list_all_github_tags(pkg),
+        )
+        .await;
     }
     Ok(get_tags_with_release_dates(pkg)
         .await?
@@ -4811,9 +5025,11 @@ async fn get_tags_with_release_dates(
         // already has; the rest stay `None` and are dated one at a time by
         // `fetch_version_created_at`, since a commit lookup per tag is thousands
         // of requests for a repository like aws/aws-cli.
-        let tags =
-            github::list_tags_with_known_dates(&format!("{}/{}", pkg.repo_owner, pkg.repo_name))
-                .await?;
+        let tags = github::list_tags_with_known_dates(
+            &format!("{}/{}", pkg.repo_owner, pkg.repo_name),
+            list_all_github_tags(pkg),
+        )
+        .await?;
         return Ok(tags.into_iter().map(|t| (t.name, t.date, None)).collect());
     }
     let repo = format!("{}/{}", pkg.repo_owner, pkg.repo_name);
@@ -4940,6 +5156,27 @@ fn selected_release_tag(pkg: &AquaPackage, v: &str, known_tag: Option<&str>) -> 
     known_tag.filter(|tag| *tag == v).map(str::to_string)
 }
 
+/// The release tag an install's checks bind to. For a download from a lockfile URL, the tag
+/// resolved before the URL was read, as the URL only hints at `v` (the prefix may not be in it).
+/// When none was, because the URL names another release than the locked version's or no
+/// release at all, a GitHub release package's tag is `v`, the release its provenance is fetched
+/// from. Without it, provenance built from any release of the package would pass for the
+/// artifact the URL points at.
+fn install_release_tag(
+    pkg: &AquaPackage,
+    v: &str,
+    resolved_tag: Option<&str>,
+    from_lockfile_url: bool,
+) -> Option<String> {
+    if !from_lockfile_url {
+        return selected_release_tag(pkg, v, resolved_tag);
+    }
+    match resolved_tag {
+        Some(tag) => Some(tag.to_string()),
+        None => selected_release_tag(pkg, v, None),
+    }
+}
+
 /// The tag a package's SLSA provenance must have been built from, as
 /// slsa-verifier's `--source-tag` took it: the recipe's `source_tag`, or else
 /// the version's release tag, when mise knows it. A `source_tag` of `-` turns
@@ -5031,6 +5268,27 @@ fn is_aqua_linux_libc_replacement(replacement: &str) -> bool {
         replacement,
         "unknown-linux-gnu" | "unknown-linux-musl" | "linux-gnu" | "linux-musl"
     )
+}
+
+/// A release asset matched by its name whose download URL names another file.
+#[derive(Debug, thiserror::Error)]
+#[error("release asset {name} has a download URL that names another file: {url}")]
+struct AssetUrlNamesAnotherFile {
+    name: String,
+    url: String,
+}
+
+/// The asset is matched by `name`, but the download, the line read from a verified checksum file
+/// and the lockfile entry are named after its download URL, so the two must agree.
+fn ensure_download_url_names_asset(asset: &github::GithubAsset) -> Result<()> {
+    if get_filename_from_url(&asset.browser_download_url) != asset.name {
+        return Err(AssetUrlNamesAnotherFile {
+            name: asset.name.clone(),
+            url: asset.browser_download_url.clone(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn select_github_release_asset<'a>(
@@ -5554,11 +5812,152 @@ mod lock_candidate_tests {
         assert_eq!(checksum, Some(format!("sha256:{DIGEST}")));
     }
 
+    /// `Ok(None)` is kept for a registry that declares no checksum. A declared checksum file
+    /// that does not answer is an error, so `mise lock` cannot take it for "no checksum".
+    #[tokio::test]
+    async fn test_fetch_checksum_from_file_fails_when_the_declared_file_is_missing() {
+        const ARTIFACT: &str = "tool-1.0.0-linux-amd64.tar.gz";
+
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/hashes.sha256")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let checksum: AquaChecksum = serde_json::from_str(&format!(
+            r#"{{"type":"http","algorithm":"sha256","url":"{}/hashes.sha256"}}"#,
+            server.url()
+        ))
+        .unwrap();
+        let backend = AquaBackend::from_arg(BackendArg::new(
+            "tool".to_string(),
+            Some("aqua:owner/repo".to_string()),
+        ));
+        let target = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+
+        let mut pkg = AquaPackage::default();
+        pkg.checksum = Some(checksum);
+        let err = backend
+            .fetch_checksum_from_file(&pkg, "1.0.0", "linux", "amd64", Some(ARTIFACT), &target)
+            .await
+            .unwrap_err();
+        mock.assert_async().await;
+        assert!(format!("{err:#}").contains("/hashes.sha256"), "{err:#}");
+
+        let disabled: AquaChecksum = serde_json::from_str(&format!(
+            r#"{{"type":"http","algorithm":"sha256","enabled":false,"url":"{}/hashes.sha256"}}"#,
+            server.url()
+        ))
+        .unwrap();
+        assert!(!disabled.enabled());
+        pkg.checksum = Some(disabled);
+        let none = backend
+            .fetch_checksum_from_file(&pkg, "1.0.0", "linux", "amd64", Some(ARTIFACT), &target)
+            .await
+            .unwrap();
+        assert_eq!(none, None);
+
+        pkg.checksum = None;
+        let none = backend
+            .fetch_checksum_from_file(&pkg, "1.0.0", "linux", "amd64", Some(ARTIFACT), &target)
+            .await
+            .unwrap();
+        assert_eq!(none, None);
+    }
+
     #[test]
     fn test_lock_candidates_no_tag_with_version_prefix() {
         let (v, candidates) = build_lock_candidates("1.7.1", None, Some("jq-"));
         assert_eq!(v, "jq-1.7.1");
         assert_eq!(candidates, vec!["jq-v1.7.1", "jq-1.7.1"]);
+    }
+
+    #[test]
+    fn test_locked_http_url_gets_the_package_login() {
+        let package = |kind: AquaPackageType, url: &str| {
+            let mut pkg = AquaPackage::default();
+            pkg.r#type = Some(kind);
+            pkg.url = url.to_string();
+            pkg
+        };
+        let template = "https://ci:token@dl.example/{{.Version}}/tool.tar.gz";
+        let pkg = package(AquaPackageType::Http, template);
+        let locked = |url: &str| locked_download_url(&pkg, "v1.0.0", url.to_string());
+
+        // mise.lock records the URL without the login; the install puts it back.
+        assert_eq!(
+            locked("https://dl.example/v1.0.0/tool.tar.gz"),
+            "https://ci:token@dl.example/v1.0.0/tool.tar.gz"
+        );
+        // Only on the server of the package's URL.
+        for other in [
+            "https://mirror.example/v1.0.0/tool.tar.gz",
+            "http://dl.example/v1.0.0/tool.tar.gz",
+            "https://dl.example:8443/v1.0.0/tool.tar.gz",
+        ] {
+            assert_eq!(locked(other), other);
+        }
+        // A login the lockfile still holds is the one used.
+        assert_eq!(
+            locked("https://old:login@dl.example/v1.0.0/tool.tar.gz"),
+            "https://old:login@dl.example/v1.0.0/tool.tar.gz"
+        );
+
+        // A package whose URL has no login, or that is not an `http` one, is
+        // downloaded from the URL as mise.lock names it.
+        let url = "https://dl.example/v1.0.0/tool.tar.gz";
+        for pkg in [
+            package(
+                AquaPackageType::Http,
+                "https://dl.example/{{.Version}}/tool.tar.gz",
+            ),
+            package(AquaPackageType::GithubRelease, template),
+        ] {
+            assert_eq!(locked_download_url(&pkg, "v1.0.0", url.to_string()), url);
+        }
+    }
+
+    /// A locked install leaves the login an older mise.lock recorded out of the
+    /// entry, and pins an archive fetched with a login by sha256 when the entry
+    /// has no strong checksum, since `mise lock` could not fetch it again.
+    #[test]
+    fn test_locked_install_forgets_the_lockfile_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("tool.tar.gz");
+        std::fs::write(&archive, b"artifact").unwrap();
+        let sha256 = format!(
+            "sha256:{}",
+            crate::hash::file_hash_sha256(&archive, None).unwrap()
+        );
+        let login = "https://ci:token@dl.example/v1.0.0/tool.tar.gz";
+        let plain = "https://dl.example/v1.0.0/tool.tar.gz";
+        let entry = |url: &str, checksum: Option<&str>| PlatformInfo {
+            url: Some(url.to_string()),
+            checksum: checksum.map(str::to_owned),
+            ..Default::default()
+        };
+
+        for checksum in [None, Some("md5:8e5b948a454515dbabfc7eb718daa52f")] {
+            let mut info = entry(login, checksum);
+            forget_locked_login(&mut info, login, &archive).unwrap();
+            assert_eq!(info.url.as_deref(), Some(plain));
+            assert_eq!(info.checksum.as_deref(), Some(sha256.as_str()));
+        }
+        // A strong pin stays.
+        let blake3 = format!("blake3:{}", "a".repeat(64));
+        let mut info = entry(login, Some(&blake3));
+        forget_locked_login(&mut info, login, &archive).unwrap();
+        assert_eq!(info.url.as_deref(), Some(plain));
+        assert_eq!(info.checksum.as_deref(), Some(blake3.as_str()));
+        // The login of the package's `url`, put back for the download, counts.
+        let mut info = entry(plain, None);
+        forget_locked_login(&mut info, login, &archive).unwrap();
+        assert_eq!(info.checksum.as_deref(), Some(sha256.as_str()));
+        // A download without a login changes nothing.
+        let mut info = entry(plain, None);
+        forget_locked_login(&mut info, plain, &archive).unwrap();
+        assert_eq!(info, entry(plain, None));
     }
 
     #[tokio::test]
@@ -5639,6 +6038,22 @@ mod lock_candidate_tests {
     }
 
     #[test]
+    fn namespaced_aqua_tags_request_all_pages() {
+        let mut pkg = AquaPackage::default();
+        pkg.version_prefix = Some("v".into());
+        assert!(!list_all_github_tags(&pkg));
+
+        pkg.version_prefix = Some("kotlin-lsp/v".into());
+        assert!(list_all_github_tags(&pkg));
+
+        pkg.version_prefix = None;
+        let mut version_override = AquaPackage::default();
+        version_override.version_prefix = Some("cli/v".into());
+        pkg.version_overrides.push(version_override);
+        assert!(list_all_github_tags(&pkg));
+    }
+
+    #[test]
     fn test_version_from_tag_strips_v_prefix() {
         let pkg = AquaPackage::default();
         assert_eq!(
@@ -5701,10 +6116,202 @@ version_overrides:
         );
         let url = "https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-macos-arm64";
         let tag = github_release_tag_from_url(url).unwrap();
-        let versioned = pkg.with_version(&[&tag], "darwin", "arm64");
+        let versioned = pkg.clone().with_version(&[&tag], "darwin", "arm64");
 
         assert_eq!(tag, "jq-1.8.1");
         assert_eq!(versioned.asset, "jq-{{.OS}}-{{.Arch}}");
+        assert_eq!(
+            locked_release_tag(&pkg, url, "1.8.1", &PlatformTarget::from_current(), None)
+                .as_deref(),
+            Some("jq-1.8.1")
+        );
+    }
+
+    #[test]
+    fn test_locked_release_tag_must_name_the_locked_version() {
+        let pkg = pkg_from_yaml(
+            r#"
+type: github_release
+repo_owner: bufbuild
+repo_name: buf
+version_constraint: "false"
+version_overrides:
+  - version_constraint: semver("<= 0.41.0")
+    asset: buf-{{.OS}}-{{.Arch}}.tar.gz
+  - version_constraint: "true"
+    asset: buf-{{.OS}}-{{.Arch}}.tar.gz
+    checksum:
+      type: github_release
+      asset: sha256.txt
+      algorithm: sha256
+"#,
+        );
+        let url = |tag: &str| {
+            format!(
+                "https://github.com/evil/payload/releases/download/{tag}/buf-Linux-x86_64.tar.gz"
+            )
+        };
+        let current = PlatformTarget::from_current();
+        assert_eq!(
+            locked_release_tag(&pkg, &url("v1.50.0"), "1.50.0", &current, None).as_deref(),
+            Some("v1.50.0")
+        );
+        for tag in ["v0", "v0.41.0", "v1.49.0"] {
+            assert_eq!(
+                locked_release_tag(&pkg, &url(tag), "1.50.0", &current, None),
+                None,
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_checksum_file_fallback_keeps_only_a_verified_checksum() {
+        use ChecksumFileFallback::*;
+        for (provenance_verified, generate, expected) in [
+            (true, true, KeepChecksum),
+            (true, false, KeepChecksum),
+            (false, true, Refuse),
+            (false, false, DropChecksum),
+        ] {
+            assert_eq!(
+                checksum_file_fallback(provenance_verified, generate),
+                expected,
+                "provenance verified: {provenance_verified}, generate: {generate}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_locked_release_tag_maps_with_the_install_libc() {
+        // The musl build is released under `musl-<version>`. The tag is read with the libc the
+        // install selects the recipe for: the target's, then the tool's `libc` option.
+        let pkg = pkg_from_yaml(
+            r#"
+type: github_release
+repo_owner: acme
+repo_name: tool
+asset: tool-{{.OS}}-{{.Arch}}
+overrides:
+  - goos: linux
+    version_prefix: musl-
+    variants:
+      - key: libc
+        value: musl
+"#,
+        );
+        let target =
+            |key: &str| PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+        let url = |tag: &str| {
+            format!("https://github.com/acme/tool/releases/download/{tag}/tool-linux-amd64")
+        };
+        for (tag, platform, tool_libc, expected) in [
+            ("musl-1.2.3", "linux-x64-musl", None, Some("musl-1.2.3")),
+            ("1.2.3", "linux-x64-musl", None, None),
+            ("1.2.3", "linux-x64-gnu", None, Some("1.2.3")),
+            ("musl-1.2.3", "linux-x64", Some("musl"), Some("musl-1.2.3")),
+            ("1.2.3", "linux-x64", Some("musl"), None),
+            ("1.2.3", "linux-x64", None, Some("1.2.3")),
+            ("1.2.3", "linux-x64-gnu", Some("musl"), Some("1.2.3")),
+        ] {
+            assert_eq!(
+                locked_release_tag(&pkg, &url(tag), "1.2.3", &target(platform), tool_libc)
+                    .as_deref(),
+                expected,
+                "{tag} on {platform} with libc option {tool_libc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_release_tag_selects_its_override_repository() {
+        let pkg = pkg_from_yaml(
+            r#"
+type: github_release
+repo_owner: example
+repo_name: tool
+version_constraint: "false"
+version_overrides:
+  - version_constraint: 'Version startsWith "old-"'
+    version_prefix: old-
+    repo_owner: old-owner
+    repo_name: old-tool
+  - version_constraint: 'Version startsWith "new-"'
+    version_prefix: new-
+    repo_owner: new-owner
+    repo_name: new-tool
+"#,
+        );
+        let select = |tag: Option<&str>| {
+            let versions = resolved_package_version_candidates("1.0.0", tag, &pkg);
+            let versions = versions.iter().map(|v| v.as_ref()).collect_vec();
+            let pkg = pkg.clone().with_version(&versions, "linux", "amd64");
+            format!("{}/{}", pkg.repo_owner, pkg.repo_name)
+        };
+
+        // The version alone matches both overrides, and the first one wins.
+        assert_eq!(select(None), "old-owner/old-tool");
+        // An install uses the release tag, which matches only its own.
+        assert_eq!(select(Some("new-1.0.0")), "new-owner/new-tool");
+        assert!(pkg.overrides_name_other_repositories());
+    }
+
+    #[test]
+    fn test_advisory_repository_survives_an_override_this_platform_cannot_install() {
+        let pkg = pkg_from_yaml(
+            r#"
+type: github_release
+repo_owner: example
+repo_name: tool
+version_constraint: "false"
+version_overrides:
+  - version_constraint: 'Version startsWith "old-"'
+    version_prefix: old-
+    repo_owner: old-owner
+    repo_name: old-tool
+  - version_constraint: 'Version startsWith "new-"'
+    version_prefix: new-
+    repo_owner: new-owner
+    repo_name: new-tool
+    error_message: not released for this platform
+"#,
+        );
+        let ba = Arc::new(BackendArg::new(
+            "aqua:example/tool".to_string(),
+            Some("aqua:example/tool".to_string()),
+        ));
+        let request =
+            crate::toolset::ToolRequest::new(ba, "1.0.0", crate::toolset::ToolSource::Unknown)
+                .unwrap();
+        let tv = ToolVersion::new(request, "1.0.0".to_string());
+
+        // The path an advisory lookup takes: the release tag picks the
+        // override, which an install would then reject.
+        let pkg = AquaBackend::package_for_release(&tv, pkg, Some("new-1.0.0")).unwrap();
+        assert!(validate(&pkg, "new-1.0.0").is_err());
+        let git = crate::audit::github_queries(&pkg.repo_owner, &pkg.repo_name, &tv.version)
+            .into_iter()
+            .flat_map(|q| q.packages)
+            .filter(|p| p.ecosystem == "GIT")
+            .map(|p| p.name)
+            .collect_vec();
+        assert_eq!(git, ["https://github.com/new-owner/new-tool"]);
+    }
+
+    #[test]
+    fn test_overrides_in_the_same_repository_do_not_move_it() {
+        let pkg = pkg_from_yaml(
+            r#"
+type: github_release
+repo_owner: jqlang
+repo_name: jq
+version_overrides:
+  - version_constraint: "true"
+    repo_owner: jqlang
+    asset: jq-{{.OS}}-{{.Arch}}
+"#,
+        );
+        assert!(!pkg.overrides_name_other_repositories());
     }
 
     fn pkg_from_yaml(yaml: &str) -> AquaPackage {
@@ -5871,6 +6478,45 @@ slsa_provenance:
         assert_eq!(
             selected_release_tag(&http, "v1.2.3", Some("v1.2.3")).as_deref(),
             Some("v1.2.3")
+        );
+    }
+
+    #[test]
+    fn install_release_tag_binds_a_lockfile_url_to_the_requested_release() {
+        let release = pkg_from_yaml(
+            "type: github_release\nrepo_owner: owner\nrepo_name: tool\nasset: tool.tar.gz\nslsa_provenance:\n  type: github_release\n  asset: tool.intoto.jsonl\n",
+        );
+        let http = pkg_from_yaml(
+            "type: http\nrepo_owner: owner\nrepo_name: tool\nurl: https://example.com/tool-{{.SemVer}}.tar.gz\n",
+        );
+        // A locked URL whose tag names the locked version keeps that tag
+        assert_eq!(
+            install_release_tag(&release, "2.0.0", Some("v2.0.0"), true).as_deref(),
+            Some("v2.0.0")
+        );
+        // A locked URL that names another release, or none, leaves no tag resolved; the
+        // provenance must still come from the requested release, not from any release
+        assert_eq!(
+            install_release_tag(&release, "v2.0.0", None, true).as_deref(),
+            Some("v2.0.0")
+        );
+        assert_eq!(
+            slsa_source_tag(
+                &release,
+                install_release_tag(&release, "v2.0.0", None, true).as_deref()
+            ),
+            Some("v2.0.0")
+        );
+        // A package that is no GitHub release still has no tag to bind to
+        assert_eq!(install_release_tag(&http, "v2.0.0", None, true), None);
+        // Without a lockfile URL the tag is the selected release's, as before
+        assert_eq!(
+            install_release_tag(&release, "v2.0.0", None, false).as_deref(),
+            Some("v2.0.0")
+        );
+        assert_eq!(
+            install_release_tag(&http, "v2.0.0", Some("v2.0.0"), false).as_deref(),
+            Some("v2.0.0")
         );
     }
 
@@ -6069,6 +6715,36 @@ no_asset: true
             url: format!("https://api.example.com/{name}"),
             digest: None,
             updated_at: None,
+        }
+    }
+
+    #[test]
+    fn download_url_must_name_the_matched_asset() {
+        let dl = "https://github.com/acme/tool/releases/download/2.0.0";
+        let with_url = |name: &str, url: String| GithubAsset {
+            browser_download_url: url,
+            ..asset(name)
+        };
+        assert!(ensure_download_url_names_asset(&with_url("tool", format!("{dl}/tool"))).is_ok());
+        assert!(
+            ensure_download_url_names_asset(&with_url(
+                "tool-1.0.0+build.tar.gz",
+                format!("{dl}/tool-1.0.0%2Bbuild.tar.gz")
+            ))
+            .is_ok()
+        );
+        for url in [
+            format!("{dl}/tool-server"),
+            format!("{dl}/tool/"),
+            format!("{dl}/..%2Ftool-server"),
+            "https://github.com/".to_string(),
+        ] {
+            let err = ensure_download_url_names_asset(&with_url("tool", url.clone())).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("release asset tool has a download URL that names another file"),
+                "{url}: {err}"
+            );
         }
     }
 

@@ -110,7 +110,7 @@ mise tasks ls      # available tasks
 
 ### 信任项目配置 {#trust}
 
-包含 `[env]`、钩子、模板或设置的 `mise.toml` 可能会运行代码或更改环境，因此 mise 只会加载已信任的配置：通过 `mise use` 或 `mise set` 写入的文件会自动受信任；运行过 `mise install`、`mise exec` 或 `mise run` 的项目也会受信任。对于他人提供的项目，请先阅读其配置（包括任务），再运行这些命令或 [`mise trust`](/cli/trust.html)。信任规则详见[配置的信任机制](/security.html#configuration-trust)。
+包含 `[env]`、钩子、模板或设置的 `mise.toml` 可能执行代码或更改环境，因此 mise 只在配置受信任时加载它。`mise use` 或 `mise set` 写入的文件会自动受到信任。在项目中运行 `mise install`、`mise exec` 或 `mise run` 时也会信任该项目。对他人的项目，请先审查包括任务在内的配置，再运行这些命令或 [`mise trust`](/cli/trust.html)。详细规则见[配置文件信任](/security.html#configuration-trust)。
 
 ### 共享项目 {#share-the-project}
 

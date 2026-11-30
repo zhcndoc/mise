@@ -5,13 +5,17 @@ outline: [2, 3]
 
 # 向注册表添加工具
 
-注册表条目为广泛使用的工具提供简短名称，因此无需指定后端即可运行 `mise use ripgrep`。大多数新增条目提案会被拒绝；提交前请先查看[受欢迎程度门槛](#popularity-bar)和[后端分级](#backend-acceptance-tiers)。
+注册表条目为常用工具提供简短名称，让 `mise use ripgrep` 无需后端标识即可使用。大多数新增提议都会被拒绝，提交前请检查[流行度门槛](#popularity-bar)和[后端接纳分级](#backend-acceptance-tiers)。
+
+mise 不接受外部拉取请求。要提议添加工具，请发起 [Discussion](https://github.com/jdx/mise/discussions)，提供流行度数据及可用于安装该工具的后端。本页的条目格式和测试供维护者及代其提交 PR 的智能体参考。
 
 使用工具并不需要注册表条目。`mise use github:owner/repo`、`mise use aqua:owner/repo` 和 `mise use cargo:name` 无需条目即可安装工具；对于没有后端能够安装的工具，可以编写[工具插件](/tool-plugin-development.html)。注册表只负责添加简写。
 
 这些规则适用于新增工具和简写。修复现有条目无需提供受欢迎程度的证据。
 
 ## 快速开始 {#quick-start}
+
+提议需要完成第 1 至第 3 步，后续由维护者在拉取请求中完成。
 
 1. 根据[受欢迎程度门槛](#popularity-bar)检查该工具是否符合要求。
 2. 从[后端分级](#backend-acceptance-tiers)中选择后端：项目发布了签名发行清单时使用 `packslip`；否则，若工具已列入 aqua 注册表则使用 `aqua`；其他情况使用 `github` 或 `gitlab`。
@@ -39,7 +43,7 @@ outline: [2, 3]
 
 注册表只收录已经广泛使用的工具。通常需要数千个 GitHub Star、持续维护，以及作者自己项目之外的实际使用案例。个人、内部、小众或人气较低的工具，以及分叉项目，都不符合门槛。安装器可用或测试通过还不够。@jdx 不会逐一解释某个工具未获收录的原因。
 
-提交条目前，请查找当前数据并将其写入拉取请求说明：
+提议新增条目前请查询最新数据，并放入 Discussion 或拉取请求的描述中：
 
 ```md
 ## Popularity
@@ -61,7 +65,7 @@ outline: [2, 3]
 | 2，通常可接受          | `aqua`、`github`、`gitlab`                    | 项目未发布 packslip 清单                                                            |
 | 3，门槛较高            | `conda`                                       | 第 1 或第 2 级后端都无法合理地安装该工具                                            |
 | 4，门槛极高            | `npm`、`pypi`、`gem`、`cargo`、`go`、`dotnet` | 第 1 或第 2 级后端都无法安装；工具广泛使用，且事先获得 jdx 同意                     |
-| 不收录                | `asdf`、`vfox`、`ubi`                         | 新条目一律不接受                                                                    |
+| 不接受 | `asdf`、`vfox` | 一律拒绝新增条目 |
 
 [`packslip`](/dev-tools/backends/packslip.html) 无需插件或独立包管理器，即可验证签名者和产物摘要。
 
@@ -71,7 +75,7 @@ outline: [2, 3]
 
 第 4 级后端依赖用户机器上的语言运行时或工具链。[npm](/dev-tools/backends/npm.html) 工具需要 Node.js 才能运行，[gems](/dev-tools/backends/gem.html) 依赖安装它们时使用的 Ruby，[pypi](/dev-tools/backends/pypi.html) 需要 uv 或 pipx，[cargo](/dev-tools/backends/cargo.html) 和 [go](/dev-tools/backends/go.html) 会使用各自的工具链构建工具，[dotnet](/dev-tools/backends/dotnet.html) 则需要 .NET SDK。Go 和 Rust 工具通常以单个二进制文件发布，因此应优先使用第 1 或第 2 级后端。提交使用第 4 级后端的条目前，必须先获得 @jdx 明确同意。旧条目可能写作 `pipx:`，mise 会将其读取为 `pypi:`。
 
-出于供应链安全原因，新的 `asdf` 和 `vfox` 条目会被拒绝。[`ubi`](/dev-tools/backends/ubi.html) 后端已弃用：mise 使用它时会发出警告，并将在 mise 2027.1.0 中移除。
+出于供应链安全考虑，新增的 `asdf` 和 `vfox` 条目会被拒绝。
 
 [`http`](/dev-tools/backends/http.html) 不属于任何级别。对于广泛使用、提供稳定下载 URL，但没有 packslip 清单或 GitHub/GitLab 发行版的工具，只要 [`version_list_url`](/dev-tools/backends/http.html#version-list-url) 能让 `mise ls-remote` 列出版本，就可以使用此后端。分级不涵盖 `forgejo`、`s3`、`spm` 或 `spinel`；提交使用这些后端的条目前，请先在 [Discussion](https://github.com/jdx/mise/discussions) 中询问。`core:` 条目指向内置于 mise 的[核心工具](/core-tools.html)，不通过注册表贡献。
 
@@ -122,7 +126,7 @@ version_order = "semver"
 后端也可以写成表格，而不是字符串。`full` 是后端标识符，其余键用于缩小适用范围或配置选项：
 
 - `platforms`：该后端适用的平台。可使用操作系统（`linux`、`macos`、`windows`）、架构（`x64`、`arm64`），或两者组合（`linux-x64`、`macos-arm64`）。Windows arm64 也会匹配 `x64` 和 `windows-x64`。
-- `options`：后端的[工具选项](/dev-tools/#tool-options)，例如 npm 的 `allow_builds`，或 http 的 `version_list_url` 和按平台设置的 `url`。运行 `mise tool <name>` 可查看简写所应用的选项。
+- `options`：后端的[工具选项](/dev-tools/tool-options.html)，例如 npm 的 `allow_builds`，或 http 的 `version_list_url` 和按平台设置的 `url`。运行 `mise tool <name>` 可查看简写所应用的选项。
 - `min_version` 和 `max_version`：后端提供的版本范围；参阅[后端最低版本](#minimum-backend-versions)。
 - `attestations_since`：GitHub 发行版资源文件开始全部带有证明的首个版本；参阅[要求产物证明](#required-attestations)。
 
@@ -144,7 +148,8 @@ full = "http:twg"
 bin = "twg"
 checksum_url = "https://teamwork-graph.atlassian.com/cli/SHA256SUMS-v{{ version }}"
 url = 'https://teamwork-graph.atlassian.com/cli/twg-{{ os(macos="darwin") }}-{{ arch() }}-v{{ version }}'
-# 与二进制文件一同发布的逐版本清单；.version 跟踪最新稳定发行版
+# Per-version manifest published alongside the binaries; .version tracks the latest stable release
+version_date_expr = '[[fromJSON(body).version, fromJSON(body).publishedAt]]'
 version_json_path = ".version"
 version_list_url = "https://teamwork-graph.atlassian.com/cli/manifest.json"
 
@@ -248,20 +253,17 @@ backends = [
 version_order = "semver"
 ```
 
-从该版本开始，除非 GitHub 制品证明验证通过，否则 mise 会拒绝安装或锁定制品；`github:` 后端的 `additional_asset_patterns` 制品也适用此规则。对于 `aqua:` 后端，证明会根据配方声明的位置进行检查，可以在制品本身，也可以在其校验和文件中查找。未找到证明时会因可能发生降级而失败，而不是跳过验证；即使共享 mise-versions 缓存或锁文件显示缺少证明，也会失败。SLSA 等其他来源证明不计入此项。
-Earlier versions, versions that are not semantic versions (`nightly`, `1.0`,
-`2024.01.15`), and users who turn off
-[`github_attestations`](/configuration/settings.html#github_attestations) or
-[`github.github_attestations`](/configuration/settings.html#github.github_attestations)
-are unaffected.
+从该版本起，mise 只会安装或锁定通过 GitHub 证明验证的资源，包括 `github:` 上通过 `additional_asset_patterns` 添加的资源。对 `aqua:` 后端，mise 会按配方声明的位置验证构件或其校验和文件的证明。如果找不到证明，mise 会将其视为可能的降级并报错，即使共享的 mise-versions 缓存或锁文件也显示证明缺失。SLSA 等其他来源证明不计入此项。
+在 `github:` 后端，请求的版本和查询发行版时实际解析出的版本都会参与比较。因此，即使镜像用更早或无法判定顺序的发行版名称响应 `aube@2.3.0`，仍需证明。
+完全由点分隔数字组成的版本按各段数字与界限比较，缺少的段按 0 计算。若 `attestations_since = "0.71.1"`，标签为 `v0.72` 或 `0.72.0.1` 的发行版需要证明，`0.71` 则不需要。
+旧版本以及请求与解析结果均未满足门槛的版本（如 `nightly`、`ref:main`，或以 `1.0.0` 为界时的 `1.0.0-rc.1`）不受影响。停用 [`github_attestations`](/configuration/settings.html#github_attestations) 或 [`github.github_attestations`](/configuration/settings.html#github.github_attestations) 的用户也不受影响。
 
 不支持 aqua 的旧版 mise 会拒绝 `aqua:` 后端中的 `attestations_since`；浮动注册表中的某个条目被拒绝时，mise 会回退到内置注册表。请等这些旧版本不再使用后，再为 aqua 配置此版本门槛。
 
 The value must be a complete semantic version. The tool's `version_order` can be
 anything: mise compares only the version being installed with the boundary.
 
-Either kind of GitHub attestation counts, as long as it names the tool's
-repository:
+两种 GitHub 证明均可使用，前提是它指定了工具所在的仓库，并且在证明包含标签时，该标签必须与所安装发行版的标签一致：
 
 - A build provenance attestation from the project's workflow
   (`actions/attest-build-provenance`). Check it with

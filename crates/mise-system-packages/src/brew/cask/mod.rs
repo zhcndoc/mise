@@ -127,6 +127,11 @@ fn installed_skip_reason(
     if mode == InstallMode::Upgrade && cask.version == "latest" {
         return Ok(Some("skipped: cask version is latest"));
     }
+    if previous.is_some_and(|receipt| receipt.version == cask.version)
+        && command_wrapper_needs_repair(cask, artifacts)?
+    {
+        return Ok(None);
+    }
     if version.is_some_and(|version| should_skip_installed(cask, version, mode))
         && declared_apps_are_owned(cask, artifacts, previous)?
     {
@@ -879,6 +884,13 @@ impl BrewCaskManager {
             } else {
                 adopt_requested && require_unowned
             };
+            let suggest_adopt = adopt_would_keep_app(
+                cask.manager,
+                adopt_requested,
+                installed_version.is_some(),
+                locked_ownership.as_ref(),
+                &cask_app_target_path(&cask, app.target_name()?)?,
+            );
             // Nothing durable has happened yet if the journal is still empty,
             // which is what makes the cleanup below safe.
             let journal_empty = journal.completed.is_empty();
@@ -894,6 +906,7 @@ impl BrewCaskManager {
                     adopt,
                     verify_adopt: !cask.auto_updates,
                     defer_if_running: defer_running,
+                    suggest_adopt,
                 },
             )
             .inspect_err(|_| {
@@ -950,11 +963,16 @@ impl BrewCaskManager {
             record_cask_action(cask.manager, &mut journal, &format!("artifact[{index}]"))?;
         }
         // Postflight hooks receive the caskroom as staged_path and may modify
-        // the binary payload there before its artifacts are linked.
+        // the executable payload there before its artifacts are linked.
         if artifacts
             .binaries
             .iter()
             .any(|binary| payload_backed_binary(&stage, binary))
+            || artifacts.command_wrappers.iter().any(|wrapper| {
+                staged_command_wrapper_executable(&stage, &appdir, &cask, wrapper).is_some_and(
+                    |path| path.is_file() && path_starts_with_resolved_root(&path, &stage),
+                )
+            })
         {
             durabilize_stage_payload(&stage, &tmp_caskroom, &artifacts.apps)?;
         }
@@ -1243,10 +1261,17 @@ impl SystemPackageManager for BrewCaskManager {
         // first error in that order, as the loop it replaces did.
         let jobs = mise_util::jobs::normalize(mise_settings::Settings::get().jobs);
         futures_util::stream::iter(pkgs.iter().map(|req| async move {
-            let cask = self.resolve_cask(req, manager_options, false).await?;
+            // A cask that cannot be resolved (a tap that is down, a token that
+            // does not exist) is that entry's state, not the whole query's.
+            let state = match self.resolve_cask(req, manager_options, false).await {
+                Ok(cask) => package_state(req, &cask)?,
+                Err(err) => PackageState::Unresolved {
+                    reason: format!("{err:#}"),
+                },
+            };
             Ok(PackageStatus {
                 request: req.clone(),
-                state: package_state(req, &cask)?,
+                state,
                 display_name: None,
             })
         }))
@@ -1260,7 +1285,10 @@ impl SystemPackageManager for BrewCaskManager {
         status: &PackageStatus,
         manager_options: &ManagerPackageOptions,
     ) -> Option<PackageManagement> {
-        if matches!(status.state, PackageState::Missing) || status.state.is_unavailable() {
+        if matches!(status.state, PackageState::Missing)
+            || status.state.is_unavailable()
+            || status.state.is_unresolved()
+        {
             return None;
         }
         let Ok(cask) = self
@@ -1425,6 +1453,125 @@ fn declared_app_cask(name: &str, spec: &crate::options::AppSpec) -> Result<Cask>
     })
 }
 
+/// Build a `macos-app` install from an official Homebrew cask.
+///
+/// The cask supplies the version, download, checksum and app; the install is
+/// still a `macos-app` one, recorded under mise's state directory, so it works
+/// when the Homebrew prefix belongs to someone else.
+async fn cask_backed_app_cask(name: &str, token: &str) -> Result<Cask> {
+    let request = PackageRequest {
+        name: token.to_string(),
+        version: None,
+        tap_url: None,
+        desired: super::super::PackageDesiredState::Present,
+    };
+    // `provision_ruby: false`: only official casks are accepted, and those are
+    // published as JSON, so there is no Ruby to evaluate.
+    let cask = fetch_cask(&request, false)
+        .await
+        .wrap_err_with(|| format!("macos-app:{name}: failed to read cask '{token}'"))?;
+    app_cask_from_homebrew(name, cask)
+}
+
+/// Check that a fetched cask installs nothing but app bundles from a verified
+/// download, and turn it into a `macos-app` install of `name`.
+///
+/// Everything else a cask can do (link binaries into the prefix, run a pkg
+/// installer or install hooks, pull in dependencies) is what makes brew-cask
+/// need the prefix, or what `macos-app` does not support, so such a cask is
+/// refused rather than installed in part.
+fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
+    validate_cask_path_component("package name", name)?;
+    let token = cask.token.as_str();
+    let refuse = |reason: &str| {
+        eyre!("macos-app:{name}: cask '{token}' {reason}; install it with brew-cask instead")
+    };
+    let artifacts = cask_artifacts(&cask)?;
+    let mut extras = Vec::new();
+    if !artifacts.binaries.is_empty() || !artifacts.command_wrappers.is_empty() {
+        extras.push("binaries");
+    }
+    if !artifacts.pkgs.is_empty() || !artifacts.installers.is_empty() {
+        extras.push("installers");
+    }
+    if !artifacts.generic.is_empty() {
+        extras.push("files outside an app bundle");
+    }
+    if !artifacts.fonts.is_empty() {
+        extras.push("fonts");
+    }
+    if !artifacts.completions.is_empty() || !artifacts.generated_completions.is_empty() {
+        extras.push("shell completions");
+    }
+    if !artifacts.preflight_steps.is_empty()
+        || !artifacts.postflight_steps.is_empty()
+        || has_lifecycle_hook(&cask, "preflight")
+        || has_lifecycle_hook(&cask, "postflight")
+    {
+        extras.push("install steps");
+    }
+    if !extras.is_empty() {
+        return Err(refuse(&format!(
+            "installs {} as well as an app",
+            extras.join(", ")
+        )));
+    }
+    if artifacts.apps.is_empty() {
+        return Err(refuse("installs no app bundle"));
+    }
+    if !cask.depends_on.formula.is_empty() || !cask.depends_on.cask.is_empty() {
+        return Err(refuse("depends on other casks or formulae"));
+    }
+    // `no_check` makes the shared fetcher skip verification; `macos-app` never
+    // installs an unverified download, whoever declared it.
+    let Some(sha256) = cask
+        .sha256
+        .as_deref()
+        .filter(|sha| sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+    else {
+        return Err(refuse("publishes no checksum for its download"));
+    };
+    if cask.url.ends_with(".git") {
+        return Err(refuse("downloads a git repository, which has no checksum"));
+    }
+    if cask.version == "latest" {
+        return Err(refuse("publishes no version"));
+    }
+    validate_cask_path_component("version", &cask.version)?;
+    // Only the app entries are kept. The cask's uninstall and zap stanzas are
+    // Homebrew's to run; `macos-app` removes the bundle it installed, as it does
+    // for a declared download.
+    let app_entries = cask
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact_type(artifact) == "app")
+        .cloned()
+        .collect();
+    Ok(Cask {
+        token: name.to_string(),
+        aliases: Vec::new(),
+        old_tokens: Vec::new(),
+        version: cask.version.clone(),
+        // Kept from the cask, as brew-cask does: an app that updates itself is
+        // left alone at install, and upgraded only when it is behind the cask.
+        auto_updates: cask.auto_updates,
+        url: cask.url.clone(),
+        url_specs: cask.url_specs.clone(),
+        sha256: Some(sha256.to_string()),
+        artifacts: app_entries,
+        depends_on: Default::default(),
+        // Conflicts name Homebrew tokens, which mean nothing among `macos-app`
+        // records keyed by the config's own names.
+        conflicts_with: Default::default(),
+        ruby_source_path: None,
+        ruby_source_checksum: None,
+        tap_git_head: None,
+        raw_base: None,
+        manager: CaskManager::MacosApp,
+        appdir: None,
+    })
+}
+
 /// Download cask archives concurrently before the serial install loop runs.
 ///
 /// Placement cannot be parallelised: it mounts DMGs, writes into the app
@@ -1458,9 +1605,13 @@ async fn resolve_cask_for(
 ) -> Result<Cask> {
     let mut cask = if let Some(spec) = manager_options.macos_app_spec(&req.name) {
         declared_app_cask(&req.name, spec)?
+    } else if !manager.uses_homebrew_caskroom()
+        && let Some(token) = manager_options.macos_app_cask(&req.name)
+    {
+        cask_backed_app_cask(&req.name, token).await?
     } else if !manager.uses_homebrew_caskroom() {
         bail!(
-            "macos-app:{}: no inline declaration found; macos-app entries require url, sha256, artifact, and an explicit version",
+            "macos-app:{}: no declaration found; macos-app entries require a cask, or url, sha256, artifact, and an explicit version",
             req.name
         );
     } else {
@@ -1638,6 +1789,9 @@ struct AppInstallOptions {
     /// shared — Homebrew, another declaration, or a person can create it while
     /// the archive is in flight.
     require_unowned: bool,
+    /// End the replacement warning with the `adopt` hint, because setting it
+    /// would have kept the existing bundle.
+    suggest_adopt: bool,
 }
 
 #[cfg(test)]
@@ -1674,6 +1828,7 @@ fn install_app_in(
         adopt,
         verify_adopt,
         defer_if_running,
+        suggest_adopt,
     } = opts;
     let source = find_app(stage, &app.source).ok_or_else(|| {
         eyre!(
@@ -1791,7 +1946,11 @@ fn install_app_in(
         &old_name,
         &caskroom_app,
         &logical_target,
-        !require_unowned,
+        if require_unowned {
+            Replacement::Refuse
+        } else {
+            Replacement::Allow { suggest_adopt }
+        },
     );
     if let Err(err) = activated {
         if err.downcast_ref::<AppTargetCollision>().is_none() {
@@ -1826,6 +1985,26 @@ fn install_app_in(
     Ok(AppInstall::Installed {
         metadata_only: !keep_caskroom_copy,
     })
+}
+
+/// Whether setting `adopt` would have kept an existing app at `target` instead
+/// of replacing it, so the replacement warning should suggest it.
+///
+/// That is only a first `brew-cask` install over an app mise does not own,
+/// with `adopt` off. An upgrade has to replace the bundle, an owned target is
+/// replaced by right, and an opt-in that is already on needs no suggestion.
+/// Other managers refuse an unowned target before reaching the swap.
+fn adopt_would_keep_app(
+    manager: CaskManager,
+    adopt_requested: bool,
+    installed: bool,
+    previous: Option<&CaskReceipt>,
+    target: &Path,
+) -> bool {
+    manager.uses_homebrew_caskroom()
+        && !adopt_requested
+        && !installed
+        && !app_target_is_owned(previous, target)
 }
 
 /// Whether the previous receipt records `target` as an app this entry owns.
@@ -2047,6 +2226,17 @@ fn replace_bundle_extension(name: &std::ffi::OsStr, extension: &str) -> std::ffi
     Path::new(name).with_extension(extension).into_os_string()
 }
 
+/// Whether activation may replace an app already at the target.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum Replacement {
+    /// The entry does not own the target: refuse anything found there.
+    Refuse,
+    /// The entry may replace what is there. `suggest_adopt` ends the
+    /// replacement warning with the `adopt` hint.
+    Allow { suggest_adopt: bool },
+}
+
 /// Activate the staged app before replacing its Caskroom copy with a symlink.
 /// A failed app swap therefore leaves the durable staged copy available for
 /// recovery instead of exposing a symlink to the previous app installation.
@@ -2058,22 +2248,35 @@ fn activate_app_at(
     old_name: &std::ffi::OsStr,
     caskroom_app: &Path,
     logical_target: &Path,
-    allow_replace: bool,
+    replacement: Replacement,
 ) -> Result<()> {
-    if exists_at(&parent.fd, name)? {
+    let allow_replace = matches!(replacement, Replacement::Allow { .. });
+    let replaced = swap_app_at(parent, name, stage, old_name, allow_replace)?;
+    if let (true, Replacement::Allow { suggest_adopt }) = (replaced, replacement) {
         // Same class of pain as `brew reinstall --cask`: TCC is keyed to the
         // app identity at this path, so an atomic bundle swap clears grants.
-        warn!(
-            "brew-cask: replacing {} — macOS may revoke Privacy & Security \
-             permissions for this app (Accessibility, Screen Recording, Full \
-             Disk Access, etc.); re-grant them in System Settings if prompted. \
-             To take over an existing app without replacing it, set adopt = true \
+        // Warned from what the swap actually did, and before the Caskroom
+        // link, so neither a race nor a later failure hides it.
+        warn!("{}", replacing_app_warning(logical_target, suggest_adopt));
+    }
+    replace_caskroom_app_with_symlink(caskroom_app, logical_target)
+}
+
+#[cfg(unix)]
+fn replacing_app_warning(target: &Path, suggest_adopt: bool) -> String {
+    let mut message = format!(
+        "brew-cask: replacing {} — macOS may revoke Privacy & Security \
+         permissions for this app (Accessibility, Screen Recording, Full \
+         Disk Access, etc.); re-grant them in System Settings if prompted.",
+        target.display()
+    );
+    if suggest_adopt {
+        message.push_str(
+            " To take over an existing app without replacing it, set adopt = true \
              or [bootstrap.brew] adopt = true",
-            logical_target.display()
         );
     }
-    swap_app_at(parent, name, stage, old_name, allow_replace)?;
-    replace_caskroom_app_with_symlink(caskroom_app, logical_target)
+    message
 }
 
 #[cfg(unix)]
@@ -2125,7 +2328,7 @@ fn swap_app_at(
     stage: impl std::os::fd::AsFd,
     old_name: &std::ffi::OsStr,
     allow_replace: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if !allow_replace {
         // This entry does not own the target, so the checks above concluded
         // nothing was there. Copying the bundle takes long enough for Homebrew
@@ -2158,12 +2361,13 @@ fn swap_app_at(
                 )
             });
         }
-        return Ok(());
+        return Ok(false);
     }
     // Atomic swap: rename the existing target aside before putting the new one
     // in place so a failure leaves the old app intact rather than nothing.
     remove_app_at(parent, old_name)?;
-    if exists_at(&parent.fd, name)? {
+    let replaced = exists_at(&parent.fd, name)?;
+    if replaced {
         nix::fcntl::renameat(&parent.fd, name, &parent.fd, old_name)?;
     }
     if let Err(e) = nix::fcntl::renameat(&stage, name, &parent.fd, name) {
@@ -2186,7 +2390,7 @@ fn swap_app_at(
             Path::new(old_name).display()
         );
     }
-    Ok(())
+    Ok(replaced)
 }
 
 /// Whether `name` exists in `dir`, without following a final symlink.
@@ -4564,6 +4768,45 @@ fn expand_command_wrapper_content(value: &str, appdir: &Path) -> String {
 fn expand_command_wrapper_value(value: &str, appdir: &Path, cask: &Cask) -> String {
     let staged_path = caskroom_version_dir(cask.manager, &cask.token, &cask.version);
     expand_cask_template(value, &staged_path, appdir, Some(&cask.version))
+}
+
+fn staged_command_wrapper_executable(
+    root: &Path,
+    appdir: &Path,
+    cask: &Cask,
+    wrapper: &CommandWrapperArtifact,
+) -> Option<PathBuf> {
+    let executable = expand_command_wrapper_value(wrapper.executable.as_deref()?, appdir, cask);
+    generated_caskroom_artifact(root, cask, &executable)
+}
+
+fn command_wrapper_needs_repair(cask: &Cask, artifacts: &CaskArtifacts) -> Result<bool> {
+    // Repair reruns the whole install. Only do this automatically for
+    // wrapper-only casks. Informational and uninstall stanzas do not run
+    // during installation.
+    if artifacts.command_wrappers.is_empty()
+        || cask.artifacts.iter().any(|artifact| {
+            !matches!(
+                artifact_type(artifact).as_str(),
+                "command_wrapper"
+                    | "caveats"
+                    | "uninstall"
+                    | "uninstall_preflight"
+                    | "uninstall_preflight_steps"
+                    | "uninstall_postflight"
+                    | "uninstall_postflight_steps"
+                    | "zap"
+            )
+        })
+    {
+        return Ok(false);
+    }
+    let appdir = cask_appdir_for(cask, &artifacts.apps)?;
+    let caskroom = caskroom_version_dir(cask.manager, &cask.token, &cask.version);
+    Ok(artifacts.command_wrappers.iter().any(|wrapper| {
+        staged_command_wrapper_executable(&caskroom, &appdir, cask, wrapper)
+            .is_some_and(|path| !path.is_file())
+    }))
 }
 
 fn find_binary_source(

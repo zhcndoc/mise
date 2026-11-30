@@ -166,7 +166,7 @@ echo "$NODE_ENV"
 # production
 ```
 
-这两种方式下都可用，因为 `node` 会通过 shim 运行：
+由 mise 管理的工具通过两种方式都能看到变量。激活会将其导出到 shell，shim 则会在运行工具前加载环境：
 
 ```sh
 mise set NODE_ENV=production
@@ -274,9 +274,7 @@ mise settings shims.exclude=python,python3,pip,pip3
 
 下次运行 `mise reshim` 时会移除被排除的名称，延迟安装工具的引导 shim 和插件提供的 shim 也会跳过它们。带版本号的 shim 会保留，因此 `python3.12` 仍会解析到配置所选的版本。没有 shim 后，mise 不会介入该命令，也不会在每次运行时加载配置。
 
-::: warning
 排除 `python3` 后，运行 `python3 -m venv` 会静默地使用系统解释器创建虚拟环境。要使用 mise 管理的版本，请运行带版本号的命令，例如 `python3.12 -m venv`。此设置只影响 shims：不带 `--shims` 的 `mise activate` 会将工具的整个 `bin` 目录加入 `PATH`，因此仍能在那里找到被排除的名称。
-:::
 
 ::: warning
 不要使用 mise 安装 `bash`、`zsh` 等 Shell。几乎所有脚本都会按名称运行它们，因此对应的 shim 会影响整个系统。请使用系统软件包管理器安装 Shell；[`mise bootstrap`](/bootstrap.html) 可以管理这些软件包。
@@ -312,7 +310,7 @@ node = { version = "24", lazy = true }
 "github:example/acme" = { version = "1.2.3", lazy = true, lazy_bins = ["acme", "acmectl"] }
 ```
 
-运行延迟安装工具的某个命令时，mise 会安装该工具以及它所[依赖](/dev-tools/#tool-dependencies)但尚未安装的已配置工具，然后运行该命令。其他工具不会被安装。即使关闭了 `not_found_auto_install`，此功能仍可用。优先级更高的配置若选择同一工具但未设置 `lazy`，则延迟安装声明不会覆盖该配置。
+运行延迟安装工具的某个命令时，mise 会安装该工具以及它所[依赖](/dev-tools/tool-options.html#tool-dependencies)但尚未安装的已配置工具，然后运行该命令。其他工具不会被安装。即使关闭了 `not_found_auto_install`，此功能仍可用。优先级更高的配置若选择同一工具但未设置 `lazy`，则延迟安装声明不会覆盖该配置。
 
 单独运行 `mise install` 会跳过延迟安装工具；不带参数的 `mise upgrade` 也会跳过尚未安装的延迟工具。`mise install --include-lazy` 可立即安装所有延迟安装工具；`mise install node` 或 `mise upgrade node` 则安装指定工具。`mise outdated` 仍会列出这些工具，并标记为 `[MISSING] (lazy)`。安装后，`mise activate` 会将真实工具放在其 shim 之前，后续调用无需额外操作。`mise activate --shims` 则会让每次调用继续通过 mise 分发。
 
@@ -332,7 +330,7 @@ opentofu = "1"
 terraform = "tofu"
 ```
 
-添加或删除包装器后，请运行 `mise reshim`。包装器同时适用于 `mise activate` 和 `mise activate --shims`，并且优先于同名可执行文件。如果提供包装器命令的已配置工具尚未安装，包装器会像该命令自己的 shim 一样先安装工具；除非工具采用延迟安装，否则还受 `not_found_auto_install` 控制。
+添加或移除包装器后，请运行 `mise reshim`。包装器同时适用于 `mise activate` 和 `mise activate --shims`，并优先于同名可执行文件。`mise exec`、任务及 `mise env` 会把包装器目录放在 `PATH` 首位，优先于原先列在 mise shims 之前的目录，例如 `~/.cargo/bin`。因此从这些环境启动的脚本或构建工具也会使用包装器。如果提供包装器命令的已配置工具尚未安装，包装器会像命令自己的 shim 一样先安装它。延迟安装工具除外，其他工具受 `not_found_auto_install` 约束。
 
 表格形式的包装器会将参数插入用户参数之前，也可以设置环境变量：
 
@@ -364,7 +362,7 @@ command = "foo-real"
 env = { FOO_HOME = "{{ [xdg_data_home, 'foo'] | join_path }}" }
 ```
 
-在 `args` 和 `env` 的值中，`argv` 是用户在命令名后输入的参数列表，不包含 wrapper 自身的 `command` 或 `args`；后两者仍会排在前面，用户参数会原样转发。空列表中的 `argv[0]` 不会报错，只会比较为不相等。以下示例会让 `rails test` 使用 `test` 密钥配置，其余命令使用 `development`：
+在 `args` 和 `env` 值中，`argv` 是用户在命令名之后输入的参数列表。包装器自己的 `command` 和 `args` 会先于用户参数使用，因此不包含在列表中，用户的参数会原样转发。空列表的 `argv[0]` 可以参与比较，其结果为不相等。例如，为 `rails test` 使用 `test` 密钥配置，为其他命令使用 `development`：
 
 ```toml [mise.toml]
 [wrappers.rails]
@@ -383,7 +381,7 @@ command = "myserver-real"
 env = { RUST_LOG = "{{ 'debug' if '--verbose' in argv else 'info' }}" }
 ```
 
-值中直接包含 <span v-pre>`{{`</span> 或 <span v-pre>`{%`</span>（例如 Docker 的 <span v-pre>`{{.Names}}`</span> 格式字符串）时，mise 现在会将其解析为模板。请用 raw 块包裹这类内容：
+值中的字面量 <span v-pre>`{{`</span> 或 <span v-pre>`{%`</span> 会被当作模板，例如 Docker 的 <span v-pre>`{{.Names}}`</span> 格式字符串。请用 raw 区块包裹：
 
 ```toml [mise.toml]
 [wrappers.docker]
@@ -393,6 +391,9 @@ args = ["ps", "--format", "{% raw %}{{.Names}}{% endraw %}"]
 
 运行 wrapper 命令及其启动的所有进程时，该 wrapper 会被跳过，因此 `mbx` 可以找到真正的 Cargo：如果配置了由 mise 管理的 Rust，则使用 mise 版本；否则使用 rustup 或系统安装的版本。若要通过 mise 管理 Rust，请参阅 [Rust 指南](/lang/rust.html#share-cargo-builds-with-mr-boxington)，使用 `mr_boxington` 工具选项和 `mr-boxington` 工具进行配置。
 
-其他 wrapper 仍会生效。如果 `pnpm` 和 `node` 都配置了 wrapper，`pnpm` 运行的脚本会使用 `node` wrapper 及其 `args` 和 `env`；而 `pnpm` 自身查找 `pnpm` 时会直接使用真正的工具。mise 会在 `__MISE_ACTIVE_WRAPPERS` 环境变量中记录正在运行的 wrapper。
+`cargo`、`npm` 和 `pipx` 后端运行安装命令时会从 `PATH` 中移除命令包装器。因此，`cargo` 包装器不会接管 `cargo:` 工具调用的 `cargo install`。工具的 `postinstall` 钩子保持包装器目录在 `PATH` 中原有的相对位置，排在工具自身的目录之后。
 
-`cargo`、`npm` 和 `pipx` 后端会在不含命令 wrapper 的 `PATH` 环境中运行安装命令，因此 `cargo` wrapper 不会接管 `cargo:` 工具执行的 `cargo install`。
+所有项目共享同一个包装器目录。若另一项目在其中留下 shim，但当前项目未包装该命令，命令会使用 shim 启动时的 `PATH` 和环境，如同直接运行。因此，列在 mise shims 前面的目录仍优先于 mise 工具，shim 也不会为同名工具运行 `auto_update`。
+Windows 上的 `exe` 或 `file` shim 除外。它使用 `mise exec` 运行命令，而后者优先查找 mise 工具。
+
+其他 wrapper 仍会生效。如果 `pnpm` 和 `node` 都配置了 wrapper，`pnpm` 运行的脚本会使用 `node` wrapper 及其 `args` 和 `env`；而 `pnpm` 自身查找 `pnpm` 时会直接使用真正的工具。mise 会在 `__MISE_ACTIVE_WRAPPERS` 环境变量中记录正在运行的 wrapper。

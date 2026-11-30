@@ -5,13 +5,13 @@ socialDescription: "观看 mise 运行一次性命令、安装全局工具并按
 
 # 演示
 
-此演示通过 `mise exec` 运行一次性命令，通过 `mise use --global` 安装全局工具，并在全局默认版本与项目版本之间切换 Node.js。视频于 2025 年 3 月录制，使用 Node.js 22 和 23；下方文字稿使用当前版本。
+这段录像展示了如何用 `mise exec` 运行一次性命令、用 `mise use --global` 安装全局工具，以及如何在全局默认值与项目的 Node.js 版本之间切换。视频录于 2025 年 3 月，用的是 Node.js 22 和 23。下方文字记录采用较新版本，因此版本和输出与视频略有不同。
 
 <video style="max-width: 100%; height: auto;" controls="controls" src="./tapes/demo.mp4" />
 
 ## 引导式记录 {#transcript}
 
-下面的命令按照演示步骤改用当前版本，因此版本号和输出可能与视频不同。若要跟着操作，请先[安装 mise](/installing-mise.html)并打开 Bash shell。本演示会写入全局默认值；若不想改动常用的全局配置，可先让 mise 使用临时配置文件：
+如需跟着操作，请先[安装 mise](/installing-mise.html)并打开 Bash。演示会写入全局默认设置。为避免改动你平时使用的全局配置，可以先让 mise 使用临时配置：
 
 ```sh
 export MISE_GLOBAL_CONFIG_FILE="$(mktemp -d)/config.toml"
@@ -26,7 +26,7 @@ mise exec terraform -- terraform version
 
 `mise exec` 会安装尚未安装的工具，并仅在该命令运行期间使用它。它不会将工具加入当前 shell，也不会将工具写入 `mise.toml`；因此之后直接运行 `node --version` 时，会使用 `PATH` 上原本已有的 Node.js（如果存在）。
 
-### 激活 mise 并设置全局默认版本 {#activate-and-set-a-global-default}
+### 激活 mise 并选择全局默认值 {#activate-and-choose-global-defaults}
 
 ```sh
 eval "$(mise activate bash)"

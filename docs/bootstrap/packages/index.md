@@ -59,10 +59,11 @@ mise bootstrap packages apply
 | [`brew`](/bootstrap/packages/brew.html)                     | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
 | [`brew-cask`](/bootstrap/packages/brew-cask.html)           | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
 | [`choco`](/bootstrap/packages/choco.html)                   | Windows（需安装 Chocolatey；请在提升权限的终端中运行） | 是                                                   | 否                   | 否                                         |
-| [`dnf`](/bootstrap/packages/dnf.html)                       | Fedora, RHEL, and derivatives                     | Yes                                                 | No                 | No                                        |
+| [`dnf`](/bootstrap/packages/dnf.html) | Fedora、RHEL 及其衍生发行版 | 是 | 仅 Atomic 主机 | 否 |
 | [`flatpak`](/bootstrap/packages/flatpak.html)               | Linux with `flatpak`; system-wide installation    | No                                                  | No                 | No                                        |
 | [`flatpak-user`](/bootstrap/packages/flatpak.html)          | Linux with `flatpak`; per-user installation       | No                                                  | No                 | No                                        |
 | [`macos-app`](/bootstrap/packages/macos-app.html)           | macOS                                             | Required                                            | No                 | No                                        |
+| [`macports`](/bootstrap/packages/macports.html) | 安装了 MacPorts 的 macOS | 否 | 是 | 否 |
 | [`mas`](/bootstrap/packages/mas.html)                       | macOS with `mas` from mise `[tools]` or on `PATH` | No                                                  | No                 | No                                        |
 | [`nix`](/bootstrap/packages/nix.html)                       | Linux and macOS with `nix` on `PATH`              | No; pin the flake source instead                    | No                 | No; can export to NixOS                   |
 | [`pacman`](/bootstrap/packages/pacman.html)                 | Arch-based Linux                                  | No                                                  | Yes                | No                                        |
@@ -110,12 +111,12 @@ mise 会选择当前机器上可用、且未被 [`system_packages.managers`](/co
 ### 条目选项 {#entry-options}
 
 | 键                          | 管理器                      | 说明                                                                                                                                                                                                                               |
-| --------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| --------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `version`                   | 全部                        | `"latest"`（默认值），或使用管理器自身格式的[固定版本](#version-pins)。                                                                                                                                                           |
 | `os`                        | 全部                        | 仅在指定操作系统上安装；见[按操作系统筛选](#by-operating-system)。                                                                                                                                                                  |
 | `env`                       | 全部                        | 仅在指定的[配置环境](/configuration/environments.html)启用时安装；见[按配置环境筛选](#by-config-environment)。                                                                                                                     |
 | `names`                     | 无前缀键                    | 按管理器指定软件包名称，例如 `{ apt = "libssl-dev" }`；见[无前缀软件包](#unprefixed-packages)。                                                                                                                                     |
-| `state`                     | pacman、scoop、snap、zypper | `"present"`（默认值）或 `"absent"`；见[声明式移除软件包](#remove-a-package-declaratively)。                                                                                                                                       |
+| `state` | 可卸载软件包的管理器 | `"present"`（默认）或 `"absent"`，详见[声明式移除软件包](#remove-a-package-declaratively)。 |
 | `adopt`                     | brew-cask、macos-app        | 接管已安装的同一应用，而不是替换它；见 [brew-cask](/bootstrap/packages/brew-cask.html#adopt-an-existing-app) 和 [macos-app](/bootstrap/packages/macos-app.html#adopt-an-existing-app)。                                               |
 | `appdir`                    | brew-cask                   | 此 cask 的应用程序目录；见[应用程序目录](/bootstrap/packages/brew-cask.html#overriding-the-application-directory)。                                                                                                                 |
 | `url`、`sha256`、`artifact` | macos-app                   | 要安装的下载内容；见[声明下载项](/bootstrap/packages/macos-app.html#declare-a-download)。                                                                                                                                          |
@@ -138,7 +139,7 @@ mise 会选择当前机器上可用、且未被 [`system_packages.managers`](/co
 
 ### 按操作系统筛选 {#by-operating-system}
 
-使用 `os` 将条目限制在某个操作系统或操作系统与架构的组合上。它接受单个值或列表，名称与[按操作系统筛选工具](/dev-tools/#os-specific-tools)所用的名称相同，例如 `linux`、`macos`、`windows`、`unix`、`linux/x64` 和 `macos/arm64`：
+使用 `os` 将条目限制在某个操作系统或操作系统与架构的组合上。它接受单个值或列表，名称与[按操作系统筛选工具](/dev-tools/tool-options.html#os-specific-tools)所用的名称相同，例如 `linux`、`macos`、`windows`、`unix`、`linux/x64` 和 `macos/arm64`：
 
 ```toml
 [bootstrap.packages]
@@ -177,7 +178,7 @@ system_packages.managers = ["apt"]
 
 ## 移除软件包 {#remove-a-package-declaratively}
 
-`pacman`、`scoop`、`snap` 和 `zypper` 支持将 `state` 设为 `"absent"`：
+`macports`、`pacman`、`scoop`、`snap` 和 `zypper` 会移除声明为 `state = "absent"` 的软件包。在分层安装软件包的 [Fedora Atomic 主机](/bootstrap/packages/dnf.html#fedora-atomic-hosts)上，`dnf` 也支持这一操作。
 
 ```toml
 [bootstrap.packages]
@@ -195,7 +196,7 @@ system_packages.managers = ["apt"]
 
 如果条目的管理器未知，mise 会提示安装软件包插件并忽略该条目。这样，尚不支持该管理器的 mise 版本也能读取此配置。
 
-如果两个有效条目以不同拼写指向同一软件包，且版本或状态不一致，mise 会报错。WinGet ID 和 Scoop 应用名称不区分大小写，Scoop 也会忽略 bucket 前缀，因此 `scoop:Git` 和 `scoop:extras/git` 指向同一应用。请在所有文件中统一键的拼写，以便正常应用覆盖规则。被 `os` 或 `env` 筛除的条目不会参与检查。
+如果两个生效的条目以不同拼写指定同一个软件包，但版本或状态不一致，mise 会报错。WinGet ID、Chocolatey ID、MacPorts port 名称和 Scoop 应用名称均不区分大小写。Scoop 还忽略 bucket 前缀，因此 `scoop:Git` 和 `scoop:extras/git` 是同一个应用。各配置文件使用相同的键名才能按常规优先级覆盖。被 `os` 或 `env` 筛掉的条目不会参与检查。
 
 ## 命令 {#commands}
 
@@ -211,7 +212,7 @@ mise bootstrap packages status --json
 mise bootstrap packages status --missing # exit 1 if anything is out of sync
 ```
 
-`status` 不会安装软件包，也不会调用 sudo。软件包状态可能为 `installed`（已安装）、`missing`（缺失）、`version mismatch`（版本不匹配）、`needs repair`（需要修复）、`absent`（未安装）、`unexpectedly installed`（意外安装），或在管理器不可用时为 `skipped`（已跳过）。
+状态检查不会安装任何内容，也不使用 sudo。软件包状态可能是 `installed`、`missing`、`version mismatch`、`needs repair`、`absent` 或 `unexpectedly installed`。管理器不可用时显示 `skipped`，无法解析软件包定义时显示 `error`。
 
 ### 应用配置 {#apply-or-record-packages}
 
@@ -224,12 +225,9 @@ mise bootstrap packages apply --update --yes
 mise bootstrap packages apply apt:curl
 ```
 
-`--dry-run` 只打印命令而不执行。`--manager` 将运行范围限制为单个管理器；如果该管理器不可用，命令会失败。某个管理器安装或移除软件包失败时，其他管理器仍会继续运行；全部执行完后，apply 会以非零状态退出，并为每个失败的管理器打印一行信息。在交互式终端中，mise 会在安装或移除前询问；`--yes` 会跳过确认，但不会提供 sudo 密码。
+`--dry-run` 只打印命令。`--manager` 将运行范围限制为单个管理器，该管理器不可用时会失败。如果一个管理器无法安装或移除软件包，其他管理器仍会运行，apply 最终以非零状态码退出，并为每个失败的管理器输出一行。如果软件包定义无法解析，例如 cask 所属的 tap 暂时不可用，`status` 会显示 `error`，`apply` 会将其计为失败，其他软件包仍会正常查询状态并应用。在交互式终端中，mise 会在安装或移除软件包前询问。`--yes` 可跳过提示，但不会提供 sudo 密码。
 
-`--update` refreshes the manager's package metadata first, for example with
-`apt-get update`, `apk add --update-cache`, `dnf install --refresh`,
-`pacman -Sy`, `zypper refresh`, `scoop update`, or `winget source update`.
-`brew`, `brew-cask`, `choco`, `macos-app`, `flatpak`, `mas`, and `snap` ignore it.
+`--update` 会先刷新包管理器的元数据，例如通过 `apt-get update`、`apk add --update-cache`、`dnf install --refresh`、`pacman -Sy`、`port sync`（在安装之前）、`zypper refresh`、`scoop update` 或 `winget source update`。`brew`、`brew-cask`、`choco`、`macos-app`、`flatpak`、`mas` 和 `snap` 会忽略此选项。
 
 直接在命令行中指定的软件包（例如 `apt:curl`）会被安装，但不会记录到配置文件中；如果管理器不可用，则会报错。
 
@@ -298,9 +296,7 @@ mise bootstrap packages prune --manager brew --dry-run
 
 ## root 权限与 sudo {#sudo}
 
-apk、apt、dnf、pacman、snap 和 zypper 需要 root 权限才能更改软件包。mise 未以 root 身份运行时，会先记录命令，再通过 `sudo` 执行。在交互式终端中，sudo 可以提示你输入密码。没有终端时，mise 会检查是否配置了免密码 sudo；如果没有，则报错并打印需要你手动运行的命令。如果没有安装 `sudo`，mise 会依次尝试 `run0`（systemd 256+）和 `doas`；如果这些工具也都未安装，则会提示你以 root 身份运行命令。设置
-[`system_packages.elevate_with`](/configuration/settings.html#system_packages.elevate_with)
-可固定使用的提权命令（例如 `run0`），也可设为空字符串，以当前用户身份运行命令而不进行提权，适用于 Termux 等环境。
+apk、apt、dnf、macports、pacman、snap 和 zypper 需要 root 权限才能更改软件包。mise 以普通用户运行时，会先记录各条命令，再通过 `sudo` 执行。sudo 可在交互式终端中询问密码。在没有终端时，mise 会检查能否使用免密 sudo。如果不能，则报错并打印供你自行运行的命令。没有安装 `sudo` 时，mise 会尝试 `run0`（systemd 256+），再尝试 `doas`。这些都未安装时，会提示你以 root 身份运行命令。可以设置 [`system_packages.elevate_with`](/configuration/settings.html#system_packages.elevate_with) 来指定某个工具，例如 `run0`。设为空字符串时以当前用户身份直接运行，适用于 Termux 等环境。
 
 将 [`system_packages.sudo`](/configuration/settings.html#system_packages.sudo) 设为 `false` 可禁止提权。需要 root 权限的命令会因此失败，并改为打印命令供你手动执行。
 

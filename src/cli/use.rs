@@ -331,6 +331,7 @@ impl Use {
             defer_missing_lazy_tools: false,
             defer_missing_lazy_online: false,
             keep_moved_alias_pins: false,
+            locked: false,
         };
         let versions: Vec<_> = self
             .tools
@@ -563,7 +564,10 @@ impl Use {
             }
 
             if !remove.is_empty() {
-                let tools_to_remove = remove.iter().map(|r| r.to_string()).join(", ");
+                let tools_to_remove = remove
+                    .iter()
+                    .map(|r| crate::toolset::install_state::state_short(&r.short))
+                    .join(", ");
                 messages.push(format!("remove: {tools_to_remove}"));
             }
 
@@ -590,7 +594,10 @@ impl Use {
                 );
             }
             if !remove.is_empty() {
-                let tools_to_remove = remove.iter().map(|r| r.to_string()).join(", ");
+                let tools_to_remove = remove
+                    .iter()
+                    .map(|r| crate::toolset::install_state::state_short(&r.short))
+                    .join(", ");
                 miseprintln!(
                     "{} {} removed: {tools_to_remove}",
                     style("mise").green(),

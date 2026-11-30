@@ -28,47 +28,63 @@ result:
 在你的 Neovim 配置中，创建一个 `after/queries/toml/injections.scm` 文件，并加入以下查询：
 
 ```query
-; 扩展
+; extends
 
+; Multiline script with an `env` shebang
 (pair
   (bare_key) @key (#eq? @key "run")
-  (string) @injection.content @injection.language
+  [
+    (string) @injection.content @injection.language ; run = "..."
+    (array (string) @injection.content @injection.language) ; run = ["...", ...]
+  ]
 
   (#is-mise?)
-  (#match? @injection.language "^['\"]{3}\n*#!(/\\w+)+/env\\s+\\w+") ; 使用 env 的多行 shebang
-  (#gsub! @injection.language "^.*#!/.*/env%s+([^%s]+).*" "%1") ; 提取语言
-  (#offset! @injection.content 0 3 0 -3) ; 去掉引号
+  (#match? @injection.language "^['\"]{3}\\_s*#!(/[^/ \t\n]+)+/env\\s+\\w+") ; multiline shebang using env
+  (#gsub! @injection.language "^.*#!/.*/env%s+([^%s]+).*" "%1") ; extract lang
+  (#offset! @injection.content 0 3 0 -3) ; rm quotes
 )
 
+; Multiline script with a direct shebang
 (pair
   (bare_key) @key (#eq? @key "run")
-  (string) @injection.content @injection.language
+  [
+    (string) @injection.content @injection.language
+    (array (string) @injection.content @injection.language)
+  ]
 
   (#is-mise?)
-  (#match? @injection.language "^['\"]{3}\n*#!(/\\w+)+\s*\n") ; 多行 shebang
-  (#gsub! @injection.language "^.*#!/.*/([^/%s]+).*" "%1") ; 提取语言
-  (#offset! @injection.content 0 3 0 -3) ; 去掉引号
+  (#match? @injection.language "^['\"]{3}\\_s*#!(/[^/ \t\n]+)+([ \t]+-[^\n]*)?[ \t]*\n") ; multiline shebang, optional flags
+  (#gsub! @injection.language "^.*#!/[^%s]+/([^%s]+).*" "%1") ; extract lang
+  (#offset! @injection.content 0 3 0 -3) ; rm quotes
 )
 
+; Multiline script without a shebang
 (pair
   (bare_key) @key (#eq? @key "run")
-  (string) @injection.content
+  [
+    (string) @injection.content
+    (array (string) @injection.content)
+  ]
 
   (#is-mise?)
-  (#match? @injection.content "^['\"]{3}\n*.*") ; 多行
-  (#not-match? @injection.content "^['\"]{3}\n*#!") ; 无 shebang
-  (#offset! @injection.content 0 3 0 -3) ; 去掉引号
-  (#set! injection.language "bash") ; 默认为 bash
+  (#match? @injection.content "^['\"]{3}") ; multiline
+  (#not-match? @injection.content "^['\"]{3}\\_s*#!") ; no shebang
+  (#offset! @injection.content 0 3 0 -3) ; rm quotes
+  (#set! injection.language "sh") ; mise's default inline shell
 )
 
+; Single-line command
 (pair
   (bare_key) @key (#eq? @key "run")
-  (string) @injection.content
+  [
+    (string) @injection.content
+    (array (string) @injection.content)
+  ]
 
   (#is-mise?)
-  (#not-match? @injection.content "^['\"]{3}") ; 非多行
-  (#offset! @injection.content 0 1 0 -1) ; 去掉引号
-  (#set! injection.language "bash") ; 默认为 bash
+  (#not-match? @injection.content "^['\"]{3}") ; not multiline
+  (#offset! @injection.content 0 1 0 -1) ; rm quotes
+  (#set! injection.language "sh") ; mise's default inline shell
 )
 ```
 
@@ -96,9 +112,10 @@ example with [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 },
 ```
 
-此谓词可以识别以 mise 命名的文件以及 `.config/mise/config.toml` 之类的分组配置文件。如果你的项目使用自定义配置文件名，请相应调整该谓词。
+这会识别以 mise 命名的文件，以及 `.config/mise/config.toml` 等分组配置文件。如果项目使用自定义配置文件名（例如通过 [`override_config_filenames`](/configuration/settings.html#override_config_filenames) 设置），请调整谓词。
 
-shebang 查询会处理直接解释器路径和 `/usr/bin/env <name>`。提取出的名称必须与已安装的 Treesitter 语言匹配；`env -S uv run` 之类的包装器以及 `python3` 之类的带版本名称需要自定义映射或查询。Bash 回退只控制高亮；mise 实际使用的默认 shell 在 [TOML tasks](/tasks/toml-tasks.html#shell-shebang) 中有说明。
+查询会处理字符串类型的 `run` 以及 `run` 数组中的各个字符串。数组中的 `{ task = "..." }` 步骤不是脚本，会跳过。shebang 查询支持直接的解释器路径和 `/usr/bin/env <name>`。`#!` 之前可以有空白，因为 mise 同样会去掉它。
+提取的名称必须匹配已安装的 Treesitter 语言。`env -S uv run` 等包装器或 `python3` 等带版本的名称需要自定义映射或查询。`sh` 回退只影响高亮，与 [TOML 任务](/tasks/toml-tasks.html#shell-shebang)所述的默认行内 shell 对应。Neovim 使用 `bash` 解析器高亮 `sh`。
 
 ### `#MISE` and `#USAGE` comments in file tasks {#mise-and-usage-comments-in-file-tasks}
 
@@ -281,6 +298,6 @@ routes requests; it does not install the language servers. See
 ## 故障排除
 
 - 运行 `:checkhealth vim.treesitter` 检查解析器是否可用。
-- 使用 `:InspectTree` 确认 TOML 的 `run` 值或文件任务注释是否匹配查询的节点类型。这些查询涵盖字符串形式的 `run` 值；任务数组和 `run_windows` 需要额外的模式。
+- 使用 `:InspectTree` 确认 TOML 的 `run` 值或文件任务注释与查询中的节点类型匹配。这些查询支持字符串或字符串数组形式的 `run` 值。`run_windows` 需要额外的模式。
 - 如果谓词未知，请在打开文件之前加载 Lua 注册代码，或者删除 `(#is-mise?)`，以将查询应用于所有 TOML 文件。
 - 如果高亮有效但 LSP 功能不起作用，请先确认同一个语言服务器在普通文件中可以正常工作，再调试嵌入缓冲区。

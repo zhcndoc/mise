@@ -333,7 +333,7 @@ impl ToolRequest {
         config.tool_config_locked(source)
     }
 
-    pub(crate) fn os(&self) -> &Option<Vec<String>> {
+    pub fn os(&self) -> &Option<Vec<String>> {
         &self.resolved_options().effective().os
     }
     pub fn set_options(&mut self, options: ToolVersionOptions) -> &mut Self {
@@ -512,7 +512,7 @@ impl ToolRequest {
         }
     }
 
-    pub(super) fn to_path(&self, path: PathBuf) -> Self {
+    pub(crate) fn to_path(&self, path: PathBuf) -> Self {
         Self::Path {
             backend: self.ba().clone(),
             path,
@@ -543,6 +543,21 @@ impl ToolRequest {
             }
     }
 
+    /// Whether global or system config makes this request, for a tool that no project
+    /// config declares or aliases, so that its options are the operator's own.
+    ///
+    /// Safe mode asks this where it must not act on anything else. A request with no
+    /// config file behind it does not pass: a task's tools arrive as
+    /// [`ToolSource::Argument`], as a CLI argument does, and
+    /// [`crate::config::is_safe_mode_project_tool`] does not know them.
+    pub(crate) fn is_global_config_tool(&self) -> bool {
+        let Some(path) = self.source().path() else {
+            return false;
+        };
+        crate::config::is_global_config(path)
+            && !crate::config::is_safe_mode_project_tool(self.ba())
+    }
+
     /// In safe mode, records the hosts this request's options name; see
     /// [`record_safe_mode_credential_hosts`].
     pub(crate) fn record_safe_mode_credential_hosts(&self) {
@@ -554,6 +569,28 @@ impl ToolRequest {
         };
         let project = !crate::config::is_global_config(path);
         record_safe_mode_credential_hosts(&self.options().opts, project);
+        // A tool key can be the URL itself (an `npm:` tarball, a `pipx:` git source).
+        if project
+            && let Some(url) = crate::backend::url_logins::tool_key_login_url(&self.ba().full())
+        {
+            mise_util::untrusted_hosts::deny_netrc_for_url(&url);
+        }
+    }
+
+    /// In safe mode, rejects a tool key that is a URL fetching which sends the user's
+    /// netrc or git credential-helper logins to a host the key chooses (see
+    /// [`crate::backend::url_logins::tool_key_login_url`]), unless global or system config
+    /// makes the request for a tool that no project config declares, and the URL is one that
+    /// config names. git takes those logins from the user's own setup, so mise cannot withhold
+    /// them as it does for its HTTP client.
+    pub fn ensure_safe_url_tool_key(&self) -> Result<()> {
+        if !Settings::safe_mode()
+            || (self.is_global_config_tool()
+                && crate::backend::url_logins::global_config_names_tool_url(self.ba()))
+        {
+            return Ok(());
+        }
+        crate::backend::url_logins::ensure_safe_url_tool_key(self.ba())
     }
 
     /// Rejects install options that can execute configuration-provided code in safe mode.
@@ -561,6 +598,7 @@ impl ToolRequest {
         if !Settings::safe_mode() {
             return Ok(());
         }
+        self.ensure_safe_url_tool_key()?;
         let options = self.options();
         if options.postinstall().is_some() {
             Settings::ensure_not_safe(&format!(
@@ -775,11 +813,30 @@ impl ToolRequest {
         require_prefix_boundary: bool,
         alias_resolved: bool,
     ) -> Result<Option<LockfileTool>> {
+        self.lockfile_resolve_for_target(
+            config,
+            prefix,
+            require_prefix_boundary,
+            alias_resolved,
+            &PlatformTarget::from_current(),
+        )
+    }
+
+    /// Like [`Self::lockfile_resolve_with_prefix`], selecting the entry by the
+    /// lock options of `target` rather than of the current platform, as a
+    /// locked install there would.
+    pub(crate) fn lockfile_resolve_for_target(
+        &self,
+        config: &Config,
+        prefix: &str,
+        require_prefix_boundary: bool,
+        alias_resolved: bool,
+        target: &PlatformTarget,
+    ) -> Result<Option<LockfileTool>> {
         let backend = self.backend().ok();
         let (request_options, legacy_options_fallback) = if let Some(backend) = &backend {
-            let target = PlatformTarget::from_current();
             (
-                backend.lockfile_options(self, &target)?,
+                backend.lockfile_options(self, target)?,
                 backend.lockfile_options_are_host_specific(),
             )
         } else {
@@ -798,6 +855,7 @@ impl ToolRequest {
                 legacy_options_fallback,
                 backend: backend.as_deref(),
                 selection_options: &self.options(),
+                target,
             },
         )
     }
@@ -1112,8 +1170,11 @@ pub(crate) fn record_safe_mode_credential_hosts(
 /// from every host a project tool's URL options name, whichever code path makes the request;
 /// a tool that global or system config declares runs here in a trusted scope, so its requests
 /// keep their credentials on such a host, and the templates its backend renders from that
-/// config's options (a global `[tool_alias]` `url`, say) keep `env`. A path that does not come
-/// through here loses credentials rather than leaking them.
+/// config's options (a global `[tool_alias]` `url`, say) keep `env`. A tool that project config
+/// declares runs here in an untrusted scope, so its requests get no netrc credentials on any
+/// host but one an operator's URL replacement moves a request to: the servers it asks name
+/// hosts its options do not, as a release does for its asset. A path that does not come
+/// through here withholds them from the hosts those options name.
 pub(crate) async fn with_safe_mode_tool_scope<T>(
     ba: &BackendArg,
     future: impl std::future::Future<Output = T>,
@@ -1232,6 +1293,19 @@ mod tests {
     use pretty_assertions::assert_str_eq;
     use std::sync::Arc;
     use test_log::test;
+
+    #[test]
+    fn only_a_global_config_request_is_a_global_config_tool() {
+        let ba = Arc::new(BackendArg::from("http:tool"));
+        let global = ToolSource::MiseToml(crate::config::global_config_path());
+        let project = ToolSource::MiseToml("/project/mise.toml".into());
+        // A task's tools have this source too.
+        let argument = ToolSource::Argument;
+        for (source, expected) in [(global, true), (project, false), (argument, false)] {
+            let request = ToolRequest::new(ba.clone(), "1.0.0", source).unwrap();
+            assert_eq!(request.is_global_config_tool(), expected, "{request}");
+        }
+    }
 
     #[test]
     fn netrc_scope_reads_platform_url_options() {

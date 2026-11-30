@@ -51,7 +51,7 @@ mise -E production config                           # list the loaded files
 env = ["development"]
 ```
 
-个人选择可写入不提交的 `.miserc.local.toml`；仅供单台机器使用的设置可写入 `~/.config/mise/miserc.local.toml`。所有文件位置及其合并方式请参阅[`.miserc.toml`](/configuration.html#miserc)。
+使用不提交到仓库的 `.miserc.local.toml` 保存个人选择，用 `~/.config/mise/miserc.local.toml` 配置单台机器。项目中的 `.miserc.toml` 选定环境后，只会加载项目文件。若还要加载 `~/.config/mise/config.<env>.toml`，请通过 `-E`、`MISE_ENV` 或 `~/.config/mise/miserc.toml` 选择环境。完整的文件位置和合并方式见 [`.miserc.toml`](/configuration.html#miserc)。
 
 ### 为环境组命名 {#env-sets}
 
@@ -67,7 +67,7 @@ workstation = ["workstation", "ssh", "pac", "raycast"]
 env = ["workstation"]
 ```
 
-此机器会依次加载 `workstation`、`ssh`、`pac` 和 `raycast`，`{{ mise_env }}` 保存该列表。`-E workstation` 和 `MISE_ENV=workstation` 也会以相同方式展开。不是环境组的名称会被视为环境，因此 `env = ["workstation", "ci"]` 也有效。环境组只展开一层，不能包含其他组；重复列出的环境保留首次出现的位置。
+这台机器依次加载 `workstation`、`ssh`、`pac` 和 `raycast`，<code v-pre>{{ mise_env }}</code> 保存该列表。`-E workstation` 和 `MISE_ENV=workstation` 的展开结果相同。名称不属于环境集时就指单个环境，因此 `env = ["workstation", "ci"]` 也可使用。环境集只展开一层，不能嵌套其他环境集。重复列出的环境保留首次出现的位置。
 
 项目 `.miserc.toml` 不能定义与系统或全局 `miserc.toml` 中相同名称的环境组，也不能定义与其选择的环境同名的组。
 

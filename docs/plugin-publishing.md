@@ -7,7 +7,7 @@ socialDescription: "从 Git 或签名归档发布 mise 插件，并说明如何�
 
 发布 mise 插件时，需要将插件放到用户可获取的位置：使用标签固定版本的 Git 仓库，或经过签名的 packslip 归档。随后，用户可以运行 `mise plugins install` 安装插件，也可以在 `mise.toml` 的 `[plugins]` 中列出它。
 
-mise 注册表不接受由 asdf 或 vfox 插件提供的新工具（参见[后端准入等级](/contributing/registry.html#backend-acceptance-tiers)），因此用户需要通过你的仓库 URL 安装插件。本指南适用于 Lua 工具、后端、环境和包管理器插件。shell 脚本插件请参见 [asdf 插件（旧版）](/asdf-legacy-plugins.html)。
+mise 注册表不再接受通过 asdf 或 vfox 插件支持的新工具（见[后端接纳分级](/contributing/registry.html#backend-acceptance-tiers)），因此用户需要通过仓库 URL 安装你的插件。以下步骤适用于 Lua 工具、后端、环境、包管理器和设置插件。Shell 脚本插件请参阅 [asdf 插件（旧版）](/asdf-legacy-plugins.html)。
 
 ## 发布前检查 {#publishing-checklist}
 
@@ -43,7 +43,7 @@ plugin_dir="$PWD"
 )
 ```
 
-取消设置 shell 中会影响运行结果的其他 `MISE_*` 变量，例如 `MISE_SAFE` 或 `MISE_DISABLE_BACKENDS`。这些目录只隔离 mise 自身的状态；包管理器插件以及插件调用的安装程序仍可能更改机器上的内容。
+请取消 shell 导出的其他会影响结果的 `MISE_*` 变量，例如 `MISE_SAFE` 或 `MISE_DISABLE_BACKENDS`。这些目录仅隔离 mise 自身的状态。包管理器插件、设置插件和插件运行的安装器仍可更改机器。
 
 随后根据插件类型运行相应检查。以下名称均为占位符：
 
@@ -53,6 +53,7 @@ plugin_dir="$PWD"
 | 后端             | `mise ls-remote test-plugin:example`、`mise use test-plugin:example@1.0.0`、`mise exec -- example --version`                                                                                                                                                                |
 | 环境             | 在 `[env]` 下添加 `_.test-plugin = { ... }`，然后检查 `mise env --json` 或 `mise exec -- printenv MY_VAR`。                                                                                                                                                                  |
 | 包管理器         | 遵循[包管理器插件](/package-plugin-development.html)中的测试建议。                                                                                                                                                                                                          |
+| 设置 | 在 `[settings]` 下设置 `experimental = true`，然后声明 `[bootstrap.settings.test-plugin]`，为可安全修改的设置指定与当前不同的值。运行 `mise bootstrap settings apply --dry-run test-plugin`，确认它列出了更改，再运行 `mise bootstrap settings apply test-plugin` 和 `mise bootstrap settings status --missing test-plugin`。没有对应配置节时，mise 不会运行插件。 |
 
 请测试固定版本的工具，而不是 `latest`，这样上游发布新版本时不会影响测试结果。`mise exec --` 后面的命令必须是工具的可执行文件名。
 

@@ -82,7 +82,7 @@ GitLab API 的基础 URL，默认为 `https://gitlab.com/api/v4`。
 
 ## 工具选项
 
-`gitlab` 后端接受 [github 后端的工具选项](/dev-tools/backends/github.html#tool-options)，用于选择资源、指定版本、解压文件和验证下载；两者的差异如上所述。仅适用于 GitHub 的选项 `github_attestations`、`slsa_signer_identity` 和 `slsa_signer_issuer` 在此处无效。
+`gitlab` 后端接受 [github 后端的工具选项](/dev-tools/backends/github.html#tool-options)，可用于选择资源和版本、解包文件及验证下载，各处差异见上文。GitHub 专属选项 `github_attestations`、`slsa_signer_identity` 和 `slsa_signer_issuer` 会使安装失败，例如 ``option `github_attestations` is not used by the gitlab backend``。
 
 ## 设置
 

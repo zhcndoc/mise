@@ -77,7 +77,7 @@ mise 也会将 `$CARGO_HOME/bin` 或软件包管理器的代理目录加入 `PAT
 
 mise 会将环境变量传递给 rustup，因此只要设置 rustup 自身的变量，就可以使用 [panamax](https://github.com/panamax-rs/panamax) 等 rustup 镜像：
 
-```toml
+```toml [mise.toml]
 [env]
 RUSTUP_DIST_SERVER = "https://mirror.example.com"
 RUSTUP_UPDATE_ROOT = "https://mirror.example.com/rustup"
@@ -189,7 +189,7 @@ rust = {
 rust = { version = "latest", install_env = { RUSTUP_DIST_SERVER = "https://rust-mirror.example.com" } }
 ```
 
-其他通用选项请参阅[工具选项](/dev-tools/#tool-options)。
+其他通用选项请参阅[工具选项](/dev-tools/tool-options.html)。
 
 ## 设置
 

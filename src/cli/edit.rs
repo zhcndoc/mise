@@ -48,6 +48,7 @@ impl VersionProvider for MiseVersionProvider {
     async fn latest_version(&self, tool: &str) -> Option<String> {
         // Create BackendArg from tool name
         let ba = Arc::new(BackendArg::from(tool));
+        crate::backend::url_logins::ensure_safe_url_tool_key(&ba).ok()?;
 
         // Get the backend
         let backend = ba.backend().ok()?;
@@ -89,7 +90,6 @@ impl BackendProvider for MiseBackendProvider {
                 BackendType::Spm => ("spm", Some("Install Swift packages")),
                 BackendType::Http => ("http", Some("Download files from HTTP URLs")),
                 BackendType::S3 => ("s3", Some("Download from S3 buckets")),
-                BackendType::Ubi => ("ubi", Some("Universal Binary Installer")),
                 // Skip internal/meta types
                 BackendType::Core
                 | BackendType::Vfox

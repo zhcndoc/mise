@@ -61,6 +61,8 @@ mise settings add idiomatic_version_file_disable_files node:package.json
 
 此配置会选择 Node.js 26.10.0。`devEngines.runtime` 可以是对象或数组；若为数组，mise 会读取第一项。其他运行时请参阅 [Bun](/lang/bun.html#version-files) 和 [Deno](/lang/deno.html#version-files) 页面。
 
+`version` 也可使用 npm 的 semver 范围，例如 `^26.4.0` 或 `>=24 <27`。mise 会选择该范围内已安装的最新版本，没有已安装版本时则选择范围内最新的发行版。[包管理器声明](/lang/node.html#package-manager-versions-in-package-json)以及 Bun 和 Deno 声明中的范围采用相同规则。
+
 mise 不会读取 `engines.node`，因为它描述的是软件包兼容的 Node.js 版本，而非开发时使用的版本。如果项目只声明了 `engines` 范围，请显式选择版本：
 
 ```sh
@@ -150,7 +152,7 @@ mise 会自行安装软件包管理器，因此不需要 Corepack。如果仍想
 
 ## mise 如何安装 Node.js
 
-mise 会从 [`node.mirror_url`](/lang/node.html#node.mirror_url)（默认为 `https://nodejs.org/dist/`）下载适用于当前平台的官方二进制归档，将其与发布中的 `SHASUMS256.txt` 核对，并验证该文件的 OpenPGP 签名（[`node.gpg_verify`](/lang/node.html#node.gpg_verify)）。如果缺少签名，安装会失败；unofficial-builds 发布的 musl 构建除外，因为它不提供签名。随后 mise 会运行 `node -v` 和 `npm -v`。mise 不会设置 Node.js 专用环境变量；版本目录中的 `bin` 会加入 `PATH`。
+mise 从 [`node.mirror_url`](/lang/node.html#node.mirror_url)（默认为 `https://nodejs.org/dist/`）下载适用于当前平台的官方二进制归档，用发行版的 `SHASUMS256.txt` 校验（[`node.verify`](/lang/node.html#node.verify)），并验证该文件的 OpenPGP 签名（[`node.gpg_verify`](/lang/node.html#node.gpg_verify)）。缺少签名会使安装失败，unofficial-builds 的 musl 构建除外，因为它不提供签名。随后会运行 `node -v` 和 `npm -v`。mise 不设置 Node.js 专用环境变量，所选版本的 `bin` 目录会加入 `PATH`。
 
 `mise lock` 也会从同一个 `SHASUMS256.txt` 获取校验和，并在记录前验证相同的签名。
 
@@ -210,11 +212,11 @@ Node.js 没有专用工具选项。`install_env` 会应用于源码构建、`nod
 node = { version = "26", install_env = { CFLAGS = "-O2" } }
 ```
 
-其他通用选项请参阅[工具选项](/dev-tools/#tool-options)。
+其他通用选项请参阅[工具选项](/dev-tools/tool-options.html)。
 
 ## 默认软件包文件 <Badge type="danger" text="deprecated" /> {#default-node-packages}
 
-mise 会将 `~/.default-npm-packages`（[`node.default_packages_file`](/lang/node.html#node.default_packages_file)）中按行列出的软件包，通过 `npm install --global` 安装到每个新安装的 Node.js 版本中。自 2026.11.0 起，mise 会对此文件发出警告，并将在 2027.11.0 停止读取。请改用 [npm 后端](/dev-tools/backends/npm.html)安装 npm CLI，例如配置 `"npm:typescript" = "latest"`；也可以对每个 Node.js 版本都需要的软件包使用 [`postinstall`](/dev-tools/#tool-postinstall-commands) 命令。
+mise 会将 `~/.default-npm-packages`（[`node.default_packages_file`](/lang/node.html#node.default_packages_file)）中按行列出的软件包，通过 `npm install --global` 安装到每个新安装的 Node.js 版本中。自 2026.11.0 起，mise 会对此文件发出警告，并将在 2027.11.0 停止读取。请改用 [npm 后端](/dev-tools/backends/npm.html)安装 npm CLI，例如配置 `"npm:typescript" = "latest"`；也可以对每个 Node.js 版本都需要的软件包使用 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令。
 
 ## 设置
 

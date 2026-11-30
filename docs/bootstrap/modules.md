@@ -81,7 +81,7 @@ mise bootstrap unapply ssh gpg --dry-run
 mise bootstrap unapply ssh gpg
 ```
 
-Unapply 移除任何资源前都会先请求确认。全局 `--yes` 参数、`MISE_YES` 和 [`yes`](/configuration/settings.html#yes) 设置也可跳过提示并批准移除；mise 会在 CI 中启用该设置。
+unapply 在移除任何内容前都会要求确认。传入子命令或全局 `--yes`、设置 `MISE_YES`，或开启 [`yes`](/configuration/settings.html#yes)，即可直接同意。mise 在 CI 中会开启该设置。如果没有启用其中任何一项且没有终端可供确认，unapply 会失败。
 
 ### 移除操作如何规划
 

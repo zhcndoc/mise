@@ -26,7 +26,7 @@ mise exec -- rg --version
 "github:BurntSushi/ripgrep" = "15"
 ```
 
-冒号后面的部分由后端用来查找工具，例如 `github:` 使用 `owner/repo`，`npm:` 使用包名，`go:` 使用模块路径。各后端的文档会列出可用格式。工具名称后还可以用方括号指定选项，例如 `'pypi:black[extras=jupyter]'`。选项因后端而异：`pypi:` 支持的选项对 `aqua:` 没有意义，添加前请查看对应后端的文档。
+冒号后的部分由后端用来查找工具。`github:` 使用 `owner/repo`，`npm:` 使用包名，`go:` 使用模块路径。各后端页面列出了相应格式。工具选项可用方括号写在名称后，例如 `'pypi:black[extras=jupyter]'`。选项由各后端定义，多数后端遇到[不支持的选项](/dev-tools/tool-options.html#unknown-options)会使安装失败，请在添加前查看对应的后端页面。
 
 任何标识符都可以直接写入 `mise.toml`，不需要注册表条目；[注册表](/registry.html)只负责提供简称。运行 `mise backends ls` 可查看当前 mise 支持的后端。Node.js、Python 等内置支持的工具使用 `core` 后端（例如 `core:node`），详见[核心工具](/core-tools.html)。
 
@@ -39,13 +39,15 @@ mise exec -- rg --version
 <span id="when-to-use-each-backend"></span>
 <span id="backend-capabilities-comparison"></span>
 
-优先使用工具在注册表中的简称。如果要自行选择后端，优先选择能直接安装发布方预构建版本的后端：
+优先使用工具在注册表中的简称。对应条目按优先顺序列出可安装该工具的后端，以及所需选项。若要自行选择后端，请用下列第一个可以安装工具的选项。顺序从只需要 mise 且可以验证下载的后端开始，到需要语言工具链或执行插件代码的后端为止：
 
 1. 发布方使用 packslip 清单签署发行包时，选择 `packslip:`。mise 会检查签名者和每个制品的摘要。
-2. 工具已收录在 aqua 注册表中时选择 `aqua:`；也可以为托管在相应代码托管平台的发行资源选择 `github:`、`gitlab:` 或 `forgejo:`。
-3. 自行托管归档文件时选择 `http:` 或 `s3:`。
-4. 工具只以语言包形式发布，或需要 Cargo features、Python extras 等包选项时，选择对应的语言包后端。此时还需要提供该语言的运行时。
-5. 只有安装工具确实需要自定义逻辑时才使用插件。
+2. aqua 注册表中已有工具配方时，使用 `aqua:`。配方指定各平台的资源以及发布者提供的校验和、签名或来源证明，因此 mise 无需自行推断。
+3. 对托管平台上发布的资源，使用 `github:`、`gitlab:` 或 `forgejo:`。mise 按文件名选择适合你的平台的资源，选错时可通过选项修正。
+4. 对自行指定 URL 的归档文件（例如自托管文件），使用 `http:` 或 `s3:`。
+5. 工具没有独立发行版，但某个 conda 频道提供相应软件包时，使用 `conda:`。mise 会自行安装该包及其依赖。
+6. 工具只以软件包形式发布，或需要 Cargo 特性、Python extras 等软件包选项时，使用语言软件包后端。使用方需要提供相应的语言运行时或工具链。
+7. 只有安装工具需要自定义逻辑时，才使用插件（`vfox:` 或旧版的 `asdf:`）。插件会以你的权限运行其作者仓库中的代码。
 
 | 后端                                                                                                                              | 安装内容                                       | 示例                               | 依赖条件                                          |
 | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- | ---------------------------------- | ------------------------------------------------ |
@@ -64,14 +66,13 @@ mise exec -- rg --version
 | [spinel](/dev-tools/backends/spinel.html)（实验性）                                                                               | 编译为原生可执行文件的 Ruby 程序                | `spinel:tobi/try`                  | `experimental = true`、Spinel、Git、C 编译器      |
 | [vfox](/dev-tools/backends/vfox.html)                                                                                             | 由 Lua 插件安装的工具                           | `vfox:version-fox/vfox-cmake`      | 信任插件代码                                      |
 | [asdf](/dev-tools/backends/asdf.html)（旧版）                                                                                    | 由 shell 脚本插件安装的工具                     | `asdf:MetricMike/asdf-awscli`      | Bash 和 Unix 工具；Windows 不支持                  |
-| [ubi](/dev-tools/backends/ubi.html)（已弃用）                                                                                     | GitHub 和 GitLab 发行资源                      | `ubi:BurntSushi/ripgrep`           | 请迁移到 `github:`                                |
 | core                                                                                                                              | mise 内置工具                                  | `core:node`                        | 参见[核心工具](/core-tools.html)                   |
 
 语言包后端（cargo、go、npm、pypi、gem、dotnet）会将命令行工具分别安装到独立目录。它们不管理项目依赖；请继续在 `package.json`、`Cargo.toml`、`go.mod`、`Gemfile` 或 `pyproject.toml` 中管理依赖，或参阅[项目依赖](/dev-tools/deps.html)。
 
 验证方式因后端和工具而异。只有发布方提供签名或来源证明时，后端才能进行相应检查。依赖某项检查前，请阅读[安全说明](/security.html)。
 
-`ubi:` 已弃用：mise 使用它时会发出警告，并将在 mise 2027.1.0 中移除。请改用 `github:` 后端（其他托管服务可使用 `gitlab:` 或 `http:`），详见 [ubi 迁移指南](/dev-tools/backends/ubi.html)。
+mise 已移除 `ubi:` 后端。请使用 `github:`（其他主机使用 `gitlab:` 或 `http:`），详见 [ubi 迁移指南](/dev-tools/backends/ubi.html)。
 
 [后端插件](/backend-plugin-development.html)可以添加自定义后端，并用专属前缀管理一类工具。注册表对新简称可使用的后端有更严格的规定，详见[后端准入等级](/contributing/registry.html#backend-acceptance-tiers)。
 
@@ -86,7 +87,7 @@ mise exec -- rg --version
 3. 配置文件 `[plugins]` 中为该工具指定的插件 URL。
 4. [`mise.lock`](/dev-tools/mise-lock.html) 中记录的工具后端，前提是该后端支持所请求的版本。
 5. 同名的已安装插件，除非其后端已禁用。
-6. 工具注册表条目中第一个满足以下条件的后端：可在当前平台运行、未列入 [`disable_backends`](#disable-backends)，并支持所请求的版本。实验性后端只有在设置 [`experimental = true`](/configuration/settings.html#experimental) 后才会参与选择。
+6. 注册表条目中第一个可在当前平台运行、受 [`enable_backends`](#enable-backends) 和 [`disable_backends`](#disable-backends) 允许，并且支持所请求版本的后端。实验性后端只有在 [`experimental = true`](/configuration/settings.html#experimental) 时才参与选择。
 
 `mise tool` 会显示最终结果，`mise registry` 会按顺序显示注册表中的后端列表：
 
@@ -151,6 +152,24 @@ disable_backends = ["asdf", "vfox"]
 运行 `mise settings disable_backends=asdf,vfox` 也会将相同设置写入全局配置。该命令会替换整个列表，因此要列出所有想禁用的后端。
 
 之后解析简称时会跳过注册表中的这些后端；安装 `asdf:owner/asdf-tool` 这样的显式标识符则会失败。已安装的版本会保留在磁盘上，重新启用后端即可继续使用。无论此设置如何，mise 在 Windows 上都不会使用 asdf 后端。
+
+### 仅允许指定的后端 {#enable-backends}
+
+设置 [`enable_backends`](/configuration/settings.html#enable_backends) 可指定 mise 可用的后端列表。之后新增的后端需要加入列表才可用。`node` 和 `python` 等核心工具使用 `core` 后端：
+
+```toml [mise.toml]
+[settings]
+enable_backends = ["core", "aqua", "github"]
+```
+
+使用简称时会跳过未列出的注册表后端。因此，尽管 `fnox` 的注册表条目将 `packslip` 排在 `github` 之前，它仍会从 `github:jdx/fnox` 安装。显式指定的后端如果不在列表中则会失败：
+
+```sh
+mise install gem:rake
+# mise ERROR backend gem is not listed in enable_backends
+```
+
+`disable_backends` 仍适用于列表中的后端。默认的空列表允许使用任何后端。此设置检查为各工具配置的后端，不检查后端自行运行的工具，例如 `npm` 后端使用的 `node`。
 
 ## 故障排查 {#troubleshooting}
 

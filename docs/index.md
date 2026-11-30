@@ -53,7 +53,7 @@ import { data as showreel } from "./.vitepress/showreel.data";
         <span class="card-link">阅读机器初始化指南</span>
       </a>
     </div>
-    <p class="landing-note version-files-note">已有 <code>.tool-versions</code>、<code>.nvmrc</code> 或 <code>.python-version</code> 文件？mise 可直接读取 <code>.tool-versions</code>；<a href="/dev-tools/versions.html#idiomatic-version-files">启用后也能读取其他文件</a>。</p>
+    <p class="landing-note version-files-note">各部分可以独立使用，因此可以从一个工具或一项任务开始。已有 <code>.nvmrc</code> 或 <code>.python-version</code> 的项目可以保留该文件，mise 会在<a href="/dev-tools/versions.html#idiomatic-version-files">启用后读取</a>。</p>
   </div>
 
   <div class="landing-section landing-switch">
@@ -66,47 +66,11 @@ import { data as showreel } from "./.vitepress/showreel.data";
         </p>
         <ul class="landing-checklist">
           <li>支持 bash、zsh、fish、Nushell、PowerShell 等 <a href="/shell-setup.html">多种 shell 的激活方式</a></li>
-          <li>为不会读取 shell 启动文件的编辑器和脚本提供 shims</li>
+          <li>为不会读取 shell 启动文件的<a href="/ide-integration.html">编辑器</a>和脚本提供 shims</li>
           <li>可在脚本和容器中使用 <code>mise exec</code>，也可在 CI 中使用 <a href="/continuous-integration.html">GitHub Action</a></li>
         </ul>
       </div>
       <ProjectSwitchDiagram />
-    </div>
-  </div>
-
-  <div class="landing-section landing-machine">
-    <p class="landing-kicker"><span>03</span> 新机器</p>
-    <div class="landing-machine-grid">
-      <figure class="bootstrap-diagram" aria-label="mise bootstrap 将一个配置应用于软件包、代码仓库、dotfiles 和服务">
-        <div class="bootstrap-source">
-          <span class="bootstrap-label">声明机器配置</span>
-          <strong>mise.toml</strong>
-          <code>[bootstrap.packages]<br>[bootstrap.repos]<br>[dotfiles]<br>[bootstrap.services]</code>
-        </div>
-        <div class="bootstrap-connector"><span aria-hidden="true">↓</span> <code>mise bootstrap</code></div>
-        <div class="bootstrap-resources">
-          <div><strong>软件包</strong><span>brew · apt · scoop · winget · choco</span></div>
-          <div><strong>代码仓库</strong><span>项目检出目录</span></div>
-          <div><strong>Dotfiles</strong><span>跟踪 · 链接 · 模板</span></div>
-          <div><strong>服务</strong><span>后台进程</span></div>
-        </div>
-        <figcaption>运行 <code>mise bootstrap --dry-run</code> 可在应用前预览变更。</figcaption>
-      </figure>
-      <div>
-        <h2>为<em>整台机器</em>使用一个配置。</h2>
-        <p class="landing-lede">
-          声明机器需要的软件包、代码仓库、dotfiles 和服务，再用 <code>mise bootstrap</code> 应用配置。先运行
-          <code>mise bootstrap --dry-run</code> 可预览变更。这些配置属于机器，而非某个项目，通常放在全局配置或自己的配置仓库中。
-        </p>
-        <ul class="landing-checklist">
-          <li><a href="/bootstrap/packages/">管理软件包</a>：支持 apt、dnf、pacman、AUR、zypper、apk、nix、flatpak、snap、Homebrew formula 和 cask、macOS 应用直连下载、mas、scoop、winget、Chocolatey 及包管理器插件</li>
-          <li>dotfiles 可在原位跟踪，并保留可回滚、可在机器间同步的历史记录；也可以将文件部署为符号链接、副本或模板，或按行和代码块编辑</li>
-          <li>通过 SSH 管理远程主机：<code>mise bootstrap remote</code></li>
-        </ul>
-        <p class="landing-note">从存放 <code>mise.toml</code> 的仓库初始化新机器：</p>
-        <div class="landing-inline-cmd"><code>mise bootstrap --from git@github.com:you/dotfiles.git</code></div>
-        <p class="landing-note"><a href="/bootstrap.html">阅读机器初始化指南</a>或 <a href="/dotfiles.html">dotfiles 指南</a>。</p>
-      </div>
     </div>
   </div>
 
@@ -155,6 +119,73 @@ import { data as showreel } from "./.vitepress/showreel.data";
         <a href="/dev-tools/backends/vfox.html">vfox</a>，以及
         <a href="/dev-tools/backends/">更多后端</a>。
       </p>
+    </div>
+  </div>
+
+  <div class="landing-section landing-lock">
+    <div class="landing-lock-grid">
+      <figure class="landing-terminal lock-card" aria-label="mise.lock 文件节选">
+        <div class="terminal-bar"><span>mise.lock</span><span>由 mise lock 生成</span></div>
+        <div class="terminal-lines">
+          <div><span class="key">[[tools.node]]</span></div>
+          <div>version = <span class="ok">"24.21.0"</span></div>
+          <div>backend = <span class="ok">"core:node"</span></div>
+          <div>&nbsp;</div>
+          <div><span class="key">[tools.node."platforms.linux-x64"]</span></div>
+          <div>checksum = <span class="ok">"sha256:6e1db87ef58b…"</span></div>
+          <div>url = <span class="ok">"https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-x64.tar.gz"</span></div>
+          <div>&nbsp;</div>
+          <div><span class="key">[tools.node."platforms.macos-arm64"]</span></div>
+          <div>checksum = <span class="ok">"sha256:bed7eea5325e…"</span></div>
+          <div>url = <span class="ok">"https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"</span></div>
+        </div>
+      </figure>
+      <div>
+        <h2>锁定并验证安装内容</h2>
+        <p class="landing-lede">
+          <code>mise.toml</code> 中的 <code>node = "24"</code> 是版本请求。<code>mise lock</code> 会解析该请求，并将确切版本及各锁定平台的下载 URL 和校验和写入 <code>mise.lock</code>。提交该文件后，<code>mise install --locked</code> 会严格按记录安装。
+        </p>
+        <ul class="landing-checklist">
+          <li><a href="/security.html#download-verification">校验和、签名和构建证明</a>由工具发布、mise 直接验证，无需安装 <code>gpg</code> 或 <code>cosign</code></li>
+          <li><a href="/security.html#minimum-release-age">最低发布时长</a>：对于提供发布日期的后端，mise 为 <code>node@24</code> 等前缀或为 <code>latest</code> 选择版本时，默认跳过过去 24 小时发布的版本</li>
+          <li><a href="/security.html#configuration-trust">配置文件信任</a>：在 CI 之外，能执行代码的配置只有在授予信任后才会加载。可以通过提示确认，或在项目中运行 <code>mise install</code>、<code>mise run</code> 等命令来授予信任</li>
+        </ul>
+        <p class="landing-note"><a href="/dev-tools/mise-lock.html">阅读锁文件指南</a>或<a href="/security.html">安全概览</a>。</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="landing-section landing-machine">
+    <div class="landing-machine-grid">
+      <div>
+        <h2>用 mise bootstrap 初始化机器</h2>
+        <p class="landing-lede">
+          声明机器需要的软件包、代码仓库、dotfiles 和服务，再使用 <code>mise bootstrap</code> 应用。这些是机器级配置，通常放在全局配置或你自己的仓库中。
+        </p>
+        <ul class="landing-checklist">
+          <li><a href="/bootstrap/packages/">软件包</a>，支持 apt、dnf、pacman、Homebrew、scoop、winget 等包管理器</li>
+          <li><a href="/dotfiles.html">Dotfiles</a> 可原位跟踪并回滚历史，也可通过符号链接、副本和模板部署</li>
+          <li><a href="/bootstrap/remote.html">远程主机</a>可通过 SSH 使用 <code>mise bootstrap remote</code> 初始化</li>
+        </ul>
+        <p class="landing-note">从存放 <code>mise.toml</code> 的仓库初始化新机器：</p>
+        <div class="landing-inline-cmd"><code>mise bootstrap --from git@github.com:you/dotfiles.git</code></div>
+        <p class="landing-note"><a href="/bootstrap.html">阅读机器初始化指南</a>或 <a href="/dotfiles.html">dotfiles 指南</a>。</p>
+      </div>
+      <figure class="bootstrap-diagram" aria-label="mise bootstrap 将一个配置应用于软件包、代码仓库、dotfiles 和服务">
+        <div class="bootstrap-source">
+          <span class="bootstrap-label">声明机器配置</span>
+          <strong>mise.toml</strong>
+          <code>[bootstrap.packages]<br>[bootstrap.repos]<br>[dotfiles]<br>[bootstrap.services]</code>
+        </div>
+        <div class="bootstrap-connector"><span aria-hidden="true">↓</span> <code>mise bootstrap</code></div>
+        <div class="bootstrap-resources">
+          <div><strong>软件包</strong><span>brew · apt · scoop · winget · choco</span></div>
+          <div><strong>代码仓库</strong><span>项目检出目录</span></div>
+          <div><strong>Dotfiles</strong><span>跟踪 · 链接 · 模板</span></div>
+          <div><strong>服务</strong><span>后台进程</span></div>
+        </div>
+        <figcaption>运行 <code>mise bootstrap --dry-run</code> 可在应用前预览变更。</figcaption>
+      </figure>
     </div>
   </div>
 
@@ -218,6 +249,36 @@ import { data as showreel } from "./.vitepress/showreel.data";
         </div>
       </li>
     </ol>
+  </div>
+
+  <div class="landing-section landing-next">
+    <h2>将 mise 用于现有工作流程</h2>
+    <div class="next-grid">
+      <a href="/walkthrough.html">
+        <h3>现有项目</h3>
+        <p>为已有版本文件、脚本和 CI 的仓库引入 mise。</p>
+      </a>
+      <a href="/continuous-integration.html">
+        <h3>持续集成</h3>
+        <p>在 GitHub Actions、GitLab CI 等 CI 系统中安装相同的工具并运行相同的任务。</p>
+      </a>
+      <a href="/ide-integration.html">
+        <h3>编辑器与 IDE</h3>
+        <p>让编辑器访问项目的工具和环境变量。</p>
+      </a>
+      <a href="/agents.html">
+        <h3>编程智能体</h3>
+        <p>让智能体查找并运行项目的工具和任务。</p>
+      </a>
+      <a href="/environments/secrets/">
+        <h3>密钥</h3>
+        <p>将密文放在配置旁，在加载环境时解密。</p>
+      </a>
+      <a href="/tasks/monorepo.html">
+        <h3>Monorepo</h3>
+        <p>为各软件包声明专用工具和任务，并在整个仓库中运行它们。</p>
+      </a>
+    </div>
   </div>
 
   <div class="landing-cta">

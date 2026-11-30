@@ -43,7 +43,7 @@ mise install --force gem:rubocop
 
 ## 工具选项
 
-请在 `[tools]` 中的工具条目下设置这些选项。所有后端均接受的选项见[工具选项](/dev-tools/#tool-options)。
+请在 `[tools]` 中的工具条目下设置这些选项。所有后端均接受的选项见[工具选项](/dev-tools/tool-options.html)。
 
 ### `install_env`
 
@@ -63,7 +63,9 @@ mise install --force gem:rubocop
 "gem:internal-cli" = { version = "latest", source = "https://{{ env.GEM_TOKEN }}@gems.example.com/acme" }
 ```
 
-私有注册表通过 URL 中的 Basic Auth 凭据进行身份验证（格式为 `token@host` 或 `user:token@host`，具体取决于注册表）。mise 会在输出和安装元数据中隐藏凭据。除 `localhost` 外，包含凭据的软件源必须使用 `https`。
+私有注册表通过 URL 中的基本身份验证接收凭据（根据具体注册表使用 `token@host` 或 `user:token@host`）。mise 会在输出和安装元数据中隐藏凭据。带凭据的来源必须使用 `https`，`localhost` 和回环地址除外。URL 不能包含查询字符串或片段。
+
+未设置 `source` 时，mise 使用 `gem sources` 中的第一项列出版本。无法运行 `gem sources` 时使用 rubygems.org。
 
 mise 会从 RubyGems JSON API 获取来源版本列表；对于没有 JSON API 的注册表（例如 GitHub Packages），则会读取 Bundler 安装时使用的 compact index。无论使用哪种来源，`latest`、版本前缀、`mise outdated` 和 `mise upgrade` 都可正常使用。GitHub Packages 的 compact index 不提供发布日期，因此 `minimum_release_age` 等发行等待时长设置无法筛选其版本。
 

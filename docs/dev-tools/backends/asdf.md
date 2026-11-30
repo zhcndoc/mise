@@ -36,7 +36,7 @@ mise exec -- aws --version
 
 ## 工具选项
 
-请在 `[tools]` 中的工具条目下设置这些选项。所有后端都接受的选项见[工具选项](/dev-tools/#tool-options)。
+请在 `[tools]` 中的工具条目下设置这些选项。所有后端都接受的选项见[工具选项](/dev-tools/tool-options.html)。
 
 ### `install_env`
 
@@ -59,7 +59,9 @@ python = "3.14"
 "asdf:owner/asdf-tool" = { version = "latest", depends = ["python"] }
 ```
 
-其他 mise 工具不会加入该 `PATH`，因此脚本使用的每个 mise 工具都必须列在 `depends` 中。`depends` 不会自动将工具添加到配置里：依赖工具仍需在 `[tools]` 中单独声明。参见[工具依赖](/dev-tools/#tool-dependencies)。
+其他 mise 工具不会加入该 `PATH`，因此脚本使用的每个 mise 工具都必须列在 `depends` 中。`depends` 不会自动将工具添加到配置里：依赖工具仍需在 `[tools]` 中单独声明。参见[工具依赖](/dev-tools/tool-options.html#tool-dependencies)。
+
+<a id="plugin-options"></a>
 
 ### 插件选项
 

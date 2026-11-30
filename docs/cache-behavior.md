@@ -59,14 +59,7 @@ commands inherit, and a cached environment is reused only with the same key, so
 an unrelated session computes its own. The cache is encrypted on disk, but any
 process that inherits the session key can read it.
 
-The cache key covers config paths and modification times, resolved tool
-versions, relevant settings, the base `PATH`, and the mise version. Entries
-expire after [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl), and
-files that env plugins declare as watched invalidate them. Edits to dotenv files
-or `_.source` scripts can still leave a nested command with a cached
-environment; clear or disable the cache when such an edit does not show up.
-Changes in an external service, such as a rotated secret, are not file changes,
-so choose a suitable TTL.
+缓存键包含配置路径和修改时间、解析后的工具版本、相关设置、工作目录、基础 `PATH` 和 mise 版本，因此每个目录都有独立条目。条目在 [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) 后过期。环境插件声明要监视的文件发生变更时，缓存也会失效。修改 dotenv 文件或 `_.source` 脚本后，嵌套命令仍可能使用缓存中的环境。如果其中未体现更改，请清除或停用缓存。外部服务的变化（例如轮换密钥）不会产生文件变更，请选择合适的 TTL。
 
 mise does not cache secrets. A config with an `age`-encrypted value, a
 sops-encrypted `_.file`, a directive with `redact = true`, or an env plugin that
@@ -102,7 +95,7 @@ mise cache clear --task build
 
 ## 清理缓存 {#cache-auto-pruning}
 
-mise 会定期删除超过 [`cache_prune_age`](/configuration/settings.html#cache_prune_age) 未读取的缓存文件。这与缓存是否过期无关：版本列表可能会在文件达到清理时限之前很久就重新获取。
+mise 会不定期清理在 [`cache_prune_age`](/configuration/settings.html#cache_prune_age)（默认 30 天）内从未读取过的缓存文件。版本列表可以在缓存文件到达该清理期限之前重新获取，二者各自计时。
 
 ```sh
 mise cache prune --dry-run

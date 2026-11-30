@@ -46,14 +46,14 @@ mise bootstrap: running `bootstrap` task
 
 实际运行会写入激活配置块、安装 Node.js 并执行任务。添加 `--yes` 可跳过确认提示并直接应用；mise 修改 shell 启动文件后，请重新打开 shell。
 
-相同配置也可以放在项目 `mise.toml` 中，但 mise 读取前必须先通过 [`mise trust`](/cli/trust.html) 信任项目文件；全局配置无需信任。仅包含 `[tasks]` 的项目文件无需信任即可加载，但其中的任务可能按名称替换你的任务，因此只有当 `bootstrap` 任务及其调用链中的所有任务（包括其 `depends` 和 `run` 条目引用的任务）都来自全局配置或受信任的项目时，才会运行该任务。其他项目任务不受影响。如果调用链中有任务不受信任，请信任该项目、从其他目录运行 `mise bootstrap`，或传入 `--skip task`。
+同样的配置也适用于项目中的 `mise.toml`。mise 会直接读取全局配置，项目配置则需先用 [`mise trust`](/cli/trust.html) 授予信任。不受信任的项目任务也可能阻止 `bootstrap` 任务运行，详见 [bootstrap 任务](#the-bootstrap-task)。
 
 ## 可声明的内容 {#what-goes-where}
 
 每个配置部分都有单独的说明页面，大多数部分也有自己的 `status` 和 `apply` 子命令。
 
 | 配置                                                                      | 用途                                                                                        |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | [`[bootstrap.packages]`](/bootstrap/packages/)                            | 通过 apt、dnf、pacman、Homebrew、WinGet 等包管理器安装主机软件包                             |
 | [`[bootstrap.apt.sources]`](/bootstrap/packages/apt.html#sources)         | `apt:` 软件包使用的 apt 软件源和 PPA                                                       |
 | [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html)                 | 用于添加更多软件源的包管理器插件                                                            |
@@ -68,6 +68,7 @@ mise bootstrap: running `bootstrap` task
 | [`[dotfile_groups]`, `[bootstrap] dotfile_groups`](/dotfiles/groups.html) | dotfiles 目录树，以及机器要应用的目录树                                                     |
 | [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)                | 在 shell 启动文件中激活 mise                                                               |
 | [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)          | 登录 shell                                                                                 |
+| [`[bootstrap.settings.git]`](/bootstrap/git-config.html) | Git 全局配置中的键，例如 `user.email` 和 `safe.directory` |
 | [`[bootstrap.settings.macos]`](/bootstrap/macos-defaults.html)            | Dock、Finder、键盘、触控板、登录项目等 macOS 用户偏好设置，以及任意 `defaults write` 域       |
 | [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)                | 通过 bootstrap 设置插件应用设置，例如 Linux 桌面外观                                        |
 | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)             | 使用 `launchctl` 写入并加载 macOS LaunchAgents                                              |
@@ -99,7 +100,7 @@ mise bootstrap --adopt you/setup
 之后，`mise bootstrap` 会按顺序执行以下步骤。第二列中的部分名称可用于 `--only` 和 `--skip`；只有对应部分运行时，该部分的钩子才会运行。括号中的旧名称仍然有效，但会显示弃用警告，并将在 mise 2027.10.4 中移除。
 
 | 步骤 | 部分（`--only`、`--skip`）          | 应用内容                                                                                                                                              | 钩子                            |
-| ---- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| ---- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
 | 1    | `accounts`                         | [`[bootstrap.users]` 与 `[bootstrap.groups]`](/bootstrap/accounts.html)                                                                               |                                 |
 | 2    | `plugins`                          | [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html)                                                                                             |                                 |
 | 3    | `files`                            | 带有 [`phase = "pre-packages"`](/bootstrap/files.html) 的文件和目录                                                                                   |                                 |
@@ -117,7 +118,7 @@ mise bootstrap --adopt you/setup
 | 15   | `user`                             | [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)                                                                                      | `pre-user`、`post-user`         |
 | 16   | `tools`                            | `[tools]`，与 `mise install` 的行为相同                                                                                                               | `pre-tools`、`post-tools`       |
 | 17   | `packages`                         | 来自[包管理器插件](/bootstrap/packages/plugins.html)的软件包                                                                                          |                                 |
-| 18   | `settings`                         | 通过[Bootstrap 设置插件](/bootstrap/settings-plugins.html)应用 [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)                             |                                 |
+| 18 | `settings` | 通过 [bootstrap 设置插件](/bootstrap/settings-plugins.html)应用 [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)，并应用 [`[bootstrap.settings.git]`](/bootstrap/git-config.html) | |
 | 19   | `services`                         | `requires_tools = true` 的用户服务                                                                                                                   |                                 |
 | 20   | `task`                             | 如果存在，则运行 [`bootstrap` 任务](#the-bootstrap-task)                                                                                             |                                 |
 | 21   | `final-hook`                       |                                                                                                                                                       | `final`                         |
@@ -126,7 +127,11 @@ mise bootstrap --adopt you/setup
 
 除非 `[bootstrap.packages]` 中的软件包来自包管理器插件，否则 `post-packages` 钩子会在第 4 步后立即运行。如果有软件包来自插件，则会改为在第 17 步安装完这些软件包后运行。即使指定了 `--skip tools`，第 19 步仍会运行。
 
+### 重复运行与失败处理 {#reruns-and-failures}
+
 声明式配置部分会将机器当前状态与配置对比，只更改不一致的内容。钩子和 `bootstrap` 任务每次都会运行，因此请确保它们可重复执行。整个运行流程是一系列步骤，而非事务：如果后续步骤失败，前面已完成的更改仍会保留。请修复报告的问题，然后再次运行 `mise bootstrap`。
+
+### 历史检查点 {#history-checkpoints}
 
 至少有一个文件被[跟踪](/dotfiles/history.html)或已有历史记录后，每次更改内容的运行都会在运行前后为受跟踪文件创建检查点，供 [`mise dot undo`](/cli/dotfiles/undo.html) 撤销本次运行对这些文件所做的更改。适用命令包括 `mise bootstrap`、每个 `mise bootstrap <part> apply`，以及原位更改文件或 bootstrap 配置的其他命令，例如 `mise dot add`、`mise dot edit`、`mise bootstrap packages use` 和 `mise bootstrap unapply`。没有跟踪文件时，bootstrap 不会创建历史记录；试运行不会记录更改；设置 [`history.enabled = false`](/configuration/settings.html#history.enabled) 可关闭记录。
 
@@ -147,6 +152,8 @@ mise bootstrap --skip tools,task
 | 标志               | 作用                                                                                                                                                          |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--update`         | 快进更新[全局配置检出目录](/bootstrap/from-repository.html)，刷新软件包元数据，并更新[声明的仓库](/bootstrap/repos.html) |
+| `--upgrade` | 在软件包固定版本和工具版本范围内升级已安装的包和工具，效果与 `mise bootstrap packages upgrade` 及 `mise upgrade` 一致 |
+| `--self-update` | 先运行 `mise self-update`，再用新版本进行初始化。若更新失败，则跳过整个应用过程 |
 | `--force-dotfiles` | 替换与整文件 `[dotfiles]` 条目冲突的现有文件，而不是停止执行                                                                                                   |
 | `--prune-dotfiles` | 移除由 dotfile 组部署、且当前没有活动条目继续部署的文件，类似于 `mise dot apply --prune`                                                                          |
 | `--skip-dirty`     | 跳过存在本地更改的 `[bootstrap.repos]` 检出目录，而不是报错                                                                                                      |
@@ -155,7 +162,7 @@ mise bootstrap --skip tools,task
 | `--save-env`       | 将 `-E` 或 `MISE_ENV` 指定的环境保存到 `miserc.local.toml`，让后续运行无需 `-E` 即可选中这些环境 |
 | `-y`, `--yes`      | 无需确认提示，直接应用配置                                                                                                                                      |
 
-元数据刷新方式取决于包管理器：apk 会添加 `--update-cache`；apt 会运行 `apt-get update`；dnf、nix 和 AUR helper 会添加 `--refresh`；pacman 会运行 `pacman -Sy`；zypper 会运行 `zypper refresh`；scoop 会运行 `scoop update`；winget 会运行 `winget source update`。Homebrew、Chocolatey、Flatpak、`macos-app` 和 mas 没有单独的元数据刷新操作。
+`--update` 如何刷新软件包元数据取决于包管理器，部分包管理器无需刷新。详见[应用或记录软件包](/bootstrap/packages/#apply-or-record-packages)。`--upgrade` 的范围不包括 mise 本身、代码仓库或容器镜像，也不会重启服务。`--dry-run` 会跳过 `--self-update`。
 
 ## Preview and inspect {#previewing-changes}
 
@@ -169,7 +176,7 @@ as it does for `mise bootstrap plan` and `mise bootstrap status`. See
 
 ### 规划声明式资源
 
-`mise bootstrap plan` 会按依赖顺序列出声明式资源的变更：账户、软件包（包括由插件提供的软件包）、系统文件和目录、系统与用户服务、防火墙策略和规则、Compose 项目，以及 Git 仓库（显示 `create` 以克隆、显示 `update` 以拉取）。`[bootstrap.hooks]` 中的命令会以 `run` 操作和 `hook_phase` 属性列出，因为无法对命令内容进行差异比较；每次 bootstrap 都会运行这些命令，因此不会将其计为变更。计划不包含 dotfiles、shell 激活、macOS 默认设置、LaunchAgents、systemd 用户单元、登录 shell、工具或 `bootstrap` 任务。要查看这些内容，请运行 `mise bootstrap --dry-run`。
+`mise bootstrap plan` 按依赖顺序列出声明式资源的变更，包括账户、软件包（含插件提供的软件包）、系统文件和目录、系统及用户服务、防火墙策略和规则、Compose 项目以及 Git 仓库（`create` 表示克隆，`update` 表示拉取）。命令无法比较差异，因此 `[bootstrap.hooks]` 中的命令会以 `run` 操作和 `hook_phase` 列出。这些命令在每次初始化时都会运行，无需计入变更。要查看 dotfiles、shell 激活、macOS 默认设置、LaunchAgents、systemd 用户单元、登录 shell、工具或 `bootstrap` 任务，请运行 `mise bootstrap --dry-run`。
 
 ```sh
 mise bootstrap plan
@@ -195,7 +202,7 @@ mise bootstrap status --missing   # exit 1 if anything differs from the config
 mise bootstrap status --json
 ```
 
-`status` 会列出每个已配置的部分、`[tools]` 中的工具，以及已安装工具所需的系统依赖。`--missing` 仍会列出所有内容，只改变退出码，因此适合在 CI 中使用。每一部分也都有自己的 `status` 子命令，例如 `mise bootstrap packages status`；[`mise dot status`](/cli/dotfiles/status.html) 则会检查 dotfiles 及其历史记录。
+`status` 会列出所有已配置的部分、`[tools]` 中的工具，以及已安装工具所需的系统依赖。`--missing` 同样会列出所有内容，只改变退出状态码，适用于 CI。各部分也有各自的 `status` 子命令，例如 `mise bootstrap packages status`。[`mise dot status`](/cli/dotfiles/status.html) 用于检查 dotfiles 及其历史记录。`[bootstrap.settings]` 中的插件配置节只能用 [`mise bootstrap settings status`](/bootstrap/settings-plugins.html) 检查。
 
 ### 后续处理事项
 
@@ -242,7 +249,7 @@ fi
 '''
 ```
 
-未设置 `description` 时，mise 会像[任务](/tasks/)一样显示 `$` 和命令首行，并按终端宽度截断。`run` 为数组时，说明只会在第一条命令前显示一次。`--verbose` 会打印每条完整命令；`--dry-run` 也会这样显示，以说明实际运行会执行哪些命令。如果[远程主机](/bootstrap/remote.html)的自身配置和共享配置在同一阶段都定义了 hook，mise 会合并两者的命令，并且不显示说明。
+如果没有 `description`，mise 会像处理[任务](/tasks/)一样打印 `$` 和命令首行，超出终端宽度的部分会截断。`run` 为数组时，描述只会在第一条命令前打印一次。`--verbose` 和 `--dry-run` 都会打印完整命令，后者用于预览实际会执行的内容。配置文件及其[包含](/configuration.html#include)的文件如果都定义了同一阶段的钩子，mise 会先执行被包含文件中的命令，再执行当前文件中的命令，两者均省略描述。
 
 阶段包括 `pre-packages`、`post-packages`、`pre-repos`、`post-repos`、`pre-dotfiles`、`post-dotfiles`、`pre-defaults`、`post-defaults`、`pre-user`、`post-user`、`pre-tools`、`post-tools` 和 `final`。[执行顺序](#how-it-runs)展示了每个阶段的运行位置。所有配置文件中的 hook 都会合并，并优先使用全局配置，因此全局配置可以设置整台机器，而项目配置可以添加自己的命令。
 
@@ -283,6 +290,10 @@ run = [
 
 每次运行 `mise bootstrap` 都会执行此任务，因此请为只应执行一次的步骤添加判断条件。对于共享[setup 仓库](/bootstrap/setup.html)的机器，接管配置时会在文件还原后运行一次任务。通过 `mise dot pull` 或监视器还原的共享更改不会触发任务；请运行 `mise bootstrap` 以应用更改并运行任务。使用 `--skip task` 可跳过任务。
 
+只包含 `[tasks]` 的项目文件无需授予信任即可加载，其中的同名任务可以覆盖你自己的任务。因此，只有当 `bootstrap` 及其调用的全部任务（通过 `depends` 或 `run` 引用）都来自全局配置或受信任的项目时，mise 才会运行它。其他项目任务无需满足这一条件。mise 根据找到任务文件的位置判断归属。即使项目中的任务文件是指向 `~/.config/mise/tasks` 的符号链接，它仍属于该项目。如果这一检查失败，mise 会停止并报告不受信任的文件。可以信任该项目，改在其他目录运行 `mise bootstrap`，或传入 `--skip task`。
+
+<a id="templates"></a>
+
 ## 模板
 
 `[bootstrap]` 下的值并非全部都是 [Tera 模板](/templates.html)。以下内容会进行渲染：
@@ -298,7 +309,7 @@ run = [
 
 其他内容（包括配置部分的键、软件包规格、仓库路径和 macOS 默认设置）都会按原样使用。
 
-渲染时使用的是声明条目的配置文件所对应的模板上下文，因此 <code v-pre>{{ config_root }}</code> 不会因运行 `mise bootstrap` 的目录不同而改变。对于单元、代理、Compose 项目和钩子，它是配置根目录：项目目录，或全局配置的 `MISE_GLOBAL_CONFIG_ROOT`（默认为 `$HOME`）。对于 `[bootstrap.files]` 内容模板，它是包含声明文件的目录；参见[将文件内容作为模板渲染](/bootstrap/files.html#render-content-as-a-template)。受管理文件的内容模板还会获得 <code v-pre>{{ target }}</code>。`[bootstrap.files]` 模板和 `mode = "template"` 的 `[dotfiles]` 条目可以调用 <code v-pre>{{ secret(name="...") }}</code>；使用 `template = "tera"` 的代码块、行和合并编辑则不能调用。
+渲染使用声明条目的配置文件所提供的模板上下文，所以 <code v-pre>{{ config_root }}</code> 不受运行 `mise bootstrap` 的目录影响。对于单元、代理、Compose 项目和钩子，它指配置根目录。项目配置使用项目目录，全局配置使用 `MISE_GLOBAL_CONFIG_ROOT`（默认为 `$HOME`）。在 `[bootstrap.files]` 的内容模板中，它指包含该声明的文件所在的目录。详见[将内容渲染为模板](/bootstrap/files.html#render-content-as-a-template)。受管理文件的内容模板也可使用 <code v-pre>{{ target }}</code>。所有 bootstrap 模板都可通过 <code v-pre>{{ bootstrap.host }}</code> 访问正在初始化的机器，包括[远程主机](/bootstrap/remote.html#per-host-values)的清单值和 `vars`。`[bootstrap.files]` 模板及设有 `mode = "template"` 的 `[dotfiles]` 条目可以调用 <code v-pre>{{ secret(name="...") }}</code>。设有 `template = "tera"` 的代码块、单行和合并编辑不支持这一调用。
 
 不包含模板语法的值会跳过渲染器，因此单元、代理或 Compose 项目中的字面值 `%h`、`%i` 或 `$HOME` 会原样保留在生成文件中。各部分文档中说明的 `~` 展开仍会在之后进行。
 

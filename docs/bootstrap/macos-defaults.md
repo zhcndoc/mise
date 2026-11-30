@@ -141,7 +141,9 @@ exclusive = true
 
 跨配置文件时，`apps` 会合并，并以最接近项目的 `exclusive` 设置为准。选中多个配置根目录时，只有所有设置了 `exclusive` 的根目录都将其设为 `true`，该选项才会生效。
 
-mise 使用 `LSSharedFileList` API 管理此列表，因为 `SMAppService` 只能注册调用它的应用。Apple 从 macOS 10.11 起已弃用该 API，但它目前仍可用。若未来 macOS 将其移除，mise 会报错且不会更改任何内容。`mise bootstrap macos defaults apply` 会同时应用登录项和默认设置。
+mise 使用 `LSSharedFileList` API 管理列表，因为 `SMAppService` 只能注册调用它的应用。Apple 从 macOS 10.11 开始弃用 `LSSharedFileList`，但它仍然可用。如果 mise 无法打开列表，会报错并跳过更改。`mise bootstrap macos defaults apply` 会同时应用登录项和默认设置。
+
+在纳入 MDM 管理的 Mac 上，受管理的登录项配置描述文件可以接管 mise 添加的应用。此时 macOS 将应用保存在 `LSSharedFileList` API 无法查看的受管理列表中。应用仍会在登录时打开，但 `mise bootstrap status` 会报告它缺失。`apply` 再次尝试添加时，macOS 会因记录已存在而拒绝，mise 会警告应用未添加。
 
 ## 原始默认值
 

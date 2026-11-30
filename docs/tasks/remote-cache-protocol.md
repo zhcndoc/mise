@@ -41,6 +41,8 @@ description: "实现 mise 远程任务缓存协议第 1 版的服务端或客户
 | `mbx-cache-namespace` | 操作所用的命名空间。服务端不得在 `GET /v1/capabilities` 和 `GET /v1/status` 请求中要求此标头。            |
 | `Authorization`       | 部署使用 Bearer 或 OIDC token 时填写 `Bearer <token>`                                                       |
 
+mise 客户端向缓存服务发送的每个请求都带有 `Accept`。它指定读写对象的媒体类型，可以是操作结果、客户端元数据或目录的媒体类型，文件 blob 则用 `application/octet-stream`。
+
 URL 前缀 `/v1` 表示协议主版本。兼容性扩展通过能力声明，不需要更改 URL 前缀。不兼容的线协议或完整性变更必须升级主版本；不得将第 1 版用作不兼容实现的别名。
 
 除非协商出的能力明确允许，否则服务端不得发送未知 JSON 响应字段，客户端也不得发送未知请求字段。
@@ -130,7 +132,9 @@ URL 前缀 `/v1` 表示协议主版本。兼容性扩展通过能力声明，不
   "outputs": ["target/release/widget"],
   "root": "crates/widget",
   "source_hash": "3efccd93f9ade4f470d8902c431ae261a20c8f38191becd8906d21c4aed4ba8a",
-  "environment": { "PROFILE": "release" },
+  "environment": {
+    "PROFILE": "blake3:f9be0b9cfc027c59b579b9db23e196072ebda7436269e08953299246394d83e2"
+  },
   "vars": {},
   "tools": ["core:rust@1.92.0"],
   "os": "linux",
@@ -139,28 +143,32 @@ URL 前缀 `/v1` 表示协议主版本。兼容性扩展通过能力声明，不
 ```
 
 | 字段              | JSON 类型        | 内容                                                                                                                                                        |
-| ----------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ----------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `version`         | number           | `1`                                                                                                                                                         |
 | `kind`            | string           | `task`                                                                                                                                                      |
 | `task`            | string           | 任务名称                                                                                                                                                    |
 | `phase`           | string           | `normal`；作为 `depends_post` 依赖运行时为 `post`                                                                                                            |
 | `run`             | array            | 按声明顺序排列的任务 `run` 条目。脚本为字符串；任务引用为对象，例如 `{ "task": "lint" }` 或 `{ "tasks": ["a", "b"] }`                                  |
-| `args`            | array of strings | 按顺序排列的任务参数                                                                                                                                         |
+| `args` | 字符串数组 | 按顺序保存任务各参数的值摘要 |
 | `shell`           | string or null   | 任务指定的 Shell 覆盖值                                                                                                                                     |
 | `outputs`         | array of strings | 按声明顺序排列的输出模式，包括 `!` 排除项                                                                                                                    |
 | `root`            | string           | 相对于最外层配置根目录的任务目录；任务位于该根目录时为 `""`                                                                                                  |
 | `source_hash`     | string           | 对源路径和内容计算的 64 字符小写十六进制 BLAKE3 摘要，不带算法前缀                                                                                           |
 | `dependency_keys` | array of strings | 已缓存依赖项的缓存键，排序并去重；为空时省略                                                                                                                  |
-| `environment`     | object           | 环境变量名到值的映射；未设置的变量对应 `null`                                                                                                                |
+| `environment` | 对象 | 将变量名映射到其值的摘要，未设置时为 `null` |
 | `command_inputs`  | array of objects | 每个命令输入对应一个 `{ "command", "stdout_hash", "stderr_hash" }` 对象，按声明顺序排列；为空时省略                                                       |
-| `vars`            | object           | mise 变量名到值的映射                                                                                                                                        |
+| `vars` | 对象 | 将 mise 变量名映射到其值的摘要 |
 | `tools`           | array of strings | 已解析工具的 `backend:name@version` 表示，按顺序排列                                                                                                         |
 | `os`              | string           | 客户端操作系统，例如 `linux` 或 `macos`                                                                                                                      |
 | `arch`            | string           | 客户端架构，例如 `x86_64` 或 `aarch64`                                                                                                                       |
 
 版本字符串是不透明值，不会按语义排序。每种操作类型都定义自己的规范字段和可缓存规则；服务端可以拒绝未声明的类型。
 
-操作描述符中不得包含密钥。mise 客户端会将任务 `env` 条目、`cache.env` 或 `task_config.global_env` 中列出的所有变量，以及任务可见的所有 mise 变量（配置级 `[vars]` 和任务 `vars`）的解析值原样写入描述符，并上传到远程 CAS。不会应用 `redactions` 或 `redact = true`。只有获准使用 `secrets` 的任务才会排除在缓存之外。对于任何会使用远程缓存的任务，请勿将密钥值放入这些字段；凭据应使用 `pass_through_env`。
+值摘要由字符串 `blake3:` 和该值 UTF-8 字节的 64 个小写十六进制字符 BLAKE3 哈希组成。示例中的 `PROFILE` 是 `release` 的摘要。`environment` 包含任务自己的 `env` 条目，以及 `cache.env` 或 `task_config.global_env` 指定的所有变量。`vars` 包含任务可见的所有 mise 变量，来自配置层级的 `[vars]` 和任务自己的 `vars`。
+
+`run` 中引用单个任务时也会带上非空的 `args`（字符串数组）和 `env`（字符串对象），例如 `{ "task": "lint", "args": ["--fix"], "env": { "CI": "1" } }`。这些字段直接保存原值。
+
+客户端会将操作描述符上传到远程 CAS，因此其中不能含有密钥。mise 客户端只在其中写入参数和变量的值摘要，并跳过对获得 `secrets` 授权的任务的缓存。它会原样写入 `run` 条目（包括任务引用中的 `args` 和 `env`）及命令输入的文本，不应用 `redactions` 或 `redact = true`。值摘要没有加盐，能读取描述符的人可以用摘要验证猜测值。请勿将密钥放在任何使用远程缓存的任务的 `run` 条目或命令输入中，应通过 `pass_through_env` 传入凭据。
 
 `source_hash` 会绑定已声明的源路径和内容，但不会上传仅缓存操作不需要的任务输入。规范化后的描述符会存储在 CAS 中，其摘要就是操作摘要，也是操作结果 URL 的键。描述同一操作的两个客户端必须生成完全相同的规范化字节。
 
@@ -190,12 +198,9 @@ URL 前缀 `/v1` 表示协议主版本。兼容性扩展通过能力声明，不
 }
 ```
 
-Each node list is sorted by the UTF-8 bytes of `name`. A name must be a single
-path component and must not be empty, `.`, or `..`, contain a slash or NUL, or
-collide with another node. Absolute symlink targets and targets that escape the
-恢复时必须拒绝指向声明输出根目录之外的目标。只有在目标开头才允许 `..` 组件；如果它出现在名称组件之后（该组件本身可能是符号链接），就无法在不解析整个目录树的情况下进行检查。
+每个节点列表按 `name` 的 UTF-8 字节排序。名称必须是单个路径组成部分，不得为空、为 `.` 或 `..`、包含斜杠或 NUL，或与其他节点冲突。恢复时必须拒绝符号链接的绝对目标以及超出声明输出根目录的目标。`..` 只允许出现在目标开头。如果出现在具名部分之后，该部分本身可能是符号链接，无法在不解析目录树的情况下检查。mise 客户端也拒绝恢复包含反斜杠的名称。
 
-可移植元数据包括文件内容、目录结构、符号链接、可执行状态，以及 `mode` 中可移植的权限位。不恢复所有者、组、时间戳、设备、套接字、FIFO、平台 ACL 或扩展属性。硬链接可以恢复为彼此独立的文件。包含不支持对象的任务结果不符合远程缓存条件；协议不会静默改写该对象。
+可移植元数据包括文件内容、目录结构、符号链接、可执行状态和 `mode` 中可移植的权限位，也就是用户、组及其他用户的读、写、执行位（`0o777`）。发布端不记录 setuid、setgid 和粘滞位，读取端会忽略它们。所有者、组、时间戳、设备、套接字、FIFO、平台 ACL 及扩展属性均不会恢复。硬链接可能恢复成独立文件。包含不受支持对象的任务结果不能远程缓存，mise 不会悄悄改动该对象。
 
 ### 操作结果
 
@@ -251,11 +256,15 @@ collide with another node. Absolute symlink targets and targets that escape the
 
 服务端不得泄露请求可读取的命名空间或 CAS 可见范围之外是否存在对象。
 
+<a id="read-a-blob"></a>
+
 ### 读取 Blob
 
 `GET /v1/blobs/{algorithm}/{hash}/{size}` 会返回 `200 OK`；调用者无权读取对象时返回 `404 Not Found`。响应包含 `Content-Length`。客户端会根据 URL 中的摘要校验字节，因此服务端无需发送摘要标头。服务端可以支持 `Range`，也可以在协商后返回 `Content-Encoding: zstd`；URL 摘要始终描述未压缩字节。
 
-声明支持委托传输的服务端可以返回 `307 Temporary Redirect`，重定向到短时有效的 HTTPS URL。该重定向只能授权访问所请求的不可变对象。客户端不得将缓存服务的 `Authorization` 标头转发给受委托的主机。
+声明支持委托传输的服务器可以通过 `307 Temporary Redirect` 返回短时有效的 URL。`Location` 必须是绝对 HTTPS URL，或回环地址上开发服务器的 HTTP URL。重定向只能授予访问所请求不可变对象的权限，受委托的主机必须能用普通 `GET` 返回该 blob。客户端不得向受委托的主机转发缓存服务的 `Authorization` 请求头。
+
+无论服务器是否声明 `delegated_transfers`，mise 客户端都会跟随读取 blob 时收到的 `307`。它向受委托主机发送 `GET`，不附带缓存请求头（`Authorization`、`mbx-cache-protocol`、`mbx-cache-namespace`、`Accept`）。每次读取只跟随一次重定向，受委托主机再次返回重定向则会使读取失败。读取重试时会重新请求缓存服务，获取新的 URL。
 
 客户端必须先验证下载内容的完整未压缩摘要，再使用该内容。摘要不匹配时应视为缓存未命中，并显示完整性警告。
 
@@ -286,7 +295,7 @@ collide with another node. Absolute symlink targets and targets that escape the
 - `412 Precondition Failed`：不可变前置条件不满足时返回；
 - `413 Content Too Large`：超过已声明的限制时返回。
 
-mise 客户端使用单次 `PUT` 上传每个 Blob，并将 `412` 响应按 `204` 处理。
+mise 客户端使用单次 `PUT` 上传各 blob，并将 `412` 响应按 `204` 处理。每个 CAS 对象（包括操作描述符、客户端元数据和目录对象）均发送 `Content-Length` 和 `Content-Type: application/octet-stream`，因此服务器无法从上传请求区分对象类型。
 
 大型或可续传的上传使用上传会话：
 
@@ -314,6 +323,8 @@ mise 客户端使用单次 `PUT` 上传每个 Blob，并将 `412` 响应按 `204
 
 响应为 `201 Created`；若已存在完全相同的已提交结果，则为 `204 No Content`；若操作键已对应其他结果，则为 `409 Conflict`；若缺少不可变前置条件或该条件不满足，则为 `412 Precondition Failed`。并发的有效写入者可以上传相同 CAS 数据，但只有一个操作结果提交能够成功。
 
+mise 客户端先上传操作描述符、客户端元数据以及结果引用的所有目录对象和文件 blob，每个摘要只上传一次，随后提交操作结果。提交时将 `412` 按 `204` 处理。任何其他错误状态（包括 `409`）都会产生警告，并保留本地缓存条目。读取结果时，服务端必须返回 `version` 为 1、`action` 等于请求的摘要、一个 `metadata` 引用，以及元数据列出根目录时的 `output_root`。不满足条件时，mise 会发出警告且只使用本地缓存。
+
 普通缓存写入者没有删除权限。管理性删除使用单独授权的端点，并且必须先删除操作结果映射，之后才能回收不可达的 CAS 数据。客户端清理本地缓存并不意味着它有权删除共享远程数据。
 
 <a id="authentication-and-namespace-policy"></a>
@@ -338,6 +349,11 @@ mise 客户端使用单次 `PUT` 上传每个 Blob，并将 `412` 响应按 `204
 - `422 Unprocessable Content` 表示对象编码有效，但引用图无效。
 - `426 Upgrade Required` 表示主版本不匹配。
 - `429 Too Many Requests` 和 `5xx` 响应可以重试；应使用有上限的指数退避和随机抖动，并遵守 `Retry-After`。
+- 只有[读取 blob](#read-a-blob)时的 `307` 是有效的 `3xx` 响应。其他请求收到 `3xx` 时均会失败，包括直接上传 blob。客户端不会将请求正文或缓存凭据发送给重定向目标。
+
+`Retry-After` 可以是秒数或 HTTP 日期。对于 `408`、`429`、`5xx` 和超时等网络故障，mise 客户端最多重试 [`http_retries`](/configuration/settings.html#http_retries) 次。每次重试前，等待客户端退避时间和 `Retry-After` 中较长的一项。一次请求按 `Retry-After` 等待的总时长最多为 30 秒。响应要求更长的等待时，停止重试并判定请求失败。
+
+mise 客户端会重试超时、DNS 查询失败以外的连接错误，以及响应正文传输中断。它自己的退避间隔约为 200 毫秒、1 秒、4 秒，之后为 15 秒，每次都乘以 0.5 到 1 之间的随机数。
 
 第 1 版未定义错误响应正文；客户端根据状态码处理。
 

@@ -25,10 +25,7 @@ Nix profile `PATH` setup, get no mise shims, and never need sudo.
 
 ## Prerequisites {#requirements-and-sources}
 
-The manager is available on Linux and macOS when `nix` is on `PATH`. Use Nix
-2.24 or newer with the `nix-command` and `flakes` features enabled in your Nix
-configuration. The profile must use the `nix profile` format; mise reports an
-error for a legacy `nix-env` profile and does not delete or migrate it.
+在 Linux 和 macOS 上，如果 `PATH` 中有 `nix` 或 `/nix/var/nix/profiles/default/bin/nix` 存在，该管理器就可用。请使用 Nix 2.24 或更高版本，并在 Nix 配置中启用 `nix-command` 和 `flakes`。配置档必须使用 `nix profile` 格式。遇到旧的 `nix-env` 格式时，mise 会报错，文件仍可由你自行处理。
 
 mise uses your existing Nix registries, substituters, and trusted keys. It does
 not install Nix, configure caches, or update flake lock files. Nix may build a

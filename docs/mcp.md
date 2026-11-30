@@ -59,7 +59,7 @@ Connect the server only to a project and a client you trust.
   config files are not trusted, and list the `mise trust` commands to run after
   you review the files. The `mise` they start trusts nothing on its own either,
   因此，它在子目录中访问的配置也必须受信任；没有配置文件的项目中的[文件任务](/tasks/file-tasks.html)同样需要信任：请对包含 `mise-tasks/` 的目录运行 `mise trust <dir>`。`run_task` 接受任务名称，而不是要运行的脚本路径。
-- `install_tool` 接受工具和版本，不接受[工具选项](/dev-tools/#tool-options)：它会拒绝 `"tool[option=value]"`，因为 `postinstall` 等选项会运行命令。
+- `install_tool` 接受工具和版本，不接受[工具选项](/dev-tools/tool-options.html)：它会拒绝 `"tool[option=value]"`，因为 `postinstall` 等选项会运行命令。
 - `run_task` runs without stdin and sets `MISE_YES=1`, which answers mise's
   other confirmation prompts. Use your client's tool approval settings to decide
   which tasks may run, and review task definitions before allowing them.

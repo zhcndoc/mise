@@ -71,12 +71,14 @@ branch = "main"
 "~/src/project" = { url = "git@github.com:example/project.git", ref = "{{ vars.branch }}" }
 ```
 
+<a id="clone-options"></a>
+
 ## 克隆选项
 
 以下可选字段用于设置缺失仓库的首次克隆方式。它们不会影响已有检出目录，已有目录会保留最初克隆时的结构。
 
 | 字段           | 作用                                                                                                       |
-| -------------- | ---------------------------------------------------------------------------------------------------------- |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `filter`       | 传入 `--filter=<spec>`；例如使用 `"blob:none"` 可执行无 blob 克隆。                                       |
 | `depth`        | 浅克隆时传入 `--depth <n> --no-single-branch`；不能与完整提交 SHA 或以 `refs/` 开头的 `ref` 一起使用。     |
 | `submodules`   | 为 `true` 时传入 `--recurse-submodules`；若同时设置 `filter`，还会传入 `--also-filter-submodules`。        |
@@ -113,6 +115,16 @@ mise 不会覆盖本地修改。在更改任何仓库前，如果检出项包含
 
 传入 `--skip-dirty` 可在显示警告后跳过有本地修改的仓库，并更新其余仓库。遇到冲突仍会在任何
 更改发生前停止操作。
+
+### 属于其他用户的检出目录 {#checkouts-owned-by-another-user}
+
+mise 保留 Git 的 [`safe.directory`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-safedirectory) 检查，因此属于其他用户的检出目录会产生冲突。该目录下的 `.git/config` 可以声明由 Git 执行的命令，例如 `core.fsmonitor`。若你信任这个目录，告知 Git 一次即可：
+
+```sh
+git config --global --add safe.directory /srv/app
+```
+
+与 [`[bootstrap.files]`](/bootstrap/files.html) 一样，mise 以 root 运行时，如果检出路径经过其他用户可写目录中的符号链接，也会产生冲突，因为该用户可能将克隆或更新指向其他目录。请声明解析后的路径。
 
 ### origin 的匹配规则
 
@@ -191,9 +203,12 @@ mise bootstrap repos update --skip-dirty     # skip checkouts with local changes
 ## 配置参考
 
 | 键     | 可用值                          | 默认值                          |
-| ----- | ------------------------------- | ------------------------------- |
+| ------------ | -------------------------------------------------------------------------------- | ------------------------------- |
 | `url` | 仓库 URL 或路径                 | 必填                            |
 | `ref` | 分支、标签或完整提交 SHA        | 无；不会移动检出版本            |
+| `filter` | 部分克隆过滤器，例如 `"blob:none"`，见[克隆选项](#clone-options) | 无 |
+| `depth` | 浅克隆的提交数，至少为 `1` | 无，克隆完整历史 |
+| `submodules` | `true` 将同时克隆子模块 | `false` |
 
 ## 另请参阅
 

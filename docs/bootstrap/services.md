@@ -18,6 +18,7 @@ socialDescription: "为当前用户运行后台服务，或管理现有的 Linux
 | Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)  |
 | Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html) |
 | Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)              |
+| 在处理项目期间运行数据库或开发服务器 | [`[daemons]`](/daemons.html) |
 
 <a id="user-services"></a>
 
@@ -51,9 +52,6 @@ mise 会为当前平台创建服务定义并启动服务：
 | Linux    | `~/.config/systemd/user/dev.mise.<name>.service`                                         | `systemctl --user` |
 | macOS    | `~/Library/LaunchAgents/dev.mise.<name>.plist`                                           | `launchctl`        |
 | Windows  | 计划任务 `mise\<name>`，定义文件位于 `$MISE_STATE_DIR/user-services/`                    | `schtasks`         |
-
-在 Windows 11 24H2、Windows Server 2025 及更高版本中，mise 内置服务和环境启动器会将私有 Windows Terminal 控制台替换为无窗口控制台。
-服务启动的控制台程序会继承该控制台。在 mise 完成替换前，启动期间可能会出现终端窗口。替换时间取决于启动任务和系统负载。如果 Windows Terminal 的配置文件设置为保留已终止的标签页，它可能会继续显示已断开的标签页。在共享交互式控制台中启动的文件监视器不会更改该控制台。经典控制台主机窗口会直接隐藏。旧版 Windows 保留原有的窗口隐藏行为，因此 Windows Terminal 仍可能可见。
 
 mise runs `command` directly, not through a shell, so pipes, redirection, and
 globs do not work there; put such a command in a script or run `sh -c '...'`.
@@ -164,6 +162,8 @@ builtin = "history-watch"
 NUL 字符。此功能要求 mise 安装在[固定路径](#durable-executable)；否则服务状态会显示为
 `unknown`。未设置 `environment` 时，命令会直接运行。
 
+任务计划程序会在独立控制台中启动控制台程序。对于内置服务和为应用 `environment` 而通过 mise 运行的服务，mise 会隐藏该控制台。它们启动的控制台程序会继承控制台，无需另开窗口。经典控制台宿主窗口会被隐藏。在 Windows 11 24H2、Windows Server 2025 及更新版本上，Windows Terminal 控制台会被替换为无窗口控制台。启动时可能短暂显示终端窗口，直到 mise 替换它。如果终端配置会保留已关闭的标签页，Windows Terminal 也会保留断开连接的标签页。在较早的 Windows 上，Windows Terminal 窗口可能仍然可见。从交互式 shell 启动的监视程序会继续使用该 shell 的控制台。
+
 ### 移除用户服务 {#remove-and-disable}
 
 `state = "absent"` 会移除已安装的单元、agent 或任务，并在该条目保持此状态期间持续移除。
@@ -224,7 +224,7 @@ enabled = true
 
 | 键           | 取值                                                         | 默认值                |
 | ----------- | ----------------------------------------------------------- | --------------------- |
-| `state`     | `"running"` 或 `"stopped"`                                  | `"running"`           |
+| `state`           | `"running"`、`"stopped"` 或 `"unchanged"`                                                | `"running"`                                |
 | `enabled`   | 设为 `true` 后，单元会在系统启动时运行                       | `true`                |
 | `masked`    | 设为 `true` 后，完全禁止启动该单元                           | `false`               |
 | `on_change` | `"reload_or_restart"`、`"reload"`、`"restart"` 或 `"none"` | `"reload_or_restart"` |
@@ -249,6 +249,18 @@ on_change = "restart"
 在更改任何系统服务之前，mise 会运行一次 `systemctl daemon-reload`。只有当同一次运行通过
 `[bootstrap.files]` 将单元文件（或其 `name@.service` 模板）写入 `/etc/systemd/system` 等
 systemd 单元目录，并且该文件条目的 `notify` 列出了此服务，mise 才会接受尚不存在的单元。
+
+### 启用服务但暂不启动 {#enable-without-starting}
+
+`state = "unchanged"` 只设置单元是否在开机时启动，不会启动或停止单元。适用于稍后才应接管的单元，例如会取代当前配置控制台的登录管理器：
+
+```toml
+[bootstrap.services.greetd]
+state = "unchanged"
+enabled = true
+```
+
+如果单元尚未启用，mise 会运行 `systemctl enable greetd.service`。已经启用时，无论 greetd 是否运行都无需执行命令。受管理文件通过 `notify` 通知该服务时，也不会重新加载或重启它。此行为同样适用于[现有用户单元](#existing-user-units)，例如尚未启动的图形会话所属的单元。`"unchanged"` 不能与 `masked = true` 结合使用，因为屏蔽会停止单元。通过 `command` 或 `builtin` 定义的用户服务不支持该状态。
 
 ### 停止并禁用服务 {#stop-and-disable-a-service}
 

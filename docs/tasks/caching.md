@@ -14,6 +14,8 @@ socialDescription: "跳过输入未变化的任务，或从实验性制品缓存
 
 若要在 CI 与开发机器之间共享制品缓存结果，请参阅[远程任务缓存](/tasks/remote-cache.html)。
 
+<a id="skip-up-to-date-tasks"></a>
+
 ## 跳过最新任务
 
 为任务配置 `sources` 和 `outputs`：
@@ -98,7 +100,7 @@ cache = { enabled = true, env = ["NODE_ENV"] }
 ```
 
 | 情况                                           | mise 输出                                      | 行为                                                         |
-| ---------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------ |
+| ---------------------------------------------- | --------------------------------------------- | --------------------------------------------------------- |
 | 首次运行                                       | `[build] cache miss: no matching cache entry` | 运行 `npm run build` 并保存 `dist` 和日志                    |
 | 再次运行，输入未变化                           | `[build] sources up-to-date, skipping`        | 跳过任务并重放已保存的日志                                   |
 | `dist` 已删除                                  | `[build] restored outputs from cache 7ede…`   | 恢复 `dist` 并重放日志，不运行任务                           |
@@ -119,7 +121,7 @@ cache = { enabled = true }
 
 - [`experimental`](/configuration/settings.html#experimental) 为 `true`。
 - 任务至少配置一项 `sources`。
-- 任务显式配置了 `outputs` 或 `outputs = []`。自动输出不能被存储。
+- 任务显式设置了 `outputs` 或 `outputs = []`。自动输出无法存储，只含 `!` 排除项的列表不会选中任何文件。
 - 每个输出模式（包括 `!` 排除项之后的部分）都必须是任务目录内的相对路径，且任何输出都不能包含来源。
 
 任务设置 `cache.enabled = true` 却不满足这些要求时会失败，例如报错 `task build cache requires at least one source`。
@@ -130,7 +132,7 @@ cache = { enabled = true }
 - `mise run --dry-run` 不会读取、写入或计算缓存键，除非同时请求[缓存键说明](#inspect-and-diagnose-cached-results)。
 - `mise run --force` 会跳过缓存读取并运行任务，然后保存新结果。
 - 接收 [`secrets`](/tasks/task-configuration.html#secrets) 的任务永远不会缓存，因为日志或输出可能包含密钥。mise 会发出警告，但新鲜度检查仍适用。
-- `raw` 或 `interactive` 任务，以及任何使用 `--raw` 运行的任务都会占用终端，因此不会缓存。mise 会发出警告，且每次都会运行任务。
+- `raw` 或 `interactive` 任务，以及通过 `--raw` 运行的任务，会直接使用终端。mise 无法捕获日志，因此不存储或恢复这些任务的结果。mise 仍会计算缓存键。如果缓存键和输出自上次运行后都没变，会跳过任务。否则会发出警告并运行任务。
 - 同一次 `mise run` 中，如果依赖项配置了 `sources` 但未启用制品缓存，任务会运行而不会恢复缓存。
 
 ### 为项目中所有符合条件的任务启用缓存
@@ -206,6 +208,7 @@ mise 会先计算缓存键，因此即使之后跳过任务，`cache.command_inp
 - 解析后的工具版本。
 - 已缓存依赖项的缓存键。
 - 操作系统和体系结构。
+- 对于在[派生的沙箱](#cache-sandbox)中运行的任务，键还包含表示这一状态的标记，以及任务通过 `allow_read` 和 `allow_write` 添加的路径。
 
 从 shell 继承或在 `[env]` 中设置的其他环境变量，只有列入 `cache.env` 后才会成为缓存键的一部分。位于最外层配置根目录之外的来源（例如 `../../shared/file`）会使用绝对路径作为键的一部分，因此只有路径相同的检出目录才能共用该条目。
 
@@ -246,7 +249,7 @@ cache = { enabled = true, command_inputs = ["pnpm config get registry"] }
 
 每条命令都会在查找缓存前运行，并使用任务的 shell（包括命令行上的 `--shell` 覆盖项）、环境、工具、工作目录和沙箱。命令文本、标准输出和标准错误都会成为缓存键的一部分；mise 会对输出进行哈希处理，但不会打印或保留输出内容。
 
-命令输入不能为空，且必须成功退出。它会继承任务的 `timeout`；如果任务未设置超时时间，则默认使用 30 秒。标准输出与标准错误合计最多可输出 16 MiB。由于 mise 每次计算缓存键时都会运行这些命令，因此命令输入应快速、确定且无副作用。试运行期间，以及 `raw` 和 `interactive` 任务中不会运行这些命令；但请求使用 `--task-cache-explain` 或 `--task-cache-explain-json` 说明缓存键时除外。
+命令输入不能为空，且必须成功退出。它继承任务的 `timeout`，未设超时时使用 30 秒。标准输出和标准错误的总输出量最多为 16 MiB。请让命令输入保持快速、确定且无副作用，因为每次计算键都会运行它，包括处理 `raw` 和 `interactive` 任务时。试运行会跳过这些命令，除非通过 `--task-cache-explain` 或 `--task-cache-explain-json` 请求缓存键说明。
 
 ### 环境变量与缓存键
 
@@ -279,7 +282,43 @@ pass_through_env = ["NPM_TOKEN"]
 
 声明的输出必须涵盖缓存命中时需要还原的所有内容。mise 不会重放输出以外的副作用，例如数据库写入、部署、通知或工作区其他位置的变更。只有当任务不会修改后续工作所依赖的任何文件时，`outputs = []` 才是正确的设置。
 
-如果不确定，可先使用 `--task-cache off` 运行任务进行排查，补齐缺失的输入，并在信任新缓存条目前使用一次 `--force`。在 Linux 上，[审计](#find-undeclared-inputs-on-linux)可以显示许多未声明的读写操作，但无法证明任务具有确定性。
+不确定时，可用 `--task-cache off` 排查，补齐缺失的输入，然后先用 `--force` 运行一次再信任新条目。在 Linux 上，[审计](#find-undeclared-inputs-on-linux)能发现许多未声明的读写，[派生的沙箱](#cache-sandbox)可以拒绝它们。任务是否确定仍需单独确认。
+
+### 在 Linux 上拒绝未声明的输入 {#cache-sandbox}
+
+设置 `cache.sandbox = true` 可让任务在 mise 根据缓存声明推导的[沙箱](/sandboxing.html)中运行。读取缓存键未覆盖的内容会使任务失败，防止这些内容进入缓存结果：
+
+```mise-toml
+[tasks.compile]
+run = "cc -o build/app src/main.c"
+sources = ["src/**"]
+outputs = ["build"]
+cache = { enabled = true, sandbox = true }
+```
+
+| 访问类别 | 任务可访问的内容 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 读取 | `sources` 匹配的文件、定义任务的配置文件、已缓存依赖的输出，以及沙箱的[隐式路径](/sandboxing.html#implicit-access)（`/tmp` 除外） |
+| 列出 | 任务目录和匹配来源模式的目录中的文件名，`sources` 之外的文件不能读取内容 |
+| 写入 | 存放输出的目录，以及通过 `TMPDIR` 传入且在运行后移除的私有临时目录 |
+| 环境 | [必要变量](/sandboxing.html#environment-variables)、任务自己的 `env` 条目，以及 `cache.env`、`task_config.global_env` 和 `pass_through_env` 中的变量 |
+| 网络 | 无 |
+
+其他操作都会失败，例如报 `Permission denied`。没有构件缓存的依赖没有缓存键。请在 `sources` 中列出任务从这类依赖读取的文件。任务的所有 `run` 条目共用同一个临时目录。
+
+mise 会在任务启动前创建各输出目录，包括 `allow_write` 已涵盖的目录。如果任务结束时目录为空，会再次移除。输出模式的目录是第一个通配符之前的部分。普通路径的目录默认为父目录，如果父目录包含来源文件，则取该路径本身。Landlock 按目录授予写权限，因此输出不能与来源或配置文件共用目录。符号链接按其指向的目录处理。这类任务会在启动前失败：
+
+```text
+task build: cache.sandbox cannot confine writes for output "*.o": ~/project also holds the task's sources. Put the outputs in a directory of their own, or list that directory in allow_write.
+```
+
+要允许其他路径，请在任务的 `allow_read` 和 `allow_write` 中列出，或传入 `--allow-read` 和 `--allow-write`。这些路径会成为缓存键的一部分，文件内容不会算入。因此会影响结果的文件应添加到 `sources`。缓存键记录路径实际指向的目录。`--allow-read=lib` 在不同目录运行时指不同路径，同一目录中的 `lib`、`./lib/`、指向它的链接及其绝对路径则相同。以 `/` 结尾的路径指目录，用在文件上不会授予权限。
+
+未通过 mise 安装的工具（例如 `~/.cargo` 中的工具链或项目内的 `shell`）需要添加到 `allow_read`。如果任务运行 `mise` 本身，还需允许读取 `mise` 二进制文件及该命令要读取的所有内容。
+
+沙箱取决于任务声明，`--task-cache off` 不会关闭它。`cache.command_inputs` 中的命令拥有相同的读取权限，但无法使用输出目录或临时目录。在沙箱中生成的条目有独立的缓存键，因此有沙箱的任务不会恢复在沙箱外保存的结果。为文件任务设置 `cache` 的 `[tasks.<name>]` 块会替换脚本 `#MISE` 文件头中的 `cache`，但文件头已启用的 `sandbox` 会继续生效。
+
+沙箱缩小了任务的访问范围。时钟、随机性、`/dev`、mise 安装的工具和系统路径仍然可用，任务依然可能产生不确定的结果。在 macOS 和 Windows 上，mise 会发出警告，并在沙箱外运行任务。
 
 ## 按次运行控制缓存访问
 
@@ -409,9 +448,7 @@ the age limit as a miss.
 mise verifies each entry's checksum before restoring it, and concurrent `mise`
 processes can share the cache safely. 损坏、不完整、不可读的缓存条目，或包含任务 `outputs` 未选择路径的条目，都会被视为未命中并重新运行任务。读取或写入缓存时出错，不会导致成功的任务变成失败。
 
-mise replays a restored log with the output mode of the current run, so
-`prefix`, `interleave`, `keep-order`, `timed`, `replacing`, `quiet`, `silent`,
-and per-stream silencing apply to it as they do to live output.
+mise 使用当前运行的[输出样式](/tasks/running-tasks.html#output)重放恢复的日志，因此 `silent` 等样式和按流静默也像处理实时输出一样生效。
 
 When a task depends on cached tasks, their keys are part of its key, so it can
 restore its own entry after its dependencies run, are skipped, or are restored.

@@ -63,18 +63,19 @@ mise install github:user/repo
 
 ## 工具选项 {#tool-options}
 
-可在 `[tools]` 中该工具的条目设置这些选项，也可直接写成 `github:owner/repo[key=value]`。`gitlab` 和 `forgejo` 后端接受这些选项，但不接受仅适用于 GitHub 的验证选项；两者的差异分别列于 [gitlab](/dev-tools/backends/gitlab.html#differences-from-the-github-backend) 和 [forgejo](/dev-tools/backends/forgejo.html#differences-from-the-github-backend)。所有后端都接受的选项（例如 `postinstall` 和 `os`）见[工具选项](/dev-tools/#tool-options)。
+在 `[tools]` 下的工具条目中设置这些选项，或使用 `github:owner/repo[key=value]` 行内语法。`gitlab` 和 `forgejo` 后端也支持这些选项，GitHub 专属的验证选项除外。各自的行为差异见 [gitlab](/dev-tools/backends/gitlab.html#differences-from-the-github-backend) 和 [forgejo](/dev-tools/backends/forgejo.html#differences-from-the-github-backend)。`postinstall` 和 `os` 等各后端通用的选项见[工具选项](/dev-tools/tool-options.html)。其他选项会导致[安装失败](/dev-tools/tool-options.html#unknown-options)。
 
 | 选项                                                                                         | 用途                                                               |
 | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
 | [`asset_pattern`](#asset-pattern)                                                            | Name the asset to download                                         |
 | [`matching`](#matching), [`matching_regex`](#matching-regex)                                 | Narrow the assets that autodetection chooses from                  |
 | [`no_app`](#no-app)                                                                          | Prefer a command-line archive over a macOS `.app` bundle           |
+| [`libc`](#libc) | 在 Linux 上选择 glibc 或 musl 构建 |
 | [`additional_asset_patterns`](#additional-asset-patterns)                                    | Extract more archives from the same release into the install       |
 | [`version_prefix`](#version-prefix)                                                          | Read versions from tags with a prefix other than `v`               |
 | [`version_regex`](#version-regex)                                                            | 仅列出符合模式的发布标签                                           |
 | [`prerelease`](#prerelease)                                                                  | Include prereleases                                                |
-| [`version_order`](#version-order)                                                            | Order versions by semantic version                                 |
+| [`version_order`](#version-order) | 按语义版本或发布日期排序 |
 | [`url`](#platform-specific-urls)                                                             | Download a URL instead of a release asset on one platform          |
 | [`format`](#format)                                                                          | Set the archive format                                             |
 | [`strip_components`](#strip-components)                                                      | Remove leading directories when extracting                         |
@@ -130,6 +131,19 @@ version = "latest"
 rename_exe = "swiftformat"
 no_app = true # use swiftformat.zip, not SwiftFormat.for.Xcode.app.zip
 ```
+
+#### `libc`
+
+在 Linux 上，自动检测会优先选择名称与宿主机 C 库（`gnu`、`glibc` 或 `musl`）对应的资源，但也会在匹配度最高时选择其他 libc 的资源。要为单个工具指定 libc，请设置 `libc`：
+
+```toml
+[tools]
+"github:jdx/fnox" = { version = "latest", libc = "musl" }
+```
+
+支持 `glibc`（或 `gnu`）和 `musl`。设置后，mise 会拒绝名称指向另一种 libc 的资源，保留未注明 libc 的资源。此处的值会覆盖设置中的 [`libc = "glibc"`](/configuration/settings.html#libc)。在 musl 平台上无法选择 glibc，包括 Alpine 主机、设置了 `libc = "musl"` 的环境或锁文件中的 `linux-*-musl` 平台。设置了 `asset_pattern` 或 `url` 时，此选项不生效。
+
+该值会写入锁文件，更改后会重新解析工具。要切换已安装的版本，请运行 `mise install --force`。
 
 #### `additional_asset_patterns` {#additional-asset-patterns}
 
@@ -191,14 +205,23 @@ linux-x64 = {
 
 #### `version_order` {#version-order}
 
-默认情况下，`mise ls-remote` 按发行版发布时间列出版本。如果仓库在发布较新版本后又发布了旧版本分支的回移修复，可设置 `version_order = "semver"`，让列表和 `1.2` 这样的前缀按语义化版本排序：
+默认情况下，`mise ls-remote` 将 GitHub 的发行版列表倒序输出，旧发行版排在前面。这个顺序通常与发布时间一致。若仓库会在发布新版后再为旧版移植修复，可设置 `version_order = "semver"`，使列表和 `1.2` 等前缀遵循语义版本顺序：
 
 ```toml
 [tools]
 "github:owner/tool" = { version = "1.2", version_order = "semver" }
 ```
 
-如果 GitHub 或 Forgejo 标记了 Latest，`latest` 仍会解析到该发行版。参阅[版本排序](/dev-tools/versions.html#version-ordering)。
+只要 GitHub 或 Forgejo 标出了最新发行版，`latest` 就会解析到它，下文的 `published_at` 模式除外。详见[版本排序](/dev-tools/versions.html#version-ordering)。
+
+从较早提交切出的稳定版本可能排在之后发布的预发行版之前。设置 `version_order = "published_at"` 会按日期从旧到新排序，这时 `latest` 始终是最近发布的版本，无论版本号为何。它适合与 `prerelease = true` 一起使用，同时跟随仓库的稳定与 alpha 频道：
+
+```toml
+[tools]
+"github:openai/codex" = { version = "latest", prerelease = true, version_prefix = "rust-v", version_order = "published_at" }
+```
+
+没有发布日期的发行版排在所有有日期的发行版之前。
 
 ### 按平台设置选项 {#per-platform-options}
 
@@ -348,11 +371,11 @@ rename_exe = { "ols-*" = "ols", "odinfmt-*" = "odinfmt" }
 "github:owner/repo" = { version = "latest", filter_bins = ["tool", "helper"] }
 ```
 
-在 Windows 上，名称需包含扩展名（`filter_bins = "pandoc.exe"`）。`.mise-bins` 中的条目是文件副本，因此 `mise x` 和 shims 会启动副本，而副本仍能找到旁边的 DLL 和数据文件。通过 `mise activate` 等方式直接从 `PATH` 找到副本的 Shell 也会运行该副本。每个副本会在安装时记录其源文件，因此要让旧版 mise 安装的工具采用此行为，请重新安装（`mise install --force`）。
+在 Windows 上，文件名需包含扩展名（`filter_bins = "pandoc.exe"`）。当地的 `.mise-bins` 条目是文件副本，因此 `mise x` 和 shims 会启动实际安装的文件，使其能找到旁边的 DLL 和数据。shell 自行从 `PATH` 找到副本时（例如使用 `mise activate` 时）仍会运行副本。每个副本都会记录安装时的来源文件。如果 `mise x` 仍执行副本，请用 `mise install --force` 重新安装工具。
 
 ### 验证
 
-如果 GitHub 为资源文件报告了摘要，或发行版发布了列出该文件校验和的文件，mise 会据此检查下载内容。启用锁文件时，mise 会将校验和记录到 [mise.lock](/dev-tools/mise-lock.html)，并在之后的安装中进行核对。对于公开 GitHub，mise 还会检查 GitHub 产物证明。以下选项可手动固定值、添加 SLSA 来源信息检查，或关闭证明检查。
+GitHub 提供资源摘要，或发行版公布的校验和文件列出该资源时，mise 会用它验证下载。mise 可读取 `sha256sum`、`sha512sum` 和 `sha256sum --tag` 生成的列表，包括以路径标注文件的条目（`./tool.tar.gz`）。如果无法下载校验和文件，或文件列出资源却没有可读取的哈希，安装将失败，除非发行版的另一份校验和列表涵盖该资源，或通过 [`checksum`](#checksum) 选项固定了校验和。启用锁文件后，mise 会将校验和写入 [mise.lock](/dev-tools/mise-lock.html)，并用该值验证后续安装。只有当该发行版的列表均无更强的哈希时，mise 才会用 md5 或 sha1 验证下载，并在 `mise.lock` 中记录该文件的 sha256 或 blake3 摘要。在公共 GitHub 上，mise 还会检查 GitHub 构件证明。下面的选项可手动固定值、添加 SLSA 来源验证或停用证明检查。
 
 #### `checksum`
 
@@ -384,6 +407,8 @@ checksum = "sha256:REPLACE_WITH_THE_64_HEX_DIGIT_DIGEST"
 ```
 
 如果 GitHub 证明服务或受信任根数据导致安装失败，可将此选项作为临时解决办法。校验和以及已配置的 SLSA 来源信息仍会检查。如果 `mise.lock` 为该工具记录了 `github-attestations` 来源信息，设置此选项后请重新运行 `mise lock`；否则安装会失败，因为锁文件要求执行已关闭的检查。设置 [`github.github_attestations`](/configuration/settings.html#github.github_attestations) 可对所有工具关闭检查。此选项仅适用于 GitHub。
+
+如果证明指定了标签，该标签就必须与要安装的发行版一致。GitHub 为不可变发行版生成的发行证明始终包含标签，由标签启动的工作流所生成的构建来源证明也是如此。此检查可避免旧版的资源和证明被当作新版使用。从分支运行生成的构建来源证明不含标签，仍然有效。
 
 #### `slsa_signer_identity` 与 `slsa_signer_issuer` {#slsa-signer-identity-and-slsa-signer-issuer}
 
@@ -423,7 +448,7 @@ slsa_signer_issuer = "https://token.actions.githubusercontent.com"
 #### 单花括号占位符 <Badge type="danger" text="已弃用" />
 
 ::: v-pre
-`{version}` 和 `{x86_64_arch}` 这样的单花括号占位符已弃用。mise 从 2026.3.0 开始对此发出警告，并将在 2027.3.0 停止接受。请按下表替换：
+`{version}` 和 `{x86_64_arch}` 等单花括号占位符已弃用。mise 会发出警告，并从 2027.3.0 起停止接受这种写法。请按下表替换：
 
 | 已弃用写法      | 替代写法                                    |
 | --------------- | ------------------------------------------- |

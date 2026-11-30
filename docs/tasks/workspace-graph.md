@@ -88,7 +88,7 @@ root = "app"
 root = "lib"
 ```
 
-### Node.js 工作区 {#nodejs-workspaces}
+### Node.js 工作区 {#node-js-workspaces}
 
 mise 会通过以下文件发现 npm、pnpm、Yarn 和 Bun 工作区软件包：
 
@@ -126,9 +126,9 @@ mise run --affected --affected-base origin/main --affected-head HEAD test
 
 单独指定任务名称（例如 `build`）时，对应的是 `//...:build`，即每个项目中名为 `build` 的任务。mise 会合并以下三种更改来源：
 
-- **已提交**：从 merge base 起，`<base>...<head>` 中 head 一侧的更改；
-- **未提交**：与 `HEAD` 比较后得到的已暂存和未暂存跟踪文件编辑；
-- **未跟踪**：未被 `.gitignore` 排除的新文件。
+- 已提交的变更，即 `<base>...<head>` 中 head 一侧从合并基线起的变更。
+- 未提交的变更，即受跟踪文件相对于 `HEAD` 的已暂存和未暂存改动。
+- 未跟踪的文件，即 `.gitignore` 未排除的新文件。
 
 只有 head 版本就是当前检出的提交时，工作区更改才会计入。使用其他 `--affected-head` 时，mise 只比较已提交的版本范围。CI 中的工作区通常是干净的，因此结果与只比较已提交版本范围相同。
 
@@ -148,6 +148,8 @@ mise 会选择：
 - 当更改文件不属于任何项目或匹配 [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task) 时，选择所有项目；
 - 对于已更改的 `pnpm-lock.yaml`，只选择锁文件条目发生更改的 Node.js 项目；工作区更改计入时，会将 merge base 与工作区进行比较（其他锁文件按普通文件处理）；
 - 直接或间接依赖于已选项目的所有项目。
+
+随后，mise 在这些项目中运行匹配的任务。依赖任务照常执行，因此选中的任务也可以运行未变更项目中的前置任务。
 
 然后，mise 会在这些项目中运行匹配的任务。任务依赖项仍按常规执行，因此已选任务仍可能在未更改的项目中运行前置任务。
 
@@ -174,8 +176,6 @@ mise 按以下优先级选择版本：
 2. `MISE_AFFECTED_BASE` and `MISE_AFFECTED_HEAD`.
 3. CI 元数据。在 GitHub Actions 中，pull request 会设置 base `origin/$GITHUB_BASE_REF`，head 为 `$GITHUB_SHA`。在 GitLab CI 中，base 为 `$CI_MERGE_REQUEST_DIFF_BASE_SHA` 或 `origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME`，head 为 `$CI_COMMIT_SHA`。
 4. `HEAD~1` 和 `HEAD`。
-
-在单体仓库根目录之外，`--affected` 没有可供选择的项目，因此会根据任务的 `sources` 来筛选任务。详见[运行受变更影响的任务](/tasks/running-tasks.html#affected-tasks)。
 
 两个版本都必须存在于克隆仓库中，因此 CI 需要获取足够的提交历史，例如在 `actions/checkout` 中设置 `fetch-depth: 0`。
 

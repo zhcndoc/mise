@@ -1,3 +1,4 @@
+use crate::config::config_file::CommandOrigin;
 use crate::config::settings::SettingsPartial;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::task::TaskOutput;
@@ -20,6 +21,10 @@ static CLI_SETTING_PROPS: &[PropMeta] = &[
         cli: &["--no-cache"],
         ..PropMeta::new("task.remote_no_cache", Ty::Bool)
     },
+    PropMeta {
+        cli: &["--check"],
+        ..PropMeta::new("offline", Ty::Bool)
+    },
 ];
 const CLI_SETTINGS_REGISTRY: SettingsRegistry = SettingsRegistry::new(CLI_SETTING_PROPS);
 
@@ -34,12 +39,14 @@ fn command_local_settings(layer: &usage_rs::config::CliLayer) -> Result<Settings
     let mut s = SettingsPartial::empty();
     s.truncate = get_bool("truncate");
     s.task.remote_no_cache = get_bool("task.remote_no_cache");
+    s.offline = get_bool("offline");
     Ok(s)
 }
 
 mod activate;
 pub(crate) use crate::args;
 mod asdf;
+mod audit;
 pub(crate) mod backends;
 mod bin_paths;
 mod bootstrap;
@@ -50,6 +57,8 @@ mod current;
 mod daemons;
 mod deactivate;
 mod direnv;
+#[cfg(test)]
+mod docs_commands;
 mod doctor;
 pub(crate) mod dotfiles;
 mod en;
@@ -330,6 +339,7 @@ pub(crate) enum Commands {
     #[usage(name = "__tool-update", hide = true)]
     ToolUpdate(tool_update::ToolUpdate),
     Asdf(asdf::Asdf),
+    Audit(audit::Audit),
     Backends(backends::Backends),
     BinPaths(bin_paths::BinPaths),
     #[usage(visible_alias = "bs")]
@@ -470,11 +480,25 @@ impl Commands {
         )
     }
 
+    /// Who ran this command, as far as trust is concerned: a shell integration runs some without
+    /// the user typing a mise command, and none of those is consent to trust the project.
+    fn command_origin(&self) -> CommandOrigin {
+        match self {
+            Self::HookEnv(_) => CommandOrigin::PromptHook,
+            Self::Completion(_) | Self::HookNotFound(_) | Self::Usage(_) => {
+                CommandOrigin::ShellIntegration
+            }
+            Self::ToolStub(_) => CommandOrigin::ToolStub,
+            _ => CommandOrigin::Typed,
+        }
+    }
+
     /// Shell integration runs on startup and every prompt, so it must not do
     /// an all-project tracked-config scan or mutate installed tools. Deferred
     /// cleanup will run on the next ordinary command instead. The cleanup also
     /// loads the current directory's config, which `trust` and `untrust` are
-    /// deciding about and so must not load.
+    /// deciding about and so must not load. `lock --check` only reads the
+    /// lockfile, so it must not uninstall tools either.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -488,7 +512,7 @@ impl Commands {
                 | Self::ToolUpdate(_)
                 | Self::Trust(_)
                 | Self::Untrust(_)
-        )
+        ) && !matches!(self, Self::Lock(cmd) if cmd.check)
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking a
@@ -521,6 +545,7 @@ impl Commands {
             Self::ToolAlias(cmd) => Box::pin(cmd.run()),
             Self::ToolUpdate(cmd) => Box::pin(cmd.run()),
             Self::Asdf(cmd) => Box::pin(cmd.run()),
+            Self::Audit(cmd) => Box::pin(cmd.run()),
             Self::Backends(cmd) => Box::pin(cmd.run()),
             Self::BinPaths(cmd) => Box::pin(cmd.run()),
             Self::Bootstrap(cmd) => Box::pin(cmd.run()),
@@ -1041,8 +1066,10 @@ fn finish_hook_env_fast_exit() {
 /// Hand core the pieces of CLI behavior it calls into (see [`crate::frontend`]).
 pub(crate) fn register_frontend() {
     crate::frontend::register(crate::frontend::Frontend {
-        lockfiles_after_install: |config, installed| {
-            Box::pin(async move { lock::Lock::generate_after_install(config, &installed).await })
+        lockfiles_after_install: |config, installed, mode| {
+            Box::pin(
+                async move { lock::Lock::generate_after_install(config, &installed, mode).await },
+            )
         },
         subcommand_names,
     });
@@ -1134,7 +1161,10 @@ impl Cli {
     }
 
     pub(crate) async fn run(args: &Vec<String>) -> Result<()> {
-        run_with_exit_signal(Self::run_inner(args), ctrlc::exit_signal()).await
+        // Boxed: a command's future is some 80 KB, and held inline it is copied
+        // into the `select!` here and again, twice that size, as `main` hands
+        // its own future to the runtime.
+        run_with_exit_signal(Box::pin(Self::run_inner(args)), ctrlc::exit_signal()).await
     }
 
     async fn run_inner(args: &Vec<String>) -> Result<()> {
@@ -1235,6 +1265,11 @@ impl Cli {
                     .task
                     .as_deref()
                     .is_some_and(|task| !matches!(task, "help" | "-h" | "--help")),
+        );
+        config_file::set_command_origin(
+            cli.command
+                .as_ref()
+                .map_or(CommandOrigin::Typed, Commands::command_origin),
         );
         // Validate --cd path BEFORE Settings processes it and changes the directory
         validate_cd_path(&cli.cd)?;
@@ -1384,6 +1419,8 @@ impl Cli {
                         args: self.task_args.unwrap_or_default(),
                         args_last: self.task_args_last,
                         all: false,
+                        global: false,
+                        no_global: false,
                         multi: false,
                         at: None,
                         at_setup: None,
@@ -1474,8 +1511,15 @@ async fn run_with_exit_signal<T>(
     exit_signal: impl std::future::Future<Output = i32>,
 ) -> Result<T> {
     tokio::select! {
-        result = command => result,
+        // The exit signal goes first: its first poll installs the SIGINT
+        // handler, and a command polled before that can start a child while
+        // SIGINT is still ignored, as a shell leaves it for `mise run task &`.
+        // The child inherits the ignored signal, a shell cannot trap one that
+        // was ignored when it started, and mise then waits forever for a task
+        // that never sees the Ctrl-C it passes on.
+        biased;
         code = exit_signal => Err(request_exit(code)),
+        result = command => result,
     }
 }
 
@@ -1581,10 +1625,12 @@ fn validate_cd_path(cd: &Option<PathBuf>) -> Result<()> {
 }
 
 /// `args` joined for the debug log. Each argument is redacted on its own:
-/// once joined, a space inside a URL's userinfo looks like an argument break.
+/// once joined, a space inside a URL's userinfo looks like an argument break,
+/// and registered secrets are matched in the argument as written, so one that
+/// is a whole URL is hidden whole.
 fn display_args(args: &[String]) -> String {
     args.iter()
-        .map(|arg| mise_util::redactions::redact_url_userinfo_in_arg(arg))
+        .map(|arg| mise_util::redactions::redact_output_in_arg(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1617,6 +1663,19 @@ mod tests {
             display_args(&args),
             "mise x http:demo[url=https://[redacted]@host/x.tar.gz]@1 https://host:8080 me@example.com"
         );
+    }
+
+    /// A secret that is a whole URL is matched in the argument as written,
+    /// before its query token is marked.
+    #[test]
+    fn display_args_hides_an_argument_that_is_a_registered_url() {
+        let url = "https://debug-args-host-5c1f.example/private?token=T&path=HIDDEN";
+        {
+            let mut redactor = mise_util::redactions::GLOBAL_REDACTOR.lock().unwrap();
+            *redactor = redactor.with_additional([url.to_string()]);
+        }
+        let args = ["mise", "x", url].map(str::to_string);
+        assert_eq!(display_args(&args), "mise x [redacted]");
     }
 
     #[test]
@@ -2072,6 +2131,15 @@ mod tests {
     }
 
     #[test]
+    fn lock_check_flag_sets_offline_before_config_loads() {
+        let offline = |args: &[&str]| parse_command_local_settings(args).offline;
+        assert_eq!(offline(&["mise", "lock"]), None);
+        assert_eq!(offline(&["mise", "lock", "--check"]), Some(true));
+        // Another command's `--check` is its own.
+        assert_eq!(offline(&["mise", "fmt", "--check"]), None);
+    }
+
+    #[test]
     fn dry_run_flag_scan_handles_nested_clusters_and_separator() {
         let args = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
 
@@ -2126,6 +2194,23 @@ mod tests {
         assert_eq!(tool_stub.args, ["--version"]);
     }
 
+    /// A stub's shebang runs `mise tool-stub` when the user runs the tool, so running it on a
+    /// terminal is not consent to trust the directory it runs in.
+    #[test]
+    fn tool_stub_is_not_a_typed_command() {
+        for args in [
+            vec!["mise", "tool-stub", "jqstub"],
+            vec!["mise", "-q", "tool-stub", "jqstub", "--version"],
+        ] {
+            let cli = parse_cli(&args).unwrap();
+            let origin = cli.command.as_ref().map(Commands::command_origin);
+            assert_eq!(origin, Some(CommandOrigin::ToolStub), "{args:?}");
+        }
+        let cli = parse_cli(&["mise", "exec", "--", "jq"]).unwrap();
+        let origin = cli.command.as_ref().map(Commands::command_origin);
+        assert_eq!(origin, Some(CommandOrigin::Typed));
+    }
+
     #[test]
     fn trust_commands_do_not_allow_tool_purgatory_auto_prune() {
         for args in [
@@ -2148,6 +2233,19 @@ mod tests {
                 .as_ref()
                 .is_some_and(Commands::allows_tool_purgatory_auto_prune)
         );
+    }
+
+    #[test]
+    fn lock_check_does_not_allow_tool_purgatory_auto_prune() {
+        let allows = |args: &[&str]| {
+            parse_cli(args)
+                .unwrap()
+                .command
+                .as_ref()
+                .is_some_and(Commands::allows_tool_purgatory_auto_prune)
+        };
+        assert!(!allows(&["mise", "lock", "--check"]));
+        assert!(allows(&["mise", "lock"]));
     }
 
     #[test]
@@ -2257,6 +2355,28 @@ mod tests {
 
         assert_eq!(crate::exit::requested_exit_code(&err), Some(42));
         assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn exit_signal_is_polled_before_the_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The order used to be random, so one pass would prove nothing.
+        for _ in 0..64 {
+            let installed = std::sync::Arc::new(AtomicBool::new(false));
+            let exit_signal = {
+                let installed = installed.clone();
+                async move {
+                    installed.store(true, Ordering::SeqCst);
+                    std::future::pending::<i32>().await
+                }
+            };
+            let command = async move { Ok(installed.load(Ordering::SeqCst)) };
+
+            let handler_was_installed = run_with_exit_signal(command, exit_signal).await.unwrap();
+
+            assert!(handler_was_installed);
+        }
     }
 
     #[test]

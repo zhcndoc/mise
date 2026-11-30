@@ -34,6 +34,8 @@ mise bootstrap packages apply --manager brew
 
 如果前缀目录不存在，mise 会按 Homebrew 的标准目录结构创建它，并使用 sudo 创建目录、将其所有权交给当前用户。之后 mise 会以该用户身份安装 formula，因此请使用应拥有此前缀目录的用户运行 mise。
 
+以 root 运行时，如果前缀、任何上级目录或其标准目录属于其他用户，mise 会拒绝在前缀内安装或修改内容，以免该用户重定向 root 的写入。如果标准目录是符号链接（例如 Cellar 位于其他磁盘），也会检查该链接及其指向路径上的目录。运行 `sudo mise` 的用户是这一检查的例外。以普通用户运行时，mise 会在通过 sudo 创建前缀或更改所有者之前执行同样的检查，并信任当前用户。这样会失败的设置会在创建任何内容之前被拒绝。同理，如果任一相关目录对所有用户开放写权限（`chmod o+w`）且没有设置粘滞位，mise 也会拒绝该前缀。例如，`/tmp` 设置了粘滞位，只有条目的所有者才能重命名或删除该条目。粘滞位无法保护尚不存在的名称，例如 mise 准备创建的 `/tmp/brew` 前缀。另一个用户可能抢先创建同名符号链接。因此，mise 创建缺失的前缀和标准目录后，还会在更改所有者或写入文件前再次检查，拒绝这段时间内出现的链接或目录。如果 sudo 创建目录后的第二次检查失败，错误会列出原先不存在的路径，便于检查后移除。Homebrew 的常见布局允许管理员组写入，因此允许组可写的目录。mise 将该组成员视为与所有者同等可信。检查只读取所有者和模式位，不读取给其他用户或组授予写权限的访问控制列表（ACL）。请自行从这些目录移除这类 ACL 条目。前缀被拒绝后，mise 不会修改其中的任何内容，包括平时会清理的锁文件。
+
 链接的命令会放在 `<prefix>/bin` 中。这些包不会生成 mise shim，而且 mise 不会修改当前 shell 的 `PATH`，因此请在 shell 启动文件中添加该目录：
 
 ::: code-group
@@ -90,6 +92,8 @@ mise 会在 `https://github.com/<owner>/homebrew-<tap>.git` 查找 tap。如果 
 "brew:acme/tools/widget" = "latest"
 "brew-cask:acme/tools/widget-app" = "latest"
 ```
+
+私有仓库中的 tap 需要 [GitHub 凭据](/dev-tools/github-tokens.html)。mise 使用配置的令牌通过 GitHub API 读取 tap。formula 指定了自己的下载策略时，mise 也可以用同样的方式从私有仓库下载发行版资源。
 
 [`mise bootstrap packages brew tap`](/cli/bootstrap/packages/brew/tap.html) 和 [`untap`](/cli/bootstrap/packages/brew/untap.html) 默认会编辑全局配置中的 `[bootstrap.brew.taps]`。传入 `--local` 可写入项目的 `mise.toml`，传入 `--path` 则可指定其他文件。这两条命令都不会修改 Homebrew 安装。
 
@@ -154,9 +158,9 @@ mise bootstrap packages prune --manager brew
 
 ## mise 如何安装 formula {#how-pouring-works}
 
-对每个 formula（先处理依赖项），mise 会从 ghcr.io 下载瓶装包，并将其 sha256 与 Homebrew API 中的值进行校验；随后解压到 Cellar、替换 Homebrew 占位路径、在 macOS 上重新签署已修改的二进制文件、写入兼容 Homebrew 的收据，并将 keg 链接到前缀目录。仅 keg formula 只会创建 `opt` 链接。mise 从不运行 `brew`。
+mise 先处理依赖，再为每个 formula 从 ghcr.io 下载 bottle，按 Homebrew API 验证 sha256，然后将其解包到 Cellar、改写 Homebrew 占位路径、在 macOS 上重新签名已修改的二进制文件、写入与 Homebrew 兼容的安装记录，并将 keg 链接到前缀。keg-only formula 只创建 `opt` 链接。整个过程不调用 `brew`。bottle 可以包含指向同一 keg 或前缀内其他位置的符号链接，例如 `../../../opt/<dependency>/lib`。如果链接指向前缀之外，或目标路径的某个名称之后出现 `..`（例如 `dep/x/../..`），mise 会拒绝安装该 bottle，因为安装或升级另一 formula 可能改变链接的实际指向。
 
-与 `brew install` 一样，mise 会将瓶装包附带的 `etc` 和 `var` 文件复制到前缀目录中。已有文件绝不会被覆盖；瓶装包中的副本会以 `<file>.default` 名称写在旁边。之后，mise 会执行 Homebrew API 中声明式的 `post_install_steps`，例如 `ca-certificates` 会生成 `etc/ca-certificates/cert.pem`，`openssl@4` 会将自己的 `cert.pem` 链接到该文件。mise 实现了通用步骤类型（`symlink`、`copy`、`move`、`remove`、`mkdir_p`、`touch`、`write`、`set_permissions` 和 `run`）。遇到工具专用步骤类型（例如 `compile_gsettings_schemas`）时，mise 会跳过并发出警告；如果已安装 Homebrew 且 formula 需要该步骤，请运行 `brew postinstall <formula>`。与 Homebrew 一样，步骤失败只会产生警告，不会导致安装失败。
+与 `brew install` 一样，mise 会将 bottle 随附的 `etc` 和 `var` 文件复制到前缀。若同名文件已存在，bottle 中的副本会写到旁边的 `<file>.default`。如果 `<file>.default` 是符号链接，则跳过。mise 在 `etc` 或 `var` 下不会通过符号链接复制文件，也不会安装指向前缀之外或目标路径中名称之后带有 `..` 的符号链接。跳过时会分别发出警告。随后，mise 会执行 Homebrew API 中 formula 的声明式 `post_install_steps`。例如，`ca-certificates` 会据此生成 `etc/ca-certificates/cert.pem`，`openssl@4` 则会将自己的 `cert.pem` 链接到该文件。mise 实现了通用步骤类型（`symlink`、`copy`、`move`、`remove`、`mkdir_p`、`touch`、`write`、`set_permissions` 和 `run`）。遇到 `compile_gsettings_schemas` 等特定工具的步骤时会发出警告并跳过。若已安装 Homebrew 且 formula 需要该步骤，可运行 `brew postinstall <formula>`。与 Homebrew 一样，单个步骤失败只会发出警告，安装仍可完成。
 
 ## 故障排查
 

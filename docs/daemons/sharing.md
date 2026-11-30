@@ -25,6 +25,7 @@ Daemon 功能仍处于实验阶段。请在 `[settings]` 下设置 `experimental
 ```toml
 [daemons.worker]
 run = "exec npm run worker"
+port = 4100
 ```
 
 在应用程序的 `mise.toml` 中引用它：
@@ -54,11 +55,20 @@ mise daemons start api
 
 `name` 用于选择被引用项目中的 daemon，默认值为本地名称。被引用项目可以从父级配置文件继承 daemon 声明和设置。请直接引用定义该 daemon 的项目；引用不能再指向另一个引用。引用表格只接受 `project` 和 `name`，因此环境变量及其他 daemon 选项应在定义 daemon 的项目中设置。
 
-被引用项目的所有配置（包括继承的文件）都必须获得信任。mise 会报告配置路径，以及检查后需要运行的 `mise trust` 命令。`mise run` 和 `mise daemons start` 不会替你信任其他项目的配置。
+引用项目的全部配置都必须受信任，包括继承的文件。父目录中的 `.tool-versions` 或 `.node-version` 等惯用版本文件也和 `mise.toml` 一样纳入检查。已经属于当前项目配置的文件无需再次信任，但位于当前项目内的嵌套项目需单独授予信任。mise 会报告路径及供你审查后运行的 `mise trust` 命令。`mise run` 和 `mise daemons start` 不会自动信任其他项目的配置。
 
 ### 环境与生命周期 {#environment-and-lifecycle}
 
 Worker 会在自己的项目中运行，并使用该项目的工具、环境、命名空间和数据目录。引用预设不会将其导出的变量（例如 `DATABASE_URL`）加入应用程序环境；请自行配置应用程序的连接。
+
+引用会导出守护进程的端口和 URL，变量根据引用名命名。上面的 `pipeline` 引用会导出 `PIPELINE_PORT`，并在守护进程具有[稳定 URL](/daemons/worktrees.html#stable-urls-per-worktree) 时导出 `PIPELINE_URL`。它们遵循本地守护进程的 `<NAME>_PORT` 和 `<NAME>_URL` 规则。如果两个名称映射到同一个变量，则两者都不导出。已经由本地守护进程导出的变量保有原值。将引用指向另一个检出目录（例如在 `mise.local.toml` 中指定）时，变量也会随之切换：
+
+```toml
+[env]
+PIPELINE_API_URL = "{{ env.PIPELINE_URL }}"
+```
+
+引用出现在守护进程的 `depends` 中时，模板可以使用同一个名称，例如在 `run`、`ready_cmd` 或守护进程的 `env` 中使用 <code v-pre>{{ daemons.pipeline.url }}</code>。这需要 pitchfork 2.36.0 或更高版本。旧版 pitchfork 的模板需要用限定键访问依赖，其中包含 mise 为每个检出目录生成的命名空间。
 
 `mise daemons start` 和 `restart` 会在每个项目中安装缺失的工具，然后启动所选 daemon 及其依赖项。被引用项目中的其他 daemon 会继续注册，并可独立运行。[随 shell 自动启动和停止](/daemons.html#automatic-start-and-stop)只涵盖当前项目自己的 daemon，因此应使用 `mise daemons start` 启动被引用的 daemon。
 
@@ -152,3 +162,9 @@ mise 首次解析 NATS resource 的连接设置时会生成持久凭据，包括
 启动使用方时，会通过经过验证的配置重载添加其账户。现有账户及其连接会继续可用。重启 provider 会保留凭据和 JetStream 数据；停止使用方不会删除其账户。设置 `options.jetstream = false` 可关闭 JetStream，同时保留各自独立的 subject 命名空间。
 
 NATS provider 要求使用 mise 管理且仅监听回环地址的配置：不接受自定义配置文件、TLS 或证书认证。若需要这些配置，请使用普通 NATS daemon。mise 不会改写现有 NATS 配置或证书映射。
+
+## 后续步骤 {#next-steps}
+
+- [端口、URL 和 worktree](/daemons/worktrees.html)介绍命名空间以及引用导出的端口和 URL 变量。
+- [数据与清理](/daemons/data.html)介绍项目和提供商数据的存放位置，以及清理范围。
+- [搭建开发技术栈](/daemons/development-stack.html)提供了共享服务的完整示例。

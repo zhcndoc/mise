@@ -43,6 +43,14 @@ jobs:
 
 Action 在安装工具时会将工作流的 GitHub token 提供给 mise，但不会将其导出到后续步骤。如果后续步骤需要安装工具或遇到 GitHub API 速率限制，请按照 [GitHub token](/dev-tools/github-tokens.html#ci-github-actions) 中的说明传入 token。
 
+### 生成工作流 {#generate-a-workflow}
+
+[`mise generate github-action`](/cli/generate/github-action.html) 会打印一份工作流，在拉取请求、标签、推送到当前分支和手动触发时运行 `mise run ci`。加上 `--write` 可将它保存为 `.github/workflows/ci.yml`，提交前请检查触发条件和 Action 版本：
+
+```sh
+mise generate github-action --write --task=ci
+```
+
 ### 缓存下载文件，而非安装结果 {#trusted-cache}
 
 使用 `mise.lock` 时，应缓存下载存储目录，而不是已安装的工具。mise 使用存储文件前会将其哈希值与锁文件中的校验和进行比对，因此遭篡改或过期的缓存不会影响安装内容，同时会关闭 action 自身的工具缓存：
@@ -60,15 +68,9 @@ steps:
       cache: false
 ```
 
-上方路径是 mise 在 Linux 上的默认缓存目录。在 macOS 上，缓存 `~/Library/Caches/mise/downloads-cas`。在 Windows 上，使用运行器的临时目录上下文，让 GitHub Actions 在将路径传给缓存 action 前完成解析：<code v-pre>${{ runner.temp }}\mise\downloads-cas</code>。如果设置了 `MISE_CACHE_DIR`，则在该目录下缓存 `downloads-cas`。详情请参阅 [`mise directories`](/directories.html)。
+上面的路径是 Linux 上 mise 的默认缓存目录。macOS 上可缓存 `~/Library/Caches/mise/downloads-cas`。Windows 上请使用运行器的临时目录上下文，让 GitHub Actions 先解析路径，再传给缓存 Action，即 <code v-pre>${{ runner.temp }}\mise\downloads-cas</code>。如果设置了 `MISE_CACHE_DIR`，请改为缓存该目录下的 `downloads-cas`。详见[目录](/directories.html)。
 
 安装时会运行 `mise install --locked`，只复用带有校验和可供比对的下载文件。每次运行都会重新解压工具，因此比恢复安装结果更慢；从源码编译的工具也仍需编译。下载存储最多占用 [`download_cache_max_size`](/configuration/settings.html#download_cache_max_size) 指定的空间（默认 2 GiB）。详见 [`download_cache`](/configuration/settings.html#download_cache) 和[恢复的缓存与已安装工具](/dev-tools/mise-lock.html#restored-caches)。
-
-若要创建工作流，请运行 [`mise generate github-action`](/cli/generate/github-action.html)，它会生成一个在 pull request、标签和推送到当前分支时运行 `mise run ci` 的工作流。添加 `--write` 可将其保存为 `.github/workflows/ci.yml`。提交前请检查触发条件和 action 版本：
-
-```sh
-mise generate github-action --write --task=ci
-```
 
 ## GitLab CI {#gitlab-ci}
 
@@ -153,8 +155,6 @@ set -eu
 仓库有锁文件时，请运行 `./bin/mise install --locked`。在 Windows 运行器上改为运行 `.\bin\mise.cmd`。
 
 包装脚本会固定生成时 `mise self-update` 所选择的发行版（早于 [`self_update.minimum_release_age`](/configuration/settings.html#self_update.minimum_release_age) 的最新稳定发行版，默认间隔为 24 小时），或通过 `--version` 指定的发行版。若要升级到更新版本，请重新生成并提交包装脚本；运行时也可设置 `MISE_VERSION`。`MISE_INSTALL_PATH` 可覆盖二进制文件的存放位置。不使用 `--localize` 时，包装脚本会使用 mise 的常规目录，并将二进制文件保存在数据目录的 `bootstrap/` 子目录下。
-
-旧版 mise 生成的包装脚本会将二进制文件保存在缓存目录中，因此 `mise cache clear` 或缓存清理可能会将其删除；请重新生成包装脚本。重新生成后，如果缓存目录中已有相同版本的二进制文件，包装脚本会复用它，而不会再次下载。
 
 如果作业需要从私有 GitHub 仓库安装工具或遇到 API 速率限制，请为 mise 提供 token；详见 [GitHub token](/dev-tools/github-tokens.html)。
 

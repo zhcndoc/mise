@@ -17,7 +17,8 @@ pub(crate) struct BootstrapApplyReport {
 ///
 /// Installs each configured package that is missing or does not match its
 /// declared version, and removes packages declared `state = "absent"` on the
-/// managers that support removal (pacman, scoop, snap, and zypper). On other
+/// managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+/// when it layers packages with rpm-ostree). On other
 /// managers, an installed package declared absent is left in place with a
 /// warning; `apply` fails for it only when you pass `--manager` or name the
 /// package.
@@ -74,7 +75,8 @@ pub(crate) struct SystemInstall {
     /// Refresh package manager metadata first, where the manager supports it
     ///
     /// For example, apt runs `apt-get update` and dnf adds `--refresh`. brew,
-    /// brew-cask, flatpak, flatpak-user, macos-app, mas, and snap ignore this flag.
+    /// brew-cask, choco, flatpak, flatpak-user, macos-app, mas, and snap ignore
+    /// this flag.
     #[usage(long)]
     update: bool,
 }
@@ -218,9 +220,26 @@ pub(crate) async fn apply_login_items(
             return Ok(BootstrapApplyReport::default());
         }
     }
-    login_items::apply(&targets, dry_run).await?;
-    if !dry_run {
+    let not_added = login_items::apply(&targets, dry_run).await?;
+    if dry_run {
+        return Ok(BootstrapApplyReport::default());
+    }
+    let list = targets
+        .iter()
+        .zip(list)
+        .filter(|(s, _)| !not_added.contains(&s.path))
+        .map(|(_, action)| action)
+        .collect::<Vec<_>>();
+    if !list.is_empty() {
         info!("login items: {}", list.join(", "));
+    }
+    for path in &not_added {
+        warn!(
+            "login items: macOS did not add {} to your Open at Login list. \
+             If your organization manages it, it is still a login item, but \
+             mise cannot see it and reports it as missing.",
+            path.display()
+        );
     }
     Ok(BootstrapApplyReport::default())
 }

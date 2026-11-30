@@ -176,11 +176,7 @@ NPM_TOKEN = "{{ secret(name='npm_token') }}"
 
 ## Conflicts and removal {#conflicts}
 
-Edits apply without `--force`. mise reports an error when a block's markers
-are damaged, or when the target is a symlink; point the edit at the real file
-you want to change instead. Editing a root-owned file, such as `/etc/hosts`,
-requires running mise as root; see
-[Files outside your home directory](/dotfiles/managed.html#root-owned-files).
+应用编辑无需 `--force`。代码块标记损坏或目标为符号链接时，mise 会报错。请将编辑指向实际要更改的文件。要通过 `[dotfiles]` 编辑 `/etc/hosts` 等 root 所有的文件，需以 root 身份运行 mise，详见[主目录以外的文件](/dotfiles/managed.html#root-owned-files)。若要以普通用户身份在此类文件中维护代码块，请在 [`[bootstrap.files]`](/bootstrap/files.html#blocks) 中声明。文件系统拒绝更改时，它会使用 root 权限执行。
 
 Deleting an edit entry from your config leaves its block, line, or keys in the
 file. [`mise dot unapply`](/cli/dotfiles/unapply.html) removes a block
@@ -188,4 +184,4 @@ together with its markers. A plain line has no marker to prove mise added it,
 so removing one needs `mise dot unapply --force`. Merged keys stay, because
 the application may have changed them since.
 
-编辑条目会按目标路径和 ID 在多个配置文件间合并，因此更靠近项目的配置会替换相同 ID 的编辑项。在[dotfile 组](/dotfiles/groups.html#group-edits)中声明的编辑项仅在选中该组时应用。[参考](/dotfiles/reference.html#edit-keys)列出了所有编辑键。
+编辑条目按目标路径和 ID 在各配置文件间合并，更具体的配置会替换相同 ID 的编辑。在 [dotfile 组](/dotfiles/groups.html#group-edits)中声明的编辑只在选中该组时应用。[参考](/dotfiles/reference.html#edit-keys)列出了所有编辑键。若编辑条目使用 `mode`、`variants`、`enabled` 等整文件条目的键，mise 会发出警告并忽略该条目。

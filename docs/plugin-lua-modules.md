@@ -4,13 +4,13 @@ description: "查阅 mise 为插件钩子提供的全局对象、元数据字段
 
 # 插件 Lua 参考
 
-mise 会在嵌入式 Lua 5.1 解释器中运行所有 Lua 插件钩子（工具、后端、环境和软件包插件）。它提供全局变量、`metadata.lua` 字段、钩子文件，以及通过 `require` 加载的模块。
+mise 在内嵌的 Lua 5.1 解释器中运行所有 Lua 插件钩子，包括工具、后端、环境、包管理器和设置插件。它提供全局变量、`metadata.lua` 字段、钩子文件及可用 `require` 加载的模块。
 
 ```lua
 local http = require("http")
 ```
 
-这些模块由 mise 实现；上游 vfox 中同名模块的行为可能不同。相较于调用 Shell 命令，优先使用 `http`、`file` 和 `archiver` 模块：`cmd.exec` 会运行 Shell 代码，因此引号处理方式及所需程序因平台而异。
+这些是 mise 的实现。上游 vfox 中的同名模块可能有不同行为。优先使用 `http`、`file`、`checksum` 和 `archiver` 模块。`cmd.exec` 运行 shell 代码，其引号规则及依赖程序因平台而异。
 
 ## Globals
 
@@ -23,7 +23,7 @@ local http = require("http")
 | `os.getenv(name)`      | 对于具有[钩子环境](#hook-environment)的钩子，读取该环境；其他钩子则读取 mise 进程的环境。                                                                                                                      |
 | `OS_TYPE`、`ARCH_TYPE` | 操作系统和体系结构，与 `RUNTIME.osType` 和 `RUNTIME.archType` 的取值相同。运行 `mise lock` 时，它们与 `RUNTIME` 一样描述目标平台。建议使用 `RUNTIME`，它还提供 `envType`。                                     |
 
-除未加载 `debug` 库，且 `require` 只会搜索插件目录（参见[加载自己的代码](#loading-your-own-code)）外，Lua 5.1 标准库的其他部分均按常规方式运行。`io.popen` 始终使用 mise 进程的环境，而非钩子环境，因此应改用 `cmd.exec` 运行命令。
+Lua 5.1 标准库的其余部分正常工作，只有 `debug` 库不会加载，`require` 也只搜索插件目录（见[加载自己的代码](#loading-your-own-code)）。与 `os.execute` 一样，在具有[钩子环境](#hook-environment)的钩子中，`io.popen` 会在该环境中执行命令。在此类钩子以及命令在主目录运行的钩子中（见[钩子环境](#hook-environment)），返回的句柄支持 `read`、`lines`、`write`、`flush` 和 `close`，`io.type` 和 `io.close` 也接受它，`io.input` 和 `io.output` 则不支持。
 
 ### `RUNTIME` {#runtime}
 
@@ -64,9 +64,15 @@ local platform = {
 
 mise 会结合当前环境和项目的 `[env]` 值，为每个钩子构建环境。安装期间会加入工具的 `install_env` 值，以及插件[依赖项](/tool-plugin-development.html#depends)的 `PATH` 条目。安装、卸载和环境钩子还会将每个[工具选项](#tool-options)作为 `MISE_TOOL_OPTS__<KEY>` 变量加入环境；这些变量不会传递到用户的 Shell。`Available` 和 `BackendListVersions` 钩子不会收到这些变量。在工具和后端钩子中，mise 会从 `PATH` 中移除自己的 shims 目录，避免钩子通过 shim 调用其他工具。软件包管理器插件钩子会保留该目录；参见[软件包管理器插件](/package-plugin-development.html#mise-plugin-toml)。
 
-`os.getenv`、`os.execute`、`cmd.exec` 和 `cmd.stream` 都使用此环境。通过 `cmd.exec` 或 `cmd.stream` 的 `env` 选项传入的值会与此环境合并，并覆盖其中同名的值。
+`os.getenv`、`os.execute`、`io.popen`、`cmd.exec` 和 `cmd.stream` 都使用此环境。传给 `cmd.exec` 或 `cmd.stream` 的 `env` 选项会合并到该环境，且优先使用传入的值。
 
 `ParseLegacyFile`、`BackendListTools` 和 `BackendSearchTools` 不会获得钩子环境：在这些钩子中，`os.getenv` 和命令读取的是 mise 进程环境，包括通过 [`env.setenv`](#environment-module) 设置的值。
+
+列出版本、安装或卸载的钩子通过 `os.execute`、`io.popen`、`cmd.exec` 或 `cmd.stream` 启动命令时，会在主目录中运行。`GIT_DIR`、`GIT_WORK_TREE` 及其他让 Git 指向仓库的变量也会清除。运行 mise 的项目可能不受信任，在其中运行 `git ls-remote` 会使用该仓库的 Git 配置。可用 `cmd.exec` 或 `cmd.stream` 的 `cwd` 选项选择命令运行目录。
+
+`EnvKeys` 等环境钩子只在当前目录受信任时从该目录运行命令。可以用 `mise trust <dir>` 授予信任，或者让当前目录位于受信任项目配置的根目录或其下。根目录下含有 `.git` 条目的目录属于另一仓库，项目的信任不覆盖该目录及其下级目录。在其他位置以及[安全模式](/security.html#safe-mode)下，命令会在主目录中运行，钩子看不到 `PWD`，`MISE_PROJECT_ROOT` 也会被移除，除非它指定了受信任的目录。因此，通过当前目录查找项目的钩子（例如根据 `Pipfile` 激活虚拟环境）要等目录获得信任后才能找到它。
+
+环境钩子本身也可以运行 `mise`，例如 `mise which python3`。该 mise 进程会解析相同的工具，因此会跳过启动它的插件的环境钩子，处理相应工具时视为这些钩子未返回内容。
 
 ## metadata.lua {#metadata}
 
@@ -84,7 +90,7 @@ PLUGIN = {
 ```
 
 | 字段                                           | 必需     | mise 对该字段的处理                                                                                                                                                                                                                                                                      |
-| ---------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ---------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`                                         | 是       | 成为 `PostInstall`、`EnvKeys` 和 `PreUninstall` 中 `ctx.sdkInfo` 的键。命令和日志行使用安装插件时采用的名称。                                                                                                                                                                            |
 | `version`                                      | 是       | 除检查是否设置外不会使用。用户通过 Git ref 选择发行版本；参见[发布插件](/plugin-publishing.html#tag-a-release)。                                                                                                                                                                         |
 | `description`、`author`、`license`、`homepage` | 否       | mise 不会处理；这些字段用于向文件读者介绍插件。                                                                                                                                                                                                                                           |
@@ -105,8 +111,9 @@ PLUGIN = {
 | [后端插件](/backend-plugin-development.html)         | `backend_list_versions.lua`、`backend_install.lua`、`backend_exec_env.lua` | `backend_uninstall.lua`、`backend_list_tools.lua`、`backend_search_tools.lua`                  |
 | [环境插件](/env-plugin-development.html)             | `mise_env.lua`、`mise_path.lua` 或两者                                     | 无                                                                                             |
 | [软件包管理器插件](/package-plugin-development.html) | `package_installed.lua`、`package_install.lua`                            | `package_upgrade.lua`、`package_uninstall.lua`                                                 |
+| [设置插件](/settings-plugin-development.html) | `settings_read.lua`、`settings_write.lua` | 无 |
 
-mise 会根据这些文件判断插件类型。包含 `hooks/backend_install.lua` 的插件是后端插件；同时包含 `hooks/package_install.lua` 和 `hooks/package_installed.lua` 的插件是软件包管理器插件。其他包含 `metadata.lua` 的插件则是工具插件或环境插件。软件包管理器插件也可以在 `mise.plugin.toml` 文件中声明其功能。mise 不会调用上游 vfox 的 `PreUse` 钩子。
+mise 根据这些文件判断插件类型。只要有 `hooks/backend_install.lua`，无论还有哪些钩子，都属于后端插件。包含 `hooks/settings_read.lua` 和 `hooks/settings_write.lua` 的是设置插件。包含 `hooks/package_install.lua` 和 `hooks/package_installed.lua` 的是包管理器插件。其他包含 `metadata.lua` 的插件属于工具或环境插件。包管理器和设置插件还可在 `mise.plugin.toml` 文件中声明能力。mise 不调用上游 vfox 的 `PreUse` 钩子。
 
 ## 钩子中的工具选项 {#tool-options}
 
@@ -115,10 +122,11 @@ mise 会根据这些文件判断插件类型。包含 `hooks/backend_install.lua
 ## 模块索引
 
 | 模块                           | 函数                                                                         |
-| ------------------------------ | ----------------------------------------------------------------------------- |
+| ------------------------------ | ------------------------------------------------------------------------------------------- |
 | [`http`](#http-module)         | `get`, `head`, `download_file`, `try_get`, `try_head`, `try_download_file`    |
 | [`json`](#json-module)         | `encode`, `decode`                                                            |
-| [`file`](#file-module)         | `read`, `exists`, `stat`, `list`, `glob`, `join_path`, `move`, `symlink`      |
+| [`file`](#file-module)         | `read`, `exists`, `stat`, `list`, `glob`, `join_path`, `move`, `symlink`, `mkdir`, `remove` |
+| [`checksum`](#checksum-module) | `digest`, `verify`                                                                          |
 | [`archiver`](#archiver-module) | `decompress`                                                                  |
 | [`cmd`](#command-module)       | `exec`, `stream`                                                              |
 | [`strings`](#strings-module)   | `split`, `join`, `trim`, `trim_space`, `has_prefix`, `has_suffix`, `contains` |
@@ -132,7 +140,7 @@ mise 会根据这些文件判断插件类型。包含 `hooks/backend_install.lua
 
 Lua 错误会终止钩子，mise 会将其报告为触发该钩子的操作（例如安装操作）失败。可使用 `error("message")` 抛出错误。
 
-`pcall` 可以捕获 `json`、`file`、`archiver`、`cmd`、`strings` 和 `semver` 函数抛出的错误，但不适用于 `http` 函数：即使请求本身能够成功，直接在 `pcall` 中调用这些函数，或通过传给 `pcall` 的函数间接调用，也会报错 `attempt to yield across metamethod/C-call boundary`。如果请求可能失败且有备用方案，请调用 `http.try_get`、`http.try_head` 或 `http.try_download_file`；这些函数会返回错误，而不会抛出错误。
+`pcall` 可捕获模块函数抛出的错误，包括等待请求或命令的 `http` 和 `cmd` 函数。在 `xpcall` 内调用 `http` 或 `cmd` 会报 `attempt to yield across metamethod/C-call boundary`。如果请求可能失败且有回退方案，可以使用 `http.try_get`、`http.try_head` 或 `http.try_download_file`，它们会返回错误。
 
 ```lua
 local json = require("json")
@@ -153,7 +161,7 @@ end
 | `http.try_get(...)`、`http.try_head(...)`    | `response, nil`，或网络错误时返回 `nil, message`      | 不会抛出错误                                                                     |
 | `http.try_download_file(...)`                | `true, nil`，或 `nil, message`                        | 不会抛出错误                                                                     |
 
-`headers` 为可选项。响应头名称均为小写，例如 `resp.headers["content-length"]`。如果 `path` 的上级目录不存在，`download_file` 会自动创建。
+`headers` 可省略。响应头名称统一为小写，例如 `resp.headers["content-length"]`。`download_file` 会创建 `path` 缺少的父目录。`get` 和 `try_get` 把整个响应正文放在内存中，超过 128 MiB 时会失败，因此大文件应使用 `download_file` 获取。
 
 ```lua
 local http = require("http")
@@ -180,14 +188,14 @@ if err ~= nil then
 end
 ```
 
-请求遇到暂时性故障（连接错误、超时，以及 HTTP 408、429 和 5xx 响应）时，最多会重试 `MISE_HTTP_RETRIES` 次，默认 3 次。插件的 HTTP 客户端只读取此环境变量，不会读取配置文件中的 [`http_retries`](/configuration/settings.html#http_retries) 值。请求会遵循 mise 的 [`url_replacements`](/url-replacements.html)，并为目标主机添加来自 [`netrc`](/configuration/settings.html#netrc) 的凭据。若请求发往 `api.github.com` 或 GitHub Enterprise Cloud 的 `api.*.ghe.com` 主机，且未设置 `Authorization` 请求头，mise 会添加其为 `github.com` 解析出的 [GitHub 令牌](/dev-tools/github-tokens.html)（即使目标是 `ghe.com` 主机），以及 `X-GitHub-Api-Version` 请求头。若某个 GitHub Enterprise Cloud 主机需要专属令牌，请自行设置 `Authorization`。因此，调用 `api.github.com` 的插件无需自行处理令牌，任何插件也都不需要实现重试循环。不要在 `github.com` 的发行版下载 URL 中附加 GitHub 令牌：GitHub 随后会将请求重定向到拒绝该请求的主机。
+请求遇到连接错误、超时或 HTTP 408、429 和 5xx 响应等临时故障时，最多重试 `MISE_HTTP_RETRIES` 次，默认为 3 次。插件的 HTTP 客户端只读取这个环境变量，不读取配置文件中的 [`http_retries`](/configuration/settings.html#http_retries)。请求遵循 mise 的 [`url_replacements`](/url-replacements.html)，并带上 [`netrc`](/configuration/settings.html#netrc) 中属于目标主机的凭据。替换规则将请求指向其他源时，mise 会移除传入的凭据头，并保留其余请求头。它能识别 `Authorization`、`Cookie`，以及由 `auth`、`api-key`、`token`、`secret`、`credential` 或 `session-id` 等词构成的名称，例如 `X-Api-Key` 和 `X-Auth-Token`。`X-Password` 等命名的值仍会转发，请使用 mise 能识别的请求头传递密钥。发送到 `api.github.com` 或 GitHub Enterprise Cloud 的 `api.*.ghe.com` 主机的请求如果没有 `Authorization` 头，会附加 mise 为 `github.com` 解析的 [GitHub 令牌](/dev-tools/github-tokens.html)（`ghe.com` 主机也采用这一令牌）和 `X-GitHub-Api-Version` 头。如果 GitHub Enterprise Cloud 主机需要自己的令牌，请自行设置 `Authorization`。调用 `api.github.com` 的插件无需自行处理令牌，任何插件都无需编写重试循环。请勿向 `github.com` 的发行版下载 URL 附加 GitHub 令牌，因为 GitHub 会将请求重定向到拒绝它的主机。
 
-`download_file` 不会验证下载内容。在工具插件中，应由 `PreInstall` 返回 `sha256` 或 `sha512`，而不是自行下载；这样 mise 会负责下载、验证并解压文件。在 `BackendInstall` 中下载文件的后端插件必须自行检查摘要。Lua 模块没有哈希函数，因此请通过 `cmd.exec` 调用平台的校验和工具，例如 Linux 上的 `sha256sum` 或 macOS 上的 `shasum -a 256`。
+`download_file` 不验证下载内容。工具插件可以在 `PreInstall` 返回 `sha256` 或 `sha512`，由 mise 负责下载、验证和解包。在 `BackendInstall` 中下载的后端插件必须通过 [`checksum.verify`](#checksum-module) 自行核对摘要。
 
 ## `json` {#json-module}
 
 | 函数                 | 返回值      | 失败时的行为                                                              |
-| -------------------- | ----------- | ------------------------------------------------------------------------- |
+| -------------------- | ------------- | ---------------------------------------------------------------------------------------- |
 | `json.encode(value)` | JSON 字符串 | 值包含函数，或包含下文 `null` 哨兵值以外的 userdata 时抛出错误            |
 | `json.decode(text)`  | Lua 值      | JSON 无效时抛出错误；可由 `pcall` 捕获                                     |
 
@@ -216,7 +224,7 @@ end
 ## `file` {#file-module}
 
 | 函数                     | 返回值                                            | 失败时的行为                         |
-| ------------------------ | ------------------------------------------------- | ------------------------------------ |
+| ------------------------------ | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
 | `file.join_path(...)`    | 用宿主机的分隔符连接所有非空参数                  | 不会失败                             |
 | `file.read(path)`        | 文件内容文本                                      | 文件不存在或不是 UTF-8 时抛出错误    |
 | `file.exists(path)`      | `true` 或 `false`                                 | 无法检查路径时抛出错误               |
@@ -225,6 +233,8 @@ end
 | `file.glob(pattern)`     | 与模式匹配的路径，按顺序排列                      | 模式无效时抛出错误                   |
 | `file.move(from, to)`    | 无返回值；移动文件或目录，并创建 `to` 的父目录    | 抛出错误                             |
 | `file.symlink(src, dst)` | 无返回值；创建指向 `src` 的链接 `dst`             | 抛出错误                             |
+| `file.mkdir(path)` | 无返回值，创建 `path` 和缺失的父目录 | 出错时抛出异常，例如 `path` 是文件 |
+| `file.remove(path[, options])` | 无返回值，删除文件或符号链接，设置 `{ recursive = true }` 可删除目录 | 如果 `path` 缺失，或是目录但未设置 `recursive`，则抛出异常 |
 
 相对路径会以 mise 的运行目录为基准解析，而不是以插件目录或安装目录为基准。请使用 `ctx` 中的绝对路径构造路径：
 
@@ -246,9 +256,37 @@ end
 
 `file.move` 会重命名路径，因此源和目标必须位于同一文件系统中。
 
+目录已存在时，`file.mkdir` 也会成功。`file.remove` 只删除符号链接本身，因此 `file.remove(link, { recursive = true })` 会保留其目标。`recursive = true` 会删除目录及其中全部内容，请使用 `ctx.install_path` 等 `ctx` 路径构造 `path`。
+
 `file.join_path` 不会规范化分隔符、解析 `..`、展开 `~`，也不会确保不可信路径安全。请在基准目录之后传入相对路径片段。在环境插件中，对于来自项目的路径，请使用 `ctx.config_root` 作为基准目录。
 
 `file.stat` 检查的是链接本身，而不是链接目标。返回的表包含 `size`、`is_file`、`is_dir`、`is_symlink`，以及系统支持时提供的 Unix 时间戳 `modified`、`accessed` 和 `created`。在 Unix 上，`mode` 是八进制权限字符串，例如 `"644"`；其他系统上则为 `nil`。
+
+## `checksum` {#checksum-module}
+
+| 函数                     | 返回值                                            | 失败时的行为                         |
+| ------------------------------------ | ---------------------------------- | --------------------------------------------------------------------- |
+| `checksum.digest(path[, algorithm])` | 小写十六进制格式的文件摘要 | 无法读取文件或不支持算法时抛出异常 |
+| `checksum.verify(path, expected)` | `true` | 摘要不匹配、`expected` 格式错误或文件不可读时抛出异常 |
+
+`algorithm` 可用 `sha256`（默认）、`sha512`、`sha1` 或 `md5`。`expected` 采用 `"<algorithm>:<hex digest>"` 格式，例如 `"sha256:b94d27b9…"`。由于发布的校验和文件写法各异，算法和摘要均不区分大小写。摘要不匹配的错误会显示预期值和实际值。
+
+这些函数对指定文件的字节计算哈希。请用 `http` 自行获取发布的摘要，再传给 `verify`。函数不查找、解析校验和文件，也不执行下载。
+
+```lua
+local checksum = require("checksum")
+local file = require("file")
+local http = require("http")
+
+local archive = file.join_path(ctx.download_path, "tool-1.2.3.tar.gz")
+http.download_file({ url = "https://example.com/tool-1.2.3.tar.gz" }, archive)
+
+local sums = http.get({ url = "https://example.com/tool-1.2.3.tar.gz.sha256" })
+local expected = sums.body:match("^(%x+)")
+checksum.verify(archive, "sha256:" .. expected) -- raises on a mismatch
+
+local digest = checksum.digest(archive, "sha512") -- for example, to record it
+```
 
 ## `archiver` {#archiver-module}
 
@@ -268,7 +306,7 @@ archiver.decompress("/path/to/node-v24.18.1-linux-x64.tar.gz", "/path/to/destina
 })
 ```
 
-与 mise 自身的归档解压行为相同，`strip_components = 1` 会保留归档根目录中的文件。该选项只接受 `0` 和 `1`。
+与 mise 自身解包方式相同，`strip_components = 1` 会保留位于归档根目录的文件。如果目标中已经有同名条目，或者两个条目会得到相同名称，将抛出错误并且不移动任何内容。只接受 `0` 和 `1`。
 
 ## `cmd` {#command-module}
 
@@ -293,7 +331,7 @@ end
 cmd.exec("make install", { cwd = src_dir, env = { PREFIX = install_path } })
 ```
 
-命令是 Shell 代码，而不是参数列表。mise 会在[钩子环境](#hook-environment)中使用 [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args) 或 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args) 指定的 Shell 运行命令。插入 Shell 的任何值都应加引号：直接拼入命令的工具选项可能会执行非预期命令。
+命令采用 shell 代码形式。mise 会在[钩子环境](#hook-environment)下运行它，Unix 上使用 `sh -c`，Windows 上使用 `cmd /C`，不受 [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args) 和 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args) 设置影响。请按所用 shell 的规则为插入的值加引号，因为直接拼进命令的工具选项可能使命令执行非预期操作。
 
 ### 选项 {#available-options}
 
@@ -362,7 +400,7 @@ end
 ## `strings` {#strings-module}
 
 | 函数                                                                         | 返回值                                         |
-| ---------------------------------------------------------------------------- | ---------------------------------------------- |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | `strings.split(s, sep)`                                                      | `s` 中每个 `sep` 之间的片段列表                |
 | `strings.join(list, sep)`                                                    | 将 `list` 中的值转换为字符串，并用 `sep` 拼接  |
 | `strings.trim(s, suffix)`                                                    | 删除 `s` 末尾所有重复的 `suffix`               |
@@ -385,7 +423,7 @@ strings.trim_space("  1.2.3\n")         --> "1.2.3"
 `semver` 只比较版本字符串中的数字，忽略其他内容，因此 `1.0.0-beta` 等于 `1.0.0`，`v2` 等于 `2.0.0`。缺失的版本段按 `0` 处理，因此 `1.0.0-beta.1` 大于 `1.0.0`。这并非 SemVer 优先级规则。只有工具版本为普通点分数字时才使用它；其他情况应保留发布者提供的版本列表顺序。
 
 | 函数                          | 返回值                                                     |
-| ----------------------------- | ---------------------------------------------------------- |
+| ----------------------------- | --------------------------------------------------------- |
 | `semver.compare(a, b)`        | `-1`、`0` 或 `1`                                           |
 | `semver.parse(v)`             | `v` 中的数字：`"v1.2.3-beta"` 会得到 `{ 1, 2, 3 }`          |
 | `semver.sort(list)`           | 按升序排列版本字符串后得到的新列表                         |
@@ -413,7 +451,7 @@ end)
 `html.parse(text)` 会返回一个文档。`find` 接受 CSS 选择器，包括后代选择器和属性选择器，例如 `ul.downloads a[href$='.tar.gz']`。
 
 | 方法                                       | 返回值                                                                                           |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------ |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
 | `doc:find(selector)`、`sel:find(selector)` | 匹配元素的选择结果                                                                               |
 | `sel:each(function(index, el) ... end)`    | 无返回值；为每个元素调用函数，索引从 0 开始                                                      |
 | `sel:first()`、`sel:eq(n)`                 | 第一个元素或索引从 0 开始的位置 `n` 对应元素的选择结果                                           |
@@ -470,7 +508,7 @@ mise 会缓存 `EnvKeys` 和 `BackendExecEnv` 的结果，只有依赖项发生�
 | `watch_files(paths)` | 当指定的文件或目录发生更改、新建或删除时重新运行 hook。相对路径以当前目录为基准解析，结果也仅在该目录中使用 |
 | `disable()`          | 不缓存此结果；每次都运行 hook |
 
-在其他 hook 中，这两个函数都不起作用。该模块是 mise 的扩展功能，因此若插件也要在 vfox CLI 或较旧版本的 mise 中运行，请使用 `pcall` 加载：
+在其他钩子中，这两个函数都不会执行任何操作。此模块由 mise 添加。如果插件也在 vfox CLI 上运行，请用 `pcall` 加载：
 
 ```lua
 local ok, cache = pcall(require, "mise.cache")
@@ -511,4 +549,5 @@ mise 会缓存版本列表和工具钩子返回的环境，因此钩子通常无
 - [Backend plugins](/backend-plugin-development.html)
 - [Environment plugins](/env-plugin-development.html)
 - [软件包管理器插件](/package-plugin-development.html)
+- [设置插件](/settings-plugin-development.html)
 - [Publishing plugins](/plugin-publishing.html)

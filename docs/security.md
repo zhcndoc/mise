@@ -5,7 +5,7 @@ socialDescription: "管理配置文件信任、下载验证、新版本延迟和
 
 # 安全概览
 
-mise 的每项安全控制都针对一个阶段，涵盖从加载项目配置到运行配置启动的命令。最先遇到的通常是[配置文件信任](#configuration-trust)：mise 会先征求许可，再允许运行仓库配置中的代码。
+mise 的各项安全措施分别覆盖从加载项目配置到运行命令的不同阶段。最先遇到的是[配置文件信任](#configuration-trust)，它决定仓库中的配置何时可以运行代码。
 
 ## mise 防护的风险
 
@@ -19,20 +19,33 @@ mise 的每项安全控制都针对一个阶段，涵盖从加载项目配置到
 | 任务或命令读取、写入或访问了超出所需范围的内容                          | [沙箱](/sandboxing.html)                          | 关闭；仅支持 Linux 和 macOS                                  |
 | 密钥进入了 Shell、日志或不需要它的进程                                  | [密钥](#secrets)                                  | 选择启用                                                     |
 
-每项控制措施都有各自的作用范围。信任配置不会验证上游发布内容；为任务启用沙箱，也不会在 mise 解析配置时为 mise 本身启用沙箱。
+## 威胁模型 {#threat-model}
 
-这些控制措施不会替你审核所安装的软件。工具、软件包、asdf 插件或 vfox 插件安装后，会以你的权限运行。全局和系统配置（例如 `~/.config/mise/config.toml`）归你所有，因此 mise 不会征求许可，直接信任它们。mise 本身以你的用户身份运行，且没有沙箱保护。
+- **项目配置。** mise 假定全局和系统配置由你或管理员控制。[配置文件信任](#configuration-trust)限制项目配置在未经批准时能做什么。信任项目也意味着信任它的代码，因为受信任的配置可以用你的身份运行命令。部分命令会[隐式授予信任](#implicit-trust)，CI 默认信任项目配置。如果自动化只需读取还未审查的项目配置，请使用[安全模式](#safe-mode)。
+- **工具和插件。** 请从受信任的来源选择工具、软件包、asdf 或 vfox 插件。插件和安装脚本可在安装期间以你的权限运行，无需等到你首次运行该工具。[下载验证](#download-verification)会根据后端和上游发布者提供的证据检查构件。评估发布者和软件本身的安全性仍需另行审查。
+- **运行命令。** mise 以你的用户身份运行。可选的[沙箱](/sandboxing.html)会限制通过它运行的命令所能执行的受支持操作。mise 求值配置、安装工具和运行钩子时位于沙箱外。请在无法访问常用文件或凭据的隔离环境中运行不受信任的项目或工具。
+- **资源耗尽。** mise 在授予信任前读取的输入，或来自网络的输入，不应使 mise 挂起、崩溃或无限消耗内存、磁盘或 CPU。能导致这些结果的输入属于安全缺陷。范围包括：
+  - 尚未[信任](#configuration-trust)的项目配置、`.tool-versions` 和 `mise.lock`，以及无需信任的所有 `.miserc.toml`。这包括 `cd` 到刚克隆的仓库时，[`mise activate`](/cli/activate.html) 读取的内容
+  - mise 在[安全模式](#safe-mode)下读取的任何内容
+  - 远程元数据，例如版本列表、发行 API、校验和列表、注册表模板和 OAuth 响应
+  - 下载的归档，例如解压缩炸弹或包含过多条目的归档，即使已通过[下载验证](#download-verification)
+
+  受信任的配置及其运行的工具和任务不在此范围。受信任的配置已经可以用你的身份执行命令，因而配置中的循环或大量分配属于功能缺陷。你自行选择安装的大型工具也同样不在此范围。
+
+<a id="configuration-trust"></a>
 
 ## 配置文件信任
 
 项目配置可以运行代码。模板可以调用 `exec()`，hook 和 `[env]` 指令可以运行命令或更改 `PATH` 等变量，`postinstall` 等工具选项也会运行脚本。只有配置受信任后，mise 才会加载其中可能执行这些操作的内容。
+
+<a id="what-needs-trust"></a>
 
 ### 哪些内容需要信任
 
 不含模板语法（<span v-pre>`{{`</span>、`{%` 或 `{#`）且只包含以下内容的 `mise.toml` 不需要信任即可加载：
 
 - `min_version`
-- `[tools]` 条目，其值为版本字符串或版本字符串数组，工具名称中不含选项（`"tool[opt=value]"`），且不使用 [`path:`](/dev-tools/versions.html) 版本（它会将目录加入 `PATH`，但不会安装工具）
+- 值为版本字符串或版本字符串数组的 `[tools]` 条目，且满足以下条件。工具名中没有选项（如 `"tool[opt=value]"`）。`spm:` 名称未指向 github.com 或 gitlab.com 之外主机的 URL，否则 mise 会将托管平台的令牌发给该主机。通过 `http(s)` 获取的 `npm:` tarball URL、`npm:` Git URL 或 `pypi:` Git URL 也必须位于 github.com、gitlab.com 或 bitbucket.org，否则 mise 或 Git 会发送对应主机的 `~/.netrc` 或 Git 凭据助手中的登录信息。不使用将目录直接加入 `PATH` 的 [`path:`](/dev-tools/versions.html) 版本，也不使用可指定托管平台任意提交的 `ref:` 或 `rev:` 版本（如来自 fork 的拉取请求）。`tag:` 和 `branch:` 版本无需授予信任即可加载
 - `[tasks]`, as long as no task lists `secrets`
 
 Anything else needs trust, including tool option tables, `[env]`, `[hooks]`,
@@ -41,12 +54,12 @@ config that is not trusted, so a repository cannot change mirrors, build
 commands or other settings before you trust it. Other files follow the same
 idea:
 
-- `.tool-versions` 仅在包含模板语法、内联工具选项（例如 `node[postinstall=...] 24`）或 `path:` 版本时需要信任。
-- `.nvmrc` 等惯用版本文件仅在包含 `path:` 版本时需要信任。
-- 项目的 [`mise.lock`](/dev-tools/mise-lock.html) 会与配置一起读取。在配置受信任前，锁文件只能固定版本和校验和：如果条目将工具锁定到不同于工具键或注册表所选的后端，或添加了选项，mise 会忽略该条目；下载仍会使用后端通常采用的位置，而非锁文件中的 URL 和依赖图。
+- `.tool-versions` 只有在包含模板语法、`node[postinstall=...] 24` 等行内工具选项、上述需要信任的工具名，或 `path:`、`ref:` 或 `rev:` 版本时才需要信任。
+- `.nvmrc` 等惯用版本文件只在包含 `path:`、`ref:` 或 `rev:` 版本时需要授予信任。
+- 项目的 [`mise.lock`](/dev-tools/mise-lock.html) 会随配置一起读取。配置受信任前，锁文件只固定版本和校验和。如果条目指定的后端不同于工具键或注册表选定的后端、添加了选项，或锁定了 `ref:` 或 `rev:` 版本，mise 会忽略该条目，并从后端的常规位置下载，跳过锁文件中的 URL 和依赖图。
 - 任务文件（包括 [`task_config.includes`](/tasks/task-discovery.html) 中的 TOML 文件）仅在包含模板语法或列出 `secrets` 时需要信任。`mise lock` 解析带选项的任务工具前仍会询问信任，与工具选项表相同。
 - [工具桩](/dev-tools/tool-stubs.html)无需信任即可运行，因为运行它本身就代表你已批准。`mise lock` 也会读取 `mise.lock` 的 `tool-stubs` 列表中的工具桩，此时项目配置必须受信任。在安全模式下，这些工具桩的选项不会生效。
-- [`.miserc.toml`](/configuration.html#miserc) 无需信任。它只保存用于选择要加载哪些配置文件的早期设置，mise 会从当前目录向上查找它。项目的 `env` 列表可以添加环境，但不能删除或重排全局或系统 `miserc.toml` 选择的环境。项目环境排在全局环境之后，并会覆盖它们，因此全局环境只能保护项目配置无法设置的选项，例如 `paranoid`。项目文件能设置的其他键会影响加载哪些项目文件，以及 mise 向上查找配置的范围，但无法隐藏全局或系统配置。全局和系统 `conf.d` 片段只遵循各自的 `env_conf_d`。项目 `.miserc.toml` 中的模板看不到环境变量，只能使用 `if` 语句和少量函数及过滤器，因此无法泄露环境或让 mise 卡住；详见[.miserc.toml 中的模板](/templates.html#miserc-template-support)。
+- [`.miserc.toml`](/configuration.html#miserc) 无需授予信任。它只保存决定加载哪些配置文件的早期设置，mise 会从当前目录向上查找它。项目的 `env` 列表可以添加环境，但无法删除全局或系统 `miserc.toml` 选择的环境，也无法重新排序。项目环境在全局环境之后加载并可以覆盖它，因此全局环境只能保护项目配置无法设置的值，例如 `paranoid`。项目添加或打开的环境只选择项目文件，不会选择全局或系统的 `config.<env>.toml`。项目文件能设置的其他键决定加载哪些项目文件以及向上搜索到哪里，无法隐藏全局或系统配置。项目的 `ignored_config_paths` 只能向继承的列表追加条目，因此位于忽略路径下的项目仍会被忽略。环境名只能使用字母、数字、`_`、`-` 和 `.`，无法通过 `{{ mise_env }}` 将 shell 或模板语法带入受信任配置。覆盖文件名必须是以 `.toml` 或 `tool-versions` 结尾的文件名，无法让 mise 将 `~/.netrc` 等文件用作配置。全局和系统 `conf.d` 片段只遵循全局和系统的 `env_conf_d`。项目 `.miserc.toml` 中的模板看不到环境变量，只能使用 `if` 语句和少量函数与过滤器，从而避免泄露环境或使 mise 挂起。详见 [.miserc.toml 中的模板](/templates.html#miserc-template-support)。
 
 无需信任即可加载的任务，在实际运行前不会执行任何内容。项目受信任前，Shell 补全不会运行任务参数 usage spec 中可指定的命令，包括 `complete run=`、`complete delegate=`、`choices run=` 和 `mount`。
 
@@ -58,11 +71,8 @@ trust.
 
 When a command needs a config that is not trusted:
 
-- In a terminal, mise asks
-  `mise config files in <dir> are not trusted. Trust them?` with Yes, No and
-  All, where All answers yes to every prompt in that command. No adds the
-  directory to an ignore list, and mise skips that config without asking again
-  until you run `mise trust` on it.
+- 在终端中键入命令会直接信任配置目录，像 `mise trust` 一样记录信任，并显示 ``mise trusted <dir> because you ran a mise command there. Undo with `mise untrust <file>`.``<!-- cli: skip -->。适用条件见[在终端中键入命令](#typed-in-a-terminal)。
+- 其他情况下，如果标准输入和标准错误均为终端，mise 会询问 `mise config files in <dir> are not trusted. Trust them?`<!-- cli: skip -->，选项为 Yes、No 和 All。All 会同意当前命令中的所有后续提示。No 会将目录加入忽略列表。此后，mise 会直接跳过该配置，直至对它运行 `mise trust`。
 - Without a terminal, such as in a script or an editor extension, mise cannot
   ask, so the command fails with
   [`Config files in <path> are not trusted`](/errors.html#untrusted-config).
@@ -77,14 +87,23 @@ current directory up. A config that needs no trust still shows as `untrusted`.
 
 ### Implicit trust
 
-Some commands trust the config they load without asking, because running them
-is already a decision to run the project's code. In normal mode outside CI,
-these are `mise run`, task shorthand such as `mise build`, `mise install`,
-`mise exec`, `mise watch`, and `mise daemons start`, `restart` and `register`.
-它们会记录所加载的每个非全局配置的信任状态，包括上级目录中的配置，效果与运行 `mise trust` 相同。忽略列表中的配置仍会被忽略。此类命令仅请求自身帮助（例如 `mise run --help`）时不会记录信任；mise 代你启动的命令也不会记录，例如 shim 为工具运行的 `mise x`，或任务 hook 运行的 `mise run`。
+有些命令会直接信任加载的配置，因为运行它们已经表示要执行项目代码。在 CI 之外的普通模式中，包括 `mise run`、简写 `mise <task>`、`mise install`、`mise exec`、`mise watch`，以及 `mise daemons start`、`restart` 和 `register`。它们像运行 `mise trust` 一样，为其加载的每份非全局配置记录信任，包括父目录中的配置。忽略列表中的配置仍会跳过。请求命令本身的帮助（如 `mise run --help`）不会记录信任。mise 代你启动的命令也不会，例如 shim 运行工具时的 `mise x`、任务钩子或 [`watch_files`](/hooks.html#watch-files-hook) 任务调用的 `mise run`、[MCP 服务器](/mcp.html)运行的任务，以及 `mise run --at` 在其他修订版上启动的运行。
 
 mise also trusts a config file when it writes one, for example with
 [`mise use`](/cli/use.html) 或 [`mise set`](/cli/set.html)。信任范围覆盖该文件的整个配置根目录，因此如果其中还有其他配置文件尚未受信任（例如 `mise.local.toml` 或 `mise.staging.toml`），mise 会像加载该文件时一样先询问信任。在安全模式下，写入操作不会记录信任。
+
+### 在终端中键入命令 {#typed-in-a-terminal}
+
+除了隐式信任命令外，如果以下条件都满足，在不受信任的项目里键入其他 mise 命令（如 `mise ls` 或 `mise env`）也会直接信任该项目：
+
+- 标准输入、标准输出和标准错误均为终端。输出被捕获时仍会询问，例如提示符中的 `$(mise env)`，或 shell 启动文件中的 `eval "$(mise env)"`。
+- 偏执模式的 `config` 类别已关闭。
+- mise 不是作为 shim、shim 调用的 `mise x`、[工具桩](/dev-tools/tool-stubs.html)、shell 补全，或输入错误时的命令未找到处理器运行。通过 shim 或工具桩运行工具不属于 mise 命令。
+- 在 Linux、macOS 等 Unix 系统上，你必须拥有配置文件和所在目录，以及该目录下信任范围内的其他配置文件（含其他 `MISE_ENV` 文件，如 `mise.prod.toml`），还有到这些文件之间的每一级目录。上述任何一项若为符号链接，你还必须拥有其目标。如果共享目录中的某份配置是另一账户留下的，例如与你的 `mise.toml` 并存的 `.config/mise.toml`，仍会询问。如果符号链接目标或解析途中经过的链接位于既不属于你也不属于 root 的目录下，或位于其他账户可写且未像 `/tmp` 一样设置粘滞位的目录下，也会询问。这些账户可能在记录信任后替换目标或改变链接指向。Windows 不检查所有权。
+
+mise 无法区分你键入的命令和程序在同一终端启动的命令。因此，如果从终端启动脚本或 Makefile 目标，而其中 mise 命令的标准输入、标准输出和标准错误仍连接该终端，也会自动信任项目。使用偏执模式的 `config` 类别可关闭这一行为。
+
+mise 会像 `mise trust` 一样信任配置目录，并为每个目录打印一次 ``mise trusted <dir> because you ran a mise command there. Undo with `mise untrust <file>`.``<!-- cli: skip -->，可用 `--quiet` 隐藏。`<file>` 是其所在目录获得信任的配置文件。不带此参数的 `mise untrust` 只作用于最近的配置。mise 按 `mise activate` 设置的 shell 给 `<file>` 加引号。如果未激活，mise 无法判断你使用的 shell。路径无需加引号时会直接显示 `<file>`，否则会显示路径并提示按当前 shell 的规则引用。若项目设置随后加载失败，mise 会撤销信任记录并报告设置错误，因为包括 `mise untrust` 在内的后续命令也会卡在该设置。忽略列表或 `ignored_config_paths` 下的目录仍会被忽略，shell 激活仍会跳过未受信任的配置。只有偏执模式可关闭终端命令的这项行为。
 
 ### CI and `--yes`
 
@@ -114,7 +133,9 @@ mise trust --ignore            # never load this config
 the [state directory](/directories.html). See [`mise trust`](/cli/trust.html)
 for every flag.
 
-信任记录使用解析后的路径。如果符号链接配置（例如由 GNU Stow 安装的配置）在运行 `mise trust` 后仍显示为不受信任，请信任实际文件路径。
+[conf.d 目录](/configuration.html#conf-d-folders)和 `.config/mise` 是项目内独立的配置根目录。`mise trust --untrust` 和 `mise trust --ignore` 指定目录或省略路径时，会作用于项目及其各个此类根目录。忽略项目时，其嵌套根目录也会被忽略，包括之后添加的目录。若只想处理某文件对应的根目录，请指定文件。例如，`mise untrust mise.toml` 会保留单独信任过的嵌套根目录。
+
+mise 通过项目内符号链接访问的配置仍属于该项目，例如通过链接访问的 `mise.toml`、`conf.d`、`.mise` 或 `.config`。信任项目时，这些配置也获得信任。仅信任链接指向的文件或目录无效。在项目内运行 `mise trust` 即可授予信任。偏执模式按文件内容批准，会拒绝这种配置并报错。可将链接替换为副本，或将项目加入 `trusted_config_paths`。全局配置中的链接由你管理，不受影响。
 
 ### 按路径设置信任
 
@@ -124,11 +145,7 @@ for every flag.
   trusts configs under these paths without a prompt, including projects you
   create there later. It overrides the ignore list, and `["/"]` trusts
   everything. It is global-only.
-- [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)
-  stops configs under these paths from loading. It overrides
-  `trusted_config_paths` and `mise trust`. mise reads it before it looks for
-  config files, so set it in a [`.miserc.toml`](/configuration.html#miserc) or
-  in `MISE_IGNORED_CONFIG_PATHS`。项目的 `.miserc.toml` 不能忽略全局或系统配置。
+- [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths) 阻止加载指定路径下的配置。它优先于 `trusted_config_paths` 和 `mise trust`。mise 查找配置前会读取此设置，请在 [`.miserc.toml`](/configuration.html#miserc) 或 `MISE_IGNORED_CONFIG_PATHS` 中配置。项目的 `.miserc.toml` 无法忽略全局或系统配置，也只能向继承列表追加条目，不能移除全局、系统或父目录中设置的条目。
 
 ```toml
 # ~/.config/mise/config.toml
@@ -138,15 +155,29 @@ trusted_config_paths = ["~/src/work"]
 
 ### 单仓库根目录
 
-普通模式下，信任包含 `monorepo_root = true` 的配置，也会信任其目录下的所有配置文件，因此应将子项目配置一并纳入仓库审核。详见 [Monorepo 任务](/tasks/monorepo.html)。偏执模式下，信任根配置只会信任该文件本身。
+普通模式下，信任带有 `monorepo_root = true` 的配置也会信任其目录下的所有配置文件，因此审查仓库时应包含子项目配置。只有根配置受信任时，这些配置才随之受信任。如果在根目录运行 `mise trust --ignore`，或原本覆盖该目录的 `trusted_config_paths` 条目已移除，子项目就需要重新单独授予信任。详见 [Monorepo 任务](/tasks/monorepo.html)。对某个子项目使用 `mise trust --ignore` 后，即使根目录已受信任，该子项目也保持忽略状态。mise 不会加载其配置或列出其任务，授予根目录信任的命令也不会清除此忽略项。在偏执模式下，信任根配置只信任该文件。
 
-普通模式下，信任包含 `monorepo_root = true` 的配置，也会信任该目录下的所有配置文件，因此应将子项目配置一并纳入仓库审核。子项目配置只有在根配置仍受信任时才保持受信任：对根目录运行 `mise trust --ignore`，或移除覆盖该目录的 `trusted_config_paths` 条目后，子项目配置需要重新单独信任。详见[Monorepo 任务](/tasks/monorepo.html)。偏执模式下，信任根配置只会信任该文件本身。
+在尚未信任的 monorepo 根目录或其子项目中，[在终端中键入命令](#typed-in-a-terminal)也会按此方式信任根目录。因此，该信任涵盖所有子项目的配置，包括之后添加的配置。所有权检查仅检查根目录自身的配置文件。使用共享检出目录时，任何对这棵目录树有写权限的用户都可添加子项目配置，该配置会随根目录获得信任并直接加载。
+
+即使根目录暂未受信任，这种行为也仍会发生。即便在子项目运行过 `mise trust`，下一条在其中键入的命令也会信任其上方尚未受信任的根目录，并打印通知。要排除根目录，可对其配置运行 `mise trust --ignore`，然后逐一指定要批准的子项目配置路径运行 `mise trust`，例如 `mise trust app/mise.toml`。如果省略路径，`mise trust` 会选取最近的未受信任配置。子项目受信任后，该配置可能就是已忽略的根配置。也可以开启偏执模式的 `config` 类别。此时键入的命令会再次询问，而信任根配置时只信任该文件。
+
+### Git worktree {#git-worktrees}
 
 链接的 Git worktree 中的配置，如果主 checkout 中相同路径的配置已受信任，也会被信任。在 worktree 中运行 `mise trust --untrust` 时，mise 会警告该文件仍因上述原因保持受信任；如要阻止加载，请在该 worktree 中运行 `mise trust --ignore`。偏执模式不会在 worktree 之间共享信任状态。
 
 <a id="safe-mode"></a>
 
 仓库必须将工作树登记在其当前路径下：如果 `.git` 文件只指向仓库中的某个工作树，就不会共享信任状态。手动移动工作树后，请运行 `git worktree repair`。主 checkout 中的路径若本身是符号链接，或位于符号链接之下，也不会共享信任；请直接信任该工作树的配置。
+
+要在仓库的所有检出目录中信任某项配置，可在其中任意一个目录运行 `mise trust --worktrees`。没有主检出目录的裸仓库也可通过这种方式让多个 worktree 共享信任。它覆盖主检出目录以及当前和未来的链接 worktree 中相同相对路径下的配置。worktree 中其他路径的配置仍需单独信任。
+
+```sh
+git -C ~/src/app.git worktree add ~/work/feature-x
+cd ~/work/feature-x
+mise trust --worktrees
+```
+
+信任授权以仓库的 Git 目录为键，保存在 mise 的信任存储中，复制仓库不会复制授权。`mise trust --untrust --worktrees` 可移除授权。在某个 worktree 中运行 `mise trust --ignore` 仍可阻止在其中加载配置。偏执模式不接受 `--worktrees`。
 
 ## Safe mode
 
@@ -170,10 +201,13 @@ These fail with `<operation> is disabled in safe mode (MISE_SAFE=1)`:
 
 - 任何配置中的模板函数 `exec()`、`read_file()`、`read_json()`、`read_yaml()`、`read_toml()`、`get_env()`，过滤器 `hash_file`、`file_size`、`last_modified`、`canonicalize`，以及测试 `dir`、`file`、`exists`。
 - Running tasks.
-- 工具选项 `postinstall` 和 `install_env`，以及 `spm:` 后端的 `install_command`。
+- 工具选项 `postinstall`、`install_env`，以及 `spm:` 后端的 `install_command`。`mise lock` 不会为设置了 `install_env` 的 `pypi:` 工具运行 uv，而会发出警告，仅锁定工具版本并跳过[依赖图](/dev-tools/mise-lock.html#dependency-graphs)。
+- 项目配置或项目任务声明的 `http:` 工具所用的 `version_expr`、`version_date_expr`、`version_date_next_expr` 和 `checksum_expr`，因为表达式的内存占用和运行时间没有限制。注册表为工具设置的表达式仍会运行，仅由全局或系统配置声明的工具也仍会运行其表达式。
 - asdf plugin scripts, so tools from the `asdf:` backend cannot list or install
   versions.
 - 发往 S3 的请求会使用你的 AWS 凭据签名，因此 `s3:` 后端的工具无法列出或安装版本。
+- 读取 `http:` 工具的 `file://` `url` 指定的本地文件，因而这种工具无法安装或锁定。只有全局或系统配置请求该工具且没有项目配置声明它时才可使用。否则，`mise lock` 记录的校验和可能暴露项目之外文件的内容。
+- 获取以 `npm:` tarball URL 或以 `http(s)` 访问的 `npm:` 或 `pypi:` Git URL 命名，且位于 github.com、gitlab.com 或 bitbucket.org 之外主机的工具。只有全局或系统配置请求该工具且没有项目配置声明它时才允许，因为 mise 或 Git 会发送 `~/.netrc` 和 Git 凭据助手中该主机的登录信息。
 - Installing plugins. vfox plugins that are already installed or built in still
   run, because the operator chose them.
 - mise secrets: `[secrets]` sources, `mise secrets ls`, tasks that list
@@ -190,19 +224,25 @@ These are skipped without an error, so resolution commands keep working:
 - Project `[env]`, `[vars]` and environment directives such as `_.path` and
   `_.file`.
 - 项目中的 `path:` 工具版本，以及指向此类版本的项目 `[tool_alias]` 版本。
-- 模板无法访问运行 mise 的进程环境：全局和系统配置文件之外的模板中，`env` 为空，因此仓库不能将你的凭据写入 mise 请求的 URL、`mise.lock` 或命令输出。模板读取没有 `default` 的变量时会失败，与变量未设置时相同。此规则也适用于项目 `.miserc.toml`。之后由后端渲染全局或系统配置中的工具选项时（包括全局 `[tool_alias]`），仍可访问 `env`。
+- 在模板中读取 mise 进程的环境。在全局和系统配置文件之外的模板中，`env` 为空，仓库因而无法将凭据放入 mise 请求的 URL、`mise.lock` 或命令输出。`vars` 在这里也为空，因为安全模式下只剩你的变量，也就是全局和系统的 `[vars]` 及 `mise vars` 保存的回答。模板读取没有 `default` 的变量会失败，与未设置变量时相同。这也适用于项目的 `.miserc.toml`。全局或系统配置中的工具选项（包括全局 `[tool_alias]`）、其声明的任务和 dotfiles，以及全局或系统 `tasks` 目录中的文件任务仍可使用 `env` 和 `vars`。使用 `extends` 继承模板的任务则不可用。
 - `_.source` in every config, including global config.
+- mise 通过搜索找到的环境文件，包括相对 [`env_file`](/configuration/settings.html#env_file) 名称在工作目录或父目录中匹配的文件，以及全局 `_.file` 条目用 `find_up = true` 或通配模式找到的文件。这包括 `~/.env` 等仓库外文件和已授予信任的文件。绝对路径的 `env_file`，或指定单个文件的全局 `_.file`，仍可加载。偏执模式的 `env_files` 类别开启时，其中仅绝对路径的 `env_file` 需要批准。
 - Project `[shell_alias]`.
 - 项目任务 usage spec 中由 Shell 补全运行的命令。
 - 项目 `[wrappers]` 和 `rust` 工具的 `mr_boxington` 选项。
-- 项目配置选择的主机不会使用你的凭据：项目 `api_url` 不会获得 GitHub、GitLab 或 Forgejo 令牌（除非全局配置指定了相同主机）；项目配置声明的工具也不会获得 `~/.netrc` 中针对其 `url`、`checksum_url`、`version_list_url`、`version_date_url` 或 `api_url` 所指主机的凭据。全局和系统配置中的工具仍可使用这些凭据。因此，项目指向私有代码托管服务或文件服务器时，无法在该处列出或下载版本。
+- 在 vfox 插件的环境钩子中读取由项目配置声明的工具选项，以及使用当前目录。钩子会在主目录中执行命令，因此 `pipenv` 和 `poetry` 插件不会激活虚拟环境。在安全模式之外，如果尚未信任当前目录，也采用同样的行为。详见[钩子环境](/plugin-lua-modules.html#hook-environment)。
+- 向项目配置选择的主机提供你的凭据。项目的 `api_url` 不会获得 GitHub、GitLab 或 Forgejo 令牌，除非全局配置指定了相同协议、主机和端口，或者目标是托管平台自有的 HTTPS 公共 API（GitHub 的 `github.com` 和 `api.github.com`，GitLab 的 `gitlab.com`，Forgejo 的 `codeberg.org`）。项目配置声明的工具不会获得 `~/.netrc` 凭据。这包括它的 `url`、`checksum_url`、`version_list_url`、`version_date_url` 或 `api_url` 指定的主机，以及这些地址的响应指向的主机，例如发行版资源链接所在的主机。全局和系统配置中的工具仍可使用各自的凭据。因此，项目指向私有托管平台或文件服务器时无法列出或下载版本。你的[URL 替换规则](/url-replacements.html)将请求发送到另一主机时，因为主机由你选择，项目工具仍可采用镜像的 `~/.netrc` 登录信息，除非项目配置本身就指定了镜像主机。
+  mise 通常会向 GitHub API 或 `raw.githubusercontent.com` 的请求附加 GitHub 令牌，但对项目工具 URL 选项指定的主机会跳过，使项目指定的 URL 无法借此读取私有仓库的文件。
+  全局 `[tool_alias]` 定义的 `http:` 工具的 `headers` 与同时定义的选项一起使用。如果项目中的同一工具条目设置了自己的选项（如 `version_list_url`），这些请求头均不会传入。
 - 如果全局配置声明了某个工具，项目就不能为它设置 `[tool_alias]`，以免仓库将你的工具指向其他后端、选项或版本。
 - 项目[延迟安装工具](/dev-tools/shims.html#lazy-tools)：mise 不会为其命令写入 shims，也不会在首次使用时安装它们。
 - Project `[settings]`, so a repository cannot turn off verification or redirect
   a backend.
+- `packslip:` 后端的 [`trust = "vendor"`](/dev-tools/backends/packslip.html#trust) 选项，除非全局或系统配置的 `[tools]` 条目为同一工具设置了它。这样，仓库无法让发行版绕过你要求的 [`packslip.stampers`](/configuration/settings.html#packslip.stampers) 检查。此规则也适用于在命令行上指定的工具。
 - Remote `include` entries in project config, which mise does not fetch.
 - 项目配置中的远程任务文件（`file = "https://…"` 或 `git::…`）。其任务仅根据 TOML 内容列出。
 - 项目 `[deps]`，因此 `mise deps` 和 `mise exec` 不会运行仓库的依赖提供程序；全局和系统配置中的提供程序仍会运行。
+- 项目的 `[oci]`。仓库无法让 [`mise oci`](/dev-tools/mise-oci.html) 通过 `[[oci.copy]]` 将构建主机中的文件复制到镜像，或使用你的注册表凭据拉取基础镜像。`mise oci` 会列出跳过的文件。`--from`、`--copy` 和通过 `--include-global` 加载的全局 `[oci]` 仍然生效。
 - Project daemon declarations. Daemons also do not start or stop when you change
   directories.
 - Project `[bootstrap]`, `[dotfiles]` and `[dotfile_groups]`, and the
@@ -244,29 +284,25 @@ mise tool jq
 ```
 
 | 后端或工具                  | 检查项目                                                                                                                                     | 设置和选项                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `aqua:`                     | Checksums, Cosign and Minisign signatures, SLSA provenance and GitHub artifact attestations, as the aqua registry declares them for the tool | [`aqua.cosign`](/configuration/settings.html#aqua.cosign), [`aqua.minisign`](/configuration/settings.html#aqua.minisign), [`aqua.slsa`](/configuration/settings.html#aqua.slsa), [`aqua.github_attestations`](/configuration/settings.html#aqua.github_attestations)                                                                                            |
 | `github:`                   | GitHub artifact attestations when a github.com release publishes them; SLSA provenance when the tool names its signer                        | [`github.github_attestations`](/configuration/settings.html#github.github_attestations), [`github.slsa`](/configuration/settings.html#github.slsa), and the [`github_attestations`](/dev-tools/backends/github.html#github-attestations) and [`slsa_signer_identity`](/dev-tools/backends/github.html#slsa-signer-identity-and-slsa-signer-issuer) tool options |
 | `packslip:`                 | A signed release manifest, artifact digests and a pinned signer; see [verification and policy](/dev-tools/packslip-verification.html)        | [Tool options](/dev-tools/backends/packslip.html#tool-options)                                                                                                                                                                                                                                                                                                  |
 | Node.js                     | `SHASUMS256.txt` 中的校验和及其 OpenPGP 签名；非官方构建除外，其他发布必须提供签名 | [`node.verify`](/configuration/settings.html#node.verify)、[`node.gpg_verify`](/configuration/settings.html#node.gpg_verify) |
-| `npm:`                      | 选择启用，仅适用于内置 aube：如果工具自身的软件包发布了 Sigstore 来源证明，则进行验证 | [`npm.provenance`](/configuration/settings.html#npm.provenance) |
+| `npm:` | 工具软件包发布的 Sigstore 来源证明。仅支持内嵌 aube 包管理器，且不适用于直接从下载归档进行的未锁定安装（[详情](/dev-tools/backends/npm.html#provenance)） | [`npm.provenance`](/configuration/settings.html#npm.provenance) |
+| Go、Deno 和 Bun | 各发行版发布的 SHA-256 校验和 | [`go.skip_checksum`](/configuration/settings.html#go.skip_checksum)，适用于 Go |
 | Swift on Linux              | OpenPGP signatures                                                                                                                           | [`swift.gpg_verify`](/configuration/settings.html#swift.gpg_verify)                                                                                                                                                                                                                                                                                             |
 | Zig                         | Minisign signatures, always                                                                                                                  | None                                                                                                                                                                                                                                                                                                                                                            |
 | Precompiled Ruby and Python | GitHub artifact attestations                                                                                                                 | [`ruby.github_attestations`](/configuration/settings.html#ruby.github_attestations), [`python.github_attestations`](/configuration/settings.html#python.github_attestations)                                                                                                                                                                                    |
 
-这些检查默认开启，`npm:` 检查除外，它需要选择启用。将全局
-[`github_attestations`](/configuration/settings.html#github_attestations) or
-[`slsa`](/configuration/settings.html#slsa) setting to `false` turns that check
-off for the `aqua:` and `github:` backends. For precompiled Python and Ruby,
-`github_attestations` is only the default, and an explicit
-`python.github_attestations` or `ruby.github_attestations` overrides it.
+这些检查默认开启。将全局 [`github_attestations`](/configuration/settings.html#github_attestations) 或 [`slsa`](/configuration/settings.html#slsa) 设为 `false`，会关闭 `aqua:` 和 `github:` 后端的对应检查。对于预编译 Python 和 Ruby，`github_attestations` 只是默认值，可以由明确设置的 `python.github_attestations` 或 `ruby.github_attestations` 覆盖。
 
 mise verifies OpenPGP, Cosign, Minisign, SLSA and attestations itself, so it
 needs no `gpg`, `cosign` or `gh` executable. If a check fails, read the
 underlying error before you turn a setting off; see
 [checksum errors](/errors.html#checksum-mismatch).
 
-[`lockfile`](/dev-tools/mise-lock.html#provenance-and-security) 会记录校验和及 mise 验证过的来源证明，后续安装会复用该结果，而不再重复检查。设置 [`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance) 或启用[偏执模式](/paranoid.html)，可在每次安装时重新验证。两者都不会重新检查已安装的工具。`npm:` 来源证明检查不会记录到锁文件中，因此启用 [`npm.provenance`](/configuration/settings.html#npm.provenance) 后，每次安装该工具时 mise 都会验证。
+[锁文件](/dev-tools/mise-lock.html#provenance-and-security)记录校验和及 mise 已验证的来源证明，后续安装可复用结果。若要每次安装都重新验证，请设置 [`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance) 或开启[偏执模式](/paranoid.html)。这两种方式均不会重新检查已经安装的工具。`npm:` 的来源证明检查不会复用锁文件中的结果。它在上表列出的情况下每次安装都运行。锁文件记录证明所指的仓库，后续安装该版本时也必须证明来自同一仓库。详见 [npm 来源证明](/dev-tools/backends/npm.html#provenance)。
 
 mise checks its own releases too: `mise self-update` verifies each release's
 signature before it replaces the binary. See
@@ -288,7 +324,7 @@ minimum_release_age = "7d" # raise the default 24h delay to 7 days
 
 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 接受相对时长（`7d`、`6mo`、`1y`）和日期（`2024-06-01`、`2024-06-01T12:00:00Z`）。设置为 `0s` 可关闭延迟。
 
-### 哪些后端默认启用
+### 各后端的时长限制适用范围 {#which-backends-have-a-default}
 
 未显式配置时，mise 会对所有后端应用 24 小时默认延迟。可使用 [`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes) 排除某个工具或后端。
 
@@ -297,17 +333,23 @@ minimum_release_age = "7d" # raise the default 24h delay to 7 days
 | 能力                                              | 后端                                                                                                                            |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
 | 筛选工具自身的版本                                | 会报告发布日期的后端，例如 `aqua:`、`cargo:`、`github:`、`gitlab:`、`go:`、`npm:`、`pypi:` 和大多数内置工具                     |
-| 筛选安装时解析的依赖                              | `npm:` 和 `pypi:`（`pipx:` 是别名）                                                                                              |
+| 筛选安装时解析的依赖 | `conda:`、`npm:` 和 `pypi:`（`pipx:` 是其别名） |
 
-没有发布日期的版本不会被筛选。安装这类版本时，mise 会警告它无法检查截止时间，因此该版本并未被延迟；可改用会报告发布日期的后端，或排除该工具以关闭警告。其他后端可以延迟工具自身的版本，但无法延迟安装器或编译器获取的依赖。有关如何将时长限制传递给软件包管理器，请参阅 [npm](/dev-tools/backends/npm.html) 和 [PyPI](/dev-tools/backends/pypi.html) 后端页面。
+没有发布日期的版本不会被筛掉。mise 安装这些版本时会发出警告，说明无法检查截止条件，该版本未受时长限制。可以换用报告日期的后端，或将工具排除在限制之外以消除警告。
+
+从 Git 标签而非发行版获得的版本（如使用 `github_tag` 版本来源的 `aqua:` 软件包），以带标签提交的提交者日期为准。这个日期由推送标签的人设置，因此添加到较旧日期提交的新标签会立即满足时间要求。若不想自动选用新标签，请先审查版本，再固定到精确版本或记录到 [`mise.lock`](/dev-tools/mise-lock.html)。
+
+`conda:`、`npm:` 和 `pypi:` 之外的后端可以按时长限制工具自身的版本，但无法限制其安装器或编译器所获取的依赖。[npm](/dev-tools/backends/npm.html) 和 [PyPI](/dev-tools/backends/pypi.html) 后端页面说明如何将截止条件传给包管理器。`conda:` 解析环境时会排除截止时间后发布的软件包，因此，旧版本工具或依赖的新构建也会受限制。软件包的发布日期为频道将它编入索引的日期，频道未记录时则使用构建者记录的构建时间。两者均无时仍保留软件包。
 
 ### 时长限制的适用范围
 
 mise 在必须选择版本时（例如处理 `node@24` 这样的前缀请求或 `latest`）会应用时长限制。以下版本不会被筛选：
 
-- 明确指定的版本，例如 `node@24.0.0`。
+- 精确版本，例如 `node@24.0.0`。`conda:` 是例外，因为精确版本并未指定构建。其解析过程仍会排除截止时间后发布的构建和依赖，没有更早的可用解时会失败。
 - [`mise.lock`](/dev-tools/mise-lock.html) 中记录的版本。这样，已审核的版本选择在延迟窗口内仍可复现。`npm:` 和 `pypi:` 仍会对锁文件未记录的传递依赖应用时长限制。
 - 已安装且符合请求的版本。时长限制只约束 mise 下载哪些新版本，不会停用已有版本。若要重新检查已安装版本是否符合时长限制，需在 `mise lock` 中显式配置该时长，而不能依赖默认值。
+
+同一个版本可以有两种标签写法，例如 `2.0.0` 和 `v2.0.0`。对于 `github:`、`gitlab:` 和 `forgejo:` 工具，按截止条件选中的版本会从该版本早于截止时间的发行版安装。如果 mise 只能找到更晚发布的发行版，安装会失败。
 
 对于 `packslip:` 工具，mise 会将时长限制与已验证的发布透明日志时间进行比较；详见 [packslip 验证](/dev-tools/packslip-verification.html#minimum-release-age)。安装脚本和 `mise self-update` 会对 mise 自身的发布版本应用独立延迟，参见[安装器选项](/installing-mise.html#installer-options)和[更新 mise](/installing-mise.html#updating)。
 

@@ -67,8 +67,6 @@ wanted_by = ["graphical-session.target"]
 ## 按计划运行
 
 设置任意定时器键后，该条目会生成 `.timer` 单元。请为要执行的工作配置一个服务条目，并使用 `unit` 让定时器指向该服务：
-
-含有 timer 键的条目会被渲染为 `.timer`，而不是 `.service`。例如：
 ```toml
 [bootstrap.linux.systemd.units.backup]
 type = "oneshot"
@@ -199,7 +197,7 @@ mise bootstrap linux systemd-units apply --yes       # 无需提示直接应用
 | `exec_start_post`   | `ExecStartPost`    | 列表；按顺序逐行写入                           |
 | `exec_stop`         | `ExecStop`         |                                              |
 | `exec_stop_post`    | `ExecStopPost`     | 列表；按顺序逐行写入                           |
-| `type`              | `Type`             | 例如 `"oneshot"`                              |
+| `type` | `Type` | 服务类型，见下文 |
 | `remain_after_exit` | `RemainAfterExit`  |                                              |
 | `timeout_start_sec` | `TimeoutStartSec`  |                                              |
 | `timeout_stop_sec`  | `TimeoutStopSec`   |                                              |
@@ -216,6 +214,15 @@ mise bootstrap linux systemd-units apply --yes       # 无需提示直接应用
 | `standard_error`    | `StandardError`    |                                              |
 
 在 `exec_*` 键中，开头的 `~` 或 `~/` 会展开为 home 目录，并保留路径前的 systemd 命令前缀。因此，`exec_start_pre = ["-~/bin/check"]` 会从 home 目录运行一个可选检查。
+
+`type` 采用 systemd 的服务类型之一：`"simple"`、`"exec"`、`"forking"`、`"oneshot"`、`"dbus"`、`"notify"`、`"notify-reload"` 或 `"idle"`。mise 会将这个值原样写入单元。[systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Type=) 解释了各类型的含义。省略 `type` 时 systemd 使用 `simple`。
+
+`"dbus"` 服务还需要 systemd 的 `BusName=`，此处没有对应的键。缺少它时 systemd 会拒绝加载单元。请在 drop-in 文件（例如 `~/.config/systemd/user/dev.mise.<name>.service.d/bus-name.conf`）中设置：
+
+```ini
+[Service]
+BusName=com.example.MyService
+```
 
 `[Timer]` 键；设置其中任意一项都会将条目变为定时器：
 

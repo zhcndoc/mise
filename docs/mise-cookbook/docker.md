@@ -9,7 +9,7 @@ socialDescription: "通过官方镜像、构建时安装和共享工具，在 Do
 
 ## 官方镜像 {#official-images}
 
-从 2026.9.11 版本开始，每个稳定版本都会为 `linux/amd64` 和 `linux/arm64` 发布镜像，地址为 `ghcr.io/jdx/mise` 和 Docker Hub 上的 `jdxcode/mise`。两个镜像仓库使用相同的标签。
+每个稳定发行版的镜像都会发布到 `ghcr.io/jdx/mise` 和 Docker Hub（`jdxcode/mise`），支持 `linux/amd64` 和 `linux/arm64`。两个镜像仓库使用相同标签。
 
 | 镜像        | 标签示例                                         | 用途                                               |
 | ----------- | ---------------------------------------------- | -------------------------------------------------- |
@@ -58,6 +58,15 @@ COPY . .
 CMD ["mise", "exec", "--", "node", "server.js"]
 ```
 
+构建镜像并检查其中安装的工具：
+
+```sh
+docker build -t my-app .
+docker run --rm my-app mise exec -- node --version
+```
+
+`mise trust` 会将复制进来的配置标记为受信任。包含 `[env]`、钩子、设置或工具选项的配置需获得信任后才会加载。仅包含工具版本和任务的配置可直接加载。详见[配置文件信任](/security.html#configuration-trust)。
+
 使用锁文件时，构建会安装其中记录的版本，而不会获取各工具的可用版本列表；Docker 层没有缓存列表，因此不使用锁文件时，每次重建都会查询所有工具。请为镜像所用的平台创建锁定条目，例如运行 `mise lock --platform linux-x64,linux-arm64`；详见 [CI 和 Docker 中的锁文件](/dev-tools/mise-lock.html#ci-cd)。如果项目使用了 npm 或 PyPI 工具，且其[依赖关系图](/dev-tools/mise-lock.html#dependency-graphs)锁定在 `.mise/locks/` 中，也请在安装前添加 `COPY .mise/locks .mise/locks`。不使用锁文件时，请从 `COPY` 中移除 `mise.lock`，并从安装命令中移除 `--locked`。
 
 使用 `apt-get` 添加工具所需的系统软件包。GitLab CI 的示例请参阅 [CI 镜像示例](/continuous-integration.html#use-the-official-image)。
@@ -88,7 +97,7 @@ COPY . .
 
 ### 构建时需要复制的文件 {#build-context}
 
-如果项目使用锁文件，请将 `mise.lock` 与 `mise.toml` 一起复制；若存在 `.mise/locks/` 目录，也一并复制，并复制配置读取的其他文件。如果安装钩子需要应用文件，请在运行 `mise install` 前复制这些文件。
+运行 `mise install` 前，请复制它要读取的内容，包括 `mise.toml`、项目已有的锁文件和 `.mise/locks/`，以及配置引用的文件（如惯用版本文件或环境文件）。如果安装钩子需要应用文件，也要提前复制这些文件。
 
 使用 `.dockerignore` 将本机凭据和 mise 个人配置文件排除在构建上下文之外，避免 `COPY . .` 将它们打包进镜像。`.local.toml` 文件用于保存个人覆盖项，其中可能包含密钥。请根据项目调整以下规则：
 
@@ -101,7 +110,9 @@ COPY . .
 **/*.local.toml
 ```
 
-Docker 构建所用的 Shell 不会运行交互式激活钩子。在 `RUN` 和 `CMD` 指令中，请使用 `mise exec -- <command>` 或 `mise run <task>`。
+### 在镜像中运行工具 {#run-tools-in-the-image}
+
+`RUN` 和 `CMD` 指令不会启动执行 `mise activate` 的 shell。请像示例中那样在指令里使用 `mise exec -- <command>` 或 `mise run <task>`。如果 `/mise/shims` 已加入 `PATH`，则可直接按名称运行已安装的工具，例如 `node server.js`。[Shim](/dev-tools/shims.html)会读取工作目录的配置，运行其选中的版本。
 
 ## 不使用官方镜像安装 mise {#installing-mise-yourself}
 
@@ -239,7 +250,7 @@ RUN curl --proto '=https' --proto-redir '=https' \
 
 对于工具箱容器或堡垒主机，如果希望每个用户都能使用一组预装工具，请运行 `mise install --system`。工具会安装到 `/usr/local/share/mise/installs`，所有用户的 mise 都会检查该目录，无需设置 [`shared_install_dirs`](/configuration/settings.html#shared_install_dirs)。[系统级安装](/dev-tools/system-installs.html)详细介绍了此命令。
 
-安装工具并不会选择版本。项目仍需在 `mise.toml`（例如 `node = "26"`）中指定版本，或通过 `mise exec node@26 -- node --version` 请求版本；此时 mise 会使用系统级安装，而不再重复下载。`--system` 只共享安装目录，不会将二进制文件加入 `PATH` 供用户脱离 mise 使用。如需了解无需 mise 即可由其他用户运行的工具，请参阅[常见问题](/faq.html#mise-is-for-dev-tools-not-applications-or-system-packages)。
+安装仅提供工具文件。项目仍需通过 `mise.toml`（如 `node = "26"`）或 `mise exec node@26 -- node --version` 请求版本，mise 才会使用系统副本，跳过重复下载。要为所有用户选择版本，请在系统配置 `/etc/mise/config.toml` 中声明。`--system` 共享安装位置，但不会把二进制文件加入 `PATH` 供直接调用。有关其他用户可直接运行的工具，请参阅 [FAQ](/faq.html#mise-is-for-dev-tools-not-applications-or-system-packages)。
 
 官方镜像会为所有用户将 `MISE_DATA_DIR`、`MISE_CONFIG_DIR` 和 `MISE_CACHE_DIR` 指向 `/mise`。如果基于这些镜像构建多用户镜像，请为每个用户取消设置或覆盖这些变量。下面的示例将 mise 复制到普通 Debian 镜像中，避免了这个问题；每个用户会保留自己的 `~/.local/share/mise`，而 `/usr/local/share/mise/installs` 则作为共享目录：
 
@@ -281,14 +292,14 @@ RUN mise install --system node@26 python@3.14
 
 ## 覆盖 libc 检测结果 {#overriding-libc-detection}
 
-在缺少动态链接器文件的精简镜像（scratch、busybox、distroless）中，mise 可能无法检测系统使用的是 musl 还是 glibc。设置 [`libc`](/configuration/settings.html#libc) 选项或 `MISE_LIBC` 可覆盖检测结果：
+mise 根据 `/etc/os-release` 及 `/lib`、`/lib64` 中的动态链接器文件检测系统使用 musl 还是 glibc。精简镜像（scratch、busybox、distroless）如果两者都没有，mise 会采用自身构建所用的 libc，scratch 镜像中的静态二进制文件使用 musl，其他使用 glibc。若与要安装的工具不符，请设置 [`libc`](/configuration/settings.html#libc) 或 `MISE_LIBC`：
 
 ```Dockerfile
 ENV MISE_LIBC=musl
 RUN mise install
 ```
 
-有效值为 `musl`、`glibc` 和 `gnu`（不区分大小写；`gnu` 会按 glibc 处理）。mise 会忽略无效值并回退到运行时检测。Scratch 镜像提供的静态 `-musl` 版 mise 在检测不到链接器时会回退为 musl。
+有效值为 `musl`、`glibc` 和 `gnu`（不区分大小写，`gnu` 按 glibc 处理）。其他值会被忽略，mise 仍按常规方式检测 libc。
 
 ## 在干净的容器中复现问题 {#task-to-run-mise-in-a-docker-container}
 

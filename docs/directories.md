@@ -102,8 +102,6 @@ Bootstrap 插件（例如[包管理器插件](/bootstrap/packages/plugins.html)�
 
 只有当系统插件目录和其中每个插件都由 root 或当前用户拥有，且组用户和其他用户都无法写入时，mise 才会使用它们。检查范围包括插件内的每个文件和目录、通向插件的所有目录，以及检查过程中跟随的每个符号链接，包括链接目标路径中的链接。若 `/tmp` 这类目录设置了 sticky 位，且其中的条目由 root 或当前用户拥有，则仍可通过检查。
 
-mise 会警告并跳过未通过检查的目录或插件。Windows 不支持此项检查，因此会忽略系统插件目录。
-
 配置中写作 `foo_bar` 的插件名也会匹配名为 `foo-bar` 的系统插件目录，反之亦然。
 
 `mise plugins ls` 会在个人插件之后列出系统插件，并标记为 `(system)`；被个人插件覆盖的系统插件也会特别标记。`mise plugins ls --urls` 会显示插件路径。包管理器或机器管理员拥有这些插件，因此 `mise plugins update` 和 `mise plugins uninstall` 会跳过它们并发出警告。

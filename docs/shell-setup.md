@@ -132,7 +132,7 @@ Shims 不会在 Shell 本身设置 `[env]` 变量，详见 [Shims 与 PATH](/dev
 
 ## 其他 Shell {#other-shells}
 
-如需支持其他 Shell，请在 GitHub 上发起[功能建议讨论](https://github.com/jdx/mise/discussions/categories/ideas)。每种集成都是 [`src/shell/`](https://github.com/jdx/mise/tree/main/src/shell) 中的一个小模块，欢迎贡献实现。
+若希望支持另一种 shell，请发起[提议讨论](https://github.com/jdx/mise/discussions/categories/ideas)。也可以使用适用于任何 shell 的 [shims](/dev-tools/shims.html)。
 
 ## 各 Shell 支持的功能 {#shell-feature-compatibility}
 
@@ -150,7 +150,7 @@ Elvish 需要使用[对应章节](#elvish)中的 `mise` 别名，才能运行 `m
 
 [`mise completion`](/cli/completion.html) 会生成命令补全脚本，支持补全 mise 的命令、标志、工具、版本和任务名称。脚本是独立的，无需另外安装 `usage` CLI。
 
-Homebrew、Arch Linux (pacman)、Ubuntu PPA 和 COPR (dnf) 软件包会自动安装 bash、zsh 和 fish 的补全脚本。extrepo apt 仓库、yum 和 zypper 仓库以及 mise.run 安装脚本不会自动安装。
+Homebrew、Arch Linux（pacman）、apt（extrepo 和 Ubuntu PPA）以及 COPR（dnf）软件包会自动安装 bash、zsh 和 fish 的补全脚本。yum、zypper 仓库和 mise.run 安装器需要另行配置补全。
 
 `--install` 会将脚本写入 Shell 查找脚本的位置，但不会编辑启动文件；对于 zsh、Nushell 和 PowerShell，它会打印一行需要手动添加的语句：
 

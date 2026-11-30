@@ -1,5 +1,5 @@
 ---
-description: "列出 mise 从 mise.toml 读取的所有键、类型、说明和用途；内容根据 mise.toml schema 生成。"
+description: "查找 mise 从 mise.toml 读取的所有键及其类型、说明和位置。此参考由 mise.toml 的 schema 生成。"
 aside: false
 sidebar: false
 pageClass: config-reference-page

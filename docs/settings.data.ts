@@ -28,6 +28,7 @@ const parseEnvLabels: Record<string, string> = {
   list_by_os_path_separator:
     "按 <code>:</code> 分隔（Windows 上为 <code>;</code>）",
   parse_url_replacements: "JSON 对象",
+  parse_lock_pools: "以逗号分隔的 NAME=SLOTS 键值对，或 JSON 对象",
 };
 
 const typeLabels: Record<string, string> = {

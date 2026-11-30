@@ -1,26 +1,27 @@
 ---
-description: "查阅所有 [dotfiles] 配置项、各模式支持的字段、变体和匹配规则、状态以及历史文件。"
-socialDescription: "查阅所有 [dotfiles] 配置项、匹配规则、状态和状态文件。"
+description: "查找 [dotfiles] 和 [history] 的所有键、各模式接受的键、模式和变体规则、状态以及历史保存的内容。"
+socialDescription: "Look up every [dotfiles] and [history] key, pattern rule, status state, and state file."
 ---
 
 # Dotfiles 配置参考
 
-本页列出 `[dotfiles]` 条目的键、各模式接受的键、变体选择器、匹配模式语法、状态值，以及 mise 为 dotfiles 和其历史记录保存的状态。`[dotfile_groups]` 的键见[分组](/dotfiles/groups.html#group-keys)；`[history]` 表和历史设置见[历史配置参考](/dotfiles/history.html#configuration-reference)。
+本页可查阅 `[dotfiles]` 的条目键、各模式接受的键、变体选择器、通配模式语法、状态，以及 mise 为 dotfiles 及其历史保留的状态。后半部分是历史记录参考，介绍检查点保存和略过的内容、恢复、监视程序，以及 [`[history]` 表和历史设置](#configuration-reference)。`[dotfile_groups]` 的键见[组](/dotfiles/groups.html#group-keys)。日常保存、比较及恢复版本，请从 [Dotfiles 历史](/dotfiles/history.html)开始。
 
 ## 条目键 {#entry-keys}
 
 整文件条目以目标路径为键，路径必须是绝对路径或以 `~/` 开头。字符串值是 `{ source = "<value>" }` 的简写。
 
 | Key                 | Type            | Meaning                                                                                                                                                                                                                   |
-| ------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `source`            | path            | The file or directory to deploy. Relative paths start at the declaring config file's directory. Defaults to the target's path under [`dotfiles.root`](/configuration/settings.html#dotfiles.root).                        |
-| `mode`              | string          | `symlink`, `symlink-each`, `copy`, `template`, `absent`, `track`, or `track-local`. Defaults to [`dotfiles.default_mode`](/configuration/settings.html#dotfiles.default_mode). See [Modes](/dotfiles/managed.html#modes). |
+| `mode` | string | `symlink`、`symlink-each`、`copy`、`template`、`absent`、`fnox`、`track` 或 `track-local`。默认为 [`dotfiles.default_mode`](/configuration/settings.html#dotfiles.default_mode)。详见[模式](/dotfiles/managed.html#modes)。 |
 | `content`           | string          | The whole file, written inline. See [Inline content](/dotfiles/managed.html#inline-content).                                                                                                                              |
 | `permissions`       | octal string    | Permissions for the target, such as `"0600"`. On its own, manages an existing path's permissions only. See [Permissions](/dotfiles/managed.html#permissions).                                                             |
 | `exclude`           | list of globs   | Paths to skip in a walked source directory or a tracked directory. See [Pattern syntax](#patterns).                                                                                                                       |
 | `manifest`          | `"git"`         | Deploy only files in the source repository's Git index. See [Deploy only files committed to Git](/dotfiles/managed.html#git-tracked-directories).                                                                         |
 | `dot_prefix`        | boolean         | Deploy source names `dot-<name>` as `.<name>`. See [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                                                             |
 | `relative`          | boolean         | `symlink` and `symlink-each`: link by a relative path. Overrides [`dotfiles.relative_symlinks`](/configuration/settings.html#dotfiles.relative_symlinks).                                                                 |
+| `main_checkout` | boolean | 对于 `symlink` 和 `symlink-each`，将链接 Git worktree 中的来源改为指向主检出目录中的同一相对路径。详见[从 Git worktree 创建链接](/dotfiles/managed.html#main-checkout)。 |
 | `remove_empty`      | boolean         | Remove the target when the template renders empty. See [Remove the target when a template renders empty](/dotfiles/managed.html#remove-empty).                                                                            |
 | `create_if_missing` | boolean         | 仅当目标不存在时才写入；已有文件保持不变。详见[仅在文件不存在时创建](/dotfiles/managed.html#create-if-missing)。 |
 | `variants`          | list of tables  | Per-machine selection: a target per machine for deployed entries, separate contents for tracked ones. See [Variant selectors](#variant-selectors).                                                                        |
@@ -29,7 +30,7 @@ socialDescription: "查阅所有 [dotfiles] 配置项、匹配规则、状态和
 | `include`           | list of globs   | Track only: the files a tracked directory saves. See [Select files in a directory](/dotfiles/history.html#choose-which-files-a-directory-saves).                                                                          |
 | `autosave`          | boolean         | Track only: `false` saves the path only on `mise dot save <path>`. See [Save some files only on request](/dotfiles/history.html#save-on-request).                                                                         |
 | `encrypt`           | boolean         | Track only: encrypt contents before saving them to Git. See [Encrypted files](/dotfiles/encryption.html).                                                                                                                 |
-| `allow_plaintext`   | boolean         | Track only: save a credential-named file that you track directly in plaintext. See [Credential filtering](/dotfiles/history.html#credential-filtering-and-omissions).                                                     |
+| `allow_plaintext` | boolean | 仅用于跟踪，以明文保存直接跟踪且名称类似凭据的文件。详见[凭据过滤规则](#credential-filtering-and-omissions)。 |
 
 A `[dotfiles]` entry takes no `group` key; declare a group's entries under
 [`[dotfile_groups.<name>.entries]`](/dotfiles/groups.html#group-entries).
@@ -52,21 +53,16 @@ An edit entry is keyed by the target path followed by `/<id>`, such as
 | `format`      | `"json"`、`"jsonc"`、`"toml"`、`"yaml"` 或 `"ini"` | 配合 `merge` 使用；当目标文件扩展名无法表明格式时指定格式，例如为 VS Code 的 `settings.json` 指定 `"jsonc"`。 |
 | `permissions` | 八进制字符串 | 仅用于 `merge`：apply 创建目标文件时设置的权限；已有文件会保留原权限。详见[由 mise 创建文件时设置权限](/dotfiles/edits.html#merge-permissions)。 |
 
-`block` and `source` are mutually exclusive, and neither combines with
-`line`。`position` 仅适用于 `line`；`format` 和 `permissions` 仅适用于 `merge`。未设置 `source` 的 `merge` 条目
-reads the target's path under
-[`dotfiles.root`](/configuration/settings.html#dotfiles.root), and takes no
-`block`, `line`, `position`, or `comment`. Only a `merge` entry takes
-`permissions`. Edits are never encrypted.
+`block` 和 `source` 互斥，也都不能与 `line` 同用。`position` 仅适用于 `line`，`format` 和 `permissions` 仅适用于 `merge`。没有 `source` 的 `merge` 条目会读取 [`dotfiles.root`](/configuration/settings.html#dotfiles.root) 下与目标对应的路径，也不接受 `block`、`line`、`position` 或 `comment`。编辑条目不能加密。
 
 ## Modes and keys {#modes-and-keys}
 
-下表列出了各类条目可接受的整文件配置键。设置 `content` 的条目属于内联内容条目；仅设置 `permissions`（没有 `source`、`content` 或 `mode`）的条目属于仅管理权限的条目。所有整文件条目都接受 `enabled`；代码块、行和合并编辑不接受该键，若设置，mise 会发出警告并忽略此编辑。
+下表说明各类条目接受哪些整文件键。带 `content` 的是行内内容条目，只有 `permissions`（没有 `source`、`content` 或 `mode`）的是仅管理权限的条目。所有整文件条目都接受 `enabled`。如果代码块、单行或合并编辑设置了它，mise 会发出警告并忽略该条目。除 `track` 和 `track-local` 外，所有类型都接受 `depends`。
 
 | Entry            | Accepts                                                                                                                                                             | Accepted, no effect              |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| `symlink`        | `source`, `relative`, `variants` (selectors and `target`)                                                                                                           | `exclude`, `autosave`, `encrypt` |
-| `symlink-each`   | `source` (a directory), `exclude`, `manifest`, `dot_prefix`, `relative`, `variants` (selectors and `target`)                                                        | `autosave`, `encrypt`            |
+| `symlink` | `source`、`relative`、`main_checkout`、`variants`（选择器及 `target`） | `exclude`、`autosave`、`encrypt` |
+| `symlink-each` | `source`（目录）、`exclude`、`manifest`、`dot_prefix`、`relative`、`main_checkout`、`variants`（选择器及 `target`） | `autosave`、`encrypt` |
 | `copy`           | `source`、`variants`（选择条件和 `target`）；来源为目录时支持 `exclude`、`manifest`、`dot_prefix`；来源为文件时支持 `permissions`、`create_if_missing` | `autosave`、`encrypt` |
 | `template`       | `source`（文件）、`permissions`、`remove_empty`、`create_if_missing`、`variants`（选择条件和 `target`） | `exclude`、`autosave`、`encrypt` |
 | `content`        | `content`、`permissions`、`create_if_missing`、`variants`（仅选择条件） | `autosave` |
@@ -76,20 +72,9 @@ reads the target's path under
 | `track`          | `exclude`, `include`, `autosave`, `encrypt`, `allow_plaintext`, `variants` (selectors only)                                                                         |                                  |
 | `track-local`    | `exclude`, `include`, `autosave`, `allow_plaintext`                                                                                                                 |                                  |
 
-For `encrypt` and `relative`, the table means the `true` value; `encrypt =
-false` and `relative = false` are accepted everywhere except that
-permissions-only and `track-local` entries reject any `encrypt` key, including
-`encrypt = false`. See [Local-only history](/dotfiles/history.html#local-only)
-for `track-local`.
+对于 `encrypt`、`relative` 和 `main_checkout`，表中均指 `true` 值。各处均接受 `encrypt = false`、`relative = false` 和 `main_checkout = false`，但仅管理权限的条目和 `track-local` 条目会拒绝任何 `encrypt` 键，包括 `encrypt = false`。有关 `track-local`，详见[仅本机历史记录](/dotfiles/history.html#local-only)。
 
-mise warns about and ignores an entry that sets one of the
-[entry keys](#entry-keys) its kind does not accept; for a `track` entry,
-`mise dot paths` also lists it as invalid. A key that is not an entry key at
-all is ignored without a warning, except in configuration arriving from
-another machine, which a pull refuses to apply. `permissions` with a
-directory source, and `manifest` or `dot_prefix` with a file source, stop the
-command with an error. An entry that sets both `permissions` and `manifest` is
-ignored with a warning.
+如果条目设置了该类型不接受的[条目键](#entry-keys)，mise 会发出警告并忽略该条目。对于 `track`，`mise dot paths` 还会将该条目标记为无效。如果键既不属于条目也不属于编辑键，会显示 `unknown key` 警告并忽略该键。其他机器的配置如果含有这样的键，拉取时会拒绝应用。当目录来源设置 `permissions`，或文件来源设置 `manifest` 或 `dot_prefix` 时，命令会报错并停止。同时设置 `permissions` 和 `manifest` 的条目会被忽略并收到警告。
 
 ## How entries combine {#how-entries-combine}
 
@@ -101,8 +86,7 @@ ignored with a warning.
   machine, the inherited entry stays active.
 - A tracking entry and a deployed entry for the same path are separate
   entries; see [Track files that mise also deploys](/dotfiles/history.html#ownership).
-- mise reads tracking entries, and the `[history]` table, only from system and
-  global config.
+- 与 [`[history]` 表](#configuration-reference)一样，mise 只从系统和全局配置读取跟踪条目。
 - mise warns about and skips an entry with an unknown mode or edit operation,
   so a config written for a newer mise still loads.
 
@@ -181,6 +165,7 @@ variants match, mise scores each one and the highest score wins:
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `applied`                                          | 目标与条目相符。                                                                               | 无需处理。                                                              |
 | `applied (target absent; permissions not applied)` | 仅权限目标不存在。                                                                             | 无需处理，或创建该路径。                                                |
+| `applied (a regular file, not a symlink)` | 在 Windows 上，`symlink` 条目的目标是普通文件，例如作为回退的副本。 | 无需操作，详见 [Windows](/dotfiles/managed.html#windows)。 |
 | `missing`                                          | 目标或编辑项尚不存在。                                                                         | `mise dot apply`                                                      |
 | `differs (<reason>)`                               | 目标存在，但内容、链接或权限不符，或者无法检查。                                                 | 运行 `mise dot diff`，再运行 `mise dot apply`；冲突时添加 `--force`。     |
 | `source missing`                                   | 条目源不存在。                                                                                 | 创建源文件，或修正 `source`。                                           |
@@ -199,7 +184,7 @@ variants match, mise scores each one and the highest score wins:
 `mise dot status --json` 会输出包含 `files`、`edits` 和 `history` 的对象；如果分组留下了文件，还会包含 `orphaned`。
 
 - 每个 `files` 元素都有 `target`、`source`、`mode`、`origin`、`state`，以及跟踪条目的 `omitted` 和 `nested` 计数。`mode` 是某个模式、`content` 或 `permissions`；`state` 是 `applied`、`missing`、`differs`、`source_missing` 或 `tracked`。
-- `source` 是用于显示的路径，主目录会以 `~` 表示；内联内容、仅权限和 `absent` 条目则为 `null`。绝对路径请使用 `origin.source`。
+- `source` 是用于显示的路径，用 `~` 表示主目录。对于行内内容、仅管理权限、`absent` 和 `fnox` 条目，它是 `null`。绝对路径请读取 `origin.source`。
 - `origin` 描述条目的来源，包括配置文件、其 `config_root`、文件名中的配置环境以及解析后的源路径。路径为有效 UTF-8 时会表示为字符串；在 Unix 上，包含其他字节的路径会写作 `mise:path-bytes:<base64url>`。
 - 设置了 `permissions` 的条目会以八进制字符串包含该值。
 - `differs` 条目包含 `reason`。`absent` 条目在目标已删除时为 `applied`，目标仍存在时为 `differs`，且原因以 `; will be removed` 结尾。目标不存在的仅权限条目会以 `reason` 标记为 `applied`。如果 `tracked` 条目的变体都选择了其他机器或出现并列，`reason` 会指出相关变体。
@@ -211,12 +196,14 @@ variants match, mise scores each one and the highest score wins:
 mise 会在 [`MISE_STATE_DIR`](/directories.html) 下保存记录（默认是 `~/.local/state/mise`）。请保留这些记录，mise 需要依靠它们识别自己写入的内容。
 
 | 路径                                           | 内容                                                                                                                                     |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `$MISE_STATE_DIR/dotfiles/`                    | 每个 `symlink-each` 条目创建的链接                                                                                                        |
 | `$MISE_STATE_DIR/dotfiles/targets/`            | 每个目标上次由 mise 写入内容的摘要，以及 mise 创建的父目录                                                                               |
+| `$MISE_STATE_DIR/dotfiles/created_dirs.toml` | mise 为各目录类 `symlink-each` 或 `copy` 条目在目标下创建的目录 |
 | `$MISE_STATE_DIR/dotfiles/groups/`             | 各[分组](/dotfiles/groups.html)部署的文件；分组不再部署后，mise 仍可据此找到这些文件                                                       |
 | `$MISE_STATE_DIR/history/repo.git`             | 历史记录：保存检查点的裸 Git 仓库                                                                                                         |
-| `$MISE_STATE_DIR/history/`                     | 检查点索引（mise 可从 Git 重建）、操作日志和恢复副本、`health.json`、`watch-schedule.json`                                                |
+| `$MISE_STATE_DIR/history/` | 可从 Git 重建的检查点索引、操作日志和恢复副本，以及 `health.json`、`watch-schedule.json` 和用于 [`machine` 变体](/dotfiles/history.html#machine-variants)的生成名称 `machine` |
+| `$MISE_STATE_DIR/history-local/` | [仅本机历史记录](/dotfiles/history.html#local-only)的独立存储 |
 | `~/.config/mise/config.local.toml`             | 由 `mise dot origin set` 写入的 `[history.origin]`                                                                                       |
 | `~/.config/mise/conf.d/dotfiles-tracking.toml` | 已由其他 `[dotfiles]` 条目管理的文件所对应的跟踪条目                                                                                      |
 
@@ -228,9 +215,75 @@ mise 会为每个模板目标记录摘要，因此之后启用 `remove_empty` �
 
 权限元数据涵盖非默认权限：权限不是 `0644` 或 `0755` 的文件、权限不是 `0755` 的跟踪目录，以及跟踪路径与主目录或 mise 配置目录之间权限不是 `0755` 的目录。若在权限为 `0700` 的 `~/.claude` 中跟踪 `~/.claude/settings.json`，检查点会记录该权限，以便新机器重建出私有目录，而不是所有用户均可读取的目录。主目录和 mise 配置目录本身不会被记录。
 
-符号链接会以链接形式保存。mise 会报告无法保存的超大文件、特殊文件和不可读路径；保存其他文件时，会保留这些路径先前保存的版本。因此依赖检查点前，请先检查报告中跳过的内容。排除规则会将相应路径从后续检查点中移除。加密失败时，保存操作会停止，而不会改为存储明文。
+符号链接保存为链接。如果父目录是符号链接，请跟踪链接本身，再使用实际目录路径跟踪下方文件。主目录和 mise 配置目录本身可以是符号链接，mise 会将它们映射到各机器上的对应目录。
+
+对于过大、特殊类型或不可读取而无法保存的路径，mise 会发出报告。保存其他文件时，它会保留这些路径先前保存的版本。依赖某个检查点前，请核对被略过的路径。排除规则会移除后续检查点中的相应路径。加密失败会中止保存，以免写入明文。
 
 检查点只会恢复文件内容，不会恢复已安装的软件包或服务的运行状态；这些内容请使用系统备份工具恢复，然后运行 `mise bootstrap` 应用恢复后的配置。
+
+### 凭据过滤规则 {#credential-filtering-and-omissions}
+
+未启用加密时，内置文件名规则会排除 `.netrc`、`*.age`、`*.key`、`*.pem`、`*.gpg`、`*.kdbx`、`id_*`、`*token*`、`*secret*`、
+`credentials*` 和 `oauth*`。mise 配置目录下的 `github_tokens.toml`、`hosts.yml` 和 `age.txt` 也会被排除。
+
+规则只根据文件自身的名称判断，文件内容和父目录名不参与匹配。`id_ed25519` 和 `id_ed25519.pub` 均匹配 `id_*`，名为 `secrets.fish` 的 shell 函数匹配 `*secret*`。以 `.example`、`.sample` 或 `.template` 结尾的名称（如 `secrets.sh.example`）属于模板，会正常保存。`mise dot save` 和 `mise dot track` 会报告略过的文件，`mise dot status` 会显示略过的数量，`mise dot paths` 会列出各路径及原因。要保存凭据，请先[加密](/dotfiles/encryption.html)。非空的 [`include` 列表](/dotfiles/history.html#choose-which-files-a-directory-saves)也能选择名称类似凭据的文件。
+
+直接跟踪名称看似凭据存储的文件时，`mise dot track` 会询问是否以明文保存。默认答案为否，`--yes` 和管道输入都不能批准此操作。
+对于非交互命令（包括将文件列表通过管道传给 `mise dot track` 的脚本），请传入 `--allow-plaintext`；但只有确认该文件可以安全地进入 Git 历史和所有已连接的远程仓库后才这样做：
+
+```sh
+mise dot track --allow-plaintext ~/commit-mossy-token.md
+```
+
+此选择会以 `allow_plaintext = true` 写入该文件的条目，因此后续保存和其他机器都会使用相同策略，不再询问或警告。
+`mise dot paths` 仍会将文件列为明文。真实凭据请使用 `mise dot track --encrypt`。文件尚不存在时也可以通过 `--allow-plaintext` 批准；
+如果该路径之后变成目录，目录仍会被跟踪，其内容则遵循常规过滤规则。
+
+### 嵌套仓库 {#nested-repositories}
+
+被跟踪目录中包含自身 `.git` 的目录属于独立仓库。mise 会跳过其内容，并在跟踪、保存、查看状态和列出路径时报告该目录。
+历史记录不会保存其中的文件或提交指针。
+
+若要保存嵌套仓库中的工作文件，请将其根目录作为单独条目跟踪：
+
+```sh
+mise dot track ~/.hammerspoon/Spoons/SkyRocket.spoon
+```
+
+之后，该仓库中的文件会遵循其条目设置，且 `.git` 始终会被排除。父条目的 include 模式不会进入嵌套仓库。
+也可以让安装该仓库的工具继续管理它，或移除其 `.git`，将目录视为普通文件。
+
+检查点会记录被略过的仓库，回滚时会保留这些路径下的文件，即使 `.git` 已被移除。如果共享历史含有提交指针，拉取和接管时会跳过它们，避免恢复不可用的 Git 对象或移除已有检出目录。
+
+### 缓存目录 {#cache-directories}
+
+被跟踪目录下含有有效 [`CACHEDIR.TAG`](https://bford.info/cachedir/) 的目录是缓存。Cargo 的 `target/` 就是其中之一，许多其他工具也会标记自己的缓存。mise 不会读取或保存在这些目录里的内容，`include` 和 `!glob` 规则也不会使它们恢复为可保存文件。`mise dot files -r` 会列明它们位于缓存目录。如果确需保存，请为该缓存目录创建独立的跟踪条目。
+
+`node_modules` 目录没有标记。如果一次保存从中读取 1,000 个或更多文件，mise 会建议将它们排除，以免再次遍历这些目录：
+
+```sh
+mise dot exclude node_modules
+```
+
+### 捕获警告 {#capture-warnings}
+
+include 列表选中名称像凭据的文件并将其以明文存储时，保存操作会发出警告。include 列表发生变化、排除早期检查点中包含的文件时也会报告：
+这些路径不会再出现在新检查点中，但其早期版本仍保留在 Git 历史中。
+
+include 模式也会选择之后创建的匹配文件。若 `~/.config/fish` 设置了 `include = ["**"]`，之后新增的 `functions/secrets.fish` 会在下次捕获时以明文保存并发出警告。
+警告不会阻止保存或共享，因此后台保存可能会在你看到警告之前就将文件共享到远程仓库。若要加密该目录下选中的所有文件，请在保存私密文件前于条目中设置
+`encrypt = true`。已保存版本的处理方法见[从历史中移除明文](/dotfiles/encryption.html#remove-plaintext-from-history)。
+
+警告会显示在执行保存的命令中：
+
+| 保存方式                   | 查看警告的位置                                                          |
+| -------------------------- | ---------------------------------------------------------------------- |
+| 显式保存或跟踪             | 对应命令的输出                                                          |
+| Bootstrap                  | bootstrap 命令运行期间                                                  |
+| Watcher 或自动应用         | 下一次除 `watch` 外的 `mise dot` 命令，或 `mise bootstrap`               |
+
+例如，watcher 应用范围更小的 include 列表后，`mise dot paths` 会先打印待处理提示，指出包含被排除路径的早期检查点，然后列出当前选择范围。
+每条警告在一次命令中只显示一次，即使命令失败也一样。后台保存产生的警告，或后续失败操作的保护性检查点产生的警告，会留待下一次前台命令显示。
 
 ### 操作检查点 {#operation-checkpoints}
 
@@ -239,6 +292,8 @@ mise 会为每个模板目标记录摘要，因此之后启用 `remove_empty` �
 操作更改 `autosave = false` 的跟踪文件时，会先保存该文件的实际内容；无关的手动编辑仍保持未保存状态。如果操作多次写入同一文件，操作前检查点仍会保留首次写入前的内容。这些检查点中的加密文件也会保持加密。
 
 `undo` 会使用操作前检查点还原该操作更改的跟踪路径。操作写入的未跟踪文件只会在完成或恢复中断的写入时使用临时恢复副本；操作之后这些副本会被删除，因此未跟踪文件无法撤销。
+
+[`mise dot capture`](/dotfiles/history.html#capturing-an-external-command) 如果被终止，下一条修改历史的命令会恢复未完成的操作记录。被包装命令的写入不会逐条记录。如果它取消跟踪某个文件，操作后的检查点会跳过该文件，较早的检查点仍可用，恢复也会保留该文件未跟踪的状态。
 
 ## 恢复机制 {#recovery-details}
 
@@ -272,6 +327,8 @@ mise 会为每个跟踪文件单独安排调度：
 2. 如果文件在两次保存之间持续变化、未能稳定下来，其保存间隔会逐步翻倍，最长不超过 [`history.watch.max_interval`](/configuration/settings.html#history.watch.max_interval)。自上次保存后至少发生两次更改，且文件在稳定等待期内再次更改时，间隔才会翻倍；因此，间隔较长的普通编辑器保存仍使用常规间隔。
 3. 文件停止变化后，mise 会在该间隔的一部分时间过后保存最终内容，最多等待五分钟。
 4. 文件静默达到四个间隔且至少经过五分钟后，会恢复为基础间隔。
+5. 处于基础间隔的文件会相互等待。多个文件一同更改时，mise 会等最后一个文件稳定后将它们保存在同一个检查点，从第一个文件更改起最多等待 30 秒。
+6. 如果最新检查点是不到五分钟且尚未同步的自动保存，新的自动保存只更改该检查点已更改过的文件时，会替换该检查点。替换会保留原编号和开始时间。跟踪范围变更、显式保存或同步会开始新的检查点。
 
 更长的间隔只影响该文件。其他文件仍照常保存；显式保存以及 bootstrap、rollback 或 undo 前的检查点仍会立即执行。频繁更改的文件仍会定期保存，mise 不会将它排除或切换为手动保存。其他文件触发检查点或 mise 扫描整个跟踪集合时，频繁更改的文件会继续保留上次保存的内容，直到轮到它保存。
 
@@ -287,6 +344,25 @@ mise 会为每个跟踪文件单独安排调度：
 
 监视器每分钟都会检查启动时使用的 mise 可执行文件是否已被替换。升级后，它会先保存待处理内容，再以失败状态退出，以便服务管理器使用新版本重新启动它。手动运行 `mise dot watch` 启动的监视器会停止，需要你重新启动。如果该可执行文件已被删除且没有替代文件，监视器会继续运行，而 `mise dot status` 和 `mise doctor` 会报告它已过期；请运行 `mise bootstrap services apply` 重启它。可执行文件恢复后，该报告会消失。
 
+### 描述命令 {#describe-command}
+
+设置 [`history.describe_command`](/configuration/settings.html#history.describe_command) 后，监视程序会调用它为[每个保存的检查点生成描述](/dotfiles/history.html#descriptions-from-an-agent)。该命令通过标准输入接收一个 JSON 对象：
+
+| 字段 | 内容 |
+| ------------------------------ | ----------------------------------------------------------- |
+| `uuid` | 检查点的 UUID |
+| `trigger` | 检查点的触发原因 |
+| `description` | mise 生成的描述 |
+| `added`、`modified`、`removed` | 发生变更的路径 |
+| `diff` | 有变更的未加密文件的统一差异，最多 64 KiB |
+| `diff_truncated` | 差异在达到限制时截断则为 `true` |
+
+内容通过标准输入传给命令，不经过 shell 插值。对于变体文件，差异比较各检查点中保存的变体。这也适用于跟踪的变体目录中新增或移除的文件。
+
+命令输出的一行文本（最多 200 个字符）会成为检查点说明，并记录 `description_source: command`。命令运行前会先保存检查点。
+如果命令失败、没有输出，或运行超过 30 秒，检查点会保留其计算所得的说明。每个由 watcher 保存的检查点只运行一次描述命令，
+并且一次只运行一个；文件系统事件和重试不会触发额外运行。
+
 ### `mise dot watch` 的输出与退出码 {#watch-output}
 
 [`mise dot watch --json`](/cli/dotfiles/watch.html) 每行会输出一个 JSON 对象。事件类型包括 `started`、`already-running`、`captured`、`unchanged`、`deferred`、`replan`、`throttled`、`settled`、`degraded`、`sync`、`synced`、`sync-error`、`applied`、`described`、`describe-error`、`describe-skipped`、`outdated`、`restarting`、`unsaved`、`unavailable`、`disabled`、`error` 和 `stopped`。
@@ -295,4 +371,36 @@ mise 会为每个跟踪文件单独安排调度：
 
 ## 保留规则 {#retention}
 
-mise 会无限期保留所有可达的 Git 历史；检查点不会过期，也不会压缩。取消跟踪某个路径不会删除其旧提交；加密最新版本也不会删除早期的明文版本，详见[从历史记录中移除明文](/dotfiles/encryption.html#remove-plaintext-from-history)。
+mise 会无限期保留全部可达的 Git 历史，检查点不会过期或压缩。取消跟踪路径不会抹掉旧提交，加密最新版本也不会移除旧的明文，详见[从历史中移除明文](/dotfiles/encryption.html#remove-plaintext-from-history)。要清除某个路径已保存的版本，请参阅[从历史中清除文件](/dotfiles/history.html#purge)。
+
+## 历史配置 {#configuration-reference}
+
+历史记录功能读取两个配置表。`[history]` 指定保存哪些内容以及保存位置，mise 只从全局和系统配置读取它，不会读取项目配置。
+`[settings.history]` 包含控制 watcher 和同步的[设置](/configuration/settings.html)，也可以通过 `mise settings` 或环境变量设置。
+
+| 表 | 键 | 用途 |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[history]` | `exclude` | 不纳入历史记录的通配模式，见[全局排除模式](#global-exclude-patterns) |
+| `[history]`                | `git_email`                                                                                                   | 历史提交的作者和提交者邮箱；详见[按机器区分提交](/dotfiles/sync.html#identify-commits-by-machine)                                                    |
+| `[history]` | `git_name` | 历史提交的作者和提交者名称，见[按机器识别提交](/dotfiles/sync.html#identify-commits-by-machine) |
+| `[history]` | `machine` | [`machine` 变体](/dotfiles/history.html#machine-variants)使用的本机名称 |
+| `[history.reload]` | `"<glob>" = "<command>"` | 在 rollback、undo、pull 或 apply 写入匹配的文件后运行的命令，见[重新加载应用](/dotfiles/history.html#reload-an-application-after-restoring-files) |
+| `[history.encryption]`     | `recipients`                                                                                                  | 加密文件的公钥；详见[加密文件](/dotfiles/encryption.html)                                                                                            |
+| `[history.origin]`         | `url`, `branch`                                                                                               | 远程仓库；`mise dot origin set` 会写入 `config.local.toml`；详见[跨机器同步](/dotfiles/sync.html)                                                   |
+| `[settings.history]` | `enabled`、`sync`、`sync_interval`、`fetch_interval`、`notify`、`lock_wait`、`allow_plaintext_history`、`allow_secret_values`、`describe_command` | 控制历史保存时机和同步方式 |
+| `[settings.history.watch]` | `debounce`、`max_interval`、`reconcile` | 监视程序的时间设置，见[自适应调度](#adaptive-scheduling)与[扫描和失败](#reconciliation-and-failures) |
+
+设置可以用 TOML 表表示，例如：
+
+```toml
+[settings.history]
+sync = "manual"
+notify = false
+```
+
+`allow_plaintext_history`、`allow_secret_values` 和 `describe_command` 只从全局或系统配置读取。
+
+<script setup>
+import Settings from '/components/settings.vue';
+</script>
+<Settings child="history" :level="3" />

@@ -60,7 +60,7 @@ run = "./deploy.sh"
 [`mise tasks set`](/cli/tasks/set.html) 可以修改现有任务的部分字段，并保留文件的其他内容；[`mise tasks rm`](/cli/tasks/rm.html) 可移除任务。这三个命令都支持 `--json` 和 `--dry-run`，以便脚本在写入前检查更改。
 
 ::: warning 不带 `--force` 替换任务的用法已弃用
-若要替换文件中已有同名任务，请在 `mise tasks add` 中传入 `--force`。不传该参数时，mise 仍会替换任务。mise 将从 2027.5.0 开始对此发出警告，并从 2028.5.0 起拒绝该用法。延迟弃用是因为不认识 `--force` 的旧版 mise 会拒绝此标志，因此共享给这些旧版本机器的脚本暂时无法避免警告。再次添加完全相同的任务不算替换：不会发生更改，也不会发出警告。
+向 `mise tasks add` 传入 `--force` 可替换文件中已有的同名任务。目前省略该选项也会替换任务。从 2027.5.0 起，mise 会在省略时发出警告，从 2028.5.0 起将拒绝替换。重复添加完全相同的任务不会产生变更，也不会发出警告。
 :::
 
 ## Common properties
@@ -155,6 +155,16 @@ e2e_args = "--headless"
 run = "./scripts/test-e2e.sh {{vars.e2e_args}} $VERBOSE_ARGS"
 ```
 
+### 工具 {#tools}
+
+[`tools`](/tasks/task-configuration.html#tools) 仅为当前任务安装并激活工具，依赖任务需要自行声明。可用于某个任务单独需要的工具：
+
+```mise-toml
+[tasks.docs]
+tools = { node = "24" }
+run = "node scripts/build-docs.js"
+```
+
 ### 源文件和输出文件
 
 设置[`sources`](/tasks/task-configuration.html#sources) 和[`outputs`](/tasks/task-configuration.html#outputs)后，只要输出文件仍是最新状态，mise 就会跳过任务。示例请参阅[跳过已是最新状态的任务](/tasks/running-tasks.html#skip-tasks-that-are-up-to-date)，检查方式请参阅[任务缓存](/tasks/caching.html)。单独设置 `sources` 也会告知[`mise watch`](/cli/watch.html)要监视哪些文件。在运行脚本中，模板函数[`task_source_files()`](/templates.html#task-source-files)会返回与 `sources` 匹配的文件。
@@ -167,7 +177,7 @@ run = "./scripts/test-e2e.sh {{vars.e2e_args}} $VERBOSE_ARGS"
 [tasks.release]
 confirm = "Are you sure you want to cut a new release?"
 description = "Cut a new release"
-file = "scripts/release.sh"
+run = "./scripts/release.sh"
 ```
 
 提示出现时，任务的 `depends` 已经运行。如需在这些依赖工作开始前确认，请在依赖任务上设置确认提示，或将它们作为[运行步骤](/tasks/architecture.html#run-steps-in-order)调用。详见[`confirm`](/tasks/task-configuration.html#confirm)。

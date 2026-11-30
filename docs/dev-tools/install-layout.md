@@ -5,9 +5,9 @@ socialDescription: 按用途为每次安装命名，让同一版本的多个变�
 
 # 标识式安装布局 <Badge type="warning" text="experimental" />
 
-默认情况下，mise 会按旧布局将工具安装到 `installs/<tool>/<version>`。该路径无法说明文件由哪个后端生成、适用于哪个平台，也无法记录安装时使用的选项。因此，`age` 和 `aqua:FiloSottile/age` 会分别下载；同一版本的两个变体则会互相覆盖。
+标识安装布局为工具的每份安装分配独立目录 `installs/<label>-<hash>/`，根据安装使用的后端、版本、平台及选项命名。常用的 `installs/<tool>/<version>` 路径会保留，并链接到该目录。开启后，同一工具的不同简写可共享一份安装，同一版本的不同变体也能并存。
 
-身份式布局会为每次安装创建独立目录 `installs/<label>-<hash>/`，目录名反映安装内容。常见的 `installs/<tool>/<version>` 路径仍然保留，但会成为指向该目录的链接。
+停用此布局时，mise 会按旧布局将工具安装到 `installs/<tool>/<version>`。这条路径无法反映文件由哪个后端生成、属于哪个平台构建或使用哪些安装选项。因此，`age` 和 `aqua:FiloSottile/age` 会分别下载，而同一版本的不同变体会相互覆盖。
 
 ::: warning Experimental
 身份式布局需要设置 `experimental = true`。在 Windows 上，仅此设置即可启用；其他平台还需要 `install_layout = "identity"`。

@@ -1,8 +1,29 @@
 [profile.default]
-test-threads = 1
+# nextest runs every test in its own process, and each process uses the home
+# directory of its slot (`mise_util::testing::slot_home`: `test/home/<slot>`
+# for mise, `crates/<crate>/test/<slot>` for the crates with their own harness),
+# so tests that run at the same time do not share files.
+test-threads = "num-cpus"
 slow-timeout = { period = "250ms", terminate-after = 4 }
 status-level = "all"
 retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" }
+
+# This test checks that the remote cache client waits as long as `Retry-After`
+# asks, and one second is the shortest wait that header can express, so the
+# test sleeps for the whole ordinary ceiling by design.
+[[profile.default.overrides]]
+filter = 'package(mise-cache-core) & test(tests::retries_wait_for_retry_after)'
+slow-timeout = { period = "1s", terminate-after = 3 }
+
+# The first of these reads every Rust source file in the repository and the
+# second parses three lists of a few megabytes under a counting allocator, so
+# their cost grows with the source tree and with the size of those lists. Both
+# take about 0.9s on the dedicated CI runner with nothing else running, which
+# leaves no margin under the ordinary ceiling once other tests share the CPUs.
+# That holds for every profile, since they all run tests at the same time.
+[[profile.default.overrides]]
+filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list)'
+slow-timeout = { period = "500ms", terminate-after = 4 }
 
 [profile.ci]
 inherits = "default"
@@ -16,7 +37,7 @@ retries = { backoff = "fixed", count = 1, delay = "1s" }
 # These tests construct, render, or traverse the entire CLI command graph. Keep
 # their regression coverage in-process, but still enforce a strict per-test ceiling.
 [[profile.ci.overrides]]
-filter = 'test(/cli::(command_effects|mcp|usage)::tests::/)'
+filter = 'test(/cli::((command_effects|mcp|usage)::tests|docs_commands)::/)'
 slow-timeout = { period = "500ms", terminate-after = 4 }
 
 # This binary-level integration test performs a network-backed, first-run
@@ -61,6 +82,13 @@ slow-timeout = { period = "1s", terminate-after = 5 }
 [[profile.ci.overrides]]
 filter = 'test(/^git::tests::/) | (package(mise-system) & test(/^(history::|remote_repository::)/)) | (package(mise-system-packages) & test(/^apt::/))'
 slow-timeout = { period = "2s", terminate-after = 4 }
+
+# This test runs the real brew shim, which creates a Python venv and runs pip
+# once per resource (each in its own build environment). That is process
+# start-up cost, a few seconds on a loaded runner, not anything the test computes.
+[[profile.ci.overrides]]
+filter = 'package(mise-system-packages) & test(brew::source::tests::shim_virtualenv_install_with_resources)'
+slow-timeout = { period = "5s", terminate-after = 4 }
 
 # These macOS tests write preferences through cfprefsd and then wait for it to
 # write the plist to disk, which it does shortly after the write returns. Give

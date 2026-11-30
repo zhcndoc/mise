@@ -58,6 +58,7 @@ const guides: Record<string, [string, string]> = {
   config: ["配置", "/configuration.html"],
   edit: ["配置", "/configuration.html"],
   fmt: ["配置", "/configuration.html"],
+  lsp: ["语言服务器", "/lsp.html"],
   settings: ["设置参考", "/configuration/settings.html"],
   "tool-alias": ["工具版本别名", "/dev-tools/aliases.html"],
   bootstrap: ["初始化工作流", "/bootstrap.html"],
@@ -100,7 +101,10 @@ const guides: Record<string, [string, string]> = {
   "dotfiles origin": ["在多台机器间同步", "/dotfiles/sync.html"],
   "dotfiles conflicts": ["在多台机器间同步", "/dotfiles/sync.html"],
   "dotfiles watch": ["点文件历史", "/dotfiles/history.html"],
-  "dotfiles notify": ["点文件历史", "/dotfiles/history.html"],
+  "dotfiles notify": [
+    "冲突通知",
+    "/dotfiles/sync.html#conflict-notifications",
+  ],
   "dotfiles track": ["点文件历史", "/dotfiles/history.html"],
   "dotfiles untrack": ["点文件历史", "/dotfiles/history.html"],
   "dotfiles exclude": ["点文件历史", "/dotfiles/history.html"],
@@ -321,7 +325,11 @@ function sourcePath(url: string): string {
   );
 }
 
-function main() {
+/**
+ * Add navigation to the generated pages in `cliDir`. `render:usage` passes the
+ * scratch directory it generates into; the default is `docs/cli`.
+ */
+function main(cliDir = resolve(docsDir, "cli")) {
   const root = JSON.parse(
     execFileSync(
       "mise",
@@ -352,8 +360,7 @@ function main() {
   let removed = 0;
   for (const name of commands.keys()) {
     const file = resolve(
-      docsDir,
-      "cli",
+      cliDir,
       name ? `${name.replaceAll(" ", "/")}.md` : "index.md",
     );
     if (!existsSync(file)) continue; // usage excludes hidden commands' own pages.
@@ -372,7 +379,7 @@ function main() {
       let parent = parts.slice(0, -1);
       while (
         parent.length &&
-        !existsSync(resolve(docsDir, "cli", parent.join("/") + ".md"))
+        !existsSync(resolve(cliDir, parent.join("/") + ".md"))
       )
         parent.pop();
       const parentUsage =
@@ -405,7 +412,7 @@ function main() {
   }
   // usage generates a page for the spec's `config` block; it has no command to
   // take a description from.
-  const configPage = resolve(docsDir, "cli", "configuration.md");
+  const configPage = resolve(cliDir, "configuration.md");
   if (existsSync(configPage)) {
     const body = readFileSync(configPage, "utf8").replace(
       /^---\r?\ndescription: [^\r\n]*\r?\n---\r?\n\r?\n/,
@@ -416,10 +423,11 @@ function main() {
       `---\ndescription: ${JSON.stringify("Settings that mise reads from CLI flags and environment variables")}\n---\n\n${body}`,
     );
   }
-  removeEmptyDirs(resolve(docsDir, "cli"));
+  removeEmptyDirs(cliDir);
   console.log(
     `Added reference navigation to ${count} CLI pages; removed ${removed} under hidden commands`,
   );
 }
 
-if (import.meta.main) main();
+if (import.meta.main)
+  main(process.argv[2] ? resolve(process.argv[2]) : undefined);

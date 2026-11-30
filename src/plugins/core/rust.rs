@@ -107,7 +107,7 @@ fn cutoff_channel_target(version: &str) -> Option<String> {
 /// A date-only cutoff (`2026-11-09`) is the end of its day (`23:59:59Z`), which covers every
 /// build dated that day; a mid-day cutoff may precede a same-day build's publication.
 fn cutoff_day(before: jiff::Timestamp) -> (jiff::civil::Date, bool) {
-    let zoned = before.to_zoned(jiff::tz::TimeZone::UTC);
+    let zoned = before.to_zoned_datetime(jiff::tz::TimeZone::UTC);
     let end_of_day = jiff::civil::time(23, 59, 59, 0);
     (zoned.date(), zoned.time() == end_of_day)
 }
@@ -129,6 +129,40 @@ fn cutoff_search_dates(
 ) -> impl Iterator<Item = jiff::civil::Date> {
     let first = if includes_day { 0 } else { 1 };
     (first..=lookback_days).filter_map(move |n| day.checked_sub(jiff::Span::new().days(n)).ok())
+}
+
+/// What a search through the dated manifests ended with.
+#[derive(Debug, PartialEq, Eq)]
+enum DatedBuildSearch {
+    Found(jiff::civil::Date),
+    NotFound,
+    /// The deadline passed before every date was tried, so absence is not established.
+    OutOfTime,
+}
+
+/// The first of `dates` that `exists` accepts, giving up once `deadline` passes.
+async fn search_dated_builds<F, Fut>(
+    dates: impl Iterator<Item = jiff::civil::Date>,
+    deadline: tokio::time::Instant,
+    mut exists: F,
+) -> DatedBuildSearch
+where
+    F: FnMut(jiff::civil::Date) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for date in dates {
+        // `timeout_at` accepts a future that is already ready even after the deadline, so a probe
+        // that finished just in time must not start the next one on an expired budget.
+        if tokio::time::Instant::now() >= deadline {
+            return DatedBuildSearch::OutOfTime;
+        }
+        match tokio::time::timeout_at(deadline, exists(date)).await {
+            Ok(true) => return DatedBuildSearch::Found(date),
+            Ok(false) => {}
+            Err(_) => return DatedBuildSearch::OutOfTime,
+        }
+    }
+    DatedBuildSearch::NotFound
 }
 
 /// The date of the build a `nightly-YYYY-MM-DD` version names, which is in the name itself.
@@ -398,6 +432,65 @@ impl<'a> RustOptions<'a> {
 }
 
 impl RustPlugin {
+    /// The part of the satisfaction check that asks rustup.
+    async fn rustup_state_satisfied(
+        &self,
+        tv: &ToolVersion,
+        runtime: &RustRuntime,
+    ) -> Result<bool> {
+        let raw_opts = tv.request.options().literal();
+        let (profile, components, targets) = RustOptions::new(&raw_opts).install_args();
+        let effective_profile = match profile {
+            Some(profile) => profile,
+            None => self.rustup_default_profile(tv, runtime)?,
+        };
+        let effective_profile = normalize_rustup_profile(&effective_profile)?;
+
+        // Query components even when none were explicitly requested. This
+        // verifies that rustup still has the toolchain represented by mise's
+        // install symlink after restoring only mise's data directory.
+        let Some(installed_components) = self.rustup_installed_items(tv, "component", runtime)?
+        else {
+            return Ok(false);
+        };
+
+        let mut required_components = components.unwrap_or_default();
+        required_components.extend(profile_components(effective_profile));
+        required_components.sort();
+        required_components.dedup();
+
+        if !required_components.is_empty() {
+            let missing = self.missing_components(&required_components, &installed_components);
+            if !missing.is_empty() {
+                debug!(
+                    "{} missing rustup component(s): {}",
+                    tv.style(),
+                    missing.join(", ")
+                );
+                return Ok(false);
+            }
+        }
+
+        if let Some(targets) = targets
+            && !targets.is_empty()
+        {
+            let Some(installed) = self.rustup_installed_items(tv, "target", runtime)? else {
+                return Ok(false);
+            };
+            let missing = self.missing_targets(&targets, &installed);
+            if !missing.is_empty() {
+                debug!(
+                    "{} missing rustup target(s): {}",
+                    tv.style(),
+                    missing.join(", ")
+                );
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
     pub(super) fn new() -> Self {
         Self {
             ba: plugins::core::new_backend_arg("rust").into(),
@@ -671,6 +764,12 @@ impl Backend for RustPlugin {
         &self.ba
     }
 
+    fn option_spec(&self) -> Option<crate::backend::OptionSpec> {
+        Some(crate::backend::OptionSpec::warn_only(&[
+            "tool_core_rust_options",
+        ]))
+    }
+
     /// Rust uses rustup for installation, which handles its own downloads.
     /// Lockfile URLs are not applicable since we don't download artifacts directly.
     fn supports_lockfile_url(&self) -> bool {
@@ -699,57 +798,15 @@ impl Backend for RustPlugin {
             return Ok(false);
         }
 
-        let raw_opts = tv.request.options();
-        let (profile, components, targets) = RustOptions::new(&raw_opts).install_args();
-        let effective_profile = match profile {
-            Some(profile) => profile,
-            None => self.rustup_default_profile(tv, &runtime)?,
-        };
-        let effective_profile = normalize_rustup_profile(&effective_profile)?;
-
-        // Query components even when none were explicitly requested. This
-        // verifies that rustup still has the toolchain represented by mise's
-        // install symlink after restoring only mise's data directory.
-        let Some(installed_components) = self.rustup_installed_items(tv, "component", &runtime)?
-        else {
-            return Ok(false);
-        };
-
-        let mut required_components = components.unwrap_or_default();
-        required_components.extend(profile_components(effective_profile));
-        required_components.sort();
-        required_components.dedup();
-
-        if !required_components.is_empty() {
-            let missing = self.missing_components(&required_components, &installed_components);
-            if !missing.is_empty() {
-                debug!(
-                    "{} missing rustup component(s): {}",
-                    tv.style(),
-                    missing.join(", ")
-                );
-                return Ok(false);
-            }
-        }
-
-        if let Some(targets) = targets
-            && !targets.is_empty()
-        {
-            let Some(installed) = self.rustup_installed_items(tv, "target", &runtime)? else {
-                return Ok(false);
-            };
-            let missing = self.missing_targets(&targets, &installed);
-            if !missing.is_empty() {
-                debug!(
-                    "{} missing rustup target(s): {}",
-                    tv.style(),
-                    missing.join(", ")
-                );
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
+        // `mise run` checks the same toolchain more than once and the rustup queries
+        // spawn processes, so a passed check is not repeated. The runtime homes are part
+        // of the key because they decide which rustup state is queried.
+        let key = format!(
+            "{runtime:?}\0{}\0{:?}",
+            tv.install_path().display(),
+            tv.request.options().literal()
+        );
+        check_once(key, self.rustup_state_satisfied(tv, &runtime)).await
     }
 
     fn resolve_lockfile_options(
@@ -757,7 +814,7 @@ impl Backend for RustPlugin {
         request: &ToolRequest,
         _target: &PlatformTarget,
     ) -> Result<BTreeMap<String, String>> {
-        let raw_opts = request.options();
+        let raw_opts = request.options().literal();
         Ok(RustOptions::new(&raw_opts).lockfile_options())
     }
 
@@ -909,7 +966,7 @@ impl Backend for RustPlugin {
         let current = current_channel_created_at(version, &config_env)
             .await
             .and_then(|ts| ts.parse::<jiff::Timestamp>().ok())
-            .map(|ts| ts.to_zoned(jiff::tz::TimeZone::UTC).date());
+            .map(|ts| ts.to_zoned_datetime(jiff::tz::TimeZone::UTC).date());
         // Already old enough: pin to that build so a lockfile or an upgrade cannot move it.
         if let Some(date) =
             current.filter(|date| channel_build_within_cutoff(*date, day, includes_day))
@@ -917,20 +974,32 @@ impl Backend for RustPlugin {
             return Ok(Some(format!("{version}-{date}")));
         }
         let server = rustup_dist_server(&config_env);
-        for date in cutoff_search_dates(day, includes_day, cutoff_lookback_days(version)) {
+        // One deadline covers the whole search, so a mirror that is slow or answers every date
+        // with an error costs the configured budget, not one request per day of the window.
+        let deadline =
+            tokio::time::Instant::now() + Settings::get().fetch_remote_versions_timeout();
+        let dates = cutoff_search_dates(day, includes_day, cutoff_lookback_days(version));
+        let found = search_dated_builds(dates, deadline, |date| {
             let url = dated_channel_manifest_url_for(server.as_deref(), version, date);
-            if HTTP_FETCH
-                .head(&url)
-                .await
-                .is_ok_and(|rsp| rsp.status().is_success())
-            {
-                return Ok(Some(format!("{version}-{date}")));
+            async move {
+                HTTP_FETCH
+                    .head(&url)
+                    .await
+                    .is_ok_and(|rsp| rsp.status().is_success())
             }
+        })
+        .await;
+        match found {
+            DatedBuildSearch::Found(date) => Ok(Some(format!("{version}-{date}"))),
+            DatedBuildSearch::OutOfTime => bail!(
+                "could not verify the rust {version} build the release-age cutoff allows within {:?}; raise fetch_remote_versions_timeout or check the rustup dist server",
+                Settings::get().fetch_remote_versions_timeout()
+            ),
+            DatedBuildSearch::NotFound => bail!(
+                "no rust {version} build found within {} days before the release-age cutoff",
+                cutoff_lookback_days(version)
+            ),
         }
-        bail!(
-            "no rust {version} build found within {} days before the release-age cutoff",
-            cutoff_lookback_days(version)
-        )
     }
 
     fn is_rolling_channel(&self, version: &str) -> bool {
@@ -992,7 +1061,7 @@ impl Backend for RustPlugin {
         let _state_locks = lock_rust_state(&runtime.homes).await?;
         self.setup_rustup(ctx, &tv, &runtime).await?;
 
-        let raw_opts = tv.request.options();
+        let raw_opts = tv.request.options().literal();
         let (profile, components, targets) = RustOptions::new(&raw_opts).install_args();
         let effective_profile = match profile.as_deref() {
             Some(profile) => profile.to_string(),
@@ -1096,7 +1165,7 @@ impl Backend for RustPlugin {
                 oi.tool_request = ToolRequest::new_with_options(
                     tv.request.ba().clone(),
                     &latest,
-                    tv.request.options(),
+                    tv.request.options().literal(),
                     tv.request.source().clone(),
                 )?;
                 oi.tool_request
@@ -1415,6 +1484,34 @@ async fn lock_rust_state_identities(mut identities: Vec<PathBuf>) -> Result<Vec<
             .collect()
     })
     .await?
+}
+
+/// Rust toolchains whose rustup state check already passed in this process.
+static VERIFIED_RUSTUP_STATE: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Runs `check` unless a check for `key` already passed in this process.
+async fn check_once(
+    key: String,
+    check: impl std::future::Future<Output = Result<bool>>,
+) -> Result<bool> {
+    if VERIFIED_RUSTUP_STATE
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .contains(&key)
+    {
+        return Ok(true);
+    }
+    let satisfied = check.await?;
+    if satisfied {
+        VERIFIED_RUSTUP_STATE
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(key);
+    }
+    Ok(satisfied)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1965,6 +2062,47 @@ mod tests {
     use super::*;
     use confique::Layer;
 
+    #[tokio::test]
+    async fn check_once_repeats_a_passed_check_only_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let checks = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let ok = check_once("check_once_test_pass".into(), async {
+                checks.fetch_add(1, SeqCst);
+                Ok(true)
+            })
+            .await
+            .unwrap();
+            assert!(ok);
+        }
+        assert_eq!(checks.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn check_once_retries_a_failed_check_and_keys_are_separate() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let checks = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let ok = check_once("check_once_test_fail".into(), async {
+                checks.fetch_add(1, SeqCst);
+                Ok(false)
+            })
+            .await
+            .unwrap();
+            assert!(!ok);
+        }
+        assert_eq!(checks.load(SeqCst), 2);
+        // A passed check under another key (e.g. other rust homes) is not reused.
+        let other = check_once("check_once_test_other".into(), async {
+            checks.fetch_add(1, SeqCst);
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert!(other);
+        assert_eq!(checks.load(SeqCst), 3);
+    }
+
     #[test]
     fn test_parse_stable_manifest_version() {
         let manifest =
@@ -2093,6 +2231,56 @@ mod tests {
         let mid_day = cutoff_search_dates(day, false, 3).collect::<Vec<_>>();
         assert_eq!(mid_day.first(), Some(&jiff::civil::date(2026, 11, 8)));
         assert_eq!(mid_day.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_archive_search_stops_when_the_deadline_passes() {
+        let day = jiff::civil::date(2026, 11, 9);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let mut probes = 0;
+        let result = search_dated_builds(cutoff_search_dates(day, false, 90), deadline, |_| {
+            probes += 1;
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                false
+            }
+        })
+        .await;
+        assert_eq!(result, DatedBuildSearch::OutOfTime);
+        assert!(probes < 5, "probed {probes} dates past the deadline");
+    }
+
+    #[tokio::test]
+    async fn the_archive_search_does_not_probe_once_the_deadline_has_passed() {
+        let day = jiff::civil::date(2026, 11, 9);
+        let deadline = tokio::time::Instant::now();
+        let mut probes = 0;
+        let result = search_dated_builds(cutoff_search_dates(day, false, 90), deadline, |_| {
+            probes += 1;
+            async { true }
+        })
+        .await;
+        assert_eq!(result, DatedBuildSearch::OutOfTime);
+        assert_eq!(probes, 0);
+    }
+
+    #[tokio::test]
+    async fn the_archive_search_returns_the_newest_date_that_exists() {
+        let day = jiff::civil::date(2026, 11, 9);
+        let want = jiff::civil::date(2026, 11, 6);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let found = search_dated_builds(
+            cutoff_search_dates(day, false, 90),
+            deadline,
+            |d| async move { d <= want },
+        )
+        .await;
+        assert_eq!(found, DatedBuildSearch::Found(want));
+        let none = search_dated_builds(cutoff_search_dates(day, false, 3), deadline, |_| async {
+            false
+        })
+        .await;
+        assert_eq!(none, DatedBuildSearch::NotFound);
     }
 
     #[test]
@@ -2228,12 +2416,16 @@ rustup - up to date : 1.29.1
 
     #[test]
     fn rustup_check_names_follow_the_configured_host() {
+        // A configured host that differs from the one mise was built for. It
+        // must not equal TARGET, or the two names collapse into one.
+        let other_host = if TARGET.starts_with("aarch64") {
+            "x86_64-unknown-linux-musl"
+        } else {
+            "aarch64-unknown-linux-musl"
+        };
         assert_eq!(
-            rustup_check_toolchain_names("stable", Some("x86_64-unknown-linux-musl")),
-            vec![
-                "stable-x86_64-unknown-linux-musl".to_string(),
-                format!("stable-{TARGET}")
-            ]
+            rustup_check_toolchain_names("stable", Some(other_host)),
+            vec![format!("stable-{other_host}"), format!("stable-{TARGET}")]
         );
         assert_eq!(
             rustup_check_toolchain_names("stable", None),

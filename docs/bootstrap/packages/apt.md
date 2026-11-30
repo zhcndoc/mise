@@ -49,9 +49,19 @@ fingerprint = "9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88"
 "apt:docker-ce-cli" = "latest"
 ```
 
-对于每个源，mise 都会写入 `/etc/apt/sources.list.d/mise-<name>.sources`，并将签名密钥内嵌在 `Signed-By` 字段中，使 apt 仅对该仓库信任此密钥；删除该文件也会同时移除密钥。内嵌密钥要求 apt 2.4 或更高版本（Ubuntu 22.04、Debian 12）。旧版 mise 曾写入 `/etc/apt/keyrings/mise-<name>.gpg` 的密钥，会在下次应用该源时移除。添加或更改源后，mise 会在安装前运行一次 `apt-get update`。未传入 `--yes` 时，mise 会在添加或更改源前询问，安装软件包前也一样。如果 apt 无法获取某个源的软件包列表，mise 会发出警告，并在下次 apply 时再次运行 `apt-get update`。名称可以包含字母、数字、`_`、`-` 和 `.`。
+对于每个软件源，mise 会写入 `/etc/apt/sources.list.d/mise-<name>.sources`，并将签名密钥嵌入 `Signed-By` 字段。apt 因此只对此仓库信任该密钥，删除文件即可同时移除两者。内嵌密钥需要 apt 2.4 或更高版本（Ubuntu 22.04、Debian 12）。名称可以包含字母、数字、`_`、`-` 和 `.`，且不能以 `.` 开头。
 
-`ppa` 条目使用 `owner/archive` 指定 PPA，`ppa:` 前缀可加可不加。mise 会从 Launchpad 读取 PPA 签名密钥指纹，并从 `keyserver.ubuntu.com` 下载密钥。添加 `fingerprint` 可固定密钥并跳过 Launchpad 查询。如果未设置指纹，每当条目的源发生变化（例如改为另一个 PPA）时，mise 都会重新下载密钥。PPA 是为 Ubuntu 发行版构建的，因此 mise 只会在 Ubuntu 和 `/etc/os-release` 中设置了 `UBUNTU_CODENAME` 的发行版（例如 Linux Mint）上添加它们。在其他发行版上会跳过 PPA，因此相同配置也可用于 Debian。
+添加或更改软件源后，mise 会先运行一次 `apt-get update` 再安装软件包。与安装软件包一样，未传入 `--yes` 时，mise 会在添加或更改软件源前询问。如果 apt 未能获取某个源的软件包列表，mise 会发出警告，并在下次应用时再次运行 `apt-get update`。
+
+自动安装工具的[系统依赖项](/configuration/settings.html#system_deps)时，mise 只会在无需询问用户的情况下添加已声明的源。需要询问的安装会使用 `mise bootstrap` 已添加的源。
+
+### PPA {#ppas}
+
+`ppa` 条目采用 `owner/archive` 格式，`ppa:` 前缀可省略。mise 会根据 PPA 获取其他值，因此同一条目不能再设置 `uris`、`suites`、`components`、`architectures` 或 `key`。mise 从 Launchpad 读取 PPA 的签名密钥指纹，并从 `keyserver.ubuntu.com` 下载相应密钥。添加一个 `fingerprint` 可固定密钥并跳过 Launchpad 查询。若未指定指纹，mise 会在条目的源发生变更时重新下载密钥，例如条目改用另一个 PPA 时。
+
+PPA 是为 Ubuntu 发行版构建的，因此 mise 只在 Ubuntu 以及在 `/etc/os-release` 中设置 `UBUNTU_CODENAME` 的发行版（如 Linux Mint）上添加它们。其他发行版会跳过 PPA，所以同一配置也能用于 Debian。
+
+### 其他仓库 {#other-repositories}
 
 其他仓库必须设置 `uris`、`key` 和 `fingerprint`：
 
@@ -66,11 +76,17 @@ fingerprint = "9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88"
 
 mise 只会保留下载内容中指纹与你所声明值相符的密钥；如果找不到匹配密钥则会失败。源文件中已有匹配密钥后，mise 会保留它，不再重新下载。如果密钥发生变化或不再匹配，下次 apply 时会替换该密钥。
 
-已声明的源也会替换先前从其他位置安装的软件包。例如，系统镜像中自带 Ubuntu 的 `git`，而你声明了 `git-core` PPA 时，`mise bootstrap` 会安装 PPA 中的 `git`；安装完成前，状态会将旧版本显示为 `version mismatch`。mise 会在状态目录中记录哪些软件包已从声明的源安装，因此每个软件包针对每个源只迁移一次。该记录归运行 mise 的用户所有，因此分别运行 `mise` 和 `sudo mise` 可能导致软件包再次迁移。同一源之后发布的新版本会交由 `mise bootstrap packages upgrade` 处理，与其他 `latest` 软件包相同。固定版本或指定体系结构的软件包不会迁移。在尚未添加该源的机器上，试运行无法显示迁移结果，因为 apt 只有在添加源后才会获取其软件包列表。
+要自行提供仓库定义，请通过 [`[bootstrap.files]`](/bootstrap/files.html#files-before-packages) 写入。
 
-自动安装工具的[系统依赖项](/configuration/settings.html#system_deps)时，mise 只会在无需询问用户的情况下添加已声明的源。需要询问的安装会使用 `mise bootstrap` 已添加的源。
+### 从其他源安装的软件包 {#packages-installed-from-another-source}
 
-mise 不会移除源。删除条目后，相关文件仍会保留；请自行删除 `/etc/apt/sources.list.d/mise-<name>.sources`。如果不希望 mise 生成仓库定义，请改用[`[bootstrap.files]`](/bootstrap/files.html#files-before-packages)写入定义。
+声明软件源也会替换已从其他位置安装的软件包。例如，镜像预装了 Ubuntu 的 `git`，而你声明了 `git-core` PPA，`mise bootstrap` 就会换成 PPA 中的 `git`，并在替换前将状态显示为 `version mismatch`。固定版本或在包名中指定架构，可以让该软件包跳过替换。
+
+mise 会在状态目录中记录已安装过的、来自声明源的软件包，因此每个软件包对每个源只迁移一次。这份记录属于运行 mise 的用户，分别运行 `mise` 和 `sudo mise` 可能使同一软件包再迁移一次。之后若同一源发布新版，与其他 `latest` 软件包一样，可通过 `mise bootstrap packages upgrade` 更新。机器尚未添加该源时，apt 没有该源的软件包列表，因此试运行无法显示迁移。
+
+### 移除软件源 {#remove-a-source}
+
+删除条目后，软件源文件仍然存在。请自行删除 `/etc/apt/sources.list.d/mise-<name>.sources`。
 
 ## 固定版本
 

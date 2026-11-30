@@ -105,6 +105,8 @@ mise :build # runs //projects/frontend:build
 
 在配置根目录内，无论在命令行还是 `depends` 中，`build` 这样的名称都与 `:build` 解析方式相同。因此，现有项目切换到 monorepo 模式时无需重命名依赖项。新配置建议使用 `:build`，明确表示该名称相对于当前项目。
 
+在命令行中，如果项目没有该名称的任务，mise 会回退到 monorepo 之外、使用该未限定名称的任务，例如全局任务。
+
 ## 通配符 {#wildcard-patterns}
 
 任务路径的目录部分支持 `...`，任务名称部分支持 `*` 或 `**`：

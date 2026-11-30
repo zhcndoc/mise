@@ -19,7 +19,7 @@ use std::{
 /// and a trailing ` ci` token on the User-Agent, which the host's request logs
 /// record so CI traffic can be left out of usage counts.
 pub static VERSIONS_HOST_HEADERS: LazyLock<HeaderMap> =
-    LazyLock::new(|| versions_host_headers(ci_info::is_ci(), crate::user_agent::get()));
+    LazyLock::new(|| versions_host_headers(*crate::env::IS_CI, crate::user_agent::get()));
 
 fn versions_host_headers(ci: bool, user_agent: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -133,8 +133,6 @@ pub struct VersionsHostLogContext<'a> {
     tag: Option<&'a str>,
     digest: Option<&'a str>,
     page: Option<u32>,
-    full: Option<&'a str>,
-    version: Option<&'a str>,
 }
 
 impl<'a> VersionsHostLogContext<'a> {
@@ -146,8 +144,6 @@ impl<'a> VersionsHostLogContext<'a> {
             tag: None,
             digest: None,
             page: None,
-            full: None,
-            version: None,
         }
     }
 
@@ -159,8 +155,6 @@ impl<'a> VersionsHostLogContext<'a> {
             tag: Some(tag),
             digest: None,
             page: None,
-            full: None,
-            version: None,
         }
     }
 
@@ -172,8 +166,6 @@ impl<'a> VersionsHostLogContext<'a> {
             tag: None,
             digest: None,
             page: Some(page),
-            full: None,
-            version: None,
         }
     }
 
@@ -185,8 +177,6 @@ impl<'a> VersionsHostLogContext<'a> {
             tag: None,
             digest: None,
             page: Some(page),
-            full: None,
-            version: None,
         }
     }
 
@@ -198,8 +188,6 @@ impl<'a> VersionsHostLogContext<'a> {
             tag: None,
             digest: None,
             page: None,
-            full: None,
-            version: None,
         }
     }
 
@@ -211,21 +199,6 @@ impl<'a> VersionsHostLogContext<'a> {
             tag: None,
             digest: Some(digest),
             page: None,
-            full: None,
-            version: None,
-        }
-    }
-
-    pub fn install_track(tool: &'a str, full: &'a str, version: &'a str) -> Self {
-        Self {
-            endpoint: "install_track",
-            tool: Some(tool),
-            repo: None,
-            tag: None,
-            digest: None,
-            page: None,
-            full: Some(full),
-            version: Some(version),
         }
     }
 
@@ -246,15 +219,6 @@ impl<'a> VersionsHostLogContext<'a> {
         if let Some(page) = self.page {
             fields.push_str(&format!(" page={page}"));
         }
-        if let Some(full) = self.full {
-            fields.push_str(&format!(
-                " full={}",
-                log_value(&sanitize_full_for_log(full))
-            ));
-        }
-        if let Some(version) = self.version {
-            fields.push_str(&format!(" version={}", log_value(version)));
-        }
         fields
     }
 }
@@ -268,40 +232,6 @@ pub fn log_value(value: &str) -> String {
     } else {
         format!("{:?}", value)
     }
-}
-
-/// `full` for logs, with any URL credentials, query, and fragment removed
-/// (see [`sanitize_full`]).
-pub fn sanitize_full_for_log(full: &str) -> String {
-    sanitize_full(full).unwrap_or_else(|| "[redacted]".to_string())
-}
-
-/// `full` without URL credentials, query, or fragment, for logs and request
-/// URLs. The URL may follow a backend prefix (`http:https://…`) or be the
-/// whole value (`https://…`). `None` when `full` holds a `://` URL that cannot
-/// be parsed, so it cannot be cleaned and must not be sent.
-pub fn sanitize_full(full: &str) -> Option<String> {
-    fn strip(mut url: url::Url) -> url::Url {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        url.set_query(None);
-        url.set_fragment(None);
-        url
-    }
-    let with_host = |s: &str| url::Url::parse(s).ok().filter(|url| url.has_host());
-    if let Some((backend, value)) = full.split_once(':') {
-        // `full` is itself a URL: its scheme looks like a backend prefix.
-        if value.starts_with("//") {
-            return with_host(full).map(|url| strip(url).to_string());
-        }
-        if let Some(url) = with_host(value) {
-            return Some(format!("{backend}:{}", strip(url)));
-        }
-    }
-    if full.contains("://") {
-        return None;
-    }
-    Some(full.to_string())
 }
 
 pub fn log_versions_host_trace(ctx: VersionsHostLogContext<'_>, outcome: &str, extra: &str) {
@@ -753,9 +683,9 @@ where
         }
         Err(err) => return Err(err),
     };
-    serde_json::from_slice(&body)
+    http::parse_json(&body)
         .map(Some)
-        .map_err(|err| eyre::eyre!("invalid response from {url}: {err}"))
+        .map_err(|err| eyre::eyre!("invalid response from {url}: {err:#}"))
 }
 
 /// The HTTP status of a request that failed without a response mise could
@@ -1115,14 +1045,47 @@ pub fn remember_mirrored_asset_api_url(url: &str) {
 /// forges, GitHub Enterprise, repository contents) name no asset ID GitHub
 /// could be asked about.
 pub fn remember_locked_asset_api_url(url: &str) {
-    let is_asset = url::Url::parse(url).is_ok_and(|parsed| {
-        let segments: Vec<_> = parsed.path_segments().into_iter().flatten().collect();
-        parsed.host_str() == Some("api.github.com")
-            && matches!(segments[..], ["repos", _, _, "releases", "assets", _])
-    });
+    // A lockfile is read on every command and holds one of these per tool and
+    // platform, nearly all in the form GitHub writes them, so that form is
+    // recognized without parsing the URL.
+    let is_asset = is_plain_asset_api_url(url)
+        || url::Url::parse(url).is_ok_and(|parsed| {
+            let segments: Vec<_> = parsed.path_segments().into_iter().flatten().collect();
+            parsed.host_str() == Some("api.github.com")
+                && matches!(segments[..], ["repos", _, _, "releases", "assets", _])
+        });
     if is_asset {
         remember_mirrored_asset_api_url(url);
     }
+}
+
+/// Whether `url` is exactly `https://api.github.com/repos/OWNER/REPO/releases/assets/ID`
+/// with nothing a URL parser would have to interpret: every URL this accepts,
+/// the parse in `remember_locked_asset_api_url` accepts too.
+fn is_plain_asset_api_url(url: &str) -> bool {
+    let plain = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let Some(rest) = url.strip_prefix("https://api.github.com/repos/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let (Some(owner), Some(repo), Some("releases"), Some("assets"), Some(id), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    plain(owner) && plain(repo) && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn is_mirrored_asset_api_url(url: &str) -> bool {
@@ -1139,7 +1102,7 @@ pub fn digest_download_pin(digest: Option<&str>, url_api: Option<&str>) -> Optio
         .map(str::to_string)
 }
 
-fn valid_github_release_tag(release: &GithubRelease, tag: &str) -> bool {
+pub(crate) fn valid_github_release_tag(release: &GithubRelease, tag: &str) -> bool {
     tag == "latest" || release.tag_name == tag
 }
 
@@ -1257,47 +1220,9 @@ mod tests {
 
     #[test]
     fn test_versions_host_log_context_fields_quotes_spaces() {
-        let fields =
-            VersionsHostLogContext::install_track("some tool", "github:jdx/mise", "1.2.3").fields();
         assert_eq!(
-            fields,
-            r#"endpoint=install_track tool="some tool" full=github:jdx/mise version=1.2.3"#
-        );
-    }
-
-    #[test]
-    fn test_versions_host_log_context_redacts_full_url_credentials() {
-        let fields = VersionsHostLogContext::install_track(
-            "private",
-            "github:https://user:token@example.com/org/repo?token=secret#frag",
-            "1.2.3",
-        )
-        .fields();
-        assert_eq!(
-            fields,
-            r#"endpoint=install_track tool=private full=github:https://example.com/org/repo version=1.2.3"#
-        );
-    }
-
-    #[test]
-    fn test_sanitize_full() {
-        assert_eq!(
-            sanitize_full("aqua:BurntSushi/ripgrep").unwrap(),
-            "aqua:BurntSushi/ripgrep"
-        );
-        assert_eq!(sanitize_full("npm:@scope/pkg").unwrap(), "npm:@scope/pkg");
-        assert_eq!(
-            sanitize_full("http:https://user:pass@example.com/a.tar.gz?token=x#f").unwrap(),
-            "http:https://example.com/a.tar.gz"
-        );
-        assert_eq!(
-            sanitize_full("https://user:pass@example.com/a.tar.gz?token=x").unwrap(),
-            "https://example.com/a.tar.gz"
-        );
-        assert_eq!(sanitize_full("http:https://user:pass@[bad/a"), None);
-        assert_eq!(
-            sanitize_full_for_log("http:https://user:pass@[bad/a"),
-            "[redacted]"
+            VersionsHostLogContext::version_list("some tool").fields(),
+            r#"endpoint=version_list tool="some tool""#
         );
     }
 
@@ -1746,6 +1671,27 @@ mod tests {
         ] {
             remember_locked_asset_api_url(other);
             assert!(!is_mirrored_asset_api_url(other), "{other}");
+            assert!(!is_plain_asset_api_url(other), "{other}");
+        }
+        assert!(is_plain_asset_api_url(asset));
+        // Forms the URL parser has to read: an asset, but not a plain one.
+        for odd in [
+            "HTTPS://API.GITHUB.COM/repos/jdx/locked/releases/assets/2",
+            "https://api.github.com:443/repos/jdx/locked/releases/assets/3",
+            "https://api.github.com/repos/jdx/locked/releases/assets/4?x=1",
+        ] {
+            assert!(!is_plain_asset_api_url(odd), "{odd}");
+            remember_locked_asset_api_url(odd);
+            assert!(is_mirrored_asset_api_url(odd), "{odd}");
+        }
+        // Not plain, and not an asset either.
+        for other in [
+            "https://api.github.com/repos/jdx/../releases/assets/5",
+            "https://api.github.com/repos/jdx/locked/releases/assets/",
+            "https://api.github.com/repos/jdx/locked/releases/assets/6/extra",
+            "https://api.github.com.example.com/repos/jdx/locked/releases/assets/7",
+        ] {
+            assert!(!is_plain_asset_api_url(other), "{other}");
         }
     }
 

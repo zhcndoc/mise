@@ -523,7 +523,7 @@ fn repo_plan(status: &super::repos::RepoStatus) -> ResourcePlan {
 
     let request = &status.request;
     // the plan is printed, so keep URL credentials out of it
-    let url = mise_util::redactions::redact_url_userinfo_in_arg(&request.url);
+    let url = mise_util::redactions::redact_url_credentials_in_arg(&request.url);
     let desired = match &request.git_ref {
         Some(git_ref) => format!("{url} at {git_ref}"),
         None => url.into_owned(),
@@ -576,6 +576,9 @@ fn package_resource_state(
             PackageState::Unavailable { reason } => {
                 (format!("skipped ({reason})"), ResourceAction::Unknown)
             }
+            PackageState::Unresolved { reason } => {
+                (format!("error ({reason})"), ResourceAction::Unknown)
+            }
             PackageState::Installed { version }
             | PackageState::NeedsRepair { installed: version }
             | PackageState::VersionMismatch { installed: version } => (
@@ -623,6 +626,9 @@ fn package_resource_state(
         #[cfg(unix)]
         PackageState::Unavailable { reason } => {
             (format!("skipped ({reason})"), ResourceAction::Unknown)
+        }
+        PackageState::Unresolved { reason } => {
+            (format!("error ({reason})"), ResourceAction::Unknown)
         }
     }
 }

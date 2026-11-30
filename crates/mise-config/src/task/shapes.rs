@@ -82,6 +82,8 @@ pub struct TaskLockTable {
     /// how many of the lock's slots the task holds while it runs; `task.lock_pools` sets how many slots the lock has, one unless it says more, and a count above that is lowered to it
     #[schemars(range(min = 1))]
     pub count: Option<u32>,
+    /// take the lock only on a machine whose `task.lock_pools` declares this name, so a project can join a pool where one exists without serializing runs where none does; the default is to take it everywhere
+    pub if_pool: Option<bool>,
 }
 
 /// prompt to answer before this task's own command runs, after its dependencies
@@ -157,13 +159,31 @@ pub enum TaskDependencyItem {
     Table(#[schemars(schema_with = "refs::task_dependency_table")] ()),
 }
 
+/// A dependency table needs a `task`, or a `tag` that is not an empty list; the parser rejects
+/// anything else.
+fn needs_a_selector(schema: &mut Schema) {
+    crate::schema::unevaluated(schema);
+    schema.insert(
+        "anyOf".into(),
+        serde_json::json!([
+            {"required": ["task"]},
+            {
+                "required": ["tag"],
+                "properties": {"tag": {"anyOf": [{"type": "string"}, {"type": "array", "minItems": 1}]}}
+            }
+        ]),
+    );
+}
+
 /// task dependency with args, env, and optional flag
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = crate::schema::unevaluated)]
+#[schemars(transform = needs_a_selector)]
 pub struct TaskDependencyTable {
-    /// task name, alias, or pattern
-    pub task: String,
+    /// task name, alias, or pattern; needed unless `tag` is set
+    pub task: Option<String>,
+    /// select the tasks that have this tag, or any of these tags; with `task`, only the tasks it matches that have one
+    pub tag: Option<TaskTags>,
     /// arguments to pass to the task
     pub args: Option<Vec<String>>,
     /// environment variables to set for this dependency only
@@ -172,10 +192,13 @@ pub struct TaskDependencyTable {
     pub optional: Option<bool>,
 }
 
-/// [experimental] project daemons that must be running and ready before this task runs
+/// project daemons that must be running and ready before this task runs
 #[derive(JsonSchema)]
 #[serde(untagged)]
-#[schemars(transform = crate::schema::one_of)]
+#[schemars(
+    transform = crate::schema::one_of,
+    transform = crate::experimental::DAEMONS.labels()
+)]
 pub enum TaskDaemonsDecl {
     /// true requires every daemon declared in [daemons]
     All(bool),
@@ -224,10 +247,13 @@ pub enum TaskSourcesDecl {
 #[derive(JsonSchema)]
 pub struct TaskSourcePattern(pub String);
 
-/// experimental local artifact cache for declared task outputs
+/// local artifact cache for declared task outputs
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = crate::schema::unevaluated)]
+#[schemars(
+    transform = crate::schema::unevaluated,
+    transform = crate::experimental::TASK_CACHE.labels()
+)]
 pub struct TaskCacheDecl {
     /// store and restore task outputs from the local mise cache
     #[schemars(extend("default" = false))]
@@ -235,16 +261,22 @@ pub struct TaskCacheDecl {
     /// report project files read or written outside declared cache sources and outputs
     #[schemars(extend("default" = false))]
     pub audit: Option<bool>,
+    /// run the task in a sandbox that allows reading its sources and writing its outputs, and blocks the network and undeclared environment variables (enforced on Linux)
+    #[schemars(extend("default" = false))]
+    pub sandbox: Option<bool>,
     /// ambient environment variable names whose values affect the cache key
     pub env: Option<Vec<String>>,
     /// commands whose stdout and stderr affect the cache key
     pub command_inputs: Option<Vec<String>>,
 }
 
-/// default experimental local artifact cache configuration for eligible tasks with sources and explicit outputs
+/// default local artifact cache configuration for eligible tasks with sources and explicit outputs
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = crate::schema::unevaluated)]
+#[schemars(
+    transform = crate::schema::unevaluated,
+    transform = crate::experimental::TASK_CACHE.labels()
+)]
 pub struct TaskConfigCacheDecl {
     /// store and restore eligible task outputs from the local mise cache
     #[schemars(extend("default" = false))]
@@ -252,6 +284,9 @@ pub struct TaskConfigCacheDecl {
     /// report project files read or written outside declared cache sources and outputs
     #[schemars(extend("default" = false))]
     pub audit: Option<bool>,
+    /// run eligible tasks in a sandbox that allows reading their sources and writing their outputs, and blocks the network and undeclared environment variables (enforced on Linux)
+    #[schemars(extend("default" = false))]
+    pub sandbox: Option<bool>,
     /// ambient environment variable names whose values affect eligible task cache keys
     pub env: Option<Vec<String>>,
     /// commands whose stdout and stderr affect eligible task cache keys
@@ -360,10 +395,13 @@ pub struct TaskRunGroup {
 #[derive(JsonSchema)]
 pub struct TaskNameAndArgs(pub String);
 
-/// [experimental] Secret keys this task receives when it starts, e.g. ["DEPLOY_KEY"]. Dependencies do not inherit them. See `mise secrets ls`.
+/// Secret keys this task receives when it starts, e.g. ["DEPLOY_KEY"]. Dependencies do not inherit them. See `mise secrets ls`.
 #[derive(JsonSchema)]
 #[serde(untagged)]
-#[schemars(transform = crate::schema::one_of)]
+#[schemars(
+    transform = crate::schema::one_of,
+    transform = crate::experimental::SECRETS.labels()
+)]
 pub enum TaskSecretsDecl {
     One(#[schemars(regex(pattern = r"^[A-Za-z_][A-Za-z0-9_]*$"))] String),
     Many(Vec<TaskSecretKey>),

@@ -30,6 +30,8 @@ and `--adopt` cannot be combined.
 
 无论选择哪种方式，bootstrap 都会使用仓库配置运行，mise 也会在此次运行中信任该配置。执行命令前请先检查仓库。添加 `--dry-run` 可预览操作，添加 `-E <env>` 可选择[配置环境](/configuration/environments.html)，例如在初始化项目中为 `mise.work.toml` 选择 `-E work`，或在全局配置中为 `config.work.toml` 选择该环境。
 
+克隆需要 `git`，使用 `git@github.com:you/setup.git` 之类的 SSH URL 时还需要 `ssh`。如果新机器尚未安装这些工具，mise 会先询问是否通过系统包管理器（apt、dnf、pacman、zypper、apk、Homebrew、winget、scoop 或 Chocolatey）安装，再执行克隆。传入 `--yes` 可直接同意。此时仓库尚未克隆，因而无法使用其中的 `[bootstrap.packages]`。使用 `--dry-run` 可查看缺少的工具而不执行安装。
+
 ## 初始化项目（`--from`）{#a-bootstrap-project}
 
 初始化项目是一个包含 `mise.toml` 及其引用源文件（例如 dotfiles 和模板）的仓库。mise 会克隆该仓库，并在检出目录中运行 `mise bootstrap`：
@@ -76,8 +78,6 @@ mise bootstrap --adopt 'you/mise-config?ref=laptop'
 ```
 
 该 ref 必须是分支，因为你会继续在检出副本中拉取和提交；标签或提交会被拒绝。mise 不会将现有检出副本切换到其他分支：如果当前分支不同，请先使用 Git 切换。之后 `--update` 会快进更新当前分支。初始化仓库和[`mise bootstrap remote`](/bootstrap/remote.html)也采用相同规则。
-
-克隆需要 `git`；SSH URL（例如 `git@github.com:you/setup.git`）还需要 `ssh`。新机器缺少这些程序时，mise 会在克隆前询问是否通过主机软件包管理器（apt、dnf、pacman、apk、zypper、Homebrew、scoop 或 winget）安装。传入 `--yes` 可直接同意，无需确认。仓库自身的 `[bootstrap.packages]` 无法安装这些依赖，因为此时仓库尚未克隆。使用 `--dry-run` 时，mise 会报告缺少哪些程序，而不会安装。
 
 目标位置必须不存在、为空，或已经是一个 `origin` 指向所指定仓库的 Git 检出目录。接管前请先移走已有的 `~/.config/mise`。如果检出目录已存在，`--update` 会在运行 bootstrap 前将其快进更新；之后不带 `--adopt` 运行 `mise bootstrap --update` 也会如此。该检出目录是普通 Git 仓库，可像其他仓库一样提交和拉取。
 

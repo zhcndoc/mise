@@ -174,7 +174,7 @@ vars = { target = "linux" }
 
 使用 `[tasks.<name>]` 块配置可执行文件任务。不含 `run`、`run_windows` 或 `file` 的任务块会添加元数据，并继续使用脚本作为命令。添加这些字段之一则会取代脚本命令，但受[文件任务配置优先级](#file-task-config-precedence)规则约束。
 
-可以使用任务块设置 `#MISE` 标头行不支持的属性：`vars`、`timeout`，以及 `deny_*` 和 `allow_*` [沙箱属性](/tasks/task-configuration.html#sandbox)。
+块中设置的元数据也可放入脚本的 [`#MISE` 文件头](/tasks/file-tasks.html#configure-with-mise-comments)。当脚本无法编辑，或希望将项目的任务设置集中到 `mise.toml` 中时，可以使用块。
 
 ### 添加元数据和依赖项 {#add-metadata-and-dependencies}
 
@@ -191,7 +191,7 @@ depends = ["lint"]
 
 完整名称只会选中一个脚本。不带扩展名的名称会选中所有同名脚本，除非已存在名称完全相同的任务。例如，同时存在 `hello.sh` 和 `hello.js` 时，`[tasks.hello]` 会配置两者，而 `[tasks."hello.sh"]` 只配置 `hello.sh`。
 
-### 替换脚本命令 {#replace-a-scripts-command}
+### 替换脚本的命令 {#replace-a-script-s-command}
 
 设置 `run`、`run_windows` 或 `file`，即可替换匹配的文件任务：
 

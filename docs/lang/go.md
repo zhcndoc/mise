@@ -135,7 +135,7 @@ GOTOOLCHAIN = "local"
 | `GOROOT` | 所选版本的安装目录。可通过 [`go.set_goroot`](/lang/go.html#go.set_goroot) 关闭。                      |
 | `GOBIN`  | 所选版本的 `bin` 目录；若已设置 `GOBIN` 或 `go.set_gobin` 为 `false`，则不会覆盖。                    |
 
-mise 不会设置 `GOPATH`。如需指定值，请在 `[env]` 中设置。
+只有开启已弃用的 [`go.set_gopath`](/lang/go.html#go.set_gopath) 时，mise 才会设置 `GOPATH`。若需要特定值，请在 `[env]` 中设置。
 
 ## mise 如何安装 Go
 
@@ -163,7 +163,7 @@ go = {
 }
 ```
 
-其他通用选项参见[工具选项](/dev-tools/#tool-options)。
+其他通用选项参见[工具选项](/dev-tools/tool-options.html)。
 
 ## 默认软件包文件 <Badge type="danger" text="deprecated" /> {#default-packages}
 
@@ -172,7 +172,7 @@ mise 会将 `~/.default-go-packages` 中列出的软件包（
 `go install` 安装到每个新 Go 版本中。mise 从 2026.11.0 开始对此文件发出警告，并将在
 2027.11.0 停止读取。请改用 [`go:` 后端](/dev-tools/backends/go.html)安装 Go CLI，例如
 `"go:github.com/jesseduffield/lazygit" = "latest"`；若某些软件包需要安装到每个 Go 版本中，
-则可使用 [`postinstall`](/dev-tools/#tool-postinstall-commands) 命令。
+则可使用 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令。
 
 ## 设置
 

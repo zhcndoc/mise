@@ -98,5 +98,6 @@ project's checks. When one step must finish before the next starts, use
   not changed.
 - [Monorepo tasks](/tasks/monorepo.html): run tasks across several project
   roots.
+- [OpenTelemetry](/tasks/opentelemetry.html)可为每次运行导出跟踪，便于识别耗时或失败的任务。
 - [Task configuration reference](/tasks/task-configuration.html): every task
   property and `task.*` setting.

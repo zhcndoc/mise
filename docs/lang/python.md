@@ -25,7 +25,7 @@ mise exec -- python --version
 ## 选择版本
 
 | 请求                | 选择结果                                      |
-| ------------------- | --------------------------------------------- |
+| ------------------- | -------------------------------------------------- |
 | `python@3.14`       | 最新的 3.14.x 版本                            |
 | `python@3.14.8`     | 指定版本                                      |
 | `python@latest`     | 最新稳定版 CPython                            |
@@ -60,7 +60,7 @@ mise settings add idiomatic_version_file_enable_tools python
 mise 可以通过以下两种方式创建并激活项目虚拟环境：
 
 | 机制                                  | 适用项目                           | 配置位置      |
-| ------------------------------------- | ---------------------------------- | ------------- |
+| ------------------------------------- | --------------------------------- | ------------- |
 | [`_.python.venv`](#python-venv)       | 未使用 uv 的项目                   | `[env]`       |
 | [`python.uv_venv_auto`](#uv-projects) | 带有 `uv.lock` 的 uv 项目          | `[settings]`  |
 
@@ -87,7 +87,7 @@ _.python.venv = { path = ".venv", create = true }
 环境的命令。表格形式接受以下选项：
 
 | 选项                 | 用途                                                                                  |
-| -------------------- | ------------------------------------------------------------------------------------- |
+| -------------------- | ---------------------------------------------------------------------------------- |
 | `path`               | 环境目录，可相对于配置根目录，也可使用绝对路径或模板路径                              |
 | `create`             | 环境不存在时创建它                                                                    |
 | `python`             | 用于创建环境的 Python 版本；默认为第一个已配置的 Python                               |
@@ -146,6 +146,8 @@ UV_PROJECT_ENVIRONMENT = "my.venv"
 python.uv_venv_auto = "create|source"
 ```
 
+只有包含 `uv.lock` 的目录受信任时，mise 才会激活项目内的虚拟环境。目录中有受信任的 mise 配置文件，或对该目录运行过 `mise trust <dir>`，即符合要求。[偏执模式](/paranoid.html)下必须有受信任的配置文件。对父目录运行 `mise trust` 无效，但信任目录下全部配置文件的规则有效。比如，[`trusted_config_paths`](/configuration/settings.html#trusted_config_paths) 的条目覆盖指定目录及其子目录。偏执模式以外，受信任的 [monorepo 根目录](/tasks/monorepo.html)也覆盖其下有 mise 配置文件的项目。其他情况下，mise 会发出警告并跳过虚拟环境。安全模式下不会激活该环境。项目之外的 `UV_PROJECT_ENVIRONMENT` 在这些情况下均会使用。
+
 此处不适用 `_.python.venv` 的 `uv_create_args` 和 `python_create_args` 选项。若要在 mise 创建此环境时
 传入参数，请设置 `python.uv_venv_create_args`。
 
@@ -164,12 +166,9 @@ UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
 
 ### 已弃用的形式
 
-`virtualenv` 工具选项（例如 `python = { version = "3.14", virtualenv = ".venv" }`）自 mise 2026.7.0
-起会发出警告，并将在 2027.7.0 中移除。请改用 `_.python.venv`。
+`virtualenv` 工具选项自 mise 2026.7.0 起会触发警告，例如 `python = { version = "3.14", virtualenv = ".venv" }`，并将在 2027.7.0 移除。请改用 `_.python.venv`。与上述 uv 项目一样，相对路径基于项目目录解析，只在该目录受信任时激活。安全模式会忽略项目的 `virtualenv` 选项，绝对路径只在全局配置中设置时生效。
 
-`python.uv_venv_auto = true` 自 mise 2026.7.0 起会发出警告，并将在 2027.7.0 中移除。请改用
-`"source"` 或 `"create|source"`。除创建和激活环境外，旧值 `true` 还会导出仅包含 Python 版本号的
-`UV_PYTHON`；请使用上方的 `UV_PYTHON` 示例，将 uv 指向 mise 的解释器。
+`python.uv_venv_auto = true` 自 mise 2026.7.0 起会触发警告，并将在 2027.7.0 移除。请改用 `"source"` 或 `"create|source"`。除了创建和激活环境，`true` 还会将 `UV_PYTHON` 导出为纯 Python 版本号。如需让 uv 指向 mise 的解释器，请使用上面的 `UV_PYTHON` 示例。
 
 ## mise 如何安装 Python {#precompiled-python-binaries}
 
@@ -306,7 +305,7 @@ python = { version = "3.14", patch_sysconfig = false }
 python = { version = "3.14", install_env = { PYTHON_CONFIGURE_OPTS = "--enable-optimizations" } }
 ```
 
-其他通用选项请参阅[工具选项](/dev-tools/#tool-options)。
+其他通用选项请参阅[工具选项](/dev-tools/tool-options.html)。
 
 ## 默认软件包文件 <Badge type="danger" text="已弃用" /> {#default-python-packages}
 
@@ -314,7 +313,7 @@ mise 会将 `~/.default-python-packages` 中列出的软件包（每行一个）
 Python 版本中；可通过 [`python.default_packages_file`](/lang/python.html#python.default_packages_file) 设置该文件。
 mise 自 2026.11.0 起会对此文件发出警告，并将在 2027.11.0 起停止读取。建议改用
 [PyPI 后端](/dev-tools/backends/pypi.html)安装 Python CLI，例如设置 `"pypi:black" = "latest"`；
-也可以使用 [`postinstall`](/dev-tools/#tool-postinstall-commands) 命令安装每个 Python 版本都需要的软件包。
+也可以使用 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令安装每个 Python 版本都需要的软件包。
 
 ## 设置
 

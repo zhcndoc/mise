@@ -14,7 +14,7 @@ socialDescription: "查阅非设置项的 MISE_* 环境变量：目录、日志�
 以下变量可分别更改 mise 的目录位置。[目录说明](/directories.html)列出了各目录的默认路径及其内容。
 
 | 环境变量                 | 目录                                                                                  |
-| ------------------------ | ------------------------------------------------------------------------------------ |
+| -------------------------- | ------------------------------------------------------------------------------------ |
 | `MISE_CONFIG_DIR`        | [Global config](/directories.html#config-mise)                                       |
 | `MISE_DATA_DIR`          | [Installed tools and plugins](/directories.html#local-share-mise)                    |
 | `MISE_CACHE_DIR`         | [Cache](/directories.html#cache-mise)                                                |
@@ -26,6 +26,7 @@ socialDescription: "查阅非设置项的 MISE_* 环境变量：目录、日志�
 | `MISE_PLUGINS_DIR`       | [Plugins](/directories.html#local-share-mise-plugins)                                |
 | `MISE_DOWNLOADS_DIR`     | [Downloads](/directories.html#local-share-mise-downloads)                            |
 | `MISE_SYSTEM_DATA_DIR`   | [System installs and shims](/directories.html#system-installs-and-shims)             |
+| `MISE_SYSTEM_PLUGINS_DIRS` | [系统插件目录](/directories.html#system-plugins)，使用与 `PATH` 相同的分隔符 |
 
 ## 配置文件 {#config-files}
 
@@ -43,6 +44,17 @@ MISE_NODE_VERSION=22 mise exec -- node --version
 ### `MISE_NO_CONFIG` {#mise-no-config}
 
 设置为 `1` 可完全不加载配置文件，效果与 `--no-config` 标志相同。
+
+### `MISE_USE_TOML` {#mise-use-toml}
+
+::: warning 已弃用
+从 2026.11.0 开始，当 `MISE_USE_TOML=0` 改变 mise 的行为时，每次运行会打印一次弃用警告。该变量将在 mise 2027.11.0 移除。
+:::
+
+`MISE_USE_TOML=0` 会将 `~/.tool-versions` 用作全局配置文件。如果全局配置目录中没有 TOML 文件，`mise use --global` 也会写入该文件。mise 读取 [`.tool-versions`](/dev-tools/versions.html#tool-versions) 文件本身无需此设置。可以改用以下方式：
+
+- 运行 `mise use --path .tool-versions` 写入 `.tool-versions` 文件。如果目录里唯一的配置文件就是 `.tool-versions`，`mise use` 无需 `--path` 就会写入它。
+- 设置 `MISE_GLOBAL_CONFIG_FILE=~/.tool-versions`，继续将 `~/.tool-versions` 用作全局配置。
 
 ### Settings for config files
 

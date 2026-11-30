@@ -39,7 +39,7 @@ mise settings add idiomatic_version_file_enable_tools ruby
 
 这会修改全局配置。添加 `--local` 可改为在项目的 `mise.toml` 中启用，让团队成员也获得相同的行为。详见[惯用版本文件](/dev-tools/versions.html#idiomatic-version-files)。
 
-之后，mise 会读取 `.ruby-version`（开头的 `ruby-` 会忽略）、`Gemfile` 中的 `ruby "4.0.7"` 行，或 Bundler 的 `ruby file: ".ruby-version"`；后者会相对于 `Gemfile` 所在目录解析。若要根据选定的 Ruby 写入 `.ruby-version`：
+mise 会读取 `.ruby-version`（忽略开头的 `ruby-`）、`Gemfile` 中的 `ruby "4.0.7"` 行，或 Bundler 的 `ruby file: ".ruby-version"`（以 `Gemfile` 所在目录为基准解析）。该文件必须位于 `Gemfile` 所在目录或其下级目录，mise 不会跟随指向目录之外的符号链接。要根据所选 Ruby 写入 `.ruby-version`：
 
 ```sh
 mise exec -- ruby -e 'puts RUBY_VERSION' > .ruby-version
@@ -89,6 +89,8 @@ version = "3.3.11"
 [tools.ruby."platforms.linux-x64"]
 url = "https://github.com/jdx/ruby/releases/download/3.3.11-1/ruby-3.3.11.x86_64_linux.tar.gz"
 ```
+
+mise 按记录的 URL 下载。找不到发行版时不会回退到编译 Ruby。如果条目有 `checksum`，下载内容必须匹配。无校验和时，如果锁定的 `url` 是发行版原始下载 URL，且发行版提供对应归档的摘要，则按该摘要检查。如果锁定的 `url` 指向其他位置，例如镜像，只有条目设置 `checksum` 时才验证校验和。缺少校验和时，如果 [`ruby.precompiled_url`](/lang/ruby.html#ruby.precompiled_url) 指定 GitHub 仓库（默认为 `owner/repo` 格式）且启用了 [`ruby.github_attestations`](/lang/ruby.html#ruby.github_attestations)，归档仍需通过该仓库的 GitHub 构件证明检查。如果 `ruby.precompiled_url` 是完整的 URL 模板，mise 不检查证明。要验证这些下载，请在锁文件条目中设置 `checksum`。
 
 若要更新到同一版本的最新构建，请从 `mise.lock` 删除 Ruby 条目，或删除所有 Ruby 平台的 `url`，然后运行：
 
@@ -161,11 +163,11 @@ Ruby 没有专用工具选项。`install_env` 会应用于 ruby-build 或 ruby-i
 ruby = { version = "4.0", install_env = { RUBY_CONFIGURE_OPTS = "--disable-install-doc" } }
 ```
 
-其他通用选项请参阅[工具选项](/dev-tools/#tool-options)。
+其他通用选项请参阅[工具选项](/dev-tools/tool-options.html)。
 
 ## 默认 gem 文件 <Badge type="danger" text="deprecated" /> {#default-gems}
 
-mise 会将 `~/.default-gems`（[`ruby.default_packages_file`](/lang/ruby.html#ruby.default_packages_file)）中列出的 gem 安装到每个新 Ruby 版本中。每行指定一个 gem，也可附带版本约束（`bcat ~> 0.6.0`）或 `--pre`；`#` 用于添加注释。自 2026.11.0 起，mise 会对此文件发出警告，并将在 2027.11.0 停止读取。请改用 [gem 后端](/dev-tools/backends/gem.html)安装 Ruby CLI，例如配置 `"gem:rubocop" = "latest"`；也可以对每个 Ruby 版本都需要的 gem 使用 [`postinstall`](/dev-tools/#tool-postinstall-commands) 命令。
+mise 会将 `~/.default-gems`（[`ruby.default_packages_file`](/lang/ruby.html#ruby.default_packages_file)）中列出的 gem 安装到每个新 Ruby 版本中。每行指定一个 gem，也可附带版本约束（`bcat ~> 0.6.0`）或 `--pre`；`#` 用于添加注释。自 2026.11.0 起，mise 会对此文件发出警告，并将在 2027.11.0 停止读取。请改用 [gem 后端](/dev-tools/backends/gem.html)安装 Ruby CLI，例如配置 `"gem:rubocop" = "latest"`；也可以对每个 Ruby 版本都需要的 gem 使用 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令。
 
 ## 设置
 

@@ -8,8 +8,9 @@ socialDescription: "查阅 mise 任务的所有属性、task_config 选项和相
 在此查找任务支持的所有属性、为配置根目录设置默认值的 `[task_config]` 选项、mise 提供给每个任务的环境变量，以及会改变任务运行方式的设置。
 如果刚开始使用任务，请先阅读 [TOML 任务](/tasks/toml-tasks.html)或[文件任务](/tasks/file-tasks.html)。
 
-你可以在 `mise.toml` 的 `[tasks.<name>]` 表、[TOML 任务文件](/tasks/task-discovery.html#included-toml-files)或文件任务开头的 `#MISE` 注释中设置属性。文件任务头支持相同的属性和值，但不包括 `run`、`run_windows` 和 `file`（脚本本身就是命令），也不包括 `usage`（参数由 `#USAGE` 行定义）。mise 会对这四项发出警告并忽略它们。若属性值的类型不正确，mise 会发出警告并忽略该属性，因此单个脚本配置错误不会阻止其他任务加载。相反，错误的 `confirm` 或 `deny_*` 值会导致报错，以免拼写错误意外移除确认提示或沙箱限制。
-若要在多个任务间共享属性，请使用[任务模板](/tasks/templates.html)。
+可在 `mise.toml` 的 `[tasks.<name>]` 表、[TOML 任务文件](/tasks/task-discovery.html#included-toml-files)或文件任务开头的 `#MISE` 注释中设置属性。文件任务的文件头接受相同的属性和值，但脚本本身就是命令，因此不能设置 `run`、`run_windows` 和 `file`。参数使用 `#USAGE` 行声明，也不能设置 `usage`。mise 会针对这四个属性发出警告并忽略它们。文件头中的属性类型错误时，通常只警告并忽略该属性，避免单个脚本妨碍其他任务加载。不过，错误的 `confirm`、`lock`、`cache`、`extends`、`deny_*` 或 `allow_*` 会报错，避免拼写错误移除确认提示、锁或沙箱限制，例如 `cache.sandbox` 或会启用对应禁止项的允许列表。
+无论属性是什么，无效的 TOML 文件头都会报错，例如没有值的 `#MISE deny_net=`。
+如需在任务间共享属性，请使用[任务模板](/tasks/templates.html)。
 
 ::: warning 实验性功能
 标记为实验性的属性和选项需要启用以下设置。否则任务使用它们时，mise 会报错。
@@ -305,10 +306,10 @@ run = "./deploy.sh ${usage_environment}"
 
 ### `depends`
 
-- **类型**：`string | (string | string[] | { task: string, args?: string[], env?: { [key: string]: string }, optional?: bool })[]`
+- **类型**：`string | (string | string[] | { task?: string, tag?: string | string[], args?: string[], env?: { [key]: string }, optional?: bool })[]`。
+  表条目至少需要设置 `task` 或 `tag` 中的一项。
 
-此任务运行前必须完成的任务。多个任务共享同一依赖项时，该依赖只运行一次。mise 会尽可能并行运行任务，
-并发数最多为 [`jobs`](/configuration/settings.html#jobs) 指定的数量。
+这些任务必须先于当前任务完成。多个任务共享同一依赖时，该依赖只运行一次。只有任务名、参数和 `env` 均匹配，两个条目才指同一依赖。`build` 和 `build --release` 会分别运行，即使是通过 `mise run build --release` 启动，而另一任务依赖不带参数的 `build`。如需只运行一次，请为所有依赖方提供相同参数，例如通过 `depends = ['build {% if usage.release %}--release{% endif %}']` 转发。mise 会尽量并行执行，同时运行的任务数不超过 [`jobs`](/configuration/settings.html#jobs)。
 
 每个条目可以是任务名、别名或[模式](/tasks/running-tasks.html#wildcards)（例如 `lint:*`），并可附带参数。
 条目可以写成单个字符串（`"build --release"`）、数组（`["build", "--release"]`）或表
@@ -338,6 +339,8 @@ depends = [
 ]
 run = "npm test"
 ```
+
+当前任务负责渲染这些值中的模板，依赖任务按文本接收结果。例如，<code v-pre>"{{ cwd }}"</code> 解析为目录名，即使目录名看起来像模板，也不会再次解析。`run` 条目的 `env`，以及任务传给其 `run` 条目所启动任务的环境，也遵循这一规则。`VAR=value` 前缀或条目的 `env` 表中的 `$VAR` 引用只会展开一次，由接收它们的任务展开。
 
 #### 向依赖任务传递父任务参数
 
@@ -369,6 +372,25 @@ depends = [
   { task = "//...:test:*", optional = true },
 ]
 ```
+
+#### 按标签添加依赖 {#dependencies-by-tag}
+
+在表条目中使用 `tag`，可以依赖已加载配置中带有相应[标签](#tags)的所有任务，无论任务叫什么。mise 不会加载 monorepo 中的其他项目来查找带该标签的任务。远程任务只读取 `mise.toml` 条目中的标签，文件的 `#MISE` 文件头不参与。使用列表时，只要任务带有其中任一标签就会选中。
+
+```toml
+[tasks.clippy]
+tags = "lint"
+run = "cargo clippy"
+
+[tasks.shellcheck]
+tags = "lint"
+run = "shellcheck scripts/*.sh"
+
+[tasks.ci]
+depends = [{ tag = "lint" }, { tag = ["test", "slow"] }]
+```
+
+同时指定 `task` 时，条目只保留任务名匹配且带有该标签的任务，效果类似于 `mise run --tag lint 'check:*'`。未选中任何任务时会失败，除非设置 `optional = true`。任务自身不会成为依赖，因此标签为 `lint` 的任务也可以设置 `{ tag = "lint" }`。`tag` 同样适用于 [`depends_post`](/tasks/task-configuration.html#depends-post) 和 [`wait_for`](/tasks/task-configuration.html#wait-for)。
 
 ### `depends_post`
 
@@ -498,15 +520,13 @@ secrets = ["DEPLOY_KEY", "DATABASE_URL"]
 run = "./deploy.sh"
 ```
 
-早于 2026.10.4 的 mise 版本不接受此字段。如果仍有旧版本客户端读取该配置，请设置 `min_version = "2026.10.4"`。
+`secrets` 需要 mise 2026.10.4 或更新版本。如果有旧客户端读取配置，请设置 `min_version = "2026.10.4"`。
 
 mise 会从任务输出中隐藏这些值，并对该任务忽略 `--raw`。如果 mise 在终端中运行，且希望任务直接使用该终端，可在任务本身设置
 [`raw`](#raw) 或 [`interactive`](#interactive)；此时任务输出不会被隐藏。接收密钥的任务会跳过[制品缓存](/tasks/caching.html)，
 因为缓存日志或输出可能包含密钥，但新鲜度检查仍会进行。
 
-任务模板和 `monorepo.task_defaults` 不允许使用 `secrets`。全局或系统配置中的任务、位于主目录或其父目录的配置文件中的任务、远程任务，
-以及由 hook、`watch_files`、daemon 或 `mise bootstrap` 启动的任务都无法使用它。若只需在单次运行中向全局或远程任务授予密钥，请使用
-`mise run --secrets KEY` 或 `mise run --secrets-all`。
+任务模板和 `monorepo.task_defaults` 中不能使用 `secrets`。远程任务，以及由钩子、`watch_files`、守护进程或 `mise bootstrap` 启动的任务也无法使用它。要为远程任务单次授予密钥，可使用 `mise run --secrets KEY` 或 `mise run --secrets-all`。
 
 ### `tools`
 
@@ -618,6 +638,21 @@ mise 会按顺序检查条目，以最后一个匹配项为准，因此后续条
 
 为加快新鲜度检查，mise 不会遍历无法匹配任何 source 的目录。这包括不符合模式首个路径组件的目录（例如模式为 `packages/*/src/**/*` 时的 `packages/*/node_modules`），以及被以 `/**` 结尾的 `!` 条目排除的目录（例如 `!**/node_modules/**`）。该检查会采取保守策略：`!` 条目之后只要还有任何正向条目（即使无关），就会停止跳过这些目录；`task_source_files()` 仍会遍历被排除的目录。不以 `/**` 结尾的条目（例如 `!**/node_modules`）只会排除匹配的路径，其下的文件仍可能作为 source，因此 mise 仍会遍历这些目录。
 
+#### 排除 Git 忽略的文件 {#excluding-files-git-ignores}
+
+`!@gitignore` 条目会从前面各条目匹配到的文件中排除被 Git 忽略的内容，例如已安装的依赖、构建输出和编辑器缓存。与 `!` 模式一样，它按顺序计算，后续条目可以重新包含已忽略的路径。一个任务忽略的输出是另一个任务的输入时，这一点尤其重要：
+
+```mise-toml
+[tasks.build]
+sources = ["pkg/**", "!@gitignore", "pkg/dist/**"]
+run = "npm run build"
+```
+
+在这个例子中，`pkg/` 下未被 Git 忽略的文件都算来源。尽管 `.gitignore` 中列了 `dist/`，`pkg/dist/` 下的所有文件也会作为来源。Git 已跟踪的文件即使命中忽略规则，仍算来源。
+
+mise 会读取仓库自己的规则，即工作区中的每个 `.gitignore` 和 `.git/info/exclude`。为使各台机器采用同一组来源，mise 不读取全局忽略文件（`core.excludesFile`）。与 Git 一样，子模块内采用该子模块的规则和已跟踪文件。`.git` 内的文件始终排除。在 Git 工作区之外，此条目不排除任何内容。mise 仍会遍历已忽略的目录来查找文件，可另加 `!**/node_modules/**` 跳过较大的目录。
+`mise watch` 已经会跳过 Git 忽略的内容，详见 [`watch`](#watch)。
+
 #### 依赖失效
 
 带有 `sources` 的依赖任务运行或恢复其输出时，所有依赖它的任务也会运行；详见[依赖关系](/tasks/caching.html#dependencies)。
@@ -664,9 +699,9 @@ watch = { no_vcs_ignore = true }
 
 ### `cache` <Badge type="warning" text="experimental" />
 
-- **类型**：`{ enabled?: bool, audit?: bool, env?: string[], command_inputs?: string[] }`
+- **类型**：`{ enabled?: bool, audit?: bool, sandbox?: bool, env?: string[], command_inputs?: string[] }`
 - **默认值**：如果设置了 [`task_config.cache`](#task_config.cache)，则使用该值；否则为
-  `{ enabled = false, audit = false, env = [], command_inputs = [] }`
+  `{ enabled = false, audit = false, sandbox = false, env = [], command_inputs = [] }`
 
 缓存成功运行任务的输出和日志，并在相同输入再次出现时恢复。缓存要求、设置和调试方法见[任务缓存](/tasks/caching.html)；
 若要在机器间共享结果，请参阅[远程任务缓存](/tasks/remote-cache.html)。
@@ -675,6 +710,7 @@ watch = { no_vcs_ignore = true }
 - `env`：将其值纳入缓存键的继承环境变量名称。
 - `command_inputs`：将命令输出纳入缓存键。
 - `audit`：在 Linux 上搭配 `strace` 使用时，报告任务读取或写入但未列入 sources 和 outputs 的项目文件。
+- `sandbox`：在 Linux 上，让任务在[根据其来源和输出推导的沙箱](/tasks/caching.html#cache-sandbox)中运行，超出范围的读写会失败。
 
 ```mise-toml
 [tasks.build]
@@ -708,7 +744,7 @@ timeout = "10m"
 
 ### `lock`
 
-- **类型**：`boolean | string | { name, count } | (string | { name, count })[]`
+- **类型**：`bool | string | { name, count?, if_pool? } | (string | { name, count?, if_pool? })[]`
 - **默认值**：未设置
 
 任务运行命令期间持有的资源锁。如果某次运行需要的锁正被另一次运行持有，它会等待锁释放，让共享资源的任务依次执行，避免冲突。多个代理或终端在不同工作树中同时运行相同任务时，这项功能尤其有用。
@@ -728,10 +764,36 @@ lock = true
 ```
 
 - 某个名称会在本机所有项目中被使用该名称的任务间共享。请使用具体名称，例如 `shop-test-db`，而不是 `db`。
-- 设置为 `true` 后，同一仓库的所有工作树中，同一任务同时只能运行一个实例。其他仓库中同名的任务不受影响。
-- 设置为 `false` 或空列表时不获取锁，例如可用于关闭模板设置的锁。
 - 锁名称可以使用[模板](/templates.html)，例如 <code v-pre>lock = "{{config_root}}/package-lock.json"</code> 会只在该项目的任务间共享，而不是在机器上的所有项目间共享。
+- 设为 `true` 时，同一仓库的所有 worktree 中，同一任务同时只能运行一次。其他仓库中的同名任务不受影响。
 - 对于锁数量超过 1 的情况，`{ name = "...", count = N }` 可以一次获取该锁的 N 个槽位，适用于 CPU 或内存等有容量上限而非唯一的资源。参见[具有多个槽位的锁](#locks-with-several-slots)。
+- 设为 `{ name = "...", if_pool = true }` 时，仅在机器的 [`task.lock_pools`](/configuration/settings.html#task.lock_pools) 声明了该名称时获取锁，其他机器直接运行。这样，有 `xcode = "2"` 等锁池的机器可使用锁池，其他机器无需等待同一个排他锁。可与 `count` 一起使用。
+- 设为 `false` 或空列表时不获取锁，可用于关闭模板设置的锁。
+
+锁名不能包含逗号，也不能以 `:` 加数字结尾，因为 `MISE_TASK_LOCKS` 用逗号连接名称，并用冒号加数字表示锁的槽位编号。
+
+任务在依赖全部完成、且 mise 确定它必须运行后获取锁。被 `skip_if` 或仍为最新的 `sources` 跳过，以及从[缓存](/tasks/task-configuration.html#cache)恢复的任务都无需等待。锁会保留到最后一条命令（包括其 `run` 条目启动的任务）结束，无论如何结束都会释放。多个锁按名称排序获取。同一次 `mise run` 中指定同一锁的两个任务也会依次运行。
+
+锁以文件形式保存在 `$MISE_STATE_DIR/task-locks` 下，并使用操作系统文件锁。因此，持有锁的 mise 进程一旦退出（即使被强制结束），锁就会释放。任务在后台遗留的命令不会继续持有锁。
+
+如果每个工作树都可以拥有各自的资源副本，优先采用这种方式而不是加锁：[守护进程](/daemons/worktrees.html)会为每个工作树分配独立端口和数据。
+
+#### 等待锁 {#waiting-for-a-lock}
+
+任务等待时会让出 `--jobs` 槽位，使同次运行中的其他任务可以继续。mise 会显示当前锁的持有者：
+
+```text
+[test] waiting for lock test-db, held by test in ~/src/shop-pr-42 (pid 4121, for 2m10s)
+[test] got lock test-db after 3m02s
+```
+
+任务的 [`timeout`](#timeout) 从取得所有锁后开始计时。若要限制等待时长，请设置 [`task.lock_timeout`](/configuration/settings.html#task.lock_timeout) 或传入 `mise run --lock-timeout 5m`。超时后任务会失败并指出持有者。
+
+任务会一次性获取锁、`--jobs` 名额和终端使用权，并持有到任务结束。其 `{ task = ... }` 和 `{ tasks = [...] }` 条目启动的任务会在同一名额下运行，不会另行获取锁。因此，持有锁的运行不会等待同一次运行中另一个任务持有的资源，而那个任务又在等待该锁。未设置 [`interactive`](#interactive) 的锁定任务会与其他任务共享终端，因此它启动的任务无法提示输入[密钥](/tasks/task-configuration.html#secrets)，而由它启动的交互任务会失败；请改为在锁定任务上设置 `interactive = true`。
+
+#### 嵌套任务中的锁 {#locks-in-nested-tasks}
+
+任务命令可通过 `MISE_TASK_LOCKS` 查看当前持有的锁。通过嵌套 `mise run` 或 `{ task = ... }` 条目启动的子任务已继承这些锁，不会等待父任务。子任务只能再获取排序位置晚于继承锁的锁；否则会失败，并提示你将该锁添加到父任务，从而避免两个运行各持有对方正在等待的锁。
 
 #### 具有多个槽位的锁
 
@@ -753,28 +815,11 @@ run = "..."
 lock = [{ name = "cpu", count = 4 }, "test-db"]
 ```
 
-只要总需求不超过 8 个槽位，`lint` 和 `test` 就能并行；超出容量的运行会等待。任务必须一次获取全部 `count` 个槽位，否则一个任务可能占有部分槽位，另一个任务也占有部分槽位，彼此等待。无法一次满足大任务时，如果有较小任务能够运行，它仍可使用空闲槽位。超过池容量的 `count` 会获取全部槽位。任务等待锁时会让出 `--jobs` 名额。等待的任务不会排队，因此连续的小任务可能让大任务一直等待；若这会影响场景，请让大任务获取整个槽位池。
+这里，只要 `lint` 和 `test` 合计需要的槽位不超过 8 个，就可以同时运行。槽位不足的运行会等待。任务会一次性获取全部 `count` 个槽位，或一个也不获取，因此不会有两个等待任务各占一部分槽位并互相等待。槽位不足的任务也会给需求更小的任务留出空间。`count` 超过锁池大小时会占用整个锁池。等待中的任务不排队，因此持续到来的小任务可能让大任务一直等下去。需要避免这种情况时，可让大任务获取整个锁池。
 
 `MISE_TASK_LOCKS` 会列出任务持有的槽位，例如 `cpu,cpu:2,cpu:5,cpu:6`：第一个槽位使用裸名称，其余槽位追加 `:N`。任务可利用这些编号选择其他运行任务未占用的资源，例如测试数据库或端口。嵌套任务若需要的槽位数不超过父任务持有的数量，会共享父任务的槽位；若需要更多槽位则会失败，因为多个父任务可能分别等待对方占用的槽位。
 
 请在每台机器的同一处配置槽位数量，通常使用全局配置，不要在每个项目中分别设置：如果不同运行对同一池使用不同容量，实际并发可能超过较小的配置值。
-
-任务会在依赖项完成、且 mise 确定必须运行后才获取锁：被 `skip_if` 跳过、`sources` 已是最新，或从[缓存](/tasks/task-configuration.html#cache)恢复的任务都不会等待。任务会一直持有锁，直到最后一条命令结束（包括其 `run` 条目启动的任务）；无论以何种方式结束，锁都会释放。多个锁名称会按排序后的顺序获取。任务等待时会让出 `--jobs` 名额，使本次运行中的其他任务继续执行；mise 也会显示锁的持有者：
-
-```text
-[test] waiting for lock test-db, held by test in ~/src/shop-pr-42 (pid 4121, for 2m10s)
-[test] got lock test-db after 3m02s
-```
-
-任务会一次性获取锁、`--jobs` 名额和终端使用权，并持有到任务结束。其 `{ task = ... }` 和 `{ tasks = [...] }` 条目启动的任务会在同一名额下运行，不会另行获取锁。因此，持有锁的运行不会等待同一次运行中另一个任务持有的资源，而那个任务又在等待该锁。未设置 [`interactive`](#interactive) 的锁定任务会与其他任务共享终端，因此它启动的任务无法提示输入[密钥](/tasks/task-configuration.html#secrets)，而由它启动的交互任务会失败；请改为在锁定任务上设置 `interactive = true`。
-
-同一次 `mise run` 中使用同一锁的两个任务也会依次运行。任务的 [`timeout`](#timeout) 会在获取锁之后开始计时。若要限制等待时间，请设置 [`task.lock_timeout`](/configuration/settings.html#task.lock_timeout)，或传入 `mise run --lock-timeout 5m`；超时后任务会失败，并指出锁的持有者。
-
-任务命令可通过 `MISE_TASK_LOCKS` 查看当前持有的锁。通过嵌套 `mise run` 或 `{ task = ... }` 条目启动的子任务已继承这些锁，不会等待父任务。子任务只能再获取排序位置晚于继承锁的锁；否则会失败，并提示你将该锁添加到父任务，从而避免两个运行各持有对方正在等待的锁。
-
-锁以文件形式保存在 `$MISE_STATE_DIR/task-locks` 下，并使用操作系统文件锁。因此，持有锁的 mise 进程一旦退出（即使被强制结束），锁就会释放。任务在后台遗留的命令不会继续持有锁。
-
-如果每个工作树都可以拥有各自的资源副本，优先采用这种方式而不是加锁：[守护进程](/daemons/worktrees.html)会为每个工作树分配独立端口和数据。
 
 ### `raw`
 
@@ -812,10 +857,7 @@ the task-name prefixes and hides mise's own messages. The `quiet` and `silent`
 values bundle a style with that verbosity and remain for compatibility.
 
 ::: warning Deprecated
-The `quiet` output value is deprecated. Warnings begin in mise `2026.9.3`, and
-support will be removed in `2027.9.3`. Use `output = "interleave"` with
-`quiet = true` instead. For a global default, set `task.output = "interleave"`
-and `task.quiet = true` under `[settings]`.
+`quiet` 输出值已弃用。使用时 mise 会发出警告，并将在 mise `2027.9.3` 中移除。请改用 `output = "interleave"` 和 `quiet = true`。若要设置全局默认值，请在 `[settings]` 下设置 `task.output = "interleave"` 和 `task.quiet = true`。
 :::
 
 ### `quiet`
@@ -839,7 +881,7 @@ and `task.quiet = true` under `[settings]`.
 相对路径以任务工作目录为基准解析。各平台支持情况及默认例外不同，详见[沙箱](/sandboxing.html)。
 
 | 属性                                                            | 类型       | 效果                                                                                                                                                      |
-| --------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| --------------------------------------------------------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `deny_all`                                                      | `bool`     | 禁止文件系统读写、网络访问和继承环境变量。`allow_*` 条目可添加例外。                                                                                      |
 | `deny_read`                                                     | `bool`     | 禁止读取文件系统，但保留任务运行所需的系统路径和 mise 路径。                                                                                               |
 | `deny_write`                                                    | `bool`     | 禁止写入文件系统，但保留临时目录等默认可写路径。                                                                                                           |
@@ -872,7 +914,7 @@ allow_env = ["NODE_*"]
 
 ### `rust_cache` <Badge type="danger" text="deprecated" />
 
-- **类型**：`bool | { enabled?: bool }`
+- **类型**：`bool | { enabled?: bool, verify?: bool }`
 - **默认值**：`false`
 
 此项已不起作用。启用时会打印迁移警告，mise 2027.8.14 将移除此字段。请删除它，并改用
@@ -939,7 +981,7 @@ shell = "bash -c"
 - **默认值**：
 [默认任务目录](/tasks/task-discovery.html#default-task-directories)
 
-此配置根目录要加载的 TOML 任务文件和任务目录。该列表会替换默认任务目录，而不是在其基础上追加。条目可以是路径、glob 模式、`git::` URL、`oci::` 引用或 `zip::` URL；mise 会将它们作为 Tera 模板渲染。
+为此配置根目录加载的 TOML 任务文件和任务目录。该列表会替换默认任务目录。条目可以使用路径、通配模式、`git::` URL、`oci::` 引用或 `zip::` URL，mise 会按 Tera 模板渲染它们。
 
 ```toml
 [task_config]
@@ -949,7 +991,7 @@ includes = [
 ]
 ```
 
-哪些列表会生效、如何覆盖包含的任务，以及远程 [Git](/tasks/task-discovery.html#remote-git-includes)、[OCI](/tasks/task-discovery.html#remote-oci-includes) 和 [zip](/tasks/task-discovery.html#remote-zip-includes) include 的说明见[任务发现与优先级](/tasks/task-discovery.html#include-task-files-and-directories)。
+[任务发现与优先级](/tasks/task-discovery.html#include-task-files-and-directories)介绍了采用哪个列表以及如何覆盖包含的任务。远程包含项的详情见 [Git](/tasks/task-discovery.html#remote-git-includes)、[OCI](/tasks/task-discovery.html#remote-oci-includes) 和 [ZIP](/tasks/task-discovery.html#remote-zip-includes)。
 
 ### `task_config.excludes` {#task_config.excludes}
 
@@ -1073,6 +1115,10 @@ global_pass_through_env = ["CI_JOB_TOKEN"]
 | [`task.timings`](/configuration/settings.html#task.timings)                                                                                                                                                                                                           | 每个任务结束时打印其耗时。                                                               |
 | [`task.show_full_cmd`](/configuration/settings.html#task.show_full_cmd)                                                                                                                                                                                               | 打印完整命令行，而不截断。                                                               |
 | [`task.timeout`](/configuration/settings.html#task.timeout)                                                                                                                                                                                                           | 限制整次 `mise run` 的运行时间。                                                        |
+| [`task.lock_pools`](/configuration/settings.html#task.lock_pools) | 各命名 [`lock`](#lock) 的槽位数。 |
+| [`task.lock_timeout`](/configuration/settings.html#task.lock_timeout) | 任务等待锁的最长时间，超时后失败。 |
+| [`task.history`](/configuration/settings.html#task.history)、[`task.history_limit`](/configuration/settings.html#task.history_limit) | 是否为 [`mise tasks history`](/cli/tasks/history.html)记录运行及保留记录数。 |
+| [`task.logs`](/configuration/settings.html#task.logs) | 为 [`mise tasks log`](/cli/tasks/log.html)保留各任务上次运行的输出。 |
 | [`task.skip`](/configuration/settings.html#task.skip)                                                                                                                                                                                                                 | `mise run` 要跳过的任务。                                                               |
 | [`task.skip_depends`](/configuration/settings.html#task.skip_depends)                                                                                                                                                                                                 | 只运行指定任务，不运行其依赖项。                                                         |
 | [`task.run_auto_install`](/configuration/settings.html#task.run_auto_install)                                                                                                                                                                                         | 任务运行前安装缺失的工具。                                                               |

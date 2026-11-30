@@ -37,7 +37,9 @@ mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information
 
 请修复该位置的语法错误。在项目文件能够成功解析之前，mise 无法判断是否需要信任它，因此有语法错误且不受信任的文件会先报 [`Config files in <path> are not trusted`](#untrusted-config)。该错误上方的 `TOML parse error at line <N>, column <M>` 警告会指出实际问题。
 
-如果项目文件本身是符号链接，或 mise 通过 `.config` 等链接配置目录访问该文件，则不会显示代码片段，因为文本属于链接目标，而不是项目本身。mise 会单独打印位置和解析器消息：`Invalid TOML in config file <path>:<line>:<column>: <message>`。全局和系统配置目录中的链接属于用户自身配置，仍会显示代码片段。
+如果项目文件是符号链接，或 mise 通过 `.config` 等链接配置目录访问文件，就不会引用源码，因为文本属于链接所指的文件。mise 只打印位置 `Invalid TOML in config file <path>:<line>:<column>:`，下一行显示 `details hidden because the file is reached through a link out of the project`。全局和系统配置目录中的链接由用户管理，仍会显示摘录。
+
+摘录会限制长度。问题值超过 20 行时，只标记首行。如果标记的行与相邻行合计超过 4 KiB，mise 会改用相同的单行形式，仅显示位置和解析器消息。超过 4096 字符或 20 行的解析器消息也会截断。
 
 ### `Config files in <path> are not trusted` {#untrusted-config}
 
@@ -47,11 +49,23 @@ mise 找到了一个需要先信任才能加载的项目配置文件：其中包
 mise trust ~/src/app/mise.toml
 ```
 
-如果条件允许，mise 会在失败前先询问。若无法询问，例如在脚本、编辑器扩展或没有终端的命令中，以及你回答“否”后，就会出现此错误。回答“否”或运行 `mise trust --ignore` 后，后续命令会跳过该配置且不再报错，直到你运行 `mise trust` 信任它。
+在终端中键入的命令会自动信任项目，见[在终端中键入命令](/security.html#typed-in-a-terminal)。不适用该规则时，mise 会尽可能在失败前询问。如果无法询问，例如在脚本、编辑器扩展或无终端的命令中，或者你选择了拒绝，就会出现此错误。一旦选择拒绝或运行 `mise trust --ignore`，后续命令会直接跳过该配置，直到对它运行 `mise trust`。
 
 如果 `mise run` 因当前目录中的配置不受信任或信任请求被拒绝而找不到任务，它会改为输出 `Config file(s) in <dir> are not trusted: <files>`。`mise doctor` 对不受信任文件只会报告 `failed to load config: error parsing config file: <path>`；运行 `mise trust --show` 可查看从当前目录向上的各配置目录信任状态。
 
+<!-- errors: unchecked `failed to load config: error parsing config file: <path>`: mise doctor puts its own prefix before the error -->
+
 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths) 指定的路径永远不会被加载，`mise trust` 也不会覆盖此设置。若要信任你所管理目录下的所有配置（包括今后在其中创建的项目），请在全局配置中设置 [`trusted_config_paths`](/configuration/settings.html#trusted_config_paths)。在 [paranoid 模式](/paranoid.html)下，每个项目配置都需要信任，并且文件变更后必须重新信任。哪些文件需要信任、哪些命令会自动信任配置，请参阅[配置文件信任](/security.html#configuration-trust)。
+
+### `The environment file or script <path> is not trusted` {#untrusted-env-file}
+
+[偏执模式](/paranoid.html#environment-files)的 `env_files` 类别已启用，且配置加载了未经批准或批准后发生变更的 dotenv 文件，或引用了此类脚本。请先阅读文件，再按路径授予信任。不带路径运行 `mise trust` 也会信任受信任配置读取的环境文件：
+
+```sh
+mise trust .env
+```
+
+<!-- cli: skip -->
 
 ### `mise version <X> is required, but you are using <Y>` {#min-version}
 
@@ -61,7 +75,7 @@ mise trust ~/src/app/mise.toml
 mise self-update 2026.10.4
 ```
 
-`mise version <X> is recommended, but you are using <Y>` 表示 `soft` 最低版本检查产生了警告。mise 仍会继续运行。
+`mise version <X> is recommended, but you are using <Y>`<!-- cli: skip --> 是将最低版本设为 `soft` 时，同一检查给出的警告。mise 会继续运行。
 
 ### `<feature> is experimental` {#experimental}
 
@@ -81,6 +95,8 @@ experimental = true
 ## 查找和安装工具 {#installing-tools}
 
 ### `<tool> not found in mise tool registry` {#not-in-registry}
+
+<!-- errors: unchecked `Failed to install <tool>@<version>: <tool> not found in mise tool registry`: two messages, joined when the install fails -->
 
 注册表中没有此名称对应的条目。`mise install` 和 `mise use` 会报告 `Failed to install <tool>@<version>: <tool> not found in mise tool registry`；如果存在相似名称，还会附上 `Did you mean?` 列表。请检查该列表，或搜索注册表：
 
@@ -108,6 +124,8 @@ mise install node@24 --raw
 
 ### `HTTP status client error (404 Not Found)` {#http-404}
 
+<!-- errors: unchecked `HTTP status client error (404 Not Found)`: worded by the reqwest crate -->
+
 错误信息中的 URL 不存在。常见原因如下：
 
 - 版本不存在。版本请求没有匹配到任何已列出的版本时，mise 会尝试按原样下载；例如 `node = "99"` 会因找不到 `node-v99.tar.gz` 而返回 404。运行 `mise ls-remote <tool>` 检查可用版本。
@@ -116,6 +134,9 @@ mise install node@24 --raw
 - 仓库是私有的。请求没有携带可访问令牌时，GitHub 会返回 404 而不是 403。详见 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。
 
 ### `[<config file>] <tool>@<version>: <cause>` {#failed-to-resolve-version}
+
+<!-- errors: unchecked `[<config file>] <tool>@<version>: <cause>`: every fixed part is punctuation -->
+<!-- errors: unchecked `[~/src/app/mise.toml] node@24: <cause>`: an example of the message above -->
 
 mise 无法解析指定配置文件中的版本请求，例如 `[~/src/app/mise.toml] node@24: <cause>`。`<tool>@<version>:` 后面的文字会说明原因，通常是 mise 遇到网络错误或本页列出的某种 HTTP 错误，无法获取版本列表。此信息也会出现在 `Failed to resolve tool version list for <tool>` 警告中。
 
@@ -127,6 +148,8 @@ mise 无法解析指定配置文件中的版本请求，例如 `[~/src/app/mise.
 
 ### `HTTP status client error (401 Unauthorized)` {#http-401}
 
+<!-- errors: unchecked `HTTP status client error (401 Unauthorized)`: worded by the reqwest crate -->
+
 服务器拒绝了 mise 提交的凭据。对于 GitHub，令牌可能无效、已过期、属于其他主机，或缺少所需 scope。消息中会包含 `github auth:` 行：
 
 - `github auth: yes (token from <source>)` 会指出令牌来源，例如 `GITHUB_TOKEN`、`gh CLI (hosts.yml)` 或 `github_tokens.toml`。
@@ -136,6 +159,8 @@ mise 无法解析指定配置文件中的版本请求，例如 `[~/src/app/mise.
 请在相应来源中修复或替换令牌。运行 `mise token github` 可查看 mise 使用的令牌及其来源。详见 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。其他主机请检查对应后端的身份验证设置。
 
 ### `HTTP status client error (403 Forbidden)` / `GitHub rate limit exceeded` {#http-403}
+
+<!-- errors: unchecked `HTTP status client error (403 Forbidden)`: worded by the reqwest crate -->
 
 GitHub 返回 403（或 429）通常表示 API 请求超出速率限制，这在 CI 中很常见。也可能是令牌无权访问该仓库，或组织策略拒绝了请求。错误消息中的三行可用于区分这些情况：
 
@@ -167,6 +192,18 @@ mise 会从 [mise-versions](https://mise-versions.jdx.dev) 主机获取公开发
 - `No lockfile URL found for <tool> on platform <platform>` 表示该工具条目没有当前平台的下载 URL。
 
 按照消息下方 `hint:` 行的提示运行 `mise lock`，并提交更新后的 `mise.lock`。若要为其他平台（例如 CI runner）添加条目，请参阅[准备平台条目](/dev-tools/mise-lock.html#preparing-platform-entries)。
+
+### `Paranoid mode is enabled, refusing to install community-developed plugin` {#paranoid-plugin}
+
+[偏执模式](/paranoid.html#plugins)的 `plugins` 类别已开启，而 mise 需要通过简称安装 asdf 或 vfox 插件。如果解析出的仓库既不在 mise 的[注册表](/registry.html)中，也不属于 GitHub 的 `mise-plugins` 组织，mise 就会拒绝。错误上方的警告会指出插件及其仓库。当工具需要该插件时，`mise install` 会在 `Plugin '<name>' installation failed:` 之后报告此错误。
+
+请阅读插件源码，再通过它的 Git URL 安装。指定 URL 即表示你决定信任该仓库：
+
+```sh
+mise plugins install example https://github.com/example/asdf-example
+```
+
+若要在项目中共享这一选择，请在 [`[plugins]`](/configuration.html#plugins) 下列出插件，并运行 `mise install`。使用 `--yes`、`MISE_YES=1`、`mise plugins install --force` 或在 CI 中运行时，也会跳过检查。
 
 ## 运行工具 {#running-tools}
 
@@ -200,7 +237,15 @@ mise 会从 [mise-versions](https://mise-versions.jdx.dev) 主机获取公开发
 
 依赖项引用了不存在的任务时，则会报 `task not found: <name>`；详见[依赖关系和执行顺序](/tasks/architecture.html)。
 
+### `task <name> has sources defined but no matching files found` {#sources-no-match}
+
+这是一条警告。任务列出了 [`sources`](/tasks/task-configuration.html#sources)，但其模式没有匹配任何文件。通常是模式有拼写错误，或解析的起始目录与预期不同。相对模式从任务的 [`dir`](/tasks/task-configuration.html#dir) 解析，未设置时从项目根目录解析。请修正模式，如果任务应该每次运行，则可移除 `sources`。
+
+定义任务的文件始终算作来源，因此[新鲜度检查](/tasks/caching.html#skip-up-to-date-tasks)和[构件缓存](/tasks/caching.html#enable-artifact-caching)仍可工作，但只会检测该文件的变化。如果 mise 找不到定义任务的文件，警告为 `task <name> has sources defined but no matching files found; artifact caching disabled`，任务会在不使用构件缓存的情况下运行。
+
 ### `[<task>] ERROR task failed` / `<command> exited with non-zero status` {#command-failed}
+
+<!-- errors: unchecked `[<task>] ERROR task failed`: the task prefix and the colored ERROR are added separately -->
 
 mise 运行的任务、插件脚本、hook 或安装器出现错误并退出。对于任务，mise 会输出 `[<task>] ERROR task failed`，并以任务的退出状态结束。使用 `--continue-on-error` 时，最终会显示 `ERROR <N> task(s) failed:` 汇总。对于插件脚本和安装器，则会报告 `<command> exited with non-zero status: exit code <N>`（或 `killed by <signal>`）。`mise exec` 和 shims 会直接传递命令的退出码，不附加错误消息。
 

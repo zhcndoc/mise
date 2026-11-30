@@ -3,6 +3,7 @@ use crate::dirs;
 use crate::duration;
 use crate::file::{self, ExtractOptions, ExtractionFormat};
 use crate::hash;
+use crate::task::task_cache_sandbox::CacheSandboxKey;
 use crate::task::task_cache_store::{
     LocalTaskCacheStore, RemoteTaskCacheConfig, TASK_CACHE_STORE_VERSION, TaskCacheStore,
     compose_task_cache_stores,
@@ -105,6 +106,10 @@ struct CacheKeyMaterial<'a> {
     tools: Vec<String>,
     os: &'static str,
     arch: &'static str,
+    /// Present when the task ran in the sandbox `cache.sandbox` derives, so
+    /// its entries stay apart from those made outside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox: Option<CacheSandboxKey>,
 }
 
 #[derive(Debug, Serialize)]
@@ -248,6 +253,7 @@ pub(crate) struct TaskCacheContext<'a> {
     pub(crate) declared_env: &'a [(String, String)],
     pub(crate) dependency_keys: &'a [String],
     pub(crate) command_inputs: Vec<CommandInput>,
+    pub(crate) sandbox: Option<CacheSandboxKey>,
     pub(crate) explain: bool,
     pub(crate) mode: TaskCacheMode,
 }
@@ -258,7 +264,7 @@ impl TaskArtifactCache {
         config: &Arc<Config>,
         dry_run: bool,
     ) -> Result<Option<TaskArtifactCacheBuilder>> {
-        Settings::get().ensure_experimental("task artifact caching")?;
+        Settings::get().ensure_experimental(mise_config::experimental::TASK_CACHE.what)?;
         let root = task_cwd(task, config).await?;
         validate_config(task, &root)?;
         let inputs_read_at = SystemTime::now();
@@ -306,6 +312,7 @@ impl TaskArtifactCacheBuilder {
             declared_env,
             dependency_keys,
             command_inputs,
+            sandbox,
             explain,
             mode,
         } = ctx;
@@ -372,6 +379,7 @@ impl TaskArtifactCacheBuilder {
             tools,
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
+            sandbox,
         };
         let encoded = canonical_json(&serde_json::to_value(&material)?)?;
         let key = hash::hash_blake3_to_str(std::str::from_utf8(&encoded)?);
@@ -473,23 +481,25 @@ fn source_changed_since(path: &Path, since: SystemTime) -> bool {
             let Ok(metadata) = metadata else {
                 return true;
             };
-            if metadata.modified().is_ok_and(|modified| modified > since) {
-                return true;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let changed = SystemTime::UNIX_EPOCH
-                    + Duration::new(
-                        metadata.ctime().max(0) as u64,
-                        metadata.ctime_nsec().clamp(0, 999_999_999) as u32,
-                    );
-                if changed > since {
-                    return true;
-                }
-            }
-            false
+            metadata.modified().is_ok_and(|modified| modified > since)
+                || status_changed_since(&metadata, since)
         })
+}
+
+#[cfg(unix)]
+fn status_changed_since(metadata: &fs::Metadata, since: SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let changed = SystemTime::UNIX_EPOCH
+        + Duration::new(
+            metadata.ctime().max(0) as u64,
+            metadata.ctime_nsec().clamp(0, 999_999_999) as u32,
+        );
+    changed > since
+}
+
+#[cfg(not(unix))]
+fn status_changed_since(_metadata: &fs::Metadata, _since: SystemTime) -> bool {
+    false
 }
 
 fn value_digest(value: &str) -> String {
@@ -1063,7 +1073,7 @@ pub fn task_cache_entries(task: &Task, root: &Path) -> Result<Vec<TaskCacheEntry
 /// Returns one list per requested task, in the order given. The directory holds the
 /// manifests of every task, so scanning it per task would cost tasks × entries.
 pub fn task_cache_entries_for(tasks: &[(&Task, &Path)]) -> Result<Vec<Vec<TaskCacheEntry>>> {
-    Settings::get().ensure_experimental("task artifact caching")?;
+    Settings::get().ensure_experimental(mise_config::experimental::TASK_CACHE.what)?;
     let mut results = tasks.iter().map(|_| Vec::new()).collect::<Vec<_>>();
     let cache_dir = task_cache_dir();
     if !cache_dir.is_dir() {
@@ -1440,7 +1450,11 @@ fn ensure_safe_relative(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_output_roots(task: &Task, root: &Path, require_matches: bool) -> Result<Vec<PathBuf>> {
+pub(crate) fn resolve_output_roots(
+    task: &Task,
+    root: &Path,
+    require_matches: bool,
+) -> Result<Vec<PathBuf>> {
     let mut resolved = BTreeSet::new();
     let patterns = task.outputs.patterns();
     let matcher = build_output_matcher(root, &patterns)?;
@@ -1678,8 +1692,8 @@ fn copy_excluded_outputs(
                 directories.push((
                     to,
                     metadata.permissions(),
-                    filetime::FileTime::from_last_access_time(&metadata),
-                    filetime::FileTime::from_last_modification_time(&metadata),
+                    metadata.accessed()?,
+                    metadata.modified()?,
                 ));
             } else if metadata.file_type().is_symlink() {
                 if let Some(parent) = to.parent() {
@@ -1694,17 +1708,13 @@ fn copy_excluded_outputs(
                 }
                 fs::copy(from, &to)?;
                 fs::set_permissions(&to, metadata.permissions())?;
-                filetime::set_file_times(
-                    &to,
-                    filetime::FileTime::from_last_access_time(&metadata),
-                    filetime::FileTime::from_last_modification_time(&metadata),
-                )?;
+                file::set_times(&to, Some(metadata.accessed()?), Some(metadata.modified()?))?;
             }
         }
     }
     for (path, permissions, accessed, modified) in directories.into_iter().rev() {
         fs::set_permissions(&path, permissions)?;
-        filetime::set_file_times(&path, accessed, modified)?;
+        file::set_times(&path, Some(accessed), Some(modified))?;
     }
     Ok(())
 }
@@ -1876,11 +1886,12 @@ mod tests {
     #[test]
     fn config_deserializes_and_rejects_unknown_fields() {
         let config: TaskCacheConfig = toml::from_str(
-            "enabled = true\naudit = true\nenv = ['PROFILE']\ncommand_inputs = ['node --version']",
+            "enabled = true\naudit = true\nsandbox = true\nenv = ['PROFILE']\ncommand_inputs = ['node --version']",
         )
         .unwrap();
         assert!(config.enabled);
         assert!(config.audit);
+        assert!(config.sandbox);
         assert_eq!(config.env, ["PROFILE"]);
         assert_eq!(config.command_inputs, ["node --version"]);
         assert!(toml::from_str::<TaskCacheConfig>("remote = true").is_err());
@@ -1974,17 +1985,17 @@ mod tests {
     #[test]
     fn cache_limits_remove_oldest_entries_by_size_and_age() {
         let cache_dir = tempfile::tempdir().unwrap();
-        let write_entry = |key: &str, modified: filetime::FileTime| {
+        let write_entry = |key: &str, modified: SystemTime| {
             let manifest = cache_dir.path().join(format!("{key}.json"));
             let archive = cache_dir.path().join(format!("{key}.tar.zst"));
             fs::write(&manifest, [0_u8; 10]).unwrap();
             fs::write(&archive, [0_u8; 5]).unwrap();
-            filetime::set_file_mtime(&manifest, modified).unwrap();
-            filetime::set_file_mtime(&archive, modified).unwrap();
+            file::set_times(&manifest, None, Some(modified)).unwrap();
+            file::set_times(&archive, None, Some(modified)).unwrap();
         };
-        write_entry("oldest", filetime::FileTime::from_unix_time(100, 0));
-        write_entry("middle", filetime::FileTime::from_unix_time(200, 0));
-        write_entry("newest", filetime::FileTime::now());
+        write_entry("oldest", UNIX_EPOCH + Duration::from_secs(100));
+        write_entry("middle", UNIX_EPOCH + Duration::from_secs(200));
+        write_entry("newest", SystemTime::now());
 
         enforce_task_cache_limits(
             cache_dir.path(),

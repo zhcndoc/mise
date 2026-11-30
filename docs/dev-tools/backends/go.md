@@ -42,8 +42,6 @@ executable into its own install directory, not your usual `GOBIN`.
 ### Pinned versions
 
 You can pin any module version, including an unreleased pseudo-version:
-
-你也可以固定特定的 Go 模块版本，包括尚未发布的伪版本：
 ```toml
 [tools]
 "go:github.com/grafana/oats" = "v0.7.1-0.20260703092802-96201f1b8136"
@@ -91,7 +89,7 @@ warning tells you when that happened.
 ## Tool options
 
 Set these on the tool's entry in `[tools]`. Options every backend accepts are
-described under [tool options](/dev-tools/#tool-options).
+described under [tool options](/dev-tools/tool-options.html).
 
 ### `install_env`
 

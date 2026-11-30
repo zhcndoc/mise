@@ -170,7 +170,7 @@ does both. When you run `mise bootstrap user apply` on its own, install the
 login_shell = "fish"
 ```
 
-mise 会在检查或应用该设置时解析名称，因此会在 `bootstrap.packages` 安装 Shell 后进行查找。它会先搜索 `PATH`（不搜索 mise 的 shims 目录），再检查常见的软件包管理器安装位置（`/opt/homebrew/bin`、`/usr/local/bin`、`/home/linuxbrew/.linuxbrew/bin`、`~/.linuxbrew/bin`、`/usr/bin` 和 `/bin`），并使用找到的第一个可执行文件。解析出的路径会写入 `/etc/shells`，供 `chsh` 使用；`mise bootstrap user status` 也会显示该路径（`--json` 中为 `resolved`）。
+mise 会在检查或应用设置时解析名称，此时 `bootstrap.packages` 已安装 shell。它先搜索 `PATH`（跳过 mise 的 shims 目录），再按顺序检查包管理器常用位置（`~/.linuxbrew/bin`、`/opt/homebrew/bin`、`/usr/local/bin`、`/home/linuxbrew/.linuxbrew/bin`、`/usr/bin`、`/bin`），并使用找到的第一个可执行文件。解析出的路径将写入 `/etc/shells`、传给 `chsh`，也会显示在 `mise bootstrap user status` 中（`--json` 输出中的 `resolved`）。
 
 完整运行 `mise bootstrap` 时，[软件包管理器插件](/bootstrap/packages/plugins.html)提供的 Shell 会在设置登录 Shell 的阶段之后安装（详见[运行顺序](/bootstrap.html#how-it-runs)），因此首次运行时找不到名称；使用绝对路径也无法避免这一问题。请先运行 `mise bootstrap --skip user` 安装插件软件包，再运行 `mise bootstrap user apply`。
 

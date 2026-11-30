@@ -149,6 +149,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 
 ### Other commands
 
+- [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
 - [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
 
 ## Configuration

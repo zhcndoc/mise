@@ -20,10 +20,11 @@ use crate::toolset::ToolVersionOptions;
 use crate::toolset::{ToolRequest, ToolVersion};
 use crate::{backend::Backend, forgejo, github, gitlab};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr};
+use eyre::{Result, WrapErr, bail};
+use jiff::Timestamp;
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
 use std::path::Path;
 use std::sync::Arc;
@@ -159,6 +160,27 @@ impl<'a> GitBackendOptions<'a> {
 
     fn github_attestations(&self) -> bool {
         self.values.bool_with_default("github_attestations", true)
+    }
+
+    /// The per-tool `attestations_since` option: the first version that must
+    /// carry GitHub attestations. A value mise can't read is an error rather
+    /// than a requirement silently dropped.
+    fn attestations_since(&self) -> Result<Option<semver::Version>> {
+        let Some(value) = self.values.raw().opts.get("attestations_since") else {
+            return Ok(None);
+        };
+        value
+            .as_str()
+            .and_then(|since| {
+                semver::Version::parse(&crate::tera::unescape_template_syntax(since)).ok()
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                eyre::eyre!(
+                    "invalid attestations_since {value}: expected a complete semantic version \
+                     in quotes, such as \"1.2.0\""
+                )
+            })
     }
 
     fn slsa_signer(&self) -> Option<crate::github::sigstore::SlsaSignerIdentity<'a>> {
@@ -464,7 +486,7 @@ fn expected_install_provenance(
 }
 
 /// Whether a lockfile's recorded provenance lets an install skip
-/// verification: only when it is what the registry requires, if anything.
+/// verification: only when it is what is required, if anything.
 fn locked_provenance_satisfies(
     locked: Option<&ProvenanceType>,
     required: Option<&ProvenanceType>,
@@ -473,15 +495,15 @@ fn locked_provenance_satisfies(
 }
 
 /// Fail `mise lock` when verification settled on anything other than the
-/// provenance the registry requires (SLSA, or nothing at all).
-fn ensure_registry_provenance(
+/// required provenance (SLSA, or nothing at all).
+fn ensure_required_provenance(
     tv: &ToolVersion,
     required: Option<&ProvenanceType>,
     verified: Option<&ProvenanceType>,
 ) -> Result<()> {
     match required {
         Some(required) if verified != Some(required) => Err(eyre::eyre!(
-            "mise registry requires {required} provenance for {tv} but {}. \
+            "mise registry or attestations_since requires {required} provenance for {tv} but {}. \
              This may indicate a downgrade attack.",
             verified.map_or_else(
                 || "none was verified".to_string(),
@@ -1007,6 +1029,38 @@ fn slsa_signer_missing_error(tv: &ToolVersion) -> eyre::Report {
     )
 }
 
+/// The name a GitLab release link is downloaded as, which decides how it is
+/// installed. A link's name is free text, such as `for Linux x86_64`, so when it
+/// does not say what kind of file the link is and the file name in its URL does,
+/// the URL's is used. Assets are still matched by the link's name.
+fn gitlab_download_name(link_name: &str, url: &str) -> String {
+    if names_file_type(link_name) {
+        return link_name.to_string();
+    }
+    let url_name = get_filename_from_url(url);
+    if names_file_type(&url_name) {
+        url_name
+    } else {
+        link_name.to_string()
+    }
+}
+
+/// Whether the extension of `name` is an archive, a compressed file, or an
+/// executable that needs its extension to run.
+fn names_file_type(name: &str) -> bool {
+    if file::ExtractionFormat::from_file_name(name) != file::ExtractionFormat::Raw {
+        return true;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["exe", "bat", "cmd", "ps1", "sh", "appimage"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
 /// A tool that names its SLSA signer has asked for that check, so a release
 /// without provenance it can verify is refused rather than installed unchecked:
 /// replacing the binary and deleting (or emptying) its provenance is exactly
@@ -1131,6 +1185,125 @@ impl TagFilter<'_> {
     fn allows(&self, tag: &str) -> bool {
         self.regex.as_ref().is_none_or(|re| re.is_match(tag))
     }
+}
+
+/// The tag of the release of `repo` that `query`, `latest` or a version or
+/// version prefix, selects, as for a `github:` tool. A release needs no assets,
+/// since what is taken from it is the source. `cutoff` holds back newer
+/// releases, but never moves back past `in_use`, the tag in use, while that
+/// release is still listed: a withdrawn one holds nothing back.
+pub(crate) async fn resolve_release_tag(
+    api_url: &str,
+    repo: &str,
+    query: &str,
+    cutoff: Option<Timestamp>,
+    in_use: Option<&str>,
+) -> Result<String> {
+    let backend = UnifiedGitBackend::from_arg(BackendArg::from(format!("github:{repo}")));
+    // every release, since a version may name an old one, and a newer match
+    // must not hide it
+    let listing = github::list_complete_release_versions(api_url, repo).await?;
+    let mut releases = listing.releases;
+    for tag in unlisted_tags(repo, &releases, listing.cut_short, query, in_use) {
+        if let Some(release) = find_release(api_url, repo, &tag).await? {
+            list_release(&mut releases, release.into());
+        }
+    }
+    // the release the repository marks as latest, which is not always the one
+    // published last
+    let marked = if query == "latest" {
+        find_release(api_url, repo, "latest").await?
+    } else {
+        None
+    };
+    let marked = marked.map(|release| {
+        let tag = release.tag_name.clone();
+        list_release(&mut releases, release.into());
+        tag
+    });
+    backend.select_release_tag(&releases, query, cutoff, in_use, marked.as_deref())
+}
+
+/// The release `repo` has for `tag`, or with `latest` the one it marks so.
+/// `None` only where there is none: any other failure is an error, as choosing
+/// without the release could pick a different one.
+async fn find_release(
+    api_url: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<Option<github::GithubRelease>> {
+    match github::get_release_for_url_with_versions_host(api_url, repo, tag, true).await {
+        // listings drop drafts, so one found by its tag counts no more
+        Ok(release) => Ok(Some(release).filter(|r| !r.draft)),
+        Err(err) if crate::versions_host::is_not_found(&err) => {
+            debug!("no release {tag} of {repo}: {err:#}");
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// `query` without the `v` a version may be written with, which tags are read
+/// without too.
+fn bare_query(query: &str) -> &str {
+    query
+        .strip_prefix('v')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(query)
+}
+
+/// Tags to ask for one by one because the listing lacks them: the release in
+/// use, and where the listing was cut short, each tag that would be `query` in
+/// full. One of those being listed does not stop the others being asked for:
+/// another may be newer than a cached list.
+fn unlisted_tags(
+    repo: &str,
+    releases: &[github::ReleaseVersion],
+    cut_short: bool,
+    query: &str,
+    in_use: Option<&str>,
+) -> Vec<String> {
+    let listed = |tag: &str| releases.iter().any(|r| r.tag_name == tag);
+    let mut tags = Vec::new();
+    if cut_short && query != "latest" {
+        let name = repo.rsplit('/').next().unwrap_or(repo);
+        let query = bare_query(query);
+        let full = [
+            query.to_string(),
+            format!("v{query}"),
+            format!("{name}@{query}"),
+            format!("{repo}@{query}"),
+        ];
+        tags.extend(full.into_iter().filter(|tag| !listed(tag)));
+    }
+    if let Some(tag) = in_use
+        && !listed(tag)
+        && !tags.iter().any(|t| t == tag)
+    {
+        tags.push(tag.to_string());
+    }
+    tags
+}
+
+/// Add `release` to `releases`, listed newest first, if it is not there: one
+/// older than the list reaches, or published since the list was cached. Its
+/// date says where it goes.
+fn list_release(releases: &mut Vec<github::ReleaseVersion>, release: github::ReleaseVersion) {
+    if releases.iter().any(|r| r.tag_name == release.tag_name) {
+        return;
+    }
+    let published = |r: &github::ReleaseVersion| {
+        r.released_at
+            .as_deref()
+            .and_then(|date| date.parse::<Timestamp>().ok())
+    };
+    let at = match published(&release) {
+        Some(date) => releases
+            .iter()
+            .position(|r| published(r).is_some_and(|other| other < date)),
+        None => None,
+    };
+    releases.insert(at.unwrap_or(releases.len()), release);
 }
 
 /// Whether a release has anything mise could install from.
@@ -1738,6 +1911,7 @@ impl Backend for UnifiedGitBackend {
         // Fail here rather than drop the option: an entry locked without `libc` would
         // otherwise still match, and the install would reuse its URL.
         opts.libc()?;
+        opts.attestations_since()?;
         Ok(opts.lockfile_options(target))
     }
 
@@ -1782,9 +1956,9 @@ impl Backend for UnifiedGitBackend {
                 .await?;
                 let primary_explicit_pattern = opts.asset_pattern_for_target(target).is_some();
                 // Detect provenance availability from release assets and attestation API
-                // A registry requirement is recorded without asking anyone;
+                // A required provenance is recorded without asking anyone;
                 // the lock-time verification below still has to pass.
-                let required = self.registry_required_provenance(tv, &opts);
+                let required = self.required_provenance(tv, &opts)?;
                 let mut provenance = if let Some(required) = required.clone() {
                     Some(required)
                 } else if !self.is_gitlab() && !self.is_forgejo() {
@@ -1816,7 +1990,7 @@ impl Backend for UnifiedGitBackend {
                         }
                     }
                 }
-                ensure_registry_provenance(tv, required.as_ref(), provenance.as_ref())?;
+                ensure_required_provenance(tv, required.as_ref(), provenance.as_ref())?;
                 let mut additional_artifacts = Vec::new();
                 for pattern in opts.additional_asset_patterns_for_target(target) {
                     let additional = self
@@ -1833,7 +2007,7 @@ impl Backend for UnifiedGitBackend {
                             self.forge_headers(url, &opts.api_url())
                         })
                         .await?;
-                    // The registry's requirement covers every asset of the release.
+                    // A requirement covers every asset of the release.
                     let mut additional_provenance = if let Some(required) = required.clone() {
                         Some(required)
                     } else if !self.is_gitlab() && !self.is_forgejo() {
@@ -1854,7 +2028,7 @@ impl Backend for UnifiedGitBackend {
                             )
                             .await?;
                     }
-                    ensure_registry_provenance(
+                    ensure_required_provenance(
                         tv,
                         required.as_ref(),
                         additional_provenance.as_ref(),
@@ -1965,28 +2139,53 @@ impl UnifiedGitBackend {
         }
     }
 
-    /// The provenance the mise registry requires for `tv`'s primary asset:
-    /// GitHub attestations, for a tool the registry says publishes them from
-    /// this version on. Without this, "no attestations" (from mise-versions,
-    /// or a lockfile written after it) just skips verification. Off whenever
-    /// the user has turned GitHub attestations off.
-    fn registry_required_provenance(
+    /// The provenance required for `tv`'s assets: GitHub attestations, from the
+    /// version the mise registry or the tool's `attestations_since` option says
+    /// publishes them. Without this, "no attestations" (from mise-versions, or
+    /// a lockfile written after it) just skips verification. Off whenever the
+    /// user has turned GitHub attestations off. The option can add to the
+    /// registry's requirement but never lift it.
+    fn required_provenance(
         &self,
         tv: &ToolVersion,
         opts: &GitBackendOptions<'_>,
-    ) -> Option<ProvenanceType> {
+    ) -> Result<Option<ProvenanceType>> {
+        let since = opts.attestations_since()?;
         let settings = Settings::get();
-        (!self.is_gitlab()
-            && !self.is_forgejo()
-            && settings.github_attestations
-            && settings.github.github_attestations
-            && opts.github_attestations()
-            && attestations_supported(&opts.api_url())
-            && crate::registry::tool_version_requires_github_attestations(
+        if self.is_gitlab()
+            || self.is_forgejo()
+            || !settings.github_attestations
+            || !settings.github.github_attestations
+            || !opts.github_attestations()
+        {
+            return Ok(None);
+        }
+        // The requested version counts as well as the resolved one, as for the
+        // registry's requirement.
+        let configured = since.is_some_and(|since| {
+            [tv.version.clone(), tv.request.version()]
+                .iter()
+                .any(|version| crate::registry::version_requires_attestations(&since, version))
+        });
+        let api_url = opts.api_url();
+        if !attestations_supported(&api_url) {
+            // The registry describes releases on github.com, but the option was
+            // set for this tool: refuse rather than install unchecked.
+            if configured {
+                return Err(eyre::eyre!(
+                    "attestations_since requires GitHub artifact attestations for {tv} but the \
+                     configured api_url ({api_url}) does not serve attestations. Remove \
+                     attestations_since or the custom api_url."
+                ));
+            }
+            return Ok(None);
+        }
+        let required = configured
+            || crate::registry::tool_version_requires_github_attestations(
                 &self.ba.full_without_opts(),
                 tv,
-            ))
-        .then_some(ProvenanceType::GithubAttestations)
+            );
+        Ok(required.then_some(ProvenanceType::GithubAttestations))
     }
 
     /// Whether `--locked` refuses the additional artifacts the lockfile
@@ -2605,7 +2804,7 @@ impl UnifiedGitBackend {
             .lock_platforms
             .get(&platform_key)
             .and_then(|platform| platform.provenance.clone());
-        let required = self.registry_required_provenance(tv, opts);
+        let required = self.required_provenance(tv, opts)?;
         let has_lockfile_integrity = tv
             .lock_platforms
             .get(&platform_key)
@@ -2716,7 +2915,7 @@ impl UnifiedGitBackend {
         // Read before the URL is recorded below: a lockfile that is not trusted
         // keeps the checksum without it, as a pin that replaces no check.
         let lockfile_vouches = artifact_info.has_vouched_checksum();
-        let required = self.registry_required_provenance(tv, opts);
+        let required = self.required_provenance(tv, opts)?;
         let has_lockfile_integrity = lockfile_vouches
             && artifact_info.has_checksum_and_provenance()
             && locked_provenance_satisfies(artifact_info.provenance.as_ref(), required.as_ref());
@@ -3329,7 +3528,7 @@ impl UnifiedGitBackend {
                 .await?;
 
             return Ok(ReleaseAsset {
-                name: asset.name,
+                name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
                 url: asset.direct_asset_url.clone(),
                 url_api: asset.url,
                 digest,
@@ -3367,7 +3566,7 @@ impl UnifiedGitBackend {
             .await?;
 
         Ok(ReleaseAsset {
-            name: asset.name.clone(),
+            name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
             url: asset.direct_asset_url.clone(),
             url_api: asset.url.clone(),
             digest,
@@ -3610,6 +3809,104 @@ impl UnifiedGitBackend {
             }
         }
         tags
+    }
+
+    /// Pick the tag [`resolve_release_tag`] answers with from `releases`,
+    /// listed newest first.
+    fn select_release_tag(
+        &self,
+        releases: &[github::ReleaseVersion],
+        query: &str,
+        cutoff: Option<Timestamp>,
+        in_use: Option<&str>,
+        marked: Option<&str>,
+    ) -> Result<String> {
+        let repo = self.repo();
+        let raw_opts = ToolVersionOptions::default();
+        let opts = self.options(&raw_opts);
+        let written = query;
+        let query = bare_query(query);
+        // `latest` asks to follow releases, so it names none in full, not even a
+        // rolling release tagged `latest`
+        let names = |release: &github::ReleaseVersion, info: &VersionInfo| {
+            query != "latest" && (info.version == query || release.tag_name == written)
+        };
+        // oldest first, each by the version a `github:` tool would list it as
+        let listed = releases
+            .iter()
+            .rev()
+            .map(|release| {
+                let info = VersionInfo {
+                    version: self.strip_version_prefix(&release.tag_name, &opts),
+                    created_at: release.released_at.clone(),
+                    ..Default::default()
+                };
+                (release, info)
+            })
+            // a prerelease only when named in full
+            .filter(|(release, info)| !release.prerelease || names(release, info))
+            .collect::<Vec<_>>();
+        let versions = listed
+            .iter()
+            .map(|(_, info)| info.version.clone())
+            .collect::<Vec<_>>();
+        let mut matching: HashSet<String> = self
+            .fuzzy_match_filter(versions.clone(), query, true)
+            .into_iter()
+            .collect();
+        if query == "latest" {
+            matching.remove("latest");
+        }
+        // releases tagged `nightly` and the like have no number to match
+        if matching.is_empty() && query == "latest" {
+            matching = versions.into_iter().collect();
+        }
+        // the release marked as latest counts whatever its tag looks like, as
+        // it does for a tool, and so does the one in use, which may have been
+        // marked before: a newer mark too new to take must not move past it
+        if query == "latest" {
+            matching.extend(
+                listed
+                    .iter()
+                    .filter(|(release, _)| {
+                        let tag = Some(release.tag_name.as_str());
+                        tag == marked || tag == in_use
+                    })
+                    .map(|(_, info)| info.version.clone()),
+            );
+        }
+        let matched = listed
+            .into_iter()
+            .filter(|(release, info)| matching.contains(&info.version) || names(release, info))
+            .collect::<Vec<_>>();
+        if matched.is_empty() {
+            bail!("{repo} has no release matching version {written:?}");
+        }
+        let eligible =
+            |info: &VersionInfo| cutoff.is_none_or(|cutoff| !info.hidden_by_date(cutoff));
+        // a release named in full is the user's own choice, whatever its age
+        let exact = matched
+            .iter()
+            .rposition(|(release, info)| names(release, info));
+        // the release in use, where it is too new to have been taken now:
+        // whatever is old enough was published before it
+        let kept = matched.iter().position(|(release, info)| {
+            Some(release.tag_name.as_str()) == in_use && !eligible(info)
+        });
+        let newest = || {
+            matched
+                .iter()
+                .position(|(release, info)| {
+                    Some(release.tag_name.as_str()) == marked && eligible(info)
+                })
+                .or_else(|| matched.iter().rposition(|(_, info)| eligible(info)))
+        };
+        let Some(index) = exact.or(kept).or_else(newest) else {
+            bail!(
+                "no release of {repo} matching version {written:?} is older than the minimum_release_age cutoff"
+            );
+        };
+        Ok(matched[index].0.tag_name.clone())
     }
 
     fn strip_version_prefix(&self, tag_name: &str, opts: &GitBackendOptions<'_>) -> String {
@@ -3962,11 +4259,11 @@ impl UnifiedGitBackend {
             }
         }
 
-        // If the lockfile or the registry expects provenance but no verification
+        // If the lockfile, the registry or the tool expects provenance but no verification
         // succeeded, it's a downgrade attack
         if let Some(expected) = expected_provenance {
             return Err(eyre::eyre!(
-                "Lockfile or mise registry requires {expected} provenance for {tv} but verification \
+                "Lockfile, mise registry or attestations_since requires {expected} provenance for {tv} but verification \
                  was not performed. This may indicate a downgrade attack. Enable the corresponding \
                  verification setting or update the lockfile."
             ));
@@ -4386,6 +4683,222 @@ fn template_string_for_target(template: &str, tv: &ToolVersion, target: &Platfor
                 template.to_string()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod release_tag_tests {
+    use super::*;
+
+    fn release(tag: &str, day: u8, prerelease: bool) -> github::ReleaseVersion {
+        github::ReleaseVersion {
+            tag_name: tag.into(),
+            released_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
+            prerelease,
+            has_assets: false,
+        }
+    }
+
+    fn select(query: &str, cutoff: Option<u8>, in_use: Option<&str>) -> Result<String> {
+        // newest first, as GitHub lists them
+        let releases = [
+            release("v3.0.0-rc.1", 9, true),
+            release("v2.1.0", 8, false),
+            release("v1.5.1", 6, false),
+            release("v2.0.0", 4, false),
+            release("v1.5.0", 2, false),
+        ];
+        let cutoff = cutoff.map(|day| {
+            format!("2026-01-{day:02}T00:00:00Z")
+                .parse::<Timestamp>()
+                .unwrap()
+        });
+        UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+            &releases,
+            query,
+            cutoff,
+            in_use,
+            Some("v2.1.0"),
+        )
+    }
+
+    #[test]
+    fn a_version_selects_a_release() {
+        assert_eq!(select("latest", None, None).unwrap(), "v2.1.0");
+        assert_eq!(select("2", None, None).unwrap(), "v2.1.0");
+        assert_eq!(select("1", None, None).unwrap(), "v1.5.1");
+        assert_eq!(select("1.5.0", None, None).unwrap(), "v1.5.0");
+        assert_eq!(select("3.0.0-rc.1", None, None).unwrap(), "v3.0.0-rc.1");
+        assert!(select("4", None, None).is_err());
+    }
+
+    #[test]
+    fn latest_does_not_name_a_release_tagged_latest() {
+        let releases = [
+            release("latest", 9, false),
+            release("v2.0.0", 4, false),
+            release("v1.0.0", 2, false),
+        ];
+        let select = |cutoff: Option<&str>, marked| {
+            UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+                &releases,
+                "latest",
+                cutoff.map(|c| c.parse::<Timestamp>().unwrap()),
+                None,
+                marked,
+            )
+        };
+        assert_eq!(select(None, Some("v2.0.0")).unwrap(), "v2.0.0");
+        assert_eq!(select(None, None).unwrap(), "v2.0.0");
+        assert_eq!(
+            select(Some("2026-01-03T00:00:00Z"), None).unwrap(),
+            "v1.0.0"
+        );
+        // the repository's own choice stands, once old enough
+        assert_eq!(select(None, Some("latest")).unwrap(), "latest");
+        let held = select(Some("2026-01-05T00:00:00Z"), Some("latest"));
+        assert_eq!(held.unwrap(), "v2.0.0");
+    }
+
+    #[test]
+    fn latest_follows_a_marked_release_without_a_number() {
+        let releases = [
+            release("dev-2026-01a", 9, false),
+            release("v1.0.0", 2, false),
+        ];
+        let select = |cutoff: Option<&str>| {
+            UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+                &releases,
+                "latest",
+                cutoff.map(|c| c.parse::<Timestamp>().unwrap()),
+                None,
+                Some("dev-2026-01a"),
+            )
+        };
+        assert_eq!(select(None).unwrap(), "dev-2026-01a");
+        assert_eq!(select(Some("2026-01-05T00:00:00Z")).unwrap(), "v1.0.0");
+    }
+
+    #[test]
+    fn latest_keeps_a_release_in_use_while_the_new_mark_is_too_new() {
+        let releases = [
+            release("dev-2026-01b", 9, false),
+            release("dev-2026-01a", 4, false),
+            release("v1.0.0", 2, false),
+        ];
+        let select = |cutoff: &str| {
+            UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+                &releases,
+                "latest",
+                Some(cutoff.parse::<Timestamp>().unwrap()),
+                Some("dev-2026-01a"),
+                Some("dev-2026-01b"),
+            )
+        };
+        assert_eq!(select("2026-01-05T00:00:00Z").unwrap(), "dev-2026-01a");
+        // even where the one in use is itself too new
+        assert_eq!(select("2026-01-03T00:00:00Z").unwrap(), "dev-2026-01a");
+        assert_eq!(select("2026-01-10T00:00:00Z").unwrap(), "dev-2026-01b");
+    }
+
+    #[test]
+    fn an_older_exact_release_wins_over_a_newer_longer_one() {
+        // as on a list long enough to put `v2` pages back
+        let releases = [release("v2.1.0", 8, false), release("v2", 2, false)];
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
+            .select_release_tag(&releases, "2", None, None, None);
+        assert_eq!(tag.unwrap(), "v2");
+    }
+
+    #[test]
+    fn releases_a_cut_short_listing_lacks_are_asked_for() {
+        let mut releases = vec![release("v2.1.0", 8, false)];
+        let tags = unlisted_tags("o/r", &releases, true, "2", Some("v1.9.0"));
+        assert_eq!(tags, ["2", "v2", "r@2", "o/r@2", "v1.9.0"]);
+        // what is found there then wins over the newer longer matches
+        list_release(&mut releases, release("v2", 2, false));
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
+            .select_release_tag(&releases, "2", None, None, None);
+        assert_eq!(tag.unwrap(), "v2");
+        let others = unlisted_tags("o/r", &releases, true, "2", Some("v2"));
+        assert_eq!(others, ["2", "r@2", "o/r@2"]);
+    }
+
+    #[test]
+    fn latest_keeps_a_release_in_use_that_the_listing_lacks() {
+        let mut releases = vec![release("v1.0.0", 2, false)];
+        let tags = unlisted_tags("o/r", &releases, false, "latest", Some("dev-a"));
+        assert_eq!(tags, ["dev-a"]);
+        list_release(&mut releases, release("dev-a", 6, false));
+        // the marked release is older, and the one in use too new to take
+        let cutoff = "2026-01-03T00:00:00Z".parse::<Timestamp>().unwrap();
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+            &releases,
+            "latest",
+            Some(cutoff),
+            Some("dev-a"),
+            Some("v1.0.0"),
+        );
+        assert_eq!(tag.unwrap(), "dev-a");
+    }
+
+    #[test]
+    fn a_version_written_with_a_v_names_the_same_releases() {
+        let releases = [release("r@2.1.0", 8, false), release("r@2", 2, false)];
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"))
+            .select_release_tag(&releases, "v2", None, None, None);
+        assert_eq!(tag.unwrap(), "r@2");
+        assert_eq!(select("v1", None, None).unwrap(), "v1.5.1");
+        let tags = unlisted_tags("o/r", &[], true, "v2", None);
+        assert_eq!(tags, ["2", "v2", "r@2", "o/r@2"]);
+    }
+
+    #[test]
+    fn a_release_in_use_stays_however_the_list_is_ordered() {
+        // listed in an order its dates don't follow
+        let mut releases = vec![release("v2", 2, false), release("v3", 8, false)];
+        list_release(&mut releases, release("v1", 3, false));
+        let cutoff = "2026-01-05T00:00:00Z".parse::<Timestamp>().unwrap();
+        let tag = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r")).select_release_tag(
+            &releases,
+            "latest",
+            Some(cutoff),
+            Some("v3"),
+            Some("v1"),
+        );
+        assert_eq!(tag.unwrap(), "v3");
+    }
+
+    #[test]
+    fn a_whole_listing_names_every_release() {
+        let releases = [release("v2.1.0", 8, false)];
+        assert!(unlisted_tags("o/r", &releases, false, "2", Some("v2.1.0")).is_empty());
+    }
+
+    #[test]
+    fn an_added_release_goes_where_its_date_puts_it() {
+        let mut releases = vec![release("v2", 4, false), release("v1", 2, false)];
+        for (tag, day) in [("v3", 8), ("v0", 1), ("v1.5", 3), ("v2", 4)] {
+            list_release(&mut releases, release(tag, day, false));
+        }
+        let tags = releases.iter().map(|r| r.tag_name.as_str());
+        assert_eq!(tags.collect::<Vec<_>>(), ["v3", "v2", "v1.5", "v1", "v0"]);
+    }
+
+    #[test]
+    fn a_cutoff_holds_back_new_releases() {
+        assert_eq!(select("2", Some(5), None).unwrap(), "v2.0.0");
+        assert!(select("2", Some(3), None).is_err());
+        // named in full
+        assert_eq!(select("2.1.0", Some(3), None).unwrap(), "v2.1.0");
+    }
+
+    #[test]
+    fn a_cutoff_never_moves_back_past_the_release_in_use() {
+        assert_eq!(select("2", Some(5), Some("v2.1.0")).unwrap(), "v2.1.0");
+        assert_eq!(select("2", Some(3), Some("v2.1.0")).unwrap(), "v2.1.0");
+        // an older one in use still moves up to what is old enough
+        assert_eq!(select("2", Some(5), Some("v2.0.0")).unwrap(), "v2.0.0");
     }
 }
 
@@ -5101,6 +5614,82 @@ mod tests {
     }
 
     #[test]
+    fn test_attestations_since_option_requires_attestations() {
+        let tv = |since: toml::Value, request: &str, version: &str| {
+            let mut request = crate::toolset::ToolRequest::new(
+                std::sync::Arc::new(BackendArg::from("github:example/unlisted")),
+                request,
+                crate::toolset::ToolSource::Argument,
+            )
+            .unwrap();
+            let mut opts = ToolVersionOptions::default();
+            opts.opts.insert("attestations_since".into(), since);
+            request.set_options(opts);
+            ToolVersion::new(request, version.into())
+        };
+        let required = |tv: &ToolVersion| {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:example/unlisted"));
+            let raw = tv.request.options();
+            backend.required_provenance(tv, &backend.options(&raw))
+        };
+        let since = || toml::Value::String("1.0.1".into());
+        for (request, version) in [("latest", "1.0.1"), ("latest", "1.2"), ("1.0.1", "0.9.0")] {
+            assert_eq!(
+                required(&tv(since(), request, version)).unwrap(),
+                Some(crate::lockfile::ProvenanceType::GithubAttestations),
+                "{request} {version}"
+            );
+        }
+        for (request, version) in [("1.0.0", "1.0.0"), ("latest", "nightly")] {
+            assert_eq!(
+                required(&tv(since(), request, version)).unwrap(),
+                None,
+                "{request} {version}"
+            );
+        }
+        for invalid in [
+            toml::Value::String("1.0".into()),
+            toml::Value::String("v1.0.1".into()),
+            toml::Value::String("".into()),
+            toml::Value::Float(1.0),
+        ] {
+            let err = required(&tv(invalid.clone(), "1.0.1", "1.0.1")).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid attestations_since"),
+                "{invalid}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_attestations_since_is_a_github_only_install_time_key() {
+        let is_key = |backend_type| {
+            crate::backend::is_install_time_option_key_for_type(&backend_type, "attestations_since")
+        };
+        assert!(is_key(BackendType::Github));
+        // Listed for gitlab or forgejo, it would count as an option they read
+        // and the requirement would be ignored without a word.
+        assert!(!is_key(BackendType::Gitlab));
+        assert!(!is_key(BackendType::Forgejo));
+        for full in ["gitlab:example/tool", "forgejo:example/tool"] {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from(full));
+            let mut opts = ToolVersionOptions::default();
+            opts.opts.insert(
+                "attestations_since".into(),
+                toml::Value::String("1.0.0".into()),
+            );
+            assert_eq!(
+                backend
+                    .option_spec()
+                    .unwrap()
+                    .unknown_keys(&backend.ba.backend_type(), &opts),
+                ["attestations_since"],
+                "{full}"
+            );
+        }
+    }
+
+    #[test]
     fn test_lock_rejects_anything_but_the_required_provenance() {
         use crate::lockfile::ProvenanceType as P;
         let tv = ToolVersion::new(
@@ -5114,18 +5703,18 @@ mod tests {
         );
         let required = Some(P::GithubAttestations);
         assert!(
-            ensure_registry_provenance(&tv, required.as_ref(), Some(&P::GithubAttestations))
+            ensure_required_provenance(&tv, required.as_ref(), Some(&P::GithubAttestations))
                 .is_ok()
         );
-        let slsa = ensure_registry_provenance(&tv, required.as_ref(), Some(&P::Slsa { url: None }))
+        let slsa = ensure_required_provenance(&tv, required.as_ref(), Some(&P::Slsa { url: None }))
             .unwrap_err()
             .to_string();
         assert!(slsa.contains("only slsa was verified"), "{slsa}");
-        let none = ensure_registry_provenance(&tv, required.as_ref(), None)
+        let none = ensure_required_provenance(&tv, required.as_ref(), None)
             .unwrap_err()
             .to_string();
         assert!(none.contains("none was verified"), "{none}");
-        assert!(ensure_registry_provenance(&tv, None, None).is_ok());
+        assert!(ensure_required_provenance(&tv, None, None).is_ok());
     }
 
     #[test]
@@ -6695,6 +7284,36 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
         let moved_url = has_url(mirrored.effective());
         assert!(moved_url);
         assert_eq!(direct_url_cache_context(moved_url, baseline), None);
+    }
+
+    #[test]
+    fn test_gitlab_download_name_follows_url_when_link_name_has_no_file_type() {
+        let base = "https://gitlab.com/o/r/-/releases/1.0/downloads";
+        for (link_name, file, expected) in [
+            ("for Linux x86_64", "tool-linux.tar.gz", "tool-linux.tar.gz"),
+            (
+                "for MacOS x86_64 (tar.gz)",
+                "tool-macos.tar.gz",
+                "tool-macos.tar.gz",
+            ),
+            ("for Windows x86_64", "tool.EXE", "tool.EXE"),
+            ("tool 1.2", "tool-1.2.zip", "tool-1.2.zip"),
+            // the link name already says what the file is
+            ("tool.zip", "download.tar.gz", "tool.zip"),
+            // neither does: the link name stays
+            (
+                "binary: Linux amd64",
+                "tool-linux-amd64",
+                "binary: Linux amd64",
+            ),
+            ("for MacOS x86_64", "tool.dmg", "for MacOS x86_64"),
+        ] {
+            assert_eq!(
+                gitlab_download_name(link_name, &format!("{base}/{file}")),
+                expected,
+                "{link_name}"
+            );
+        }
     }
 
     #[test]

@@ -33,8 +33,6 @@ use bytesize::ByteSize;
 use eyre::{Context, Result, bail, eyre};
 use futures_util::FutureExt;
 use itertools::Itertools;
-// Brings `Span::span_context` into scope for the live task spans.
-use opentelemetry::trace::Span as _;
 use serde::Serialize;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::Mutex;
@@ -162,6 +160,9 @@ pub(crate) struct Run {
     pub affected_head: Option<String>,
 
     /// Print the affected projects and tasks as JSON without running tasks
+    ///
+    /// Each task lists its `dependencies`: the tasks it also runs through
+    /// `depends` and `depends_post`, transitively, with their projects.
     #[usage(long, requires = "affected", conflicts = "affected_explain")]
     pub affected_json: bool,
 
@@ -623,13 +624,110 @@ async fn retain_tagged(
     Ok(())
 }
 
+/// Maps each changed file that a config `include`s to the projects that own the including
+/// config files. A file included only by configs outside every project maps to nothing.
+async fn included_config_projects(
+    config: &Arc<Config>,
+    workspace_root: &std::path::Path,
+    graph: &crate::task::workspace::WorkspaceProjectGraph,
+    changed: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, BTreeSet<crate::task::workspace::ProjectId>>> {
+    let (includes, complete) = config.monorepo_config_includes().await?;
+    if includes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let canonical_root = crate::file::desymlink_path(workspace_root);
+    // Includers spell the same file differently (`../../toolsets/go.toml`), so
+    // merge them under its resolved path.
+    let mut includers_by_file = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    for (included, includers) in includes {
+        includers_by_file
+            .entry(crate::file::desymlink_path(&included))
+            .or_default()
+            .extend(includers);
+    }
+    let mut projects = BTreeMap::new();
+    for path in changed {
+        let Some(includers) =
+            includers_by_file.get(&crate::file::desymlink_path(&workspace_root.join(path)))
+        else {
+            continue;
+        };
+        // A config applies where it was reached (a symlinked config belongs to every project
+        // that links it) and where it resolves. A config outside every project, such as the
+        // workspace root's, is inherited by projects it does not name, so a file it includes
+        // keeps selecting every project.
+        let mut owners = BTreeSet::new();
+        let mut inherited = false;
+        for includer in includers {
+            let mut owned = false;
+            for (candidate, root) in [
+                (includer.clone(), workspace_root),
+                (
+                    crate::file::desymlink_path(includer),
+                    canonical_root.as_path(),
+                ),
+            ] {
+                let Ok(relative) = candidate.strip_prefix(root) else {
+                    continue;
+                };
+                let mapped = graph.map_paths_to_projects([relative])?;
+                for ids in mapped.projects_by_path.into_values() {
+                    owned = true;
+                    owners.extend(ids);
+                }
+                // Projects nested below the config's directory inherit it too.
+                let dir = config_scope_dir(root, relative);
+                // A config at the workspace root (an empty directory) applies to every project.
+                owners.extend(
+                    graph
+                        .projects()
+                        .filter(|project| project.root.starts_with(&dir))
+                        .map(|project| project.id.clone()),
+                );
+            }
+            inherited |= !owned;
+        }
+        // An unowned file stays unowned, so it keeps selecting every project. A file
+        // inside a project already selects that project, and still selects the others
+        // that include it.
+        // The same holds when some includers could not be scanned.
+        if (inherited || !complete)
+            && !graph
+                .map_paths_to_projects([path])?
+                .projects_by_path
+                .contains_key(path)
+        {
+            continue;
+        }
+        // A config that no project owns is inherited by every project, so a file it includes
+        // selects every project even when the file lies inside one.
+        if inherited {
+            owners.extend(graph.projects().map(|project| project.id.clone()));
+        }
+        if !owners.is_empty() {
+            projects.insert(path.clone(), owners);
+        }
+    }
+    Ok(projects)
+}
+
+/// The project directory a config at `relative` belongs to, by mise's own config-root rules.
+fn config_scope_dir(root: &std::path::Path, relative: &std::path::Path) -> PathBuf {
+    let project = crate::config::config_file::config_root::spelled_project(&root.join(relative));
+    project
+        .strip_prefix(root)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
+}
+
 async fn get_affected_task_list(
     config: &Arc<Config>,
     args: &[String],
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
     explain: bool,
-    json: bool,
+    json: Option<&[String]>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
     let Some(workspace_root) = config.monorepo_root() else {
@@ -639,18 +737,32 @@ async fn get_affected_task_list(
     let graph = config.workspace_project_graph()?;
     let changes = revisions.changed_paths(&workspace_root)?;
     let global_inputs = config.monorepo_global_task_inputs().await?;
+    let ignore = crate::task::workspace::AffectedIgnore::new(
+        &workspace_root,
+        &config.monorepo_affected_ignore(),
+        &global_inputs,
+    );
     let git = crate::git::Git::new(&workspace_root);
     let cargo = crate::task::workspace::cargo::CargoWorkspaceProvider;
     let go = crate::task::workspace::go::GoWorkspaceProvider;
     let gradle = crate::task::workspace::gradle::GradleWorkspaceProvider;
-    let node = crate::task::workspace::node::NodeWorkspaceProvider;
+    let node = crate::task::workspace::node::NodeWorkspaceProvider::default();
     let uv = crate::task::workspace::uv::UvWorkspaceProvider;
     let providers: [&dyn crate::task::workspace::WorkspaceProvider; 5] =
         [&cargo, &go, &gradle, &node, &uv];
     let mut regular_paths = BTreeSet::new();
     let mut lockfile_projects = BTreeMap::<PathBuf, BTreeSet<_>>::new();
+    let mut manifest_projects = BTreeMap::<PathBuf, BTreeSet<_>>::new();
 
     for path in changes.paths.iter().cloned() {
+        if ignore.ignores(&path) {
+            continue;
+        }
+        if let Some(projects) = graph.affected_projects_for_root_manifest(&providers, &path) {
+            manifest_projects.insert(path.clone(), projects);
+            regular_paths.insert(path);
+            continue;
+        }
         if let Some(projects) =
             crate::task::workspace::node::shared_lockfile_projects(&path, &graph)
         {
@@ -671,6 +783,10 @@ async fn get_affected_task_list(
             regular_paths.insert(path);
             continue;
         }
+        // An explicit global input still selects every project.
+        if graph.is_global_input(&workspace_root, &path, &global_inputs) {
+            regular_paths.insert(path.clone());
+        }
         for (before, after) in changes.file_versions(&git, &path)? {
             if let Some(projects) = graph.affected_projects_for_lockfile(
                 &providers,
@@ -686,11 +802,22 @@ async fn get_affected_task_list(
         }
     }
 
+    // Ignored files select nothing, including through the configs that include them.
+    let included_changes = changes
+        .paths
+        .iter()
+        .filter(|path| !ignore.ignores(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let included_config_projects =
+        included_config_projects(config, &workspace_root, &graph, &included_changes).await?;
     let affected = graph.affected_projects_for_changes(
         &workspace_root,
         regular_paths,
         &global_inputs,
         &lockfile_projects,
+        &manifest_projects,
+        &included_config_projects,
     )?;
     let affected_roots = affected
         .projects()
@@ -713,8 +840,20 @@ async fn get_affected_task_list(
     });
     // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
     keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
-    if json {
-        display_affected_json(&revisions, &workspace_root, &graph, &affected, &tasks)?;
+    if let Some(args_last) = json {
+        display_affected_json(
+            config,
+            &revisions,
+            &workspace_root,
+            &graph,
+            &affected,
+            &tasks,
+            DependencyInspection {
+                skip_deps: only,
+                args_last,
+            },
+        )
+        .await?;
     } else if explain {
         display_affected_explanation(&revisions, &workspace_root, &graph, &affected, &tasks)?;
     }
@@ -729,7 +868,7 @@ async fn get_source_affected_task_list(
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
     explain: bool,
-    json: bool,
+    json: Option<&[String]>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
     use crate::task::task_affected::affected_task_reasons;
@@ -754,14 +893,27 @@ async fn get_source_affected_task_list(
             selected.push((task, reasons));
         }
     }
-    if json {
-        let mut tasks = selected
-            .iter()
-            .map(|(task, reasons)| AffectedSourceTaskOutput {
+    if let Some(args_last) = json {
+        let inspection = DependencyInspection {
+            skip_deps: only,
+            args_last,
+        };
+        let mut tasks = Vec::with_capacity(selected.len());
+        for (task, reasons) in &selected {
+            let dependencies = affected_task_dependencies(config, task, inspection)
+                .await?
+                .into_iter()
+                .map(|task| AffectedDependencyOutput {
+                    name: task.display_name,
+                    projects: None,
+                })
+                .collect();
+            tasks.push(AffectedSourceTaskOutput {
                 name: &task.display_name,
                 reasons,
-            })
-            .collect::<Vec<_>>();
+                dependencies,
+            });
+        }
         tasks.sort_by(|left, right| left.name.cmp(right.name));
         let output = AffectedSourceSelectionOutput {
             base: &revisions.base,
@@ -786,6 +938,59 @@ struct AffectedSourceSelectionOutput<'a> {
 struct AffectedSourceTaskOutput<'a> {
     name: &'a str,
     reasons: &'a BTreeSet<crate::task::task_affected::AffectedTaskReason>,
+    dependencies: Vec<AffectedDependencyOutput<'a>>,
+}
+
+/// A task that running a selected task also runs, through `depends` or `depends_post`.
+#[derive(Serialize)]
+struct AffectedDependencyOutput<'a> {
+    name: String,
+    /// The projects that own the dependency, in a monorepo. Unlike the selected tasks, these
+    /// may be unaffected projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projects: Option<Vec<&'a crate::task::workspace::ProjectId>>,
+}
+
+/// How `--affected-json` finds the dependencies of a selected task.
+#[derive(Clone, Copy)]
+struct DependencyInspection<'a> {
+    /// `--skip-deps`: the tasks run alone.
+    skip_deps: bool,
+    /// The arguments after `--`, which the run attaches to each selected task.
+    args_last: &'a [String],
+}
+
+/// Every task that `mise run` would also run for `task`, transitively, through `depends` and
+/// `depends_post`, without `task` itself. One entry per task name, sorted by name. With
+/// `--skip-deps`, nothing else runs, so there are none.
+async fn affected_task_dependencies(
+    config: &Arc<Config>,
+    task: &Task,
+    inspection: DependencyInspection<'_>,
+) -> Result<Vec<Task>> {
+    if inspection.skip_deps {
+        return Ok(vec![]);
+    }
+    // The run hands the arguments after `--` to every selected task, and a dependency can be
+    // named from them (`depends = ["build:{{usage.target}}"]`).
+    let mut task = task.clone();
+    if !inspection.args_last.is_empty() {
+        task.args.extend(inspection.args_last.iter().cloned());
+        task.trailing_args = inspection.args_last.to_vec();
+    }
+    let root_name = task.name.clone();
+    let deps = Deps::new_for_inspection(config, vec![task]).await?;
+    // The graph creates the root's node first; every other node is a dependency. A
+    // `depends_post` task has a node per phase, so names repeat, the root's included. Files such
+    // as `hello.sh` and `hello.js` share a display name, so identity is the full name.
+    let dependencies = deps
+        .all_in_creation_order()
+        .into_iter()
+        .skip(1)
+        .filter(|dependency| dependency.name != root_name)
+        .map(|task| ((task.display_name.clone(), task.name.clone()), task.clone()))
+        .collect::<BTreeMap<_, _>>();
+    Ok(dependencies.into_values().collect())
 }
 
 fn display_source_affected_explanation(
@@ -853,15 +1058,36 @@ struct AffectedProjectOutput<'a> {
 struct AffectedTaskOutput<'a> {
     name: &'a str,
     projects: Vec<&'a crate::task::workspace::ProjectId>,
+    dependencies: Vec<AffectedDependencyOutput<'a>>,
 }
 
-fn display_affected_json(
+async fn display_affected_json(
+    config: &Arc<Config>,
     revisions: &crate::task::workspace::git::WorkspaceGitRevisions,
     workspace_root: &std::path::Path,
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     affected: &crate::task::workspace::AffectedProjects,
     tasks: &[Task],
+    inspection: DependencyInspection<'_>,
 ) -> Result<()> {
+    // A dependency can belong to any project, affected or not.
+    let mut all_projects_by_root = BTreeMap::<PathBuf, Vec<_>>::new();
+    for project in graph.projects() {
+        all_projects_by_root
+            .entry(crate::file::desymlink_path(
+                &workspace_root.join(&project.root),
+            ))
+            .or_default()
+            .push(&project.id);
+    }
+    let projects_of = |task: &Task| {
+        task.config_root
+            .as_deref()
+            .map(crate::file::desymlink_path)
+            .and_then(|root| all_projects_by_root.get(&root))
+            .cloned()
+            .unwrap_or_default()
+    };
     let mut projects_by_root = BTreeMap::<PathBuf, Vec<_>>::new();
     let projects = affected
         .projects()
@@ -880,9 +1106,17 @@ fn display_affected_json(
             }
         })
         .collect();
-    let mut tasks = tasks
-        .iter()
-        .map(|task| AffectedTaskOutput {
+    let mut outputs = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let dependencies = affected_task_dependencies(config, task, inspection)
+            .await?
+            .into_iter()
+            .map(|dependency| AffectedDependencyOutput {
+                projects: Some(projects_of(&dependency)),
+                name: dependency.display_name,
+            })
+            .collect();
+        outputs.push(AffectedTaskOutput {
             name: &task.display_name,
             projects: task
                 .config_root
@@ -891,8 +1125,10 @@ fn display_affected_json(
                 .and_then(|root| projects_by_root.get(&root))
                 .cloned()
                 .unwrap_or_default(),
-        })
-        .collect::<Vec<_>>();
+            dependencies,
+        });
+    }
+    let mut tasks = outputs;
     tasks.sort_by(|left, right| left.name.cmp(right.name));
     let output = AffectedSelectionOutput {
         base: &revisions.base,
@@ -928,11 +1164,17 @@ fn display_affected_explanation(
                 AffectedProjectReason::ChangedPath { path } => {
                     miseprintln!("    changed path: {}", display_affected_path(path));
                 }
+                AffectedProjectReason::WorkspaceManifest { path } => {
+                    miseprintln!("    workspace manifest: {}", display_affected_path(path));
+                }
                 AffectedProjectReason::GlobalPath { path } => {
                     miseprintln!("    workspace-global path: {}", display_affected_path(path));
                 }
                 AffectedProjectReason::Lockfile { path } => {
                     miseprintln!("    lockfile change: {}", display_affected_path(path));
+                }
+                AffectedProjectReason::IncludedConfig { path } => {
+                    miseprintln!("    included config: {}", display_affected_path(path));
                 }
                 AffectedProjectReason::Dependent { dependency } => {
                     miseprintln!("    depends on affected project: {dependency}");
@@ -1004,7 +1246,7 @@ impl Run {
             .clone()
             .filter(|path| !path.as_os_str().is_empty() && !self.only_prints_help());
         let Some(report_path) = report_path else {
-            return self.run_tasks().await;
+            return self.run_tasks(None).await;
         };
         // `mise run` rejects the flag or its env var with `--dry-run`, but a bare
         // `mise --dry-run <task>` builds this command without that check, so it is
@@ -1020,8 +1262,8 @@ impl Run {
         let report = Arc::new(RunReport::new());
         self.run_report = Some(report.clone());
         // Writes on drop too, for a Ctrl-C that drops this future before it returns.
-        let writer = RunReportWriter::new(report_path, report);
-        let result = self.run_tasks().await;
+        let mut writer = RunReportWriter::new(report_path, report);
+        let result = self.run_tasks(Some(&mut writer)).await;
         let path = writer.path().to_path_buf();
         let written = writer.finish(result.is_err(), ctrlc::is_cancelled());
         match (result, written) {
@@ -1036,7 +1278,7 @@ impl Run {
         }
     }
 
-    async fn run_tasks(mut self) -> Result<()> {
+    async fn run_tasks(mut self, report_writer: Option<&mut RunReportWriter>) -> Result<()> {
         // Check help flags before doing any work
         if self.task.as_deref() == Some("-h") {
             miseprint!("{}", render_subcommand_help("run", false))?;
@@ -1058,7 +1300,14 @@ impl Run {
 
         if let Some(rev) = &self.at {
             let args = crate::cli::run_at_child_args(&env::ARGS.read().unwrap());
-            return super::run_at::run(rev, self.at_setup.as_deref(), self.dry_run, args).await;
+            return super::run_at::run(
+                rev,
+                self.at_setup.as_deref(),
+                self.dry_run,
+                args,
+                report_writer,
+            )
+            .await;
         }
 
         // Unescape task args early so we can check for help flags
@@ -1146,17 +1395,9 @@ impl Run {
                 &config,
                 &args,
                 self.skip_deps,
-                crate::task::workspace::git::WorkspaceGitRevisions::resolve(
-                    self.affected_base.as_deref(),
-                    self.affected_head.as_deref(),
-                    crate::task::workspace::git::AffectedSources {
-                        committed: self.affected_committed,
-                        uncommitted: self.affected_uncommitted,
-                        untracked: self.affected_untracked,
-                    },
-                ),
+                self.affected_revisions(),
                 self.affected_explain,
-                self.affected_json,
+                self.affected_json.then_some(self.args_last.as_slice()),
                 TagSelection {
                     tags: &self.tag,
                     no_cache: self.no_cache,
@@ -1216,10 +1457,17 @@ impl Run {
         .await?;
 
         // Re-render sources, outputs, and dependencies with this invocation's
-        // usage arg/flag values before resolving the execution graph.
+        // usage arg/flag values before resolving the execution graph. A task `task.skip`
+        // names does not run, so its values come from the parser the graph uses for it
+        // (see `Deps`), which skips a script the run would refuse: both find the same
+        // dependencies, and those the daemons start for.
         for task in &mut task_list {
             if task.has_usage_runtime_templates() {
-                let usage_values = crate::task::parse_usage_values_from_task(&config, task).await?;
+                let usage_values = if Settings::get().task.skip.contains(&task.name) {
+                    crate::task::parse_usage_values_for_inspection(&config, task).await?
+                } else {
+                    crate::task::parse_usage_values_from_task(&config, task).await?
+                };
                 if !usage_values.is_empty() {
                     task.render_runtime_templates_with_usage(&config, &usage_values)
                         .await?;
@@ -1394,33 +1642,6 @@ impl Run {
             }
         }
 
-        // Start the daemons these tasks require and wait for pitchfork to
-        // report them ready, before any task body runs. Daemons are a
-        // dependency of the task, so `--skip-deps` skips them too; that is also
-        // what stops a task-backed daemon from starting itself. A dry run still
-        // validates the names.
-        //
-        // This covers the tasks the run resolves up front. A subtask reached
-        // through a `run = [{ task = ... }]` entry is resolved later, inside a
-        // spawned task, and its daemons are not started; see the note in
-        // docs/daemons.md.
-        if !self.skip_deps {
-            otel::TaskRunTelemetry::phase(
-                telemetry.as_ref(),
-                "start daemons",
-                crate::daemons::tasks::start(
-                    &config,
-                    &resolved_tasks,
-                    self.dry_run,
-                    !self.skip_tools,
-                    self.silent
-                        || self.quiet
-                        || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
-                ),
-            )
-            .await?;
-        }
-
         // Hand telemetry to the run before the timeout wrapper so traces are
         // finalized even when the run is cancelled by --timeout:
         // TaskRunTelemetry finishes on drop.
@@ -1500,6 +1721,36 @@ impl Run {
 
         // Step 1: Prepare tasks (resolve dependencies, fetch, validate)
         let tasks = self.prepare_tasks(&config, tasks).await?;
+        // Start the daemons these tasks require and wait for pitchfork to
+        // report them ready, before any task body runs. Daemons are a
+        // dependency of the task, so `--skip-deps` skips them too; that is also
+        // what stops a task-backed daemon from starting itself. A dry run still
+        // validates the names.
+        //
+        // The tasks come from the graph the run schedules, which renders each
+        // task's `{{usage.*}}` dependencies at every depth, so a prerequisite
+        // named that way gets its daemons too. The graph is built after tools
+        // are installed and `[deps]` run, so usage that reads their output
+        // still resolves. A subtask reached through a `run = [{ task = ... }]`
+        // entry is resolved later, inside a spawned task, and its daemons are
+        // not started; see the note in docs/daemons.md.
+        if !self.skip_deps {
+            let scheduled: Vec<Task> = tasks.all_in_creation_order().into_iter().cloned().collect();
+            otel::TaskRunTelemetry::phase(
+                self.telemetry.as_ref(),
+                "start daemons",
+                crate::daemons::tasks::start(
+                    &config,
+                    &scheduled,
+                    self.dry_run,
+                    !self.skip_tools,
+                    self.silent
+                        || self.quiet
+                        || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
+                ),
+            )
+            .await?;
+        }
         if let Some(report) = &self.run_report {
             for task in tasks.all_in_creation_order() {
                 report.schedule(task);
@@ -1743,6 +1994,7 @@ impl Run {
                 .as_ref()
                 .map(|t| t.start_task(&task, &otel_args, ctx.config.project_root.as_ref()));
             let otel_span_cx = otel_span.as_ref().map(|span| span.span_context().clone());
+            let usage = otel_span.as_ref().map(|span| span.usage_recorder());
             let report_id = this.run_report.as_ref().map(|report| report.start(&task));
             let env_resolved = this
                 .task_history
@@ -1763,6 +2015,7 @@ impl Run {
                 permit: &mut permit,
                 allow_during_interruption,
                 otel_span_cx,
+                usage,
                 injected,
                 covered,
                 env_resolved,
@@ -1798,6 +2051,7 @@ impl Run {
             // Tasks without sources always run and should not trigger invalidation.
             if let Ok(outcome) = &result {
                 let mut deps = deps_for_remove.lock().await;
+                deps.mark_succeeded(&task);
                 if outcome.did_work && !task.sources.is_empty() {
                     deps.mark_did_work(&task);
                 }
@@ -1884,9 +2138,9 @@ impl Run {
                 if !interrupted && !ctrlc::is_cancelled() && !this.continue_on_error {
                     debug!("task {} failed, killing siblings", task.name);
                     #[cfg(unix)]
-                    crate::cmd::CmdLineRunner::kill_all(nix::sys::signal::SIGTERM);
+                    crate::cmd::CmdLineRunner::kill_unspared(nix::sys::signal::SIGTERM);
                     #[cfg(windows)]
-                    crate::cmd::CmdLineRunner::kill_all();
+                    crate::cmd::CmdLineRunner::kill_unspared();
                 }
             }
             // After a Ctrl-C, a task that fails was stopped by it: many programs exit
@@ -1969,9 +2223,9 @@ impl Run {
         }
         if !self.continue_on_error {
             #[cfg(unix)]
-            crate::cmd::CmdLineRunner::kill_all(nix::sys::signal::SIGTERM);
+            crate::cmd::CmdLineRunner::kill_unspared(nix::sys::signal::SIGTERM);
             #[cfg(windows)]
-            crate::cmd::CmdLineRunner::kill_all();
+            crate::cmd::CmdLineRunner::kill_unspared();
         }
         self.retire_keep_order_slot(&task);
         if let Some(oh) = &self.output_handler
@@ -2099,6 +2353,19 @@ impl Run {
         Ok(())
     }
 
+    /// The Git revisions `--affected` compares.
+    fn affected_revisions(&self) -> crate::task::workspace::git::WorkspaceGitRevisions {
+        crate::task::workspace::git::WorkspaceGitRevisions::resolve(
+            self.affected_base.as_deref(),
+            self.affected_head.as_deref(),
+            crate::task::workspace::git::AffectedSources {
+                committed: self.affected_committed,
+                uncommitted: self.affected_uncommitted,
+                untracked: self.affected_untracked,
+            },
+        )
+    }
+
     /// Create TaskExecutor after tool installation to ensure caches are populated
     fn setup_executor(&mut self) -> Result<()> {
         let executor_config = crate::task::task_executor::TaskExecutorConfig {
@@ -2121,6 +2388,7 @@ impl Run {
             secrets_file_dir: self.tmpdir.join("secrets"),
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
+            affected: self.affected.then(|| self.affected_revisions()),
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
                 self.deny_all,

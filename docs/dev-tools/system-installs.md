@@ -87,6 +87,8 @@ system_shims_dir = "~/.local/share/mise/shims"
   Defaults env_keep += "MISE_SYSTEM_DATA_DIR"
   ```
 
+- mise 会更新系统目录中的 `latest` 等版本链接。如果你无权写入该目录中的工具目录，只有当命令要在其中安装或移除工具，或执行指定该工具的 `mise install --system` 或 `mise install --shared` 时，mise 才会用 `sudo` 修改它。安装你自己的工具不会影响该目录，包括你的用户无法读取的版本。
+
 ## 其他共享目录 {#other-shared-directories}
 
 `mise install --shared <DIR>` 可将工具安装到任意指定目录。若要让 mise 在此查找已安装版本，请将目录列入 [`shared_install_dirs`](/configuration/settings.html#shared_install_dirs)。mise 会读取这些目录，但不会自行向其中安装工具。系统安装目录只要存在就一定会被搜索，因此无需列出。

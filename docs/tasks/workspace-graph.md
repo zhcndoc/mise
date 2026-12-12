@@ -39,7 +39,7 @@ mise tasks graph --json     # 以 JSON 格式输出相同信息
 | -------- | ----------------------------------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------------------------------- |
 | Cargo    | 根目录 `Cargo.toml` 中的 `[workspace]` 表                          | `cargo:<package.name>`         | `path` 依赖，包括声明了 `workspace = true` 的依赖                                                              |
 | uv       | 根目录 `pyproject.toml` 中的 `[tool.uv.workspace]` 表              | `uv:<normalized project.name>` | `[tool.uv.sources]` 中声明 `workspace = true` 或包含 `path` 的条目                                              |
-| Go       | 根目录 `go.work` 中的 `use` 指令                                   | `go:<module path>`             | 无；请使用[项目覆盖配置](#project-overrides)添加                                                               |
+| Go | 根 `go.work` 中的 `use` 指令 | `go:<module path>` | 指向 `go.work` 中另一个模块的 `require` 指令 |
 | Gradle   | 根目录 `settings.gradle(.kts)` 中的 `include` 指令                 | `gradle:<project path>`        | `dependencies {}` 块中的 `project(":x")` 引用                                                                  |
 | Node.js  | `pnpm-workspace.yaml` 或根目录 `package.json` 中的 `workspaces`    | `node:<package name>`          | `dependencies`、`devDependencies`、`optionalDependencies` 和 `peerDependencies` 中指向工作区软件包的条目       |
 
@@ -65,7 +65,9 @@ mise 会从 `[project].dependencies`、可选依赖组、`[dependency-groups]` �
 
 mise 会读取单独的 `use` 指令和 `use` 块。每个列出的目录都必须包含带有 `module` 指令的 `go.mod`。monorepo 根目录以外的模块会被忽略，因为关系图中的项目根目录必须是相对于仓库的路径。
 
-mise 不会根据 `require` 或 `replace` 推断依赖边。这些指令描述模块选择，不一定代表任务关系图所需的构建依赖关系。请通过覆盖配置添加需要的依赖边：
+如果某个模块的 `go.mod` 通过 `require` 指定了另一个工作区模块的路径，无论是单独的 `require` 行，还是 `require ( ... )` 块中的条目，都会依赖该模块。`// indirect` 需求也会添加依赖边，无需 `replace`。对 `go.work` 之外模块的需求不会添加依赖边。
+
+在工作区模式下，某个模块可以在没有 `require` 的情况下导入另一个工作区模块，所以 `go.mod` 无法反映全部依赖边。可通过覆盖配置补充：
 
 ```toml
 [monorepo.projects."go:example.com/acme/api"]
@@ -102,6 +104,12 @@ mise 会通过以下文件发现 npm、pnpm、Yarn 和 Bun 工作区软件包：
 每个软件包都必须在 `package.json` 中设置 `name`。`mise tasks graph` 还会报告软件包根目录、工作区定义文件和检测到的包管理器。
 
 依赖名称与另一个工作区软件包完全匹配时，就会建立依赖边。版本字符串按不透明文本处理：`workspace:*`、`catalog:`、`*`、版本范围或其他写法都会建立相同的依赖边，mise 不会解析或比较这些值。四种依赖类型都会计入，包括开发依赖。如果实际构建关系与清单不同，请在项目覆盖中使用 `depends`、`depends_add` 或 `depends_remove`。
+
+#### 没有工作区时 {#node-without-workspace}
+
+当 [`task.auto_infer`](#node-package-scripts) 包含 `node`，且 `pnpm-workspace.yaml` 或 `workspaces` 均未声明工作区时，项目包括根 `package.json` 以及 [`[monorepo].config_roots`](/tasks/monorepo.html#explicit-config-roots) 中各目录的 `package.json`。无须添加 `workspaces` 就可运行这些项目的脚本。
+
+若 `package.json` 缺少可用的 `name`、无法读取，或采用了较早目录已使用的名称，就会跳过。mise 会逐个发出警告，但同时没有 `name` 和 `scripts` 的 `package.json` 不会触发警告。各软件包会优先使用自身的 `packageManager` 字段和锁文件来选择软件包管理器，再参考根项目。根项目拥有所有其他项目之外的文件，因此 [`--affected`](#affected-tasks) 会因其中某个文件改动而选中根项目。根锁文件也属于此类文件：没有工作区时，它只锁定根软件包。
 
 ## 运行受影响项目的任务 {#affected-tasks}
 
@@ -145,15 +153,18 @@ mise run --affected --affected-base origin/main --affected-head HEAD test
 mise 会选择：
 
 - 拥有每个更改文件的项目（即包含该文件的最深层项目根目录）；
-- 当更改文件不属于任何项目或匹配 [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task) 时，选择所有项目；
-- 对于已更改的 `pnpm-lock.yaml`，只选择锁文件条目发生更改的 Node.js 项目；工作区更改计入时，会将 merge base 与工作区进行比较（其他锁文件按普通文件处理）；
+- 选中配置通过 [`include`](/configuration.html#include) 包含发生变更文件的每个项目，效果与文件本就在项目中相同。因此，共用的 `toolsets/go.toml` 即使不属于任何项目，也只会选中引入它的项目。配置也适用于其目录下的嵌套项目，因此也会选中它们。如果没有任何项目包含该文件、文件被位于所有项目之外的配置（例如根 `mise.toml`）包含，或 mise 无法读取所有配置，那么项目之外的文件变更仍会选中所有项目；
+- 如果发生变更的文件不属于任何项目，或匹配 [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task)，会选中所有项目，下列文件除外；
+- 发生变更的文件匹配 [`monorepo.affected_ignore`](#affected-ignore) 时，不选中任何项目；
+- 不属于任何项目的根工作区清单发生变更时，只选中对应提供程序的项目（见[详细说明](#affected-root-manifests)）；
+- 如果变更的是 `pnpm-lock.yaml`、`uv.lock` 或 `Cargo.lock`，仅选中锁文件条目发生变化的项目；计入工作树时，会将它与合并基点比较。对于 `uv.lock` 和 `Cargo.lock`，会选中直接或通过其他软件包依赖条目新增、删除或变更的软件包的各个工作区成员。如果无法确定变更归属（锁文件解析失败、新建或删除，工作区成员新增或删除，软件包列表之外的内容发生变更，或没有成员依赖变更的软件包），则会选中该生态系统的所有项目。最后一种情况适用于不含 `[project]` 表的 uv 工作区根：uv 会将其 `[dependency-groups]` 安装到每个成员共用的环境中，因此某个软件包改变会选中所有 uv 项目。将组声明在使用它的成员中，可使变更只选中这些成员。其他锁文件按普通文件处理；
 - 直接或间接依赖于已选项目的所有项目。
 
 随后，mise 在这些项目中运行匹配的任务。依赖任务照常执行，因此选中的任务也可以运行未变更项目中的前置任务。
 
 然后，mise 会在这些项目中运行匹配的任务。任务依赖项仍按常规执行，因此已选任务仍可能在未更改的项目中运行前置任务。
 
-`--affected-explain` 会列出每个入选项目及其入选原因（`changed path`、`workspace-global path`、`lockfile change` 或 `depends on affected project`），随后列出匹配的任务及所属项目：
+`--affected-explain` 会打印每个选中的项目及原因（`changed path`、`workspace-global path`、`lockfile change`、`workspace manifest`、`included config` 或 `depends on affected project`），然后列出匹配的任务及其所属项目：
 
 ```text
 Affected projects (HEAD~1...HEAD):
@@ -170,6 +181,18 @@ Affected tasks:
 
 `--affected-json` 会以对象形式输出相同的选择结果，其中包含 `base` 和 `head` 版本、受影响的 `projects`（含根目录和原因），以及匹配的 `tasks`（含项目 ID）。
 
+每个任务也会列出其 `dependencies`：通过 `depends` 和 `depends_post` 直接或间接运行的每个任务，以及各任务所属的项目。依赖任务可能隶属于不受影响的项目。CI 计划程序可以据此恢复任务所需的缓存，或跳过会由另一个选中任务执行的作业。使用 `--skip-deps` 时不会运行其他任务，因此该列表为空。
+
+```json
+{
+  "name": "//crates/app:build",
+  "projects": ["cargo:app"],
+  "dependencies": [
+    { "name": "//crates/other:prepare", "projects": ["cargo:other"] }
+  ]
+}
+```
+
 mise 按以下优先级选择版本：
 
 1. `--affected-base` 和 `--affected-head`。
@@ -179,9 +202,73 @@ mise 按以下优先级选择版本：
 
 两个版本都必须存在于克隆仓库中，因此 CI 需要获取足够的提交历史，例如在 `actions/checkout` 中设置 `fetch-depth: 0`。
 
+### 缩小单个任务的工作范围 {#affected-env}
+
+mise 选择要运行的任务。Vitest 等工具可以进一步缩小各任务的工作范围。使用 `--affected` 时，本次运行中的每个任务（包括依赖任务）都会收到以下变量：
+
+| 变量                          | 值                                                                                                                                                                                                   |
+| -------------------- | ------------------------------- |
+| `MISE_AFFECTED`      | `1`                             |
+| `MISE_AFFECTED_BASE` | mise 解析出的基准修订版 |
+| `MISE_AFFECTED_HEAD` | mise 解析出的目标修订版 |
+
+```mise-toml
+[tasks.test]
+outputs = [] # never skip the task as up to date
+cache = { enabled = false }
+run = '''
+if [ "${MISE_AFFECTED:-}" = 1 ]; then
+  exec vitest run --changed="$MISE_AFFECTED_BASE"
+fi
+exec vitest run
+'''
+```
+
+```sh
+mise run --affected --affected-base origin/main '//packages/...:test'
+```
+
+这些修订版是提供给 mise 或由它选中的名称，例如 `origin/main` 或 `HEAD~1`。无论采用哪些[变更来源](#affected-tasks)，都会设置这些变量，工具按自己的规则决定运行范围。
+
+如果任务启动了 `mise run`，该命令会继承这些变量；传入 `--affected` 后默认比较相同的基准和目标修订版。
+
+::: warning
+mise 无法判断脚本是否缩小了工作范围：缩小范围的成功运行也会计为完整运行，因此 [`sources`](/tasks/caching.html) 或产物缓存可能跳过之后的完整运行。对于会缩小工作范围的任务，请保留 `outputs = []` 和 `cache = { enabled = false }`。仅省略 `sources` 不够，因为 [`task_config.global_inputs`](/tasks/task-configuration.html#task_config.global_inputs) 会将其添加到所有任务。仅在 `cache.env` 中列出这些变量也不够：缓存键基于 `origin/main` 等名称，即使它指向的提交变化，名称也不会变化。
+:::
+
+### 不计入项目变更的文件 {#affected-ignore}
+
+位于所有项目之外的文件（例如 `README.md` 或 `LICENSE`）会选中所有项目。请在 `affected_ignore` 中列出不应触发选择的文件，路径相对于单体仓库根目录：
+
+```toml
+[monorepo]
+affected_ignore = ["README.md", "LICENSE", ".github/renovate.json", "**/docs/**/*.md"]
+```
+
+条目使用与任务 [`sources`](/tasks/caching.html) 相同的通配符语法，因此 `*.md` 可以匹配任意目录中的 Markdown 文件，`!` 前缀可排除某个路径。此设置应用于每个变更文件，不论它是否属于某个项目，所以 `**/docs/**/*.md` 也能避免因项目自身文档修改而选中该项目。`--affected-explain` 和 `--affected-json` 不会列出被忽略的文件。
+
+同时匹配 `affected_ignore` 和 `task_config.global_inputs` 的文件不会被忽略，因为声明它为全局输入更具体。设置 `affected_ignore = ["*.md"]` 和 `global_inputs = ["CHANGELOG.md"]` 时，更改 `CHANGELOG.md` 会选中所有项目，而更改 `README.md` 不会选中任何项目。
+
+### 根工作区清单 {#affected-root-manifests}
+
+如果单体仓库根目录没有项目，定义工作区的文件就不属于任何项目。只要读取文件的提供程序在此仓库中有项目，mise 就会仅选择该提供程序的项目：
+
+| 发生变更的文件 | 选中的项目 |
+| ------------------------------------------------------------ | ---------------- |
+| `Cargo.toml` | Cargo 项目 |
+| `pyproject.toml` | uv 项目 |
+| `go.work`、`go.work.sum` | Go 项目 |
+| `package.json`、`pnpm-workspace.yaml`、`aube-workspace.yaml` | Node.js 项目 |
+
+如果提供程序没有项目，例如仅含 Node.js 项目的单体仓库中存在无关的 `Cargo.toml`，文件就被视为没有所属项目的普通文件，变更会选中所有项目。
+
+`--affected-explain` 会将原因显示为 `workspace manifest`（`--affected-json` 中为 `workspace-manifest`）。依赖某个已选中项目的项目仍会照常被选中。匹配 `task_config.global_inputs` 的根清单仍会选中每个项目。
+
+如果单体仓库根目录存在项目，例如带 `name` 的根 `package.json`，该项目就拥有此文件，mise 只会选中该项目及依赖它的项目，和其他项目的文件处理方式相同。
+
 ## Node.js 软件包脚本 {#node-package-scripts}
 
-mise 可以将每个 Node.js 工作区软件包中的 `scripts` 导入为任务，因此软件包不需要自己的 `mise.toml`。在 monorepo 根配置中启用此功能：
+mise 可将每个 Node.js 工作区软件包的 `scripts` 导入为任务，软件包无需单独的 `mise.toml`。[没有工作区](#node-without-workspace)的仓库也能使用这项功能。在单体仓库的根配置中启用：
 
 ```toml
 [settings]
@@ -197,6 +284,8 @@ mise //...:test
 ```
 
 该任务会在软件包目录中运行 `<package manager> run <script> --`，并将任务参数传递给脚本。mise 会依次从 `pnpm-workspace.yaml`、根目录的 `packageManager` 字段和锁文件（`bun.lock` 或 `bun.lockb`、`pnpm-lock.yaml`、`yarn.lock`、`package-lock.json` 或 `npm-shrinkwrap.json`）判断包管理器；如果都没有，则回退到 npm。包管理器必须位于 `PATH` 中，例如通过 `[tools]` 提供。 [`mise tasks info`](/cli/tasks/info.html) 会将该软件包的 `package.json` 显示为任务来源。
+
+mise 导入的是文本，因此不会将其渲染为[模板](/templates.html)。脚本正文会原样显示为任务描述。如果脚本名称、软件包路径，或适用于该脚本的 `turbo.json` 模式和依赖项包含模板语法（<span v-pre>`{{`、`{%` 或 `{#`</span>），则会跳过该脚本并发出警告，因为 mise 会渲染任务的命令、别名、源、输出和依赖项。
 
 在软件包 monorepo 路径上显式定义 mise 任务后，它会替代导入的脚本。此时使用任一名称都会运行这个显式任务。
 

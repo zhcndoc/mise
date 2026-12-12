@@ -55,9 +55,7 @@ Run `mise ls-remote conda:ffmpeg` to list versions, and pin one with
 
 <span id="limitations"></span>
 
-Each package is installed into its own conda prefix with its dependencies. Only
-the requested package's commands reach your `PATH`; its dependencies' commands
-do not.
+每个软件包及其依赖项会安装到独立的 conda 前缀。只有请求的软件包自身的命令会加入 `PATH`。从请求的软件包拆出的包算作它的一部分：包名形如 `<package>-…`，版本与请求的软件包相同，且后者依赖该包的确切构建。conda-forge 在此类 `postgresql-client` 包中为 `conda:postgresql` 19 提供 `psql` 和 `pg_isready`。如果所需版本是在 mise 支持此行为前安装的，需运行 `mise install --force` 来获得这些命令。
 
 If the prefix needs activating (the package ships `etc/conda/activate.d`
 scripts, the prefix's `bin` directory holds executables from its dependencies,
@@ -79,6 +77,8 @@ To fetch conda-forge or another channel through a mirror, map its URL with
 [`url_replacements`](/url-replacements.html). mise applies the replacements to
 channel metadata and package downloads, and refuses a replacement that would
 send credentials from an `https://` URL to an `http://` one.
+
+私有渠道或镜像可从 [netrc](/url-replacements.html#netrc) 获得登录凭据：为 URL 重写后 mise 实际请求的主机添加条目。与其他下载一样，如果服务器对此次登录返回 401，mise 会在不带凭据的情况下重试一次。
 
 ## Tool options
 

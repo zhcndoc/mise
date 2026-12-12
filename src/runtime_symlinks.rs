@@ -15,16 +15,25 @@ use crate::{dirs, env, file};
 use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use path_absolutize::Absolutize;
 use versions::Versioning;
 
-pub async fn rebuild_for_toolset(config: &Arc<Config>, ts: &Toolset) -> Result<()> {
-    rebuild_for_backends(config, ts, ts.list_cached_and_current_backends()).await
+/// Rebuild runtime links for the toolset. `changed` holds the paths this command
+/// installed into, removed from or was explicitly pointed at; see
+/// [`leave_alone`].
+pub async fn rebuild_for_toolset(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    changed: &[PathBuf],
+) -> Result<()> {
+    rebuild_for_backends(config, ts, ts.list_cached_and_current_backends(), changed).await
 }
 
 pub(crate) async fn rebuild_for_backends(
     config: &Arc<Config>,
     ts: &Toolset,
     backends: impl IntoIterator<Item = Arc<dyn Backend>>,
+    changed: &[PathBuf],
 ) -> Result<()> {
     let global = global_toolset(config, ConfigScope::GlobalOnly).await;
     // A shared dir belongs to the administrator: its `global` link follows the
@@ -41,6 +50,9 @@ pub(crate) async fn rebuild_for_backends(
     });
     let rebuilt = run_all_rebuilds(rebuilds, |(backend, installs_dir)| {
         let shared = !is_own_installs_dir(backend.ba(), &installs_dir);
+        if shared && leave_alone(&installs_dir, changed) {
+            return Ok(());
+        }
         let global = if shared {
             system.as_ref()
         } else {
@@ -104,11 +116,27 @@ fn run_all_rebuilds<T>(
     ))
 }
 
+/// Whether to skip a shared tool dir altogether: one this user cannot write,
+/// where this command changed nothing. What this user sees there may differ from
+/// what its owner sees (an install linking into a home only the owner can read),
+/// and that is no reason to elevate and rewrite it, or to fail the command.
+fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
+    !writable_by_us(installs_dir) && !any_within(changed, installs_dir)
+}
+
+/// Whether one of `paths` is in `dir`. The two may spell a configured root
+/// differently (`..` is cleaned from `--system` and `--shared` destinations).
+fn any_within(paths: &[PathBuf], dir: &Path) -> bool {
+    let clean = |p: &Path| {
+        p.absolutize()
+            .map_or_else(|_| p.to_path_buf(), |p| p.into_owned())
+    };
+    let dir = clean(dir);
+    paths.iter().any(|path| clean(path).starts_with(&dir))
+}
+
 /// All install directories to consider for a backend: the backend's primary
-/// installs_path plus any shared/system dirs that contain the tool. Per-dir
-/// rebuilds are no-ops when desired state already matches actual state, so
-/// dirs we have no write access to (read-only system installs) only error
-/// out when we actually need to change something there.
+/// installs_path plus any shared/system dirs that contain the tool.
 fn install_dirs_for(backend: &Arc<dyn Backend>) -> Vec<PathBuf> {
     let ba = backend.ba();
     let mut dirs = vec![ba.installs_path().to_path_buf()];
@@ -658,11 +686,13 @@ fn missing_symlinks_in_dir(installs_dir: &Path) -> Result<Vec<PathBuf>> {
         // the stored target and check that instead. On unix this is equivalent
         // to following the symlink. (#5260)
         if let Some(target) = runtime_symlink_target(&path)
-            && !installs_dir.join(target).exists()
+            // A target this user may not look at is not known to be missing.
+            && matches!(installs_dir.join(target).try_exists(), Ok(false))
         {
             missing.push(path);
         } else if crate::install_layout::resolver::is_compat_link_shape(&path)
             && crate::install_layout::resolver::link_target(&path).is_none()
+            && !crate::install_layout::resolver::link_target_hidden(&path)
         {
             // A version link into the identity layout whose installation is gone.
             missing.push(path);
@@ -675,10 +705,26 @@ pub fn is_runtime_symlink(path: &Path) -> bool {
     runtime_symlink_target(path).is_some()
 }
 
+/// [`is_runtime_symlink`] for a directory entry whose own file type already
+/// says it is a link (a symlink or, on Windows, a junction), so its target is
+/// read once without looking at the path first.
+pub fn is_runtime_link_entry(path: &Path) -> bool {
+    std::fs::read_link(path)
+        .ok()
+        .and_then(|link| runtime_target_of(path, link))
+        .is_some()
+}
+
 /// Returns the (relative) target a runtime symlink points to, or None if
 /// `path` is not a runtime symlink.
 fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
     let link = file::resolve_symlink(path).ok().flatten()?;
+    runtime_target_of(path, link)
+}
+
+/// The runtime link `path`, read as `link`, written as `./name`; None when
+/// `link` leads somewhere other than a sibling of `path`.
+fn runtime_target_of(path: &Path, link: PathBuf) -> Option<PathBuf> {
     if link.starts_with("./") {
         return Some(link);
     }
@@ -688,8 +734,30 @@ fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let (parent, name) = (link.parent()?, link.file_name()?);
-    (std::fs::canonicalize(parent).ok()? == std::fs::canonicalize(path.parent()?).ok()?)
-        .then(|| Path::new(".").join(name))
+    let dir = path.parent()?;
+    // mise writes a junction's target with the spelling of the directory the
+    // junction is in, so an identical spelling settles nearly every one without
+    // opening anything. Any other spelling, even one differing only in case,
+    // which a case-sensitive directory keeps apart, is settled by
+    // canonicalizing both directories.
+    let same = same_spelling(parent, dir)
+        || std::fs::canonicalize(parent)
+            .ok()
+            .zip(std::fs::canonicalize(dir).ok())
+            .is_some_and(|(a, b)| a == b);
+    same.then(|| Path::new(".").join(name))
+}
+
+/// Whether two Windows paths are spelled the same, letter case included,
+/// apart from separators, a trailing separator and the `\\?\` prefix that
+/// reading a junction adds.
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    let spelling = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        text.trim_end_matches('\\').to_string()
+    };
+    spelling(a) == spelling(b)
 }
 
 /// A pre-junction Windows alias: a regular file holding the target path.
@@ -705,6 +773,26 @@ mod tests {
 
     fn npm_test_backend() -> Arc<dyn Backend> {
         Arc::new(crate::backend::npm::test_backend("happy", None, None))
+    }
+
+    #[test]
+    fn same_spelling_ignores_only_prefix_and_separators() {
+        let dir = Path::new(r"C:\Users\me\AppData\Local\mise\installs\node");
+        for same in [
+            r"\\?\C:\Users\me\AppData\Local\mise\installs\node",
+            r"C:\Users\me\AppData\Local\mise\installs\node\",
+            "C:/Users/me/AppData/Local/mise/installs/node",
+        ] {
+            assert!(same_spelling(Path::new(same), dir), "{same}");
+        }
+        // Left to canonicalize: a case-sensitive directory keeps these apart.
+        for other in [
+            r"C:\Users\me\AppData\Local\mise\installs\Node",
+            r"C:\Users\me\AppData\Local\mise\installs\node2",
+            r"\\?\UNC\server\share\installs\node",
+        ] {
+            assert!(!same_spelling(Path::new(other), dir), "{other}");
+        }
     }
 
     /// A backend whose name no other test shares. The incomplete marker lives
@@ -733,6 +821,44 @@ mod tests {
     fn interrupted_install(backend: &Arc<dyn Backend>, v: &str) -> Result<InterruptedInstall> {
         install_state::mark_incomplete(backend.ba(), v)?;
         Ok(InterruptedInstall(backend.ba().clone(), v.to_string()))
+    }
+
+    #[test]
+    fn any_within_ignores_how_a_root_is_spelled() {
+        let paths = [PathBuf::from("/opt/mise/installs/rust")];
+        assert!(any_within(
+            &paths,
+            Path::new("/opt/other/../mise/installs/rust")
+        ));
+        assert!(!any_within(&paths, Path::new("/opt/mise/installs/ruby")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_symlinks_in_dir_keeps_links_to_installations_it_may_not_see() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let tool_dir = root.path().join("tool");
+        let home = root.path().join("home");
+        fs::create_dir_all(&tool_dir)?;
+        fs::create_dir_all(home.join("install"))?;
+        make_symlink_or_file(&home.join("install"), &root.path().join("tool-abcdefgh"))?;
+        let slot = tool_dir.join("1.0.0");
+        make_symlink_or_file(Path::new("../tool-abcdefgh"), &slot)?;
+
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o000))?;
+        // Root can look anyway.
+        let hidden = home.join("install").try_exists().is_err();
+        let missing = missing_symlinks_in_dir(&tool_dir);
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755))?;
+        if hidden {
+            assert_eq!(missing?, Vec::<PathBuf>::new());
+        }
+
+        fs::remove_dir(home.join("install"))?;
+        assert_eq!(missing_symlinks_in_dir(&tool_dir)?, vec![slot]);
+        Ok(())
     }
 
     #[test]

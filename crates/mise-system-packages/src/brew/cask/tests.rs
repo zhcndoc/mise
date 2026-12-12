@@ -108,6 +108,7 @@ fn test_cask(token: &str, version: &str) -> Cask {
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: None,
         raw_base: None,
         manager: CaskManager::BrewCask,
         appdir: None,
@@ -2611,6 +2612,7 @@ fn interrupted_new_flight_target_preserves_completed_receipt() -> Result<()> {
         }],
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -2871,6 +2873,7 @@ fn receipt_flight_symlinks_exclude_standard_and_drifted_targets() -> Result<()> 
         targets: records,
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
 
     assert_eq!(receipt_flight_symlink_targets(&receipt)?, vec![flight]);
@@ -6942,6 +6945,7 @@ fn installed_cask_version_uses_only_recorded_legacy_targets() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -6978,6 +6982,7 @@ fn installed_cask_version_rejects_unknown_receipt_schema() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -7032,6 +7037,114 @@ fn cask_prune_removes_only_receipt_owned_direct_artifacts() -> Result<()> {
         CaskManager::BrewCask,
         &cask.token
     ));
+    Ok(())
+}
+
+/// The links mise makes for a `$APPDIR` binary: `<prefix>/bin` to the
+/// Caskroom, and the Caskroom to the installed app.
+#[cfg(unix)]
+#[test]
+fn cask_prune_follows_an_appdir_binary_only_into_its_own_app() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let state_dir = tmp.path().join("state");
+    let cask = test_cask("example", "1.0.0");
+    let app = AppArtifact {
+        source: "Example.app".to_string(),
+        target: Some("$HOMEBREW_PREFIX/Applications/Example.app".to_string()),
+    };
+    let app_target = app_target_path(app.target_name()?)?;
+    file::create_dir_all(app_target.join("Contents/MacOS"))?;
+    file::write(app_target.join("Contents/MacOS/real"), "#!/bin/sh\n")?;
+    // An app may ship the binary as a link that leaves the bundle.
+    let outside = tmp.path().join("outside");
+    file::write(&outside, "#!/bin/sh\n")?;
+    std::os::unix::fs::symlink(&outside, app_target.join("Contents/MacOS/linked"))?;
+    let version_dir = caskroom_version_dir(CaskManager::BrewCask, &cask.token, &cask.version);
+    file::create_dir_all(version_dir.join("bin"))?;
+    std::os::unix::fs::symlink(&app_target, version_dir.join("Example.app"))?;
+    let mut binaries = Vec::new();
+    for name in ["real", "linked"] {
+        let staged = version_dir.join("bin").join(name);
+        std::os::unix::fs::symlink(app_target.join("Contents/MacOS").join(name), &staged)?;
+        let target = prefix::prefix().join("bin").join(name);
+        file::create_dir_all(target.parent().unwrap())?;
+        std::os::unix::fs::symlink(&staged, &target)?;
+        binaries.push(BinaryArtifact {
+            source: format!("$APPDIR/Example.app/Contents/MacOS/{name}"),
+            target: Some(format!("$HOMEBREW_PREFIX/bin/{name}")),
+        });
+    }
+    write_receipt_with_flight_targets(
+        &version_dir,
+        &cask,
+        &CaskArtifacts {
+            apps: vec![app],
+            binaries,
+            ..Default::default()
+        },
+        &[],
+        &BTreeMap::new(),
+        &[],
+        &[],
+    )?;
+    let plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+    assert_eq!(plan.remove.len(), 1, "{:?}", plan.skipped);
+
+    // The Caskroom entry now leads somewhere the cask did not install.
+    let other_app = prefix::prefix().join("Applications/Other.app/real");
+    file::create_dir_all(other_app.parent().unwrap())?;
+    file::write(&other_app, "#!/bin/sh\n")?;
+    let staged = version_dir.join("bin/real");
+    for elsewhere in [
+        other_app,
+        outside.clone(),
+        app_target.join("../Other.app/real"),
+    ] {
+        std::fs::remove_file(&staged)?;
+        std::os::unix::fs::symlink(&elsewhere, &staged)?;
+        let refused = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+        assert!(refused.remove.is_empty(), "{}", elsewhere.display());
+        assert!(
+            refused.skipped[0]
+                .reason
+                .contains("binary target is not an owned Caskroom symlink"),
+            "{:?}",
+            refused.skipped
+        );
+    }
+    std::fs::remove_file(&staged)?;
+    std::os::unix::fs::symlink(app_target.join("Contents/MacOS/real"), &staged)?;
+
+    // A prefix link that skips the Caskroom is not the link mise made.
+    let target = prefix::prefix().join("bin/real");
+    std::fs::remove_file(&target)?;
+    std::os::unix::fs::symlink(app_target.join("Contents/MacOS/real"), &target)?;
+    assert!(!binary_link_is_owned(
+        &target,
+        &version_dir,
+        std::slice::from_ref(&app_target)
+    ));
+    std::fs::remove_file(&target)?;
+    std::os::unix::fs::symlink(&staged, &target)?;
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+    assert!(!app_target.exists());
+    assert!(
+        prefix::prefix()
+            .join("bin/real")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(
+        prefix::prefix()
+            .join("bin/linked")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(outside.exists());
+    assert!(!caskroom_token_dir(CaskManager::BrewCask, &cask.token).exists());
     Ok(())
 }
 
@@ -7141,6 +7254,7 @@ fn cask_prune_skips_configured_drifted_and_legacy_casks() -> Result<()> {
             targets: Vec::new(),
             prune_safe: false,
             prune_blocker: None,
+            zap: None,
         })?,
     )?;
 
@@ -7623,6 +7737,7 @@ fn write_macos_app_claim(state_dir: &Path, token: &str, app: &Path) -> Result<()
             targets: Vec::new(),
             prune_safe: false,
             prune_blocker: None,
+            zap: None,
         })?,
     )
 }
@@ -7832,6 +7947,7 @@ fn installed_cask_version_does_not_invent_wrapper_from_current_api() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -9302,6 +9418,7 @@ fn appdir_upgrade_removes_the_unchanged_previously_owned_app() -> Result<()> {
         }],
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
 
     remove_obsolete_app_targets(&cask, Some(&receipt), &[root.join("new/Example.app")]);
@@ -9340,6 +9457,7 @@ fn appdir_upgrade_keeps_a_previously_owned_app_that_changed() -> Result<()> {
         }],
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
     file::write(old_target.join("Contents/version"), "changed")?;
 
@@ -9379,6 +9497,7 @@ fn appdir_upgrade_keeps_an_app_now_claimed_by_another_cask() -> Result<()> {
         }],
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
     let other = caskroom_version_dir(CaskManager::BrewCask, "other", "1.0.0");
     file::create_dir_all(&other)?;
@@ -9542,6 +9661,60 @@ fn remove_obsolete_binary_links_removes_only_caskroom_symlinks() -> Result<()> {
     Ok(())
 }
 
+/// An `$APPDIR` binary is two links: `<prefix>/bin` to the Caskroom, and the
+/// Caskroom to the installed app. Only the first decides ownership.
+#[cfg(unix)]
+#[test]
+fn remove_obsolete_binary_links_follows_only_the_prefix_link() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let cask = test_cask("example", "2.0.0");
+    let token_dir = caskroom_token_dir(CaskManager::BrewCask, &cask.token);
+    let old_bin = token_dir.join("1.0.0/bin");
+    file::create_dir_all(&old_bin)?;
+    let app_bin = tmp.path().join("Applications/Example.app/Contents/MacOS");
+    file::create_dir_all(&app_bin)?;
+    mise_util::file::write(app_bin.join("kept"), "kept")?;
+    let bin = tmp.path().join("bin");
+    file::create_dir_all(&bin)?;
+
+    // The new app version may or may not still ship what the old entry named.
+    let mut owned = Vec::new();
+    for name in ["kept", "gone"] {
+        file::make_symlink(&app_bin.join(name), &old_bin.join(name))?;
+        file::make_symlink(&old_bin.join(name), &bin.join(name))?;
+        owned.push(bin.join(name));
+    }
+    // A reinstall of the same version has already replaced the entry.
+    file::make_symlink(&old_bin.join("replaced"), &bin.join("replaced"))?;
+    owned.push(bin.join("replaced"));
+
+    // Links that were pointed elsewhere since the install.
+    let elsewhere = [
+        ("direct", app_bin.join("kept")),
+        ("indirect", bin.join("direct")),
+        ("escape", token_dir.join("missing/../../outside")),
+    ];
+    let mut foreign = Vec::new();
+    for (name, destination) in elsewhere {
+        file::make_symlink(&destination, &bin.join(name))?;
+        foreign.push(bin.join(name));
+    }
+
+    let previous = [owned.clone(), foreign.clone()].concat();
+    remove_obsolete_binary_links(&cask, &previous, &[])?;
+
+    for target in owned {
+        assert!(target.symlink_metadata().is_err(), "{}", target.display());
+    }
+    for target in foreign {
+        assert!(target.symlink_metadata().is_ok(), "{}", target.display());
+    }
+    assert!(app_bin.join("kept").is_file());
+    Ok(())
+}
+
 #[test]
 fn installed_cask_version_does_not_invent_pkg_ids_from_current_api() -> Result<()> {
     let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
@@ -9565,6 +9738,7 @@ fn installed_cask_version_does_not_invent_pkg_ids_from_current_api() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -9665,6 +9839,7 @@ fn installed_cask_version_uses_metadata_token() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -9865,6 +10040,7 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
+        caveats: None,
         raw_base: None,
         manager: CaskManager::BrewCask,
         appdir: None,
@@ -10224,6 +10400,7 @@ fn auto_updates_pkg_cask_upgrade_consults_package_receipts() -> Result<()> {
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
 
     let reason = installed_skip_reason(
@@ -10329,6 +10506,7 @@ fn brew_cask_auto_update_appdir_relocation_checks_old_owned_bundle() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
 
     assert_eq!(
@@ -10405,6 +10583,7 @@ fn brew_cask_install_preserves_same_version_when_appdir_changes() -> Result<()> 
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     assert_eq!(
         installed_skip_reason(
@@ -11330,6 +11509,7 @@ fn cask_ownership_does_not_follow_a_changed_target() -> Result<()> {
         targets: Vec::new(),
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
 
     // The recorded target may be replaced: that is an ordinary upgrade.
@@ -11435,6 +11615,7 @@ fn app_target_ownership_does_not_follow_a_replaced_bundle_symlink() -> Result<()
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     file::create_dir_all(new.parent().unwrap())?;
     file::remove_all(&old)?;
@@ -11661,6 +11842,7 @@ fn macos_app_same_version_retarget_is_not_already_installed() -> Result<()> {
         targets: Vec::new(),
         prune_safe: true,
         prune_blocker: None,
+        zap: None,
     };
 
     // The declaration now names Other.app, which that receipt does not cover.
@@ -11844,6 +12026,102 @@ fn parses_tap_cask_installer_object() -> Result<()> {
     Ok(())
 }
 
+/// Extracted entries lose group and other write bits, so a vendor archive
+/// with 777 directories is not installed writable by everyone. Symlinks are
+/// left alone.
+#[cfg(unix)]
+#[test]
+fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("cask-extract");
+    let contents = root.join("WhatsApp.app/Contents");
+    file::create_dir_all(contents.join("MacOS"))?;
+    std::fs::write(contents.join("MacOS/WhatsApp"), "")?;
+    std::fs::write(contents.join("Info.plist"), "")?;
+    std::os::unix::fs::symlink("MacOS/WhatsApp", contents.join("link"))?;
+    // A link out of the tree must not carry the chmod to its target.
+    let outside = tmp.path().join("outside");
+    std::fs::write(&outside, "")?;
+    std::os::unix::fs::symlink(&outside, contents.join("escape"))?;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    };
+    for dir in [
+        &root,
+        &root.join("WhatsApp.app"),
+        &contents,
+        &contents.join("MacOS"),
+    ] {
+        set(dir, 0o777)?;
+    }
+    set(&contents.join("MacOS/WhatsApp"), 0o777)?;
+    set(&contents.join("Info.plist"), 0o664)?;
+    set(&outside, 0o666)?;
+
+    clear_shared_write_bits(&root)?;
+
+    for entry in walkdir::WalkDir::new(&root) {
+        let entry = entry?;
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        assert_eq!(
+            metadata.permissions().mode() & 0o022,
+            0,
+            "{}",
+            entry.path().display()
+        );
+    }
+    let mode =
+        |path: &Path| -> Result<u32> { Ok(path.symlink_metadata()?.permissions().mode() & 0o777) };
+    assert_eq!(mode(&contents)?, 0o755);
+    assert_eq!(mode(&contents.join("MacOS/WhatsApp"))?, 0o755);
+    assert_eq!(mode(&contents.join("Info.plist"))?, 0o644);
+    assert_eq!(mode(&outside)?, 0o666);
+    Ok(())
+}
+
+/// A bundle anyone can write to cannot be read, and the skip reason says so.
+#[cfg(unix)]
+#[test]
+fn unreadable_app_version_reason_names_a_world_writable_bundle() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let app = tmp.path().join("WhatsApp.app");
+    file::create_dir_all(app.join("Contents"))?;
+    // Fixed modes, so the result does not depend on the process umask.
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o755))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app version is unreadable"
+    );
+    // A group the current user is in may write, as `open_trusted_directory`
+    // allows; a file is not a directory the reader walks through.
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o775))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app version is unreadable"
+    );
+    let file_app = tmp.path().join("File.app");
+    std::fs::write(&file_app, "")?;
+    std::fs::set_permissions(&file_app, std::fs::Permissions::from_mode(0o666))?;
+    assert_eq!(
+        unreadable_app_version_reason(&file_app),
+        "skipped: installed app version is unreadable"
+    );
+    std::fs::set_permissions(app.join("Contents"), std::fs::Permissions::from_mode(0o777))?;
+    assert_eq!(
+        unreadable_app_version_reason(&app),
+        "skipped: installed app is writable by other users; run `chmod -R go-w` on it to allow upgrades"
+    );
+    Ok(())
+}
+
 /// The replacement warning only suggests `adopt` when it would have kept the
 /// existing bundle: never for an upgrade, an owned app, or an opt-in already on.
 #[cfg(unix)]
@@ -11884,6 +12162,7 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<(
         targets: Vec::new(),
         prune_safe: false,
         prune_blocker: None,
+        zap: None,
     };
     let owned = receipt(vec![target.to_path_buf()]);
     let elsewhere = receipt(vec![tmp.path().join("Other.app")]);
@@ -11931,5 +12210,842 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<(
         None,
         target
     ));
+    Ok(())
+}
+
+#[test]
+fn cask_zap_record_keeps_file_directives_and_names_the_rest() {
+    let mut cask = test_cask("example", "1.0.0");
+    cask.artifacts = vec![
+        serde_json::json!({"uninstall": [{"trash": "~/not-zap"}]}),
+        serde_json::json!({"zap": [{
+            "trash": ["~/Library/Caches/example", "~/.example"],
+            "delete": "~/Library/Logs/example",
+            "rmdir": "~/Library/Application Support/Example",
+            "pkgutil": "com.example.pkg",
+            "script": {"executable": "cleanup"},
+        }]}),
+    ];
+
+    let record = CaskZapRecord::from_cask(&cask);
+
+    assert_eq!(record.trash, ["~/Library/Caches/example", "~/.example"]);
+    assert_eq!(record.delete, ["~/Library/Logs/example"]);
+    assert_eq!(record.rmdir, ["~/Library/Application Support/Example"]);
+    assert_eq!(record.unsupported, ["pkgutil", "script"]);
+}
+
+#[test]
+fn cask_zap_overlap_ignores_case_and_goes_both_ways() {
+    let dir = Path::new("/Users/me/Library/Caches/Example");
+    let inside = Path::new("/Users/me/library/caches/example/db");
+    assert!(paths_overlap(dir, inside));
+    assert!(paths_overlap(inside, dir));
+    assert!(!paths_overlap(
+        dir,
+        Path::new("/Users/me/Library/Caches/Example2")
+    ));
+}
+
+#[test]
+fn cask_zap_wildcards_must_name_one_app() {
+    for specific in [
+        "com.example.*",
+        "*.com.example.app",
+        "com.example.app.sfl*",
+        "com.example*.plist",
+        "*.com.microsoft.office",
+        ".example*",
+    ] {
+        assert!(wildcard_is_specific(specific), "{specific}");
+    }
+    for broad in [
+        "*",
+        "com.*",
+        "com.*.plist",
+        "*.plist",
+        "*.savedState",
+        "*.com.apple",
+        "*.com.apple.plist",
+        "*a*.*b*.*c*.plist",
+        "a*",
+    ] {
+        assert!(!wildcard_is_specific(broad), "{broad}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_checks_the_listed_path_behind_a_symlinked_parent() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("real/Preferences"))?;
+    std::os::unix::fs::symlink(home.join("real"), home.join("Library"))?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            trash: vec!["~/Library/Preferences".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("it is shared by many apps"));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_zap_test_cask(caskroom: &Path, token: &str, zap: Option<CaskZapRecord>) -> Result<()> {
+    let mut cask = test_cask(token, "1.0.0");
+    cask.artifacts = Vec::new();
+    let version_dir = caskroom.join(token).join("1.0.0");
+    file::create_dir_all(&version_dir)?;
+    let target = caskroom.parent().unwrap().join("bin").join(token);
+    file::create_dir_all(target.parent().unwrap())?;
+    let staged = version_dir.join(token);
+    file::write(&staged, token)?;
+    std::os::unix::fs::symlink(&staged, &target)?;
+    let receipt = CaskReceipt {
+        schema_version: 3,
+        version: cask.version.clone(),
+        auto_updates: false,
+        metadata_only_apps: Vec::new(),
+        apps: Vec::new(),
+        binaries: vec![target.clone()],
+        fonts: Vec::new(),
+        completions: Vec::new(),
+        flight_directories: Vec::new(),
+        generic: Vec::new(),
+        pkg_ids: Vec::new(),
+        targets: vec![CaskTargetRecord {
+            fingerprint: cask_target_fingerprint(&target)?,
+            path: target,
+            uninstall: None,
+        }],
+        prune_safe: true,
+        prune_blocker: None,
+        zap,
+    };
+    file::write(
+        version_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_removes_only_what_is_safely_the_casks_own() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let outside = root.join("outside");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    for dir in [
+        "Library/Caches/example",
+        "Library/Caches/shared",
+        "Library/Application Support/Example",
+        "Library/Preferences",
+        "Documents",
+        ".ssh",
+    ] {
+        file::create_dir_all(home.join(dir))?;
+    }
+    file::create_dir_all(outside.join("victim"))?;
+    std::os::unix::fs::symlink(&outside, home.join("escape"))?;
+    file::write(home.join("Library/Preferences/com.example.app.plist"), "a")?;
+    file::write(home.join("Library/Preferences/com.other.app.plist"), "b")?;
+    file::write(
+        home.join("Library/Application Support/Example/.DS_Store"),
+        "",
+    )?;
+    file::write(home.join(".ssh/id"), "key")?;
+    let strings = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: strings(&["~/Library/Preferences/com.example.*"]),
+            trash: strings(&[
+                "~/Library/Caches/example",
+                "~/Library/Caches/shared",
+                "~/Library/Caches/missing",
+                "~/Library/Preferences/*.plist",
+                "~/Documents",
+                "~/.ssh/id",
+                "~/escape/victim",
+                "/Library/Caches/system",
+                "~/../outside/victim",
+            ]),
+            rmdir: strings(&["~/Library/Application Support/Example"]),
+            unsupported: strings(&["launchctl"]),
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: strings(&["~/Library/Caches/shared"]),
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, std::slice::from_ref(&prefix))?;
+
+    let zap = plan.remove[0].zap.clone().unwrap();
+    let described = zap.describe().collect::<Vec<_>>();
+    assert_eq!(
+        described,
+        [
+            format!(
+                "trash {}",
+                home.join("Library/Preferences/com.example.app.plist")
+                    .display()
+            ),
+            format!("trash {}", home.join("Library/Caches/example").display()),
+            format!(
+                "rmdir if empty {}",
+                home.join("Library/Application Support/Example").display()
+            ),
+        ]
+    );
+    let notes = zap.notes.join("\n");
+    for expected in [
+        "launchctl",
+        "the installed cask keeper also lists it",
+        "its wildcard could match unrelated files",
+        "it is shared by many apps",
+        "it holds keys or credentials",
+        "it leads outside your home directory",
+        "it is not inside your home directory",
+        "it is not a plain path",
+    ] {
+        assert!(notes.contains(expected), "missing {expected:?} in {notes}");
+    }
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+
+    assert!(
+        !home
+            .join("Library/Preferences/com.example.app.plist")
+            .exists()
+    );
+    assert!(
+        home.join("Library/Preferences/com.other.app.plist")
+            .exists()
+    );
+    assert!(!home.join("Library/Caches/example").exists());
+    assert!(home.join("Library/Caches/shared").exists());
+    assert!(!home.join("Library/Application Support/Example").exists());
+    assert!(home.join(".ssh/id").exists());
+    assert!(outside.join("victim").exists());
+    let trashed = std::fs::read_dir(home.join(".Trash"))?
+        .next()
+        .unwrap()?
+        .path();
+    assert!(trashed.join("example").is_dir());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_reports_receipts_without_a_recorded_stanza() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    write_zap_test_cask(&prefix.join("Caskroom"), "example", None)?;
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &root, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("before mise recorded zap steps"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_what_a_cask_that_was_not_removed_shares() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("Library/Caches/shared"))?;
+    file::create_dir_all(home.join("Library/Caches/first"))?;
+    for (token, paths) in [
+        (
+            "first",
+            vec!["~/Library/Caches/first", "~/Library/Caches/shared"],
+        ),
+        ("second", vec!["~/Library/Caches/shared"]),
+    ] {
+        write_zap_test_cask(
+            &prefix.join("Caskroom"),
+            token,
+            Some(CaskZapRecord {
+                trash: paths.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            }),
+        )?;
+    }
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+    assert_eq!(plan.remove[0].zap.as_ref().unwrap().actions.len(), 2);
+    // `second` changes after planning, so only `first` is removed.
+    let target = prefix.join("bin/second");
+    std::fs::remove_file(&target)?;
+    file::write(&target, "replaced")?;
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+
+    assert!(!home.join("Library/Caches/first").exists());
+    assert!(home.join("Library/Caches/shared").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_files_inside_another_casks_app() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    let app = home.join("Applications/Keeper.app");
+    file::create_dir_all(app.join("Contents"))?;
+    file::write(app.join("Contents/settings"), "keep")?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: vec!["~/Applications/Keeper.app/Contents/settings".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(&prefix.join("Caskroom"), "keeper", None)?;
+    let receipt_dir = prefix.join("Caskroom/keeper/1.0.0");
+    let mut receipt = read_receipt(&receipt_dir)?.unwrap();
+    receipt.apps = vec![app.clone()];
+    file::write(
+        receipt_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("another installed cask's files"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_what_a_forced_prune_keeps() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("tool"))?;
+    // The receipt reaches the kept file through a symlinked parent.
+    std::os::unix::fs::symlink(home.join("tool"), home.join("link"))?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            trash: vec!["~/tool".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    // A target in no allowed root, which a forced prune leaves in place
+    let kept = home.join("link/kept");
+    file::write(&kept, "mine")?;
+    let receipt_dir = prefix.join("Caskroom/example/1.0.0");
+    let mut receipt = read_receipt(&receipt_dir)?.unwrap();
+    receipt.targets[0] = CaskTargetRecord {
+        fingerprint: cask_target_fingerprint(&kept)?,
+        path: kept.clone(),
+        uninstall: None,
+    };
+    receipt.binaries = Vec::new();
+    receipt.prune_safe = false;
+    file::write(
+        receipt_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, true)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty());
+    assert!(zap.notes[0].contains("the forced prune keeps"));
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+    assert!(kept.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_trash_stays_in_home_and_never_overwrites() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let home = root.join("home");
+    let outside = root.join("outside");
+    file::create_dir_all(&home)?;
+    file::create_dir_all(&outside)?;
+    for (path, body) in [("a/2", "two"), ("a/name", "first"), ("b/name", "second")] {
+        file::create_dir_all(home.join(path).parent().unwrap())?;
+        file::write(home.join(path), body)?;
+    }
+    let mut folder = None;
+    for path in ["a/2", "a/name", "b/name"] {
+        move_to_trash(&home, "example", &mut folder, &home.join(path))?;
+    }
+    let folder = folder.unwrap();
+    assert_eq!(file::read_to_string(folder.join("name"))?, "first");
+    assert_eq!(file::read_to_string(folder.join("3/name"))?, "second");
+
+    std::fs::remove_dir_all(home.join(".Trash"))?;
+    std::os::unix::fs::symlink(&outside, home.join(".Trash"))?;
+    file::write(home.join("file"), "stay")?;
+    assert!(move_to_trash(&home, "example", &mut None, &home.join("file")).is_err());
+    assert!(home.join("file").exists());
+    assert!(std::fs::read_dir(&outside)?.next().is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_sees_a_recorded_link_through_a_symlinked_parent() -> Result<()> {
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    file::create_dir_all(root.join("real"))?;
+    file::create_dir_all(root.join("elsewhere"))?;
+    std::os::unix::fs::symlink(root.join("real"), root.join("link"))?;
+    // The recorded file is itself a symlink, so resolving it fully would lead
+    // away from the directory that holds it.
+    std::os::unix::fs::symlink(root.join("elsewhere"), root.join("real/tool"))?;
+
+    assert!(overlaps_file(&root.join("real"), &root.join("link/tool")));
+    assert!(overlaps_file(
+        &root.join("elsewhere"),
+        &root.join("link/tool")
+    ));
+    assert!(!overlaps_file(&root.join("other"), &root.join("link/tool")));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_apply_keeps_a_replaced_target_and_changed_types() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let prefix = home.join("prefix");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("Library/Caches/example"))?;
+    file::write(home.join("Library/Caches/log"), "file")?;
+    file::write(home.join(".example-cache"), "hidden")?;
+    file::create_dir_all(home.join("dir"))?;
+    file::write(home.join("dir/x.com.example.app"), "visible")?;
+    file::write(home.join("dir/.x.com.example.app"), "hidden")?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: vec!["~/Library/Caches/log".to_string()],
+            trash: vec![
+                "~/prefix/bin/example".to_string(),
+                "~/Library/Caches/example".to_string(),
+                "~/.example*".to_string(),
+                // The `.` segment must not shift the hidden-name check.
+                "~/dir/./*.com.example.app".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    let receipt_dir = prefix.join("Caskroom/example/1.0.0");
+    let mut receipt = read_receipt(&receipt_dir)?.unwrap();
+    receipt.prune_safe = false;
+    file::write(
+        receipt_dir.join(".mise-cask.toml"),
+        toml::to_string_pretty(&receipt)?,
+    )?;
+    let state_dir = home.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, true)?;
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+    assert_eq!(plan.remove[0].zap.as_ref().unwrap().actions.len(), 5);
+
+    // After the preview, the binary is replaced and a file becomes a directory.
+    let target = prefix.join("bin/example");
+    std::fs::remove_file(&target)?;
+    file::write(&target, "replaced")?;
+    std::fs::remove_file(home.join("Library/Caches/log"))?;
+    file::create_dir_all(home.join("Library/Caches/log/data"))?;
+
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+
+    assert!(target.exists());
+    assert!(home.join("Library/Caches/log/data").exists());
+    assert!(!home.join("Library/Caches/example").exists());
+    assert!(!home.join(".example-cache").exists());
+    assert!(!home.join("dir/x.com.example.app").exists());
+    assert!(home.join("dir/.x.com.example.app").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_keeps_what_a_retained_cask_may_reach() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("real/cache"))?;
+    std::os::unix::fs::symlink(home.join("real"), home.join("alias"))?;
+    let caches = home.join("Library/Caches");
+    file::create_dir_all(caches.join("com.example.a/cache"))?;
+    let locked = caches.join("com.example.b");
+    file::create_dir_all(&locked)?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            trash: vec![
+                "~/alias".to_string(),
+                "~/Library/Caches/com.example.a/cache".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: vec![
+                "~/alias/cache".to_string(),
+                "~/Library/Caches/com.example.*/cache*".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+
+    let planned = plan_cask_zap_in(&mut plan, &home, &state_dir, &[]);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    planned?;
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty(), "{:?}", zap.actions);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_honors_broad_patterns_of_a_retained_cask() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("Library/Preferences"))?;
+    file::create_dir_all(home.join("Library/Logs/example"))?;
+    file::write(home.join("Library/Preferences/com.example.app.plist"), "a")?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: vec![
+                "~/Library/Preferences/com.example.app.plist".to_string(),
+                "~/Library/Logs/example".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: vec![
+                "~/Library/Preferences/*com.*example.*app.plist".to_string(),
+                "~/Library/Logs/{example,other}".to_string(),
+            ],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty(), "{:?}", zap.actions);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_protects_an_unsearchable_directory_behind_a_symlink() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    let locked = home.join("real/locked");
+    file::create_dir_all(&locked)?;
+    file::write(locked.join("cache.db"), "keep")?;
+    std::os::unix::fs::symlink(home.join("real"), home.join("alias"))?;
+    for (token, pattern) in [
+        ("example", "~/real/locked/cache.db"),
+        ("keeper", "~/alias/locked/cache*"),
+    ] {
+        write_zap_test_cask(
+            &prefix.join("Caskroom"),
+            token,
+            Some(CaskZapRecord {
+                delete: vec![pattern.to_string()],
+                ..Default::default()
+            }),
+        )?;
+    }
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+    // Entries can be reached by name, but the directory cannot be listed.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300))?;
+
+    let planned = plan_cask_zap_in(&mut plan, &home, &state_dir, &[]);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    planned?;
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert!(zap.actions.is_empty(), "{:?}", zap.actions);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_resolves_reserved_directories_again_when_applying() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("old-data"))?;
+    file::create_dir_all(home.join("new-data"))?;
+    let data = home.join("data");
+    std::os::unix::fs::symlink(home.join("old-data"), &data)?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: vec!["~/new-data".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let mut plan = cask_prune_plan_from_tokens(&BTreeSet::new(), &state_dir, false)?;
+    plan_cask_zap_in(&mut plan, &home, &state_dir, std::slice::from_ref(&data))?;
+    assert_eq!(plan.remove[0].zap.as_ref().unwrap().actions.len(), 1);
+
+    std::fs::remove_file(&data)?;
+    std::os::unix::fs::symlink(home.join("new-data"), &data)?;
+    assert_eq!(apply_cask_prune_plan_in(&plan, false, &state_dir)?, 1);
+
+    assert!(home.join("new-data").exists());
+    Ok(())
+}
+
+#[test]
+fn cask_zap_expands_brace_alternatives() {
+    assert_eq!(expand_braces("~/a/{b,c}/d"), ["~/a/b/d", "~/a/c/d"]);
+    assert_eq!(expand_braces("~/{a,b{1,2}}"), ["~/a", "~/b1", "~/b2"]);
+    assert_eq!(expand_braces("~/x{,-beta}"), ["~/x", "~/x-beta"]);
+    assert_eq!(expand_braces("~/{open"), ["~/{open"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn cask_zap_protects_each_brace_alternative_like_a_listed_path() -> Result<()> {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = trusted_tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let prefix = root.join("prefix");
+    let home = root.join("home");
+    let _guard = BrewPrefixGuard::set(&prefix);
+    file::create_dir_all(home.join("real/example"))?;
+    file::create_dir_all(home.join("Library/Logs/example"))?;
+    file::create_dir_all(home.join("Library/Logs/unrelated"))?;
+    std::os::unix::fs::symlink(home.join("real"), home.join("alias"))?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "example",
+        Some(CaskZapRecord {
+            delete: [
+                "~/real/example",
+                "~/Library/Logs/example",
+                "~/Library/Logs/unrelated",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            ..Default::default()
+        }),
+    )?;
+    write_zap_test_cask(
+        &prefix.join("Caskroom"),
+        "keeper",
+        Some(CaskZapRecord {
+            trash: vec!["~/alias/{example,other}".to_string()],
+            rmdir: vec!["~/Library/Logs/{example,other}".to_string()],
+            ..Default::default()
+        }),
+    )?;
+    let state_dir = root.join("state");
+    let keep = BTreeSet::from(["keeper".to_string()]);
+    let mut plan = cask_prune_plan_from_tokens(&keep, &state_dir, false)?;
+
+    plan_cask_zap_in(&mut plan, &home, &state_dir, &[])?;
+
+    let zap = plan.remove[0].zap.as_ref().unwrap();
+    assert_eq!(
+        zap.describe().collect::<Vec<_>>(),
+        [format!(
+            "trash {}",
+            home.join("Library/Logs/unrelated").display()
+        )]
+    );
+    Ok(())
+}
+
+#[test]
+fn input_methods_install_outside_the_app_directory() -> Result<()> {
+    let appdir = Path::new("/custom/Applications");
+    assert_eq!(
+        app_target_path_in(appdir, "$HOME/Library/Input Methods/Example.app")?,
+        input_method_dir().join("Example.app")
+    );
+    assert!(app_target_path_in(appdir, "$HOME/Library/Input Methods/../Example.app").is_err());
+    assert!(allowed_app_target_roots()?.contains(&input_method_dir()));
+    Ok(())
+}
+
+/// A `.tar.gz` cask whose archive is already in the download cache, so staging
+/// it ahead needs no network.
+#[cfg(unix)]
+fn cached_tarball_cask(token: &str, body: &[u8]) -> Result<Cask> {
+    let mut cask = test_cask(token, "1.0.0");
+    cask.url = format!("https://example.invalid/{token}.tar.gz");
+    let cache_dir = mise_util::dirs::CACHE.join("system-brew").join("casks");
+    file::create_dir_all(&cache_dir)?;
+    let url_hash = &mise_util::hash::hash_sha256_to_str(&cask.url)[..12];
+    let archive = cache_dir.join(format!("{token}-1.0.0-{url_hash}-{token}.tar.gz"));
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("payload"), body)?;
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(source.path())
+        .arg("payload")
+        .status()?;
+    assert!(status.success());
+    Ok(cask)
+}
+
+#[cfg(unix)]
+fn test_report() -> std::sync::Arc<dyn SingleReport> {
+    std::sync::Arc::from(MultiProgressReport::get().add("test"))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn prestaged_cask_is_extracted_and_handed_over_once() -> Result<()> {
+    let cask = cached_tarball_cask("mise-test-prestage-take", b"payload")?;
+    let prestaged = Prestaged::default();
+    let stage = prestage(&cask, test_report())
+        .await?
+        .expect("stage is free");
+    let path = stage.path().to_path_buf();
+    assert_ne!(path, cask_staging_dir(&cask, "cask-extract"));
+    assert_eq!(std::fs::read(path.join("payload"))?, b"payload");
+    prestaged.insert(&cask, stage);
+
+    // Metadata that changed between the two resolutions is extracted afresh.
+    let mut changed = cask.clone();
+    changed.url.push_str("?changed");
+    assert!(prestaged.take(&changed).is_none());
+
+    let taken = prestaged.take(&cask).expect("stage for the same cask");
+    assert!(prestaged.take(&cask).is_none());
+    // A taken stage belongs to the install: dropping the rest leaves it alone,
+    // and its lock keeps others from extracting over it. Letting go of it, as a
+    // failed install does, removes the tree.
+    drop(prestaged);
+    assert!(path.join("payload").exists());
+    assert!(prestage(&cask, test_report()).await?.is_none());
+    drop(taken);
+    assert!(!path.exists());
+    assert!(prestage(&cask, test_report()).await?.is_some());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_and_failed_prestages_leave_nothing_behind() -> Result<()> {
+    let cask = cached_tarball_cask("mise-test-prestage-unused", b"payload")?;
+    let prestaged = Prestaged::default();
+    let stage = prestage(&cask, test_report())
+        .await?
+        .expect("stage is free");
+    let path = stage.path().to_path_buf();
+    prestaged.insert(&cask, stage);
+    drop(prestaged);
+    assert!(!path.exists());
+
+    let mut broken = cached_tarball_cask("mise-test-prestage-broken", b"payload")?;
+    broken.sha256 = Some("0".repeat(64));
+    assert!(prestage(&broken, test_report()).await.is_err());
+    assert!(!cask_staging_dir(&broken, "cask-prestage").exists());
     Ok(())
 }

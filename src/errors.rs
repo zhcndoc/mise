@@ -65,9 +65,29 @@ pub enum Untrusted {
     /// mode approves a file by its content, and a link inside a project is that project's to
     /// change.
     LinkedInProject(PathBuf),
+    /// A `..` in the path goes up from `link`, a link that `project` holds, so the path names
+    /// the directory above where the link leads rather than the one it spells. No trust record
+    /// approves such a path, in either mode.
+    ParentDirOutOfLink { link: PathBuf, project: PathBuf },
 }
 
 impl Untrusted {
+    /// What is wrong with the config at a path, to follow the path in a warning that goes on
+    /// with [`Self::remedy`].
+    pub fn problem(&self) -> String {
+        match self {
+            Untrusted::NotTrusted => "is not trusted,".to_string(),
+            Untrusted::LinkedInProject(project) => format!(
+                "is reached through a symlink inside {}, which paranoid mode cannot approve.",
+                display_path_escaped(project)
+            ),
+            Untrusted::ParentDirOutOfLink { link, .. } => format!(
+                "goes up with `..` from {}, a link, which no trust approves.",
+                display_path_escaped(link)
+            ),
+        }
+    }
+
     /// The error for the config at `path`.
     pub fn message(&self, path: &Path) -> String {
         match self {
@@ -80,6 +100,15 @@ impl Untrusted {
                  it approves a file by its content, and a link inside a project is that project's \
                  to change.\n{}",
                 display_path_escaped(path),
+                display_path_escaped(project),
+                self.remedy(path)
+            ),
+            Untrusted::ParentDirOutOfLink { link, project } => format!(
+                "{}: its `..` goes up from {}, a link inside {}, so it names the directory above \
+                 where that link leads rather than the one it appears to, and mise does not trust \
+                 a config reached that way.\n{}",
+                display_path_escaped(path),
+                display_path_escaped(link),
                 display_path_escaped(project),
                 self.remedy(path)
             ),
@@ -103,6 +132,10 @@ impl Untrusted {
                     display_path_escaped(project)
                 )
             }
+            Untrusted::ParentDirOutOfLink { link, .. } => format!(
+                "Replace the link {} with a copy of what it leads to, or name the file directly by a path without `..`.",
+                display_path_escaped(link)
+            ),
         }
     }
 }

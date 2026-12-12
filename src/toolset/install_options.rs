@@ -16,6 +16,9 @@ pub struct InstallOptions {
     pub missing_args_only: bool,
     /// install lazy declarations because the user explicitly named a tool
     pub include_lazy: bool,
+    /// tools, by short name, whose lazy declarations are installed too: ones a
+    /// command is about to run itself
+    pub include_lazy_tools: Vec<String>,
     /// completely disable auto-installation when auto_install setting is false
     pub skip_auto_install: bool,
     pub auto_install_disable_tools: Option<Vec<String>>,
@@ -31,8 +34,8 @@ pub struct InstallOptions {
     /// Override the install directory (e.g. for --system or --shared)
     pub install_dir: Option<PathBuf>,
     /// Derive each tool's install directory from the scope of the config file that
-    /// declares it. Lazy first-use dispatch installs a provider together with its
-    /// dependencies, and those can come from different scopes.
+    /// declares it. Lazy first-use dispatch and the not-found auto-install install a
+    /// provider together with its dependencies, and those can come from different scopes.
     pub scoped_install_dirs: bool,
     /// skip confirmation prompts (e.g. installing missing plugin system deps).
     /// Defaults to the global `yes` setting; `mise bootstrap --yes` also sets it.
@@ -61,6 +64,7 @@ impl Default for InstallOptions {
             force: false,
             missing_args_only: true,
             include_lazy: false,
+            include_lazy_tools: vec![],
             skip_auto_install: false,
             auto_install_disable_tools: Settings::get().auto_install_disable_tools.clone(),
             resolve_options: Default::default(),

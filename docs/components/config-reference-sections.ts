@@ -312,6 +312,14 @@ const keyGuides: Record<string, Guide> = {
     text: "安装钩子",
     link: "/hooks.html#preinstall-postinstall-hook",
   },
+  "hooks.preuninstall": {
+    text: "卸载钩子",
+    link: "/hooks.html#preuninstall-postuninstall-hook",
+  },
+  "hooks.postuninstall": {
+    text: "卸载钩子",
+    link: "/hooks.html#preuninstall-postuninstall-hook",
+  },
   watch_files: { text: "监视文件", link: "/hooks.html#watch-files-hook" },
   "tasks.<name>.run": {
     text: "任务命令",
@@ -328,6 +336,10 @@ const keyGuides: Record<string, Guide> = {
   "monorepo.config_roots": {
     text: "配置根目录",
     link: "/tasks/monorepo.html#explicit-config-roots",
+  },
+  "monorepo.affected_ignore": {
+    text: "不计入项目变更的文件",
+    link: "/tasks/workspace-graph.html#affected-ignore",
   },
   "oci.copy": {
     text: "将文件复制到镜像",

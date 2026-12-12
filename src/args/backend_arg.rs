@@ -195,9 +195,30 @@ impl From<InstallStateTool> for BackendArg {
         tool.opts = opts;
         tool.opts_source = opts_source;
         if let Some(installs_path) = ist.installs_path {
-            tool.installs_path = installs_path;
+            tool.installs_path = writable_installs_path(installs_path);
         }
         tool
+    }
+}
+
+/// The install dir a backend built from install state writes new versions to.
+///
+/// Install state records the directory that supplied a tool, which is a shared
+/// or system one when the user has none of its versions. Those are read-only
+/// fallbacks, so new versions go to the same-named dir under the user's own
+/// installs dir. Versions already in the shared dir are still found there,
+/// because install-path lookups fall back to the shared dirs when the user's
+/// path does not exist.
+fn writable_installs_path(installs_path: PathBuf) -> PathBuf {
+    if installs_path.starts_with(*dirs::INSTALLS) {
+        return installs_path;
+    }
+    let in_shared_dir = crate::env::shared_install_dirs()
+        .iter()
+        .any(|dir| installs_path.starts_with(dir));
+    match installs_path.file_name() {
+        Some(name) if in_shared_dir => dirs::INSTALLS.join(name),
+        _ => installs_path,
     }
 }
 
@@ -447,7 +468,7 @@ impl BackendArg {
 
     /// Returns the kebab-cased directory name used for this tool's install path.
     /// This is the canonical name used on the filesystem (e.g. "github-user-repo").
-    pub(crate) fn tool_dir_name(&self) -> String {
+    pub fn tool_dir_name(&self) -> String {
         self.installs_path
             .file_name()
             .unwrap()
@@ -1020,13 +1041,20 @@ impl BackendArg {
     /// replaced, and how to adopt the new one. `source` is where the tool is
     /// configured: `mise backends switch` only reads the global config's
     /// lockfile with `--global`.
-    pub fn warn_if_locked_backend_superseded(
+    pub async fn warn_if_locked_backend_superseded(
         &self,
         version: &str,
         source: &ToolSource,
         checksum_forced: bool,
     ) {
         if let Some((locked, registry)) = self.superseded_locked_backend(version, checksum_forced) {
+            // `mise backends switch` refuses a backend that cannot install here.
+            if crate::backend::platform_unsupported_reason(&self.short, &registry, version)
+                .await
+                .is_some()
+            {
+                return;
+            }
             let global = source.path().is_some_and(config::is_global_config);
             warn_once!(
                 "{short} is locked to {locked}, but the registry now installs it from {registry}. \
@@ -1116,7 +1144,7 @@ impl BackendArg {
         // the entry's layers are effective options, which repeat the alias's.
         if let Some(beneath) = beneath
             && opts.effective().opts != beneath
-            && config::is_safe_mode_project_tool(self)
+            && config::safe_mode_withholds_credentials(self)
         {
             opts.withhold_credentials_from(&beneath);
         }
@@ -1179,7 +1207,7 @@ impl BackendArg {
     /// When false and the tool is not plugin-based, it may resolve to the current
     /// registry backend on next operation, allowing automatic backend migration
     /// when registry/ is updated.
-    pub(crate) fn has_explicit_backend(&self) -> bool {
+    pub fn has_explicit_backend(&self) -> bool {
         self.resolution.explicit
     }
 
@@ -1263,11 +1291,17 @@ impl BackendArg {
     }
 
     pub(crate) fn is_os_supported(&self) -> bool {
+        self.is_os_supported_on(std::env::consts::OS)
+    }
+
+    /// Whether the registry entry's `os` list allows `os`, which need not be
+    /// the current platform's.
+    pub(crate) fn is_os_supported_on(&self, os: &str) -> bool {
         if self.uses_plugin() {
             return true;
         }
         if let Some(rt) = REGISTRY.get(self.registry_short().as_str()) {
-            return rt.is_supported_os();
+            return rt.is_supported_os_on(os);
         }
         true
     }
@@ -1345,6 +1379,11 @@ impl Hash for BackendArg {
 /// entry that moves to another repo or org within a kind installs the same way,
 /// so only a change of kind counts as a backend switch.
 pub fn same_backend_kind(a: &str, b: &str) -> bool {
+    // `pipx:` is another name for `pypi:`, which is what the registry stores
+    let (a, b) = (
+        crate::backend::canonical_backend_full(a),
+        crate::backend::canonical_backend_full(b),
+    );
     a == b
         || matches!((a.split_once(':'), b.split_once(':')), (Some((a, _)), Some((b, _))) if a == b)
 }
@@ -1780,4 +1819,5 @@ fn same_backend_kind_ignores_the_repository() {
     assert!(same_backend_kind("aqua:old/name", "aqua:new/other-name"));
     assert!(!same_backend_kind("aqua:foo/bar", "github:foo/bar"));
     assert!(!same_backend_kind("vfox:jdx/vfox-lua", "asdf:jdx/vfox-lua"));
+    assert!(same_backend_kind("pipx:azure-cli", "pypi:azure-cli"));
 }

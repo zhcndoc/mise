@@ -145,6 +145,24 @@ mise 使用 `LSSharedFileList` API 管理列表，因为 `SMAppService` 只能�
 
 在纳入 MDM 管理的 Mac 上，受管理的登录项配置描述文件可以接管 mise 添加的应用。此时 macOS 将应用保存在 `LSSharedFileList` API 无法查看的受管理列表中。应用仍会在登录时打开，但 `mise bootstrap status` 会报告它缺失。`apply` 再次尝试添加时，macOS 会因记录已存在而拒绝，mise 会警告应用未添加。
 
+## 关闭 Spotlight 索引 {#spotlight}
+
+Spotlight 会为它发现的每个文件建立索引，因此在 CI 运行器或构建机器上，`mds_stores` 会耗费 CPU 为无人搜索的构建产物建立索引。`[bootstrap.settings.macos.spotlight]` 可以关闭或重新开启整台机器的索引功能：
+
+```toml
+[bootstrap.settings.macos.spotlight]
+indexing = false
+```
+
+mise 读取 `mdutil -as` 的结果。只有某个卷状态不符时，才会运行 `sudo mdutil -a -i off`（或 `on`）；否则，应用时会报告索引已关闭。Spotlight 无法索引的卷（例如 `mdutil -as` 报告「Indexing and searching disabled」的卷）不参与比较。`mdutil` 无法报告其状态的卷也不参与比较，例如返回「Error: unknown indexing state.」时，状态查询会将其列为未知，应用时会发出警告。索引是整机设置，需要 `sudo`：mise 通过处理[系统文件](/bootstrap/files.html)时使用的同一个特权辅助程序执行操作。
+
+```sh
+mise bootstrap macos defaults apply --dry-run
+# sudo mdutil -a -i off
+```
+
+`mdutil -a` 会修改运行时已挂载的卷。之后挂载的卷会保留其自身设置，并由 `mise bootstrap status` 报告为偏离配置，直到下次应用。状态查询会以 `spotlight indexing` 显示设置及不符的卷，而 `mise bootstrap plan` 会将它列为 `spotlight:indexing`。由最接近项目且设置了 `indexing` 的配置决定。当 `[bootstrap] config_roots` 选中多个根目录时，它们的值必须一致；否则 macOS 上的 `macos-defaults` 步骤会报错，无需运行 `mdutil`。
+
 ## 原始默认值
 
 `[bootstrap.settings.macos.defaults]` 下的每个键都是一个偏好设置域，其中的每个键则是一项偏好设置。域名中包含点号时请加引号。TOML 值会转换为对应的属性列表类型：
@@ -178,16 +196,19 @@ defaults read com.apple.dock
 defaults read-type com.apple.dock tilesize
 ```
 
+<a id="explicit-entries"></a>
+
 ## 显式条目
 
 偏好设置需要指定主机范围或字典内路径时，请使用 `[[bootstrap.settings.macos.defaults_entries]]`。每个条目可以设置：
 
 | 字段     | 值                                                                                    |
-| -------- | -------------------------------------------------------------------------------------- |
+| -------- | ------------------------------------------------------------------------------------------------------------------ |
 | `domain` | 偏好设置域，例如 `"NSGlobalDomain"`；`-g` 和 `-globalDomain` 含义相同                  |
 | `key`    | 偏好设置键                                                                             |
 | `value`  | 上表中任意类型                                                                         |
 | `host`   | `"any"`（默认值）或 `"current"`                                                       |
+| `scope` | `"user"`（默认）或 `"system"`；见[整机偏好设置](/bootstrap/macos-host.html#system-preferences) |
 | `path`   | 偏好设置中字典键组成的列表                                                             |
 
 ### 当前主机偏好设置
@@ -234,11 +255,11 @@ Safari 等沙盒应用会将偏好设置保存在 `~/Library/Containers/<domain>
 
 命名设置和原始 defaults 会写入相同的偏好设置。在同一个配置文件中，对于相同域和键，`[bootstrap.settings.macos.defaults]` 的值优先于命名设置，而 `[[bootstrap.settings.macos.defaults_entries]]` 条目又优先于两者。因此，同一文件中的原始 `persistent-apps` 值会替换 `apps`，并作为整体进行比较。跨文件时仍由更接近项目的配置优先，因此项目中的命名设置会覆盖全局配置中的原始默认值。
 
-只有值及其类型都匹配时才算已设置：整数 `1` 不等同于 `true`，apply 会将其重写为布尔值。偏好设置属于当前用户，因此 mise 不会对其使用 `sudo`，也不支持通过 `sudo defaults` 写入的系统级域。
+只有类型也匹配时才视为已设置该值：整数 `1` 不满足 `true`，应用时会将其重写为布尔值。偏好设置属于当前用户，所以 mise 通常无需使用 `sudo`，例外是 [`scope = "system"` 条目](/bootstrap/macos-host.html#system-preferences)，它会将整机偏好设置写入 `/Library/Preferences`。
 
 ## 重新启动受影响的应用 {#app-restarts}
 
-Dock、Finder 和菜单栏的许多偏好设置只有在应用启动时才会读取，因此即使已保存的值符合配置，应用仍可能显示旧行为。mise 不会重新启动这些应用。写入偏好设置后，它会显示提醒；`mise bootstrap` 也会在后续摘要中再次提醒。请自行重新启动：
+Dock、Finder 和菜单栏仅在启动时读取许多偏好设置，因此保存的值可能已经匹配，但应用仍表现为原来的行为。mise 不会重启它们。写入 `com.apple.dock`、`com.apple.finder`、`com.apple.systemuiserver`、`com.apple.menuextra.clock` 或 `NSGlobalDomain` 后，它会提示需要重启的组件，`mise bootstrap` 也会在后续操作摘要中重复提示。其他域（例如 `com.apple.screensaver`）不会提示。请自行重启：
 
 ```sh
 killall Dock Finder SystemUIServer
@@ -279,5 +300,6 @@ mise bootstrap macos defaults apply --yes       # apply without prompting
 ## 另请参阅
 
 - [Bootstrap](/bootstrap.html#how-it-runs)：了解 defaults 步骤在执行顺序中的位置。
+- [macOS 电源设置和主机检查](/bootstrap/macos-host.html)介绍了 `pmset` 设置、整机偏好设置，以及 FileVault、自动登录和锁屏检查。
 - [macOS LaunchAgents](/bootstrap/launchd.html)：了解如何在登录时运行程序。
 - [Homebrew cask](/bootstrap/packages/brew-cask.html)：了解 Dock 中固定的应用。

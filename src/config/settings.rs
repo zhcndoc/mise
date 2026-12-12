@@ -67,6 +67,47 @@ impl SettingsLoadPolicy {
     };
 }
 
+/// What loading env depends on the directory mise runs in: `cwd` in templates,
+/// the `no_env` setting and the dotenv files the `env_file` setting selects.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirView {
+    pub(crate) cwd: Option<PathBuf>,
+    /// The `no_env` setting.
+    pub(crate) no_env: bool,
+    /// The `env_file` setting's entries, as configured.
+    pub(crate) names: Vec<PathBuf>,
+    /// The files found for them, in the order they load.
+    pub(crate) files: Vec<PathBuf>,
+}
+
+impl DirView {
+    fn from_settings(settings: &Settings, cwd: Option<PathBuf>, files: Vec<PathBuf>) -> Self {
+        Self {
+            cwd,
+            no_env: settings.no_env.unwrap_or(false),
+            names: settings.env_file.iter().flatten().cloned().collect(),
+            files,
+        }
+    }
+
+    /// The current directory's.
+    pub(crate) fn current() -> Self {
+        let settings = Settings::get();
+        Self::from_settings(&settings, dirs::CWD.clone(), settings.env_files())
+    }
+
+    /// What mise would use if it ran in `dir`.
+    pub(crate) fn resolve_from(dir: &Path) -> Result<Self> {
+        let settings =
+            Settings::load_sources_from(Some(dir), SettingsLoadPolicy::TRUSTED_HIERARCHY)?;
+        Ok(Self::from_settings(
+            &settings,
+            Some(dir.to_path_buf()),
+            settings.env_files_from(dir),
+        ))
+    }
+}
+
 /// Settings that control idiomatic version-file discovery for one config root.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IdiomaticVersionFileSettings {
@@ -1099,6 +1140,9 @@ pub trait SettingsExt: Sized {
 
     fn env_files(&self) -> Vec<PathBuf>;
 
+    /// [`Self::env_files`] as found from `dir`.
+    fn env_files_from(&self, dir: &Path) -> Vec<PathBuf>;
+
     fn as_dict(&self) -> eyre::Result<toml::Table>;
 
     fn cache_prune_age_duration(&self) -> Option<Duration>;
@@ -1268,7 +1312,7 @@ impl SettingsExt for Settings {
             if let Ok(settings) = Self::parse_settings_file(&path) {
                 let mut layer = SettingsPartial::empty();
                 layer.github = settings.github;
-                builder = builder.preloaded(layer);
+                builder = builder.layer(layer);
             }
         }
         let settings = builder.load()?;
@@ -1464,10 +1508,15 @@ impl SettingsExt for Settings {
     }
 
     fn env_files(&self) -> Vec<PathBuf> {
+        dirs::CWD
+            .as_ref()
+            .map(|cwd| self.env_files_from(cwd))
+            .unwrap_or_default()
+    }
+
+    fn env_files_from(&self, dir: &Path) -> Vec<PathBuf> {
         let mut files = vec![];
-        if let Some(cwd) = &*dirs::CWD
-            && let Some(env_file) = &self.env_file
-        {
+        if let Some(env_file) = &self.env_file {
             let names = env_file
                 .iter()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1476,7 +1525,7 @@ impl SettingsExt for Settings {
             // occurrence. Reversed below, the loader would otherwise see it at the farthest
             // directory and let a nearer `.env` override a file the user listed after it.
             let mut seen = HashSet::new();
-            for p in FindUp::new(cwd, &names) {
+            for p in FindUp::new(dir, &names) {
                 if seen.insert(p.clone()) {
                     files.push(p);
                 }
@@ -1744,7 +1793,7 @@ impl SettingsInternal for Settings {
         if policy.trust == SettingsTrustPolicy::TrustedOnly && !is_loaded() {
             bail!("trusted settings resolution requires the base settings to be loaded");
         }
-        let mut builder = Self::builder().preloaded(Self::cli_settings_layer());
+        let mut builder = Self::builder().layer(Self::cli_settings_layer());
         if [
             "MISE_PYPI_UVX",
             "MISE_PIPX_UVX",
@@ -1754,7 +1803,7 @@ impl SettingsInternal for Settings {
         .iter()
         .any(|name| std::env::var_os(name).is_some())
         {
-            let mut env_aliases = Self::builder().preloaded(env_settings_layer()?).load()?;
+            let mut env_aliases = Self::builder().layer(env_settings_layer()?).load()?;
             env_aliases.normalize_pypi_aliases()?;
             let mut alias_layer = SettingsPartial::default();
             // Normalize the environment as its own source before layering it over files.
@@ -1770,12 +1819,12 @@ impl SettingsInternal for Settings {
                 alias_layer.pypi.registry_url = env_aliases.pypi.registry_url.clone();
                 alias_layer.pipx.registry_url = env_aliases.pypi.registry_url;
             }
-            builder = builder.preloaded(alias_layer);
+            builder = builder.layer(alias_layer);
         }
         if let Some(alias_layer) = self_update_env_alias_layer()? {
-            builder = builder.preloaded(alias_layer);
+            builder = builder.layer(alias_layer);
         }
-        builder = builder.preloaded(env_settings_layer()?);
+        builder = builder.layer(env_settings_layer()?);
         if policy.source == SettingsSourcePolicy::Hierarchy {
             for layer in Self::settings_layers_from(root, policy.trust) {
                 if matches!((&layer.pypi.uvx, &layer.pipx.uvx), (Some(a), Some(b)) if a != b)
@@ -1783,9 +1832,9 @@ impl SettingsInternal for Settings {
                 {
                     bail!("conflicting pypi and pipx settings in the same file");
                 }
-                builder = builder.preloaded(layer);
+                builder = builder.layer(layer);
             }
-            builder = builder.preloaded(DEFAULT_SETTINGS.clone());
+            builder = builder.layer(DEFAULT_SETTINGS.clone());
         }
         let mut settings = builder.load()?;
         settings.normalize_pypi_aliases()?;
@@ -1868,6 +1917,12 @@ impl SettingsInternal for Settings {
         };
         // Outside the locks: these warn, and warning re-enters the queue helpers.
         warn_deprecated_env_settings();
+        if let Some(path) = mise_util::env::invalid_tilde_home() {
+            warn_once!(
+                "MISE_TILDE_HOME must be an absolute path, ignoring {}",
+                path.display()
+            );
+        }
         for msg in pending_files {
             warn_once!("{msg}");
         }
@@ -1982,9 +2037,6 @@ impl SettingsInternal for Settings {
         }
         if self.npm.bun {
             self.npm.package_manager = NpmPackageManager::Bun;
-        }
-        if self.shorthands_file.is_some() {
-            warn_deprecated("shorthands_file");
         }
         if let Some(registry_url) = self.aqua.registry_url.take() {
             warn_deprecated("aqua.registry_url");
@@ -3463,7 +3515,7 @@ mod tests {
         let raw = toml::from_str::<toml::Value>(
             r#"
             [env]
-            MISE_SHORTHANDS_FILE = "~/.mise-shorthands"
+            MISE_ALWAYS_KEEP_DOWNLOAD = "1"
             "#,
         )
         .unwrap();

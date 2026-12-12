@@ -11,7 +11,13 @@ description: "显示应用 bootstrap 资源将产生的变更"
 
 Show what applying bootstrap resources would change
 
-按依赖顺序涵盖账户、软件包、文件和目录、系统与用户服务、防火墙、Compose 项目以及 Git 仓库。钩子会以 `run` 操作列出，因为命令内容无法进行差异比较；使用 `--detailed-exitcode` 时，钩子不计为变更。计划不会涵盖 dotfiles、shell 激活、macOS 默认设置、LaunchAgents、systemd 用户单元、登录 shell、工具或 `bootstrap` 任务；请使用 `mise bootstrap --dry-run` 预览整个运行过程。
+Covers accounts, packages, files and directories, system and user services,
+the firewall, Compose projects, Git repositories, and macOS Spotlight
+indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
+activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+units, the login shell, tools, and the `bootstrap` task are not planned;
+preview the whole run with `mise bootstrap --dry-run`.
 
 ## Flags
 - **`-J --json`** — Output a stable machine-readable plan in JSON format
@@ -19,6 +25,9 @@ Show what applying bootstrap resources would change
 
   A resource's state is unknown when mise cannot reach its declared state on its own, for example a package whose manager is not available on this machine or cannot install the pinned version, or a service whose unit does not exist.
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
+- **`--unprivileged`** — Never ask for a sudo password; report state only root can read as unknown
+
+  Files, directories, and the firewall that only root can inspect show `unknown (needs sudo)` instead, unless mise runs as root or `sudo -n` already works (a NOPASSWD rule or cached credentials). `mise bootstrap remote status` plans hosts this way.
 - **`-h --help`** — Print help
 
 ## Examples

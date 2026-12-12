@@ -246,6 +246,16 @@ pub fn current_tool_scope() -> Option<bool> {
     TRUSTED_TOOL.try_with(|trusted| *trusted).ok()
 }
 
+/// Runs `f` in the tool scope `scope`, as [`current_tool_scope`] read it earlier:
+/// for a callback that a library runs on a task of its own, which the scope does
+/// not pass to. Without a scope, `f` runs in whatever scope the caller is in.
+pub fn in_tool_scope<T>(scope: Option<bool>, f: impl FnOnce() -> T) -> T {
+    match scope {
+        Some(trusted) => TRUSTED_TOOL.sync_scope(trusted, f),
+        None => f(),
+    }
+}
+
 /// Whether netrc credentials must not be sent with a request for `url`. The
 /// work for a tool that global or system config declares keeps them. The work
 /// for a tool that project config declares gets none, whatever the host, since
@@ -545,6 +555,21 @@ mod tests {
         assert!(nested);
         assert!(!nested_templates);
         assert!(!back);
+
+        // a project tool gets no credentials on a host its options do not name, nor
+        // in the tasks its work spawns
+        let (unnamed, spawned) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap()
+            .block_on(with_tool_scope(false, async {
+                let target = url("https://mirror.example/x");
+                let t = target.clone();
+                let spawned = tokio::spawn(inherit_trusted_scope(async move { netrc_denied(&t) }));
+                (netrc_denied(&target), spawned.await.unwrap())
+            }));
+        assert!(unnamed);
+        assert!(spawned);
         deny_netrc_for_url("https://{{ os() }}.evil.example/tool");
         assert!(netrc_denied(&url("https://linux.evil.example/tool")));
         assert!(netrc_denied(&url("https://mirror.example/x")));

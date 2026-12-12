@@ -326,10 +326,16 @@ impl TrackedSet {
         let config = crate::host::config().await?;
         let declared = Self::from_config(&config)?;
         let root = super::local::root();
-        if !super::shadow::HistoryRepo::path_in(&root).is_dir() {
-            return Ok(declared);
+        // never creates the repository: a missing one may be one a
+        // conversion is moving, which the store's lock waits for
+        let mut repo = super::shadow::HistoryRepo::open_existing_in(&root)?;
+        if repo.is_none() && super::convert::is_pending(&root) {
+            let _lock =
+                mise_util::lock_file::LockFile::at(&super::store::store_lock_path_in(&root))
+                    .lock()?;
+            repo = super::shadow::HistoryRepo::open_existing_in(&root)?;
         }
-        match super::shadow::HistoryRepo::open_or_init_in(&root)? {
+        match repo {
             Some(repo) => super::enrollment::resolve(&root, &repo, &declared, &[], &[]),
             None => Ok(declared),
         }
@@ -649,6 +655,17 @@ impl TrackedSet {
     /// Enrollment and exclusion policy, independent of current readability or
     /// capture limits. An omitted saved file may be retained, never an excluded one.
     pub(crate) fn would_retain(&self, path: &Path) -> Result<bool> {
+        self.would_retain_as(path, kind_of(path))
+    }
+
+    /// [`Self::would_retain`] for a file history saved at `path`, judged
+    /// as a file even where nothing is there now: a tracked file that is
+    /// missing would otherwise escape the global exclusions.
+    pub(crate) fn would_retain_saved_file(&self, path: &Path) -> Result<bool> {
+        self.would_retain_as(path, Kind::File)
+    }
+
+    fn would_retain_as(&self, path: &Path, kind: Kind) -> Result<bool> {
         let Some(owner) = self.entry_for(path) else {
             return Ok(false);
         };
@@ -664,13 +681,7 @@ impl TrackedSet {
         {
             return Ok(false);
         }
-        Ok(!self.dropped(
-            &self.exclude_set()?,
-            owner,
-            path,
-            Asked::Exactly,
-            kind_of(path),
-        ))
+        Ok(!self.dropped(&self.exclude_set()?, owner, path, Asked::Exactly, kind))
     }
 
     /// Whether the selection lists drop `path`: the global globs read
@@ -849,7 +860,7 @@ impl TrackedSet {
         let set = self;
         let exclude = set.exclude_set()?;
         let hard = hard_exclusions();
-        let home = normalize(&dirs::HOME);
+        let home = normalize(&dirs::TILDE_HOME);
         let mut walk = Walk {
             manifest: set.manifest.clone(),
             local: set.local.clone(),
@@ -926,8 +937,8 @@ impl TrackedSet {
             }
             let (label, base, relative) = if let Ok(relative) = path.strip_prefix(&config) {
                 ("config", config.clone(), relative.to_path_buf())
-            } else if let Ok(relative) = path.strip_prefix(&home) {
-                ("home", home.clone(), relative.to_path_buf())
+            } else if let Some(relative) = mise_util::path::strip_prefix_fs(path, &home) {
+                ("home", home.clone(), relative)
             } else {
                 (
                     "fs",
@@ -1032,7 +1043,7 @@ fn walk_entry(
     hard: &[PathBuf],
     walk: &mut Walk,
 ) {
-    let home = normalize(&dirs::HOME);
+    let home = normalize(&dirs::TILDE_HOME);
     let display = entry.display();
     if is_refused_root(&entry.path, &home) {
         walk.omitted.push(PathReason {
@@ -2560,13 +2571,9 @@ fn portable_path(target: &Path) -> Option<String> {
                 .trim_end_matches('/')
                 .to_owned(),
         )
-    } else if let Ok(relative) = target.strip_prefix(normalize(&dirs::HOME)) {
-        Some(format!(
-            "home/{}",
-            relative.to_string_lossy().replace('\\', "/")
-        ))
     } else {
-        None
+        mise_util::path::strip_prefix_fs(target, &normalize(&dirs::TILDE_HOME))
+            .map(|relative| format!("home/{}", relative.to_string_lossy().replace('\\', "/")))
     }
 }
 
@@ -2843,27 +2850,12 @@ pub fn ensure_portable_ancestors(path: &Path) -> Result<()> {
     );
     let roots = super::sync::layout::Roots::current();
     let bases = [
-        dirs::HOME.to_path_buf(),
+        dirs::TILDE_HOME.to_path_buf(),
         global_config_dir(),
         roots.home,
         roots.config_dir,
     ];
-    let relative = |base: &Path| {
-        let mut components = path.components();
-        for expected in base.components() {
-            let actual = components.next()?;
-            if actual != expected
-                && !(cfg!(windows)
-                    && actual
-                        .as_os_str()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy()))
-            {
-                return None;
-            }
-        }
-        Some(components.collect::<PathBuf>())
-    };
+    let relative = |base: &Path| mise_util::path::strip_prefix_fs(path, base);
     let Some((base, rest)) = bases
         .iter()
         .filter_map(|base| relative(base).map(|rest| (base, rest)))
@@ -2901,13 +2893,13 @@ pub fn display_to_tree_path(path: &str) -> String {
             .trim_end_matches('/')
             .to_owned();
     }
-    let home = normalize(&dirs::HOME);
-    match expanded.strip_prefix(&home) {
-        Ok(rel) if !rel.as_os_str().is_empty() => {
+    let home = normalize(&dirs::TILDE_HOME);
+    match mise_util::path::strip_prefix_fs(&expanded, &home) {
+        Some(rel) if !rel.as_os_str().is_empty() => {
             format!("home/{}", rel.to_string_lossy().replace('\\', "/"))
         }
-        Ok(_) => "home".to_string(),
-        Err(_) => {
+        Some(_) => "home".to_string(),
+        None => {
             let rel: Vec<String> = expanded
                 .components()
                 .filter_map(|component| match component {

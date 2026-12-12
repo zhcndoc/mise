@@ -880,7 +880,8 @@ fn escape_task_args(cmd: &usage_rs::Command<'_>, args: &[String]) -> Vec<String>
 
 /// The command line, without the program name, for the `mise` that `mise run --at` starts in
 /// its worktree: `args` (a full `argv`) without the options the parent has acted on. Those are
-/// `--at` and `--at-setup`, and `--cd`, which would send the child back to the user's checkout.
+/// `--at`, `--at-setup`, `--report-file`, and `--cd`, which would send the child back to the
+/// user's checkout. The child's report path is passed separately.
 /// In each `:::` segment, only options before the task name are mise's; the rest belongs to
 /// the task.
 pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
@@ -927,7 +928,7 @@ pub(crate) fn run_at_child_args(args: &[String]) -> Vec<String> {
                 Some((name, _)) => (name, true),
                 None => (arg.as_str(), false),
             };
-            let consumed = matches!(name, "--at" | "--at-setup" | "--cd");
+            let consumed = matches!(name, "--at" | "--at-setup" | "--cd" | "--report-file");
             if !consumed {
                 result.push(arg.clone());
             }
@@ -1160,6 +1161,14 @@ impl Cli {
         true
     }
 
+    /// Runs the command a wrapper shim ran last time, before `main` starts the
+    /// async runtime, when the shell's session shows nothing has changed since.
+    /// Returns when it cannot, and `run` then handles the shim in full.
+    #[cfg(unix)]
+    pub(crate) fn replay_command_wrapper(args: &[String]) {
+        shim::replay::try_exec(args);
+    }
+
     pub(crate) async fn run(args: &Vec<String>) -> Result<()> {
         // Boxed: a command's future is some 80 KB, and held inline it is copied
         // into the `select!` here and again, twice that size, as `main` hands
@@ -1174,6 +1183,14 @@ impl Cli {
             crate::env::ARGS.write().unwrap().clone_from(args);
             Settings::init_git_credential()?;
             return token::git_credential::run(&args[4]);
+        }
+        // sudo runs the remote bootstrap's askpass helper in this exact form,
+        // from whatever directory a hook is in: a broken project config there
+        // must not keep the password from reaching sudo.
+        if args.len() == 4 && args[1..3] == ["ssh", "--sudo-askpass"] {
+            crate::env::ARGS.write().unwrap().clone_from(args);
+            Settings::init_git_credential()?;
+            return crate::system::remote_sudo::askpass(std::path::Path::new(&args[3])).await;
         }
         // usage-rs's generated `parse()` intercepts this, but mise never calls
         // `parse()` — it uses `parse_from_argv` after shim/naked-run rewriting.
@@ -1257,6 +1274,9 @@ impl Cli {
         if let Some(Commands::Install(install)) = &mut cli.command {
             install.inherit_root_yes(cli.yes);
         }
+        if let Some(Commands::ToolStub(tool_stub)) = &mut cli.command {
+            tool_stub.inherit_root_cd(cli.cd.is_some());
+        }
         config_file::set_implicitly_trust_active_config(
             cli.command
                 .as_ref()
@@ -1301,6 +1321,11 @@ impl Cli {
         // avoid it, it only defers it: `BASE_SETTINGS` stays empty, so the next `Settings::get()`
         // repeats the same failure and unwraps it.
         measure!("settings", { Settings::try_get() })?;
+        // A shim that runs `mise x -- <tool>` stands in for `handle_shim`, so it follows the
+        // shim's setting for untrusted config.
+        if let Some(Commands::Exec(exec)) = &cli.command {
+            exec.apply_native_shim_untrusted_config()?;
+        }
         // Git may hold installation locks while asking for credentials. Do not
         // refresh registries, migrate, or auto-update from its helper process.
         if let Some(Commands::Token(token)) = &cli.command
@@ -2637,6 +2662,12 @@ mod tests {
         assert_eq!(
             run_at_child_args(&args("mise run hi -C x ::: --at HEAD -j 2 --cd y hi -C z")),
             args("run hi -C x ::: -j 2 hi -C z")
+        );
+        assert_eq!(
+            run_at_child_args(&args(
+                "mise run --at=HEAD --report-file result.json hi --report-file arg ::: --report-file=other.json lint"
+            )),
+            args("run hi --report-file arg ::: lint")
         );
         // A `-C` value is everything after the flag, `=` included; a cluster keeps its others.
         assert_eq!(

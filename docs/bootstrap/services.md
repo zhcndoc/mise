@@ -10,13 +10,14 @@ socialDescription: "为当前用户运行后台服务，或管理现有的 Linux
 程序，请根据用途选择：
 
 | 需求                                                                  | 使用                                                          |
-| --------------------------------------------------------------------- | ------------------------------------------------------------- |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)           |
 | Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                      |
 | Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                          |
 | 启动、停止或启用软件包提供的 systemd 用户级 unit | [现有用户级 unit](#existing-user-units) |
 | Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)  |
 | Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html) |
+| 在 macOS 开机时以 root 或服务账户身份运行程序 | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) |
 | Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)              |
 | 在处理项目期间运行数据库或开发服务器 | [`[daemons]`](/daemons.html) |
 
@@ -119,7 +120,7 @@ builtin = "history-watch"
 ### 用户服务选项 {#user-service-options}
 
 | 键                   | 取值                                                                                     | 默认值                                        |
-| ------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------- |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
 | `scope`             | `"user"` 或 `"system"`                                                                  | 使用 `builtin` 时为 `"user"`，否则为 `"system"` |
 | `command`           | 要运行的命令行                                                                          | 未设置 `builtin` 时必需                       |
 | `builtin`           | `"history-watch"` 或 `"tool-update"`                                                    |                                               |
@@ -130,6 +131,7 @@ builtin = "history-watch"
 | `state`             | `"running"`、`"stopped"`（已安装但未运行）或 `"absent"`                              | `"running"`                                   |
 | `enabled`           | 设为 `true` 后，服务会在登录时启动                                                       | `true`                                        |
 | `requires_tools`    | 设为 `true` 后，服务会在 `mise bootstrap` 安装 `[tools]` 和插件包之后启动                | `false`                                       |
+| `restart_when` | mise 重启运行中的服务前必须通过的检查；见[仅在安全时重启](#restart-when) | |
 
 `command`、`builtin`、`description`、`restart`、`environment`、
 `working_directory`、`requires_tools` 和 `state = "absent"` 只适用于用户服务。错误信息提到
@@ -223,11 +225,12 @@ enabled = true
 ### 系统服务选项 {#system-service-options}
 
 | 键           | 取值                                                         | 默认值                |
-| ----------- | ----------------------------------------------------------- | --------------------- |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
 | `state`           | `"running"`、`"stopped"` 或 `"unchanged"`                                                | `"running"`                                |
 | `enabled`   | 设为 `true` 后，单元会在系统启动时运行                       | `true`                |
 | `masked`    | 设为 `true` 后，完全禁止启动该单元                           | `false`               |
 | `on_change` | `"reload_or_restart"`、`"reload"`、`"restart"` 或 `"none"` | `"reload_or_restart"` |
+| `restart_when` | mise 重新加载、重启或停止活动单元前必须通过的检查；见[仅在安全时重启](#restart-when) | |
 
 ### 文件更改时重新加载服务 {#reload-a-service-when-its-files-change}
 
@@ -277,6 +280,44 @@ masked = true
 如果单元缺失、systemd 不可用，或单元无法启用（例如 static 单元），mise 不会猜测该如何处理。
 状态和计划会将服务报告为 `unknown`；应用操作也会失败，而不会运行可能不安全的命令。
 
+## 仅在安全时重启 {#restart-when}
+
+应用已更改的服务设置会重新启动其进程，中断正在进行的工作：CI 运行器会丢失作业，队列工作进程会丢失消息。`restart_when` 指定一条命令，在 mise 重启、重载或停止运行中的服务之前必须以 0 退出。mise 会重复执行检查直到通过，再应用服务设置：
+
+```toml
+[bootstrap.macos.launchd.daemons."ci.actions-runner"]
+user = "mise-ci"
+program = "/opt/mise-ci/actions-runner/run.sh"
+run_at_load = true
+keep_alive = true
+# the runner runs Runner.Worker only while it has a job
+restart_when = { run = "! pgrep -f '^/opt/mise-ci/actions-runner/bin/Runner.Worker'", timeout = "15m", on_timeout = "skip" }
+```
+
+| 键           | 取值                                                         | 默认值                |
+| ------------ | ------------------------------------------------------------------------ | -------- |
+| `run` | 可以重启服务时以 0 退出的 Shell 命令 | 必填 |
+| `timeout` | 持续检查的时长，例如 `"15m"` 或 `"1h"` | `"15m"` |
+| `interval` | 各次检查之间的等待时间 | `"10s"` |
+| `on_timeout` | `"fail"` 或 `"skip"`：到期仍未通过检查时的处理方式 | `"fail"` |
+
+只有应用条目会中断正在运行的进程时才进行检查，包括使用 `state = "absent"` 移除运行中的服务。未运行或首次安装的服务会立即应用。其余各条目优先应用，系统服务会等待未设置 `requires_tools` 的用户服务应用完毕；设置了 `requires_tools` 的用户服务会在等待结束后，于后续步骤中应用。如果应用用户服务失败，mise 会立即报告错误，继续应用等待中的系统服务，再以失败退出。各项等待中的检查并行运行，每个服务在自己的检查通过后便会重启，运行缓慢或繁忙的服务不会拖住其他服务。服务逐个重启：如果某项检查通过后另一个服务先重启了，mise 会重新执行这项检查，以免打断其间接到新工作的服务。
+
+超时后，mise 会保留服务原状，按旧定义继续运行。使用 `on_timeout = "fail"` 时，应用会在其他条目应用后以失败退出。使用 `"skip"` 时，mise 会发出警告，在 `mise bootstrap` 末尾的摘要中列出该服务，并成功退出。两种情况下，状态都会将该服务报告为已变更，因此下次应用时会再次检查。
+
+如需跳过检查，可向 `mise bootstrap`、`mise bootstrap remote` 或对应配置段的 `apply` 命令传入 `--force-restart`。本次运行中需重启或停止的服务会立即变更，其中的工作也会中断；无需变更的服务不会重启：
+
+```sh
+mise bootstrap --force-restart
+mise bootstrap macos launchd-daemons apply --force-restart
+```
+
+`--dry-run` 不执行检查。它会在服务命令前打印等待信息，例如 ``wait until `true` exits 0 (every 10s, up to 15m, then fail) before restarting docker.service``，而 [`mise bootstrap plan`](/cli/bootstrap/plan.html) 会在服务的期望状态中添加 `a restart waits until ...`。
+
+命令由运行 mise 的用户通过 `sh -c`（Windows 上为 `cmd /C`）执行，所以 LaunchDaemon 的检查只能访问该用户有权访问的内容，不会使用 root 或服务账户的权限；`pgrep` 和多数健康检查接口不要求特权。输出会被丢弃，`MISE_DEBUG=1` 会记录退出状态。超时时仍在运行的检查会与其启动的进程一起终止，该服务视为超时。
+
+`restart_when` 除了支持 `[bootstrap.services]`（用户服务、系统服务和现有用户单元），也支持 [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html) 中的服务（定时器除外），以及 [`[bootstrap.macos.launchd.agents]` 和 `.daemons`](/bootstrap/launchd.html)。如果受管理的文件[通知](/bootstrap/files.html#restart-a-service-after-a-change)某个系统服务重载，但该服务在本次运行中没有重载，例如检查超时且设置了 `on_timeout = "skip"` 或 `"fail"`，或应用失败，mise 会保持重载为待处理状态。即使文件不再变更，下次应用也会重载。
+
 ## 配置如何合并 {#how-configs-combine}
 
 服务会按照名称在[配置层级](/configuration.html#configuration-hierarchy)中合并。更接近项目的
@@ -301,10 +342,7 @@ mise bootstrap services remove <name>     # 移除已安装的用户服务
 
 ## macOS 和 Windows 上的行为 {#on-macos-and-windows}
 
-用户服务支持三个平台。系统服务仅适用于 Linux：在 macOS 和 Windows 上，`mise bootstrap`、
-`mise bootstrap status` 和 `mise bootstrap plan` 会忽略系统服务；如果配置中声明了系统服务，
-`mise bootstrap services status` 和 `apply` 则会失败。请将系统服务放在只有 Linux 机器会加载的
-配置中，例如[机器模块](/bootstrap/modules.html)。
+用户服务支持全部三个平台。系统服务仅支持 Linux：在 macOS 和 Windows 上，`mise bootstrap`、`mise bootstrap status` 和 `mise bootstrap plan` 会忽略系统服务，而声明了系统服务时，`mise bootstrap services status` 和 `apply` 会失败。请将系统服务放在只有 Linux 机器加载的配置中，例如[机器模块](/bootstrap/modules.html)。如需在 macOS 开机时运行程序，请声明 [LaunchDaemon](/bootstrap/launchd.html#launchdaemons)。
 
 ## 另请参阅
 

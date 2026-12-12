@@ -1,5 +1,6 @@
 pub mod generate;
 mod graph;
+pub mod skills;
 pub mod write;
 
 pub use graph::sidecar_root;
@@ -275,9 +276,9 @@ impl LockfileEntries {
             .map(|value| value.try_into())
             .transpose()?
             .unwrap_or(0);
-        if lockfile_version > CURRENT_LOCKFILE_VERSION {
+        if lockfile_version > SKILLS_LOCKFILE_VERSION {
             bail!(
-                "unsupported lockfile version {lockfile_version}; this mise supports up to version {CURRENT_LOCKFILE_VERSION}"
+                "unsupported lockfile version {lockfile_version}; this mise supports up to version {SKILLS_LOCKFILE_VERSION}"
             );
         }
         let tools_table = table
@@ -798,6 +799,11 @@ pub const CURRENT_LOCKFILE_VERSION: u32 = 5;
 const FORGE_IDS_LOCKFILE_VERSION: u32 = 3;
 const PACKAGE_PROVENANCE_LOCKFILE_VERSION: u32 = 4;
 const PACKAGE_PINS_LOCKFILE_VERSION: u32 = 5;
+/// A lockfile that records declared skills is written as this revision, so that
+/// an older mise, which would drop them when it rewrites the file, refuses it
+/// instead. It is not a newer format: in memory such a lockfile is
+/// [`CURRENT_LOCKFILE_VERSION`], and one with no skills is written as that.
+const SKILLS_LOCKFILE_VERSION: u32 = 6;
 // Keep the dates format bumps entered mise here. An older format gets a
 // warning six calendar months after the first newer format was introduced.
 const LOCKFILE_VERSION_DATES: &[(u32, jiff::civil::Date)] = &[
@@ -1163,6 +1169,9 @@ pub struct Lockfile {
     /// is the reverse link that lets `mise lock` keep those entries current.
     #[serde(skip)]
     tool_stubs: BTreeSet<String>,
+    /// What each skill `[skills]` declares is locked to, by name.
+    #[serde(skip)]
+    skills: skills::LockedSkills,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1279,6 +1288,7 @@ impl Default for Lockfile {
             package_pin_conflicts: BTreeMap::new(),
             entry_lockfile_versions: BTreeMap::new(),
             tool_stubs: BTreeSet::new(),
+            skills: BTreeMap::new(),
         }
     }
 }
@@ -2645,6 +2655,156 @@ impl Lockfile {
         })
     }
 
+    /// Put back the entries `previous` holds for `short` that this lockfile no
+    /// longer has. For a tool whose new pin was withheld, this keeps what the
+    /// lockfile recorded, which generation dropped because the tool was still
+    /// selected. An entry is its version and options, the key the lockfile
+    /// keeps entries apart by, so a variant of a version that is still locked
+    /// with other options comes back too.
+    ///
+    /// The requests a previous entry is bound to come back with it, except
+    /// those this lockfile binds again, maybe to another version. They also
+    /// come back to an entry this lockfile still has: a request only a skipped
+    /// task makes can share a version with one this run locked.
+    ///
+    /// The platforms in `excluded` were left out on purpose (see
+    /// [`ExcludedPlatforms`]), so their records do not come back, and neither does an
+    /// entry that had nothing else. An entry still bound to a request the run did not
+    /// make, or bound to any request while a task file is skipped, comes back whole: that
+    /// request may need what the exclusion names.
+    pub fn restore_missing_versions(
+        &mut self,
+        previous: &Lockfile,
+        short: &str,
+        excluded: &ExcludedPlatforms,
+    ) {
+        let Some(entries) = previous.tools_for(short) else {
+            return;
+        };
+        let key = crate::toolset::install_state::state_short(short).into_owned();
+        let have = self.tools.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let present: BTreeSet<(String, BTreeMap<String, String>)> = have
+            .iter()
+            .map(|entry| (entry.version.clone(), entry.options.clone()))
+            .collect();
+        let rebound: BTreeSet<(String, BTreeMap<String, String>)> = have
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .specifiers
+                    .iter()
+                    .map(|specifier| (specifier.clone(), entry.options.clone()))
+            })
+            .collect();
+        for previous_entry in entries {
+            let mut entry = previous_entry.clone();
+            let was_bound = !entry.specifiers.is_empty();
+            entry
+                .specifiers
+                .retain(|specifier| !rebound.contains(&(specifier.clone(), entry.options.clone())));
+            // A request this run did not make, such as one only a skipped task makes, can share
+            // the entry with a request whose `os` option excludes a platform. Its own selector
+            // may still need that platform, so the exclusion leaves the entry whole. A request
+            // the run made either is bound again or excluded the entry on some platform. While
+            // a task file is skipped, a skipped task can make the same request as one the run
+            // made, with another `os`, and the entry does not record `os`, so a bound entry
+            // stays whole then too.
+            let unseen = (excluded.task_file_skipped && was_bound)
+                || entry
+                    .specifiers
+                    .iter()
+                    .any(|specifier| !excluded.made(&key, previous_entry, specifier));
+            let is_excluded =
+                |platform: &String| !unseen && excluded.excludes(&key, previous_entry, platform);
+            let recorded = entry.platforms.len() + entry.unsupported_platforms.len();
+            let platforms = std::mem::take(&mut entry.platforms)
+                .into_iter()
+                .filter(|(platform, _)| !is_excluded(platform))
+                .collect();
+            let unsupported = std::mem::take(&mut entry.unsupported_platforms)
+                .into_iter()
+                .filter(|platform| !is_excluded(platform))
+                .collect();
+            entry.platforms = platforms;
+            entry.unsupported_platforms = unsupported;
+            let left_out = recorded != entry.platforms.len() + entry.unsupported_platforms.len();
+            let is_present = present.contains(&(entry.version.clone(), entry.options.clone()));
+            // Every request this entry was bound to now resolves to another version, so no
+            // request needs it. Back with no specifiers it would read as a legacy entry, which
+            // lookups match by version prefix, so a version the run moved away from could be
+            // picked again.
+            if was_bound && entry.specifiers.is_empty() && !is_present {
+                continue;
+            }
+            if is_present {
+                let mut restored = BTreeMap::new();
+                if let Some(kept) = self.tools.get_mut(&key).and_then(|have| {
+                    have.iter_mut()
+                        .find(|kept| kept.version == entry.version && kept.options == entry.options)
+                }) {
+                    kept.specifiers.extend(entry.specifiers);
+                    // This run may have locked the entry for fewer platforms than the requests
+                    // it did not see use. The platforms it no longer records come back, with
+                    // their downloads or as found unsupported, and the ones it locked, or found
+                    // unsupported, stay as it left them. Only from the same backend, though: what
+                    // another backend downloaded, or found no build of, says nothing about this
+                    // one, and `mise lock --check` would take its marker as this backend's.
+                    if kept.backend != entry.backend {
+                        continue;
+                    }
+                    for (platform, info) in entry.platforms {
+                        if !kept.platforms.contains_key(&platform)
+                            && !kept.unsupported_platforms.contains(&platform)
+                        {
+                            kept.platforms.insert(platform.clone(), info.clone());
+                            restored.insert(platform, info);
+                        }
+                    }
+                    for platform in entry.unsupported_platforms {
+                        if !kept.platforms.contains_key(&platform) {
+                            kept.unsupported_platforms.insert(platform);
+                        }
+                    }
+                }
+                self.restore_conda_packages(previous, &restored);
+                continue;
+            }
+            // Generation wrote nothing for this version because its `os` option excludes every
+            // platform it had, as it would with the skipped task file read.
+            if left_out && entry.platforms.is_empty() && entry.unsupported_platforms.is_empty() {
+                continue;
+            }
+            self.restore_conda_packages(previous, &entry.platforms);
+            self.tools.entry(key.clone()).or_default().push(entry);
+        }
+    }
+
+    /// Generation dropped the shared package records that the conda_deps of `platforms`, an
+    /// entry's restored platforms, name along with them, so bring them back from `previous`.
+    /// Only the missing ones: a record this run wrote for the same package file was resolved
+    /// now, so it stays, and a different old one is reported rather than written over it.
+    fn restore_conda_packages(
+        &mut self,
+        previous: &Lockfile,
+        platforms: &BTreeMap<String, PlatformInfo>,
+    ) {
+        for (platform, info) in platforms {
+            for dep in info.conda_deps.iter().flatten() {
+                let Some(package) = previous.get_conda_package(platform, dep) else {
+                    continue;
+                };
+                match self.get_conda_package(platform, dep) {
+                    None => self.set_conda_package(platform, dep, package.clone()),
+                    Some(fresh) if fresh == package => {}
+                    Some(fresh) => warn!(
+                        "conda package {dep} for {platform} was locked from {} now and from {} before; keeping the new record",
+                        fresh.url, package.url
+                    ),
+                }
+            }
+        }
+    }
+
     /// Whether `short`'s entry at `version` records artifact data for any platform.
     pub fn has_platforms(&self, short: &str, version: &str) -> bool {
         self.tools_for(short).is_some_and(|entries| {
@@ -2771,7 +2931,7 @@ impl Lockfile {
         }
 
         let mut lockfile = Lockfile {
-            lockfile_version,
+            lockfile_version: lockfile_version.min(CURRENT_LOCKFILE_VERSION),
             generated_header_url,
             ..Default::default()
         };
@@ -2884,6 +3044,10 @@ impl Lockfile {
             bail!(
                 "Python dependency graphs require lockfile revision 2; run `mise lock --upgrade`"
             );
+        }
+
+        if let Some(locked) = table.remove("skills") {
+            lockfile.skills = skills::parse(locked)?;
         }
 
         if let Some(tool_stubs) = table.remove("tool-stubs") {
@@ -3040,11 +3204,21 @@ impl Lockfile {
             }
         }
 
-        if self.lockfile_version > 0 {
-            lockfile.insert(
-                "lockfile_version".to_string(),
-                i64::from(self.lockfile_version).into(),
+        let write_skills = !self.skills.is_empty() && self.can_record_skills();
+        if !self.skills.is_empty() && !write_skills {
+            warn!(
+                "locking skills requires lockfile revision {CURRENT_LOCKFILE_VERSION}; omitting them from revision {}. Run `mise lock --upgrade` to record them",
+                self.lockfile_version
             );
+        }
+
+        if self.lockfile_version > 0 {
+            let version = if write_skills {
+                SKILLS_LOCKFILE_VERSION
+            } else {
+                self.lockfile_version
+            };
+            lockfile.insert("lockfile_version".to_string(), i64::from(version).into());
         }
 
         if !self.tool_stubs.is_empty() {
@@ -3052,6 +3226,10 @@ impl Lockfile {
                 "tool-stubs".to_string(),
                 self.tool_stubs.iter().cloned().collect::<Vec<_>>().into(),
             );
+        }
+
+        if write_skills {
+            lockfile.insert("skills".to_string(), toml::Value::try_from(&self.skills)?);
         }
 
         // Write conda-packages section first (before tools for nicer ordering)
@@ -3760,6 +3938,30 @@ impl Lockfile {
         }
     }
 
+    /// Drops the embedded-aube dependency graph of `short@version` with `options` for
+    /// `backend`, and of a legacy entry of that version and options with no backend.
+    /// Other versions keep theirs, and so do variants with other options, such as one a
+    /// task file safe mode skipped still pins.
+    pub(crate) fn clear_aube_locks(
+        &mut self,
+        short: &str,
+        version: &str,
+        backend: &str,
+        options: &BTreeMap<String, String>,
+    ) {
+        let Some(entries) = self.tools_for_mut(short) else {
+            return;
+        };
+        entries
+            .iter_mut()
+            .filter(|entry| {
+                entry.version == version
+                    && &entry.options == options
+                    && entry.backend.as_deref().is_none_or(|b| b == backend)
+            })
+            .for_each(|entry| entry.aube = None);
+    }
+
     pub(crate) fn set_aube_lock(
         &mut self,
         short: &str,
@@ -4151,7 +4353,7 @@ pub fn lockfile_path_for_tool_stub(stub: &Path) -> Option<(PathBuf, bool)> {
 
 /// The project config whose lockfile a tool stub reads from (see
 /// [`lockfile_path_for_tool_stub`]), with its monorepo lockfile root.
-fn tool_stub_config(stub: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+pub fn tool_stub_config(stub: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let stub = resolve_tool_stub_path(stub)?;
     let monorepo_root = crate::config::monorepo_lockfile_root_from_dir(stub.parent()?);
     let dirs = file::all_dirs(stub.parent()?, &env::MISE_CEILING_PATHS).ok()?;
@@ -4164,9 +4366,43 @@ fn tool_stub_config(stub: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
                     && extract_env_from_config_path(path).is_none()
                     && !crate::config::is_global_config(path)
                     && !crate::config::is_system_config(path)
+                    // A config discovery ignores never loads, so it owns no lockfile: the
+                    // stub's is the next one that loads.
+                    && !crate::config::config_path_is_ignored(path, false)
             })
             .map(|config_path| (config_path, monorepo_root.clone()))
     })
+}
+
+/// The configs that must be trusted before a stub's lock data is written to the lockfile of
+/// `config_path` (from [`tool_stub_config`]): every base config that writes that lockfile.
+/// Those are `config_path`, the other base configs of its project (a `mise.toml` beside a
+/// `.mise.toml`), and when it shares its monorepo root's lockfile, the root's base configs.
+/// That holds for a stub at the root too, whose own config is one of them. A config that
+/// discovery ignores (see [`crate::config::config_path_is_ignored`]) is not one of them: it
+/// never loads, and the monorepo root is found without it.
+pub fn tool_stub_lockfile_owners(config_path: &Path, monorepo_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut owners = vec![config_path.to_path_buf()];
+    let (lockfile, _) = lockfile_path_for_config(config_path, monorepo_root);
+    let project = crate::config::config_file::config_root::spelled_project(config_path);
+    let mut dirs = vec![project.as_path()];
+    dirs.extend(monorepo_root.filter(|root| *root != project));
+    for dir in dirs {
+        for path in crate::config::config_paths_in_dir(dir) {
+            if !owners.contains(&path)
+                && path.extension().is_some_and(|ext| ext == "toml")
+                && !is_local_config(&path)
+                && extract_env_from_config_path(&path).is_none()
+                && !crate::config::is_global_config(&path)
+                && !crate::config::is_system_config(&path)
+                && !crate::config::config_path_is_ignored(&path, false)
+                && lockfile_path_for_config(&path, monorepo_root).0 == lockfile
+            {
+                owners.push(path);
+            }
+        }
+    }
+    owners
 }
 
 fn resolve_tool_stub_path(stub: &Path) -> Option<PathBuf> {
@@ -4400,11 +4636,15 @@ pub(crate) fn extract_env_from_config_path(path: &Path) -> Option<String> {
     // Does NOT match (returns None):
     // - mise.toml, .mise.toml, config.toml (base configs)
     // - mise.local.toml (local without env - filtered by "local" check)
-    let re = regex!(r"^(?:\.?mise|config)\.([^.]+)(?:\.local)?\.toml$");
-    re.captures(filename)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_string())
-        .filter(|s| s != "local")
+    //
+    // Split by hand: every command reads this for each config file, and compiling a regex for
+    // it cost more than the rest of finding the lockfiles.
+    let stem = filename.strip_suffix(".toml")?;
+    let stem = stem.strip_suffix(".local").unwrap_or(stem);
+    let env = ["mise.", ".mise.", "config."]
+        .iter()
+        .find_map(|prefix| stem.strip_prefix(prefix))?;
+    (!env.is_empty() && !env.contains('.') && env != "local").then(|| env.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4815,6 +5055,8 @@ fn merge_lockfile_preserving_root(root: &mut Lockfile, other: Lockfile) {
             }
         }
     }
+
+    skills::merge(&mut root.skills, other.skills);
 
     for (platform, packages) in other.conda_packages {
         let root_packages = root.conda_packages.entry(platform).or_default();
@@ -6503,6 +6745,95 @@ impl UnsupportedPlatforms {
     }
 }
 
+/// A platform record of one lockfile entry that `mise lock` left out on purpose, because the
+/// `os` option of the request that entry is for excludes it. The entry is the tool's key, its
+/// version, backend and options, so a request for the same version from another backend, or
+/// with other options, is not affected. `specifier` is the request's version, as the entry
+/// records it among its specifiers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExcludedPlatform {
+    pub tool: String,
+    pub version: String,
+    pub backend: String,
+    pub options: BTreeMap<String, String>,
+    pub platform: String,
+    pub specifier: String,
+}
+
+/// The [`ExcludedPlatform`]s of a run. Generation drops their records, so restoring what a
+/// skipped task file may still use must not bring them back. Only a record an exclusion
+/// matches without doubt stays out: a stale row costs a rewrite on the next `mise lock` that
+/// skips nothing, while a lost pin breaks a locked install.
+///
+/// | previous entry | matches an exclusion of the same tool, version and platform |
+/// |---|---|
+/// | names a backend | with the same backend and options |
+/// | names no backend (legacy), has options | with the same options |
+/// | legacy, with no options | with no options, unless a task file was skipped |
+/// | bound to a request the run did not make | never |
+/// | bound to any request, while a task file is skipped | never |
+///
+/// A legacy entry with no options may have been written before options were recorded, so its
+/// options say nothing about which request it is for. While a task file is skipped, the
+/// requests its tasks make are not seen, and such an entry may be one of theirs.
+#[derive(Debug, Clone, Default)]
+pub struct ExcludedPlatforms {
+    records: BTreeSet<ExcludedPlatform>,
+    task_file_skipped: bool,
+}
+
+impl ExcludedPlatforms {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, record: ExcludedPlatform) {
+        self.records.insert(record);
+    }
+
+    /// Records that safe mode skipped a task file, so the requests its tasks make were not
+    /// seen.
+    pub fn set_task_file_skipped(&mut self, skipped: bool) {
+        self.task_file_skipped = skipped;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ExcludedPlatform> {
+        self.records.iter()
+    }
+
+    /// Whether `platform` of `entry`, a previous entry of `tool`, is excluded.
+    fn excludes(&self, tool: &str, entry: &LockfileTool, platform: &str) -> bool {
+        if entry.backend.is_none() && entry.options.is_empty() && self.task_file_skipped {
+            return false;
+        }
+        self.records_for(tool, entry)
+            .any(|record| record.platform == platform)
+    }
+
+    /// Whether a request for `specifier` that excludes some platform of `entry`, a previous
+    /// entry of `tool`, was made by this run.
+    fn made(&self, tool: &str, entry: &LockfileTool, specifier: &str) -> bool {
+        self.records_for(tool, entry)
+            .any(|record| record.specifier == specifier)
+    }
+
+    fn records_for<'a>(
+        &'a self,
+        tool: &'a str,
+        entry: &'a LockfileTool,
+    ) -> impl Iterator<Item = &'a ExcludedPlatform> {
+        self.records.iter().filter(move |e| {
+            e.tool == tool
+                && e.version == entry.version
+                && e.options == entry.options
+                && entry
+                    .backend
+                    .as_ref()
+                    .is_none_or(|backend| *backend == e.backend)
+        })
+    }
+}
+
 pub type LockResolutionResult = (
     String,
     String,
@@ -8050,6 +8381,56 @@ pub(crate) fn get_locked_version(
             }
         }
         Ok(None)
+    };
+
+    // Before 2026.12.3 a `pipx:` backend got none of the registry's default
+    // options, so its entries were recorded without them. Such a pin still
+    // names its version; what was resolved for it without the defaults does not
+    // apply anymore.
+    remove_by!("2027.12.0", "pipx-lock-without-registry-options");
+    let recorded_without_defaults = |tool: &LockfileTool| -> Result<_> {
+        if !tool
+            .backend
+            .as_deref()
+            .is_some_and(|full| full.starts_with("pipx:"))
+        {
+            return Ok(None);
+        }
+        let (Some((options, _)), Some(backend)) = (binding_options(tool)?, backend) else {
+            return Ok(None);
+        };
+        let without = backend.lockfile_options(&request.without_registry_options(), target)?;
+        Ok((tool.options == without && without != options).then_some(options))
+    };
+    let adopt_defaults = |lockfile: &Lockfile| -> Result<Option<Lockfile>> {
+        let mut adopted = Vec::new();
+        for (index, tool) in lockfile.tools_for(short).into_iter().flatten().enumerate() {
+            if let Some(options) = recorded_without_defaults(tool)? {
+                adopted.push((index, options));
+            }
+        }
+        if adopted.is_empty() {
+            return Ok(None);
+        }
+        let mut lockfile = lockfile.clone();
+        if let Some(tools) = lockfile.tools_for_mut(short) {
+            for (index, options) in adopted {
+                let mut tool = lockfile_tool_with_request_options(&tools[index], &options);
+                tool.uv = None;
+                tools[index] = tool;
+            }
+        }
+        Ok(Some(lockfile))
+    };
+    // Only a miss looks again, so an entry with the defaults always wins.
+    let lookup = |lockfile: &Lockfile| -> Result<Option<LockfileTool>> {
+        if let Some(found) = lookup(lockfile)? {
+            return Ok(Some(found));
+        }
+        match adopt_defaults(lockfile)? {
+            Some(adopted) => lookup(&adopted),
+            None => Ok(None),
+        }
     };
 
     match lookup(lockfile.as_ref()) {

@@ -15,15 +15,56 @@ retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" 
 filter = 'package(mise-cache-core) & test(tests::retries_wait_for_retry_after)'
 slow-timeout = { period = "1s", terminate-after = 3 }
 
-# The first of these reads every Rust source file in the repository and the
-# second parses three lists of a few megabytes under a counting allocator, so
-# their cost grows with the source tree and with the size of those lists. Both
-# take about 0.9s on the dedicated CI runner with nothing else running, which
-# leaves no margin under the ordinary ceiling once other tests share the CPUs.
+# This test lets a health check time out, then waits 1.5s to prove the child the
+# check started (which writes a marker after 1s) was stopped with it. That wait
+# is the point of the test, so it runs past the ordinary ceiling by design.
+[[profile.default.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 3 }
+
+# The first of these reads every Rust source file in the repository, the
+# second parses three lists of a few megabytes under a counting allocator, and
+# the third parses a body of `MAX_JSON_VALUES` numbers three times, so their
+# cost grows with the source tree, the size of those lists and that limit. They
+# take 0.8-0.9s on the dedicated CI runner, which leaves no margin under the
+# ordinary ceiling once other tests share the CPUs.
 # That holds for every profile, since they all run tests at the same time.
 [[profile.default.overrides]]
-filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list)'
+filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list) | test(backend::version_list::tests::test_expressions_bound_json_nested_in_the_body)'
 slow-timeout = { period = "500ms", terminate-after = 4 }
+
+# This test writes and runs twelve wrapper scripts, one per combination of
+# hostile install directory and executable name. Most of its time is the first
+# launch of each newly written executable, which macOS checks before it runs, so
+# it takes ~0.9s on the macOS runner, against the ordinary 1s ceiling.
+[[profile.default.overrides]]
+filter = 'test(backend::gem::tests::unix_wrapper_quotes_paths_with_shell_metacharacters)'
+slow-timeout = { period = "500ms", terminate-after = 4 }
+
+# These tests send JSON with more values than `mise_util::http::MAX_JSON_VALUES`
+# allows. That limit is lower only under `cfg(test)` in mise-util itself, which
+# does not reach mise-util when it is built as a dependency of mise, so here
+# they build and scan the full 4,000,000-value document. The version_list test
+# that does the same three times is in the override above, which comes first.
+[[profile.default.overrides]]
+filter = 'test(backend::static_helpers::tests::test_eval_checksum_expr_bounds_json_nested_in_the_body) | test(backend::expr_env::tests::rejects_a_large_document_nested_in_a_small_body)'
+slow-timeout = { period = "1s", terminate-after = 3 }
+
+# This test lets a health check time out after 0.2s and then waits 1.5s to see
+# that the check's child died with it, so it takes 1.7s by design.
+[[profile.default.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 4 }
+
+# This oracle runs the real `mise run` on dozens of generated task graphs, so
+# it takes several seconds. It also checks scheduling that used to depend on
+# timing: a retry could pass a run that the first attempt caught failing, so
+# it is never retried. The generated test starts no case after 200s of its
+# 300s, so a hung case (60s to time out, 10s to stop) is still reported.
+[[profile.default.overrides]]
+filter = 'binary(task_order_oracle)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+retries = 0
 
 [profile.ci]
 inherits = "default"
@@ -90,12 +131,50 @@ slow-timeout = { period = "2s", terminate-after = 4 }
 filter = 'package(mise-system-packages) & test(brew::source::tests::shim_virtualenv_install_with_resources)'
 slow-timeout = { period = "5s", terminate-after = 4 }
 
+# Each of these runs a few new executables: a generated gem wrapper script, the
+# brew shim walking a fake post-install, and a child whose pipes outlive its
+# deadline. On the self-hosted Mac minis every first exec of a new file is
+# checked by macOS (about 25ms each, against 4ms for a repeat), so they take
+# 0.15-0.3s on the Namespace runner but sometimes pass 1s on the Mac minis.
+[[profile.ci.overrides]]
+filter = '(package(mise) & test(backend::gem::tests::unix_wrapper_quotes_paths_with_shell_metacharacters)) | (package(mise-system-packages) & test(brew::source::tests::shim_skips_macho_calls_in_post_install)) | (package(mise-util) & test(cmd::tests::test_cmd_line_runner_execute_hashes_async_ignores_late_deadline_when_pipes_closed))'
+slow-timeout = { period = "500ms", terminate-after = 4 }
+
 # These macOS tests write preferences through cfprefsd and then wait for it to
 # write the plist to disk, which it does shortly after the write returns. Give
 # the wait a real budget instead of racing the one-second ceiling.
 [[profile.ci.overrides]]
 filter = '(package(mise-system) & test(/^defaults::tests::test_(sandboxed_round_trip_writes_container|host_uuid_names_core_foundation_byhost_files)$/))'
 slow-timeout = { period = "1s", terminate-after = 3 }
+
+# This test waits out a 200ms health-check timeout and then 1.5s to see that the
+# check's child died with it, so it takes ~1.7s on any host.
+[[profile.ci.overrides]]
+filter = 'package(mise-system) & test(remote_rollout::tests::a_timed_out_check_stops_its_children)'
+slow-timeout = { period = "1s", terminate-after = 4 }
+
+# Trusted unit-macos jobs normally run on the self-hosted Mac minis (label
+# jdx-mac-trusted-v1), three jobs to a Mac. macOS scans every new executable
+# before its first run, and tests that write and run their own scripts or
+# binaries wait for that scan. When the other jobs on the Mac are building,
+# the scans queue up and a burst of tests that take a few milliseconds on the
+# Namespace runner all pass 1s together, a different set each run. Give every
+# test 2s there. The per-test budgets inherited from `ci` are all 2s or more,
+# so they still apply, and the Namespace runner keeps the strict 1s ceiling.
+[profile.ci-self-hosted-mac]
+inherits = "ci"
+# Several runners share this host. Do not let each nextest process claim
+# every core while the other jobs are compiling or launching test processes.
+test-threads = 3
+slow-timeout = { period = "500ms", terminate-after = 4 }
+
+# These two are pure CPU work (one reads every Rust source file, the other
+# parses lists a few megabytes long) and take 0.8-0.9s on the Namespace runner.
+# On a Mac mini where the other runners are building at the same time, they
+# have passed the 2s ceiling above (jdx-mini-m4, 2026-11-29).
+[[profile.ci-self-hosted-mac.overrides]]
+filter = 'test(errors::docs_reference::quoted_messages_are_in_the_source) | test(backend::asset_matcher::tests::test_checksum_list_parsing_does_not_copy_the_list)'
+slow-timeout = { period = "1s", terminate-after = 4 }
 
 # unit-macos runs on two very different machines: a dedicated Namespace runner
 # for trusted pushes and PRs, and a shared GitHub-hosted `macos-14` for everyone

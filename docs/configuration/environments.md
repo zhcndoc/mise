@@ -51,7 +51,7 @@ mise -E production config                           # list the loaded files
 env = ["development"]
 ```
 
-使用不提交到仓库的 `.miserc.local.toml` 保存个人选择，用 `~/.config/mise/miserc.local.toml` 配置单台机器。项目中的 `.miserc.toml` 选定环境后，只会加载项目文件。若还要加载 `~/.config/mise/config.<env>.toml`，请通过 `-E`、`MISE_ENV` 或 `~/.config/mise/miserc.toml` 选择环境。完整的文件位置和合并方式见 [`.miserc.toml`](/configuration.html#miserc)。
+个人选择请写在不提交的 `.miserc.local.toml` 中，单台机器的选择请写在 `~/.config/mise/miserc.local.toml` 中。项目的 `.miserc.toml` 选中的环境会同时加载 `~/.config/mise/config.<env>.toml` 和项目自身的文件。有关所有位置以及文件的合并方式，见 [`.miserc.toml`](/configuration.html#miserc)。
 
 ### 为环境组命名 {#env-sets}
 
@@ -133,6 +133,8 @@ mise/conf.d/tools.local.toml              # always loaded, usually gitignored
 mise/conf.d/tools.development.toml        # MISE_ENV=development
 mise/conf.d/tools.development.local.toml  # MISE_ENV=development, usually gitignored
 ```
+
+各类片段与目录中同类文件处于相同的加载阶段，因此 `tools.local.toml` 与 `config.local.toml` 一同加载：它覆盖 `tools.toml`、`config.toml` 和 `tools.development.toml`，但不会覆盖 `tools.development.local.toml`。未启用 `env_conf_d` 时，各片段在目录自己的配置前按字母顺序加载，因此 `tools.toml` 会覆盖 `tools.local.toml`。
 
 Because this setting controls config discovery, set it in `miserc.toml` or the
 environment; in `mise.toml` it is too late. To keep the old behavior without the

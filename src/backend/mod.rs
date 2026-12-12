@@ -999,6 +999,14 @@ pub fn removed_backend_error(short: &str) -> Option<String> {
     ))
 }
 
+/// [`Backend::platform_unsupported_reason`] for the backend `full` of the tool
+/// `short`.
+pub async fn platform_unsupported_reason(short: &str, full: &str, version: &str) -> Option<String> {
+    arg_to_backend(BackendArg::new(short.to_string(), Some(full.to_string())))?
+        .platform_unsupported_reason(version)
+        .await
+}
+
 pub fn arg_to_backend(ba: BackendArg) -> Option<ABackend> {
     // `asdf:` selects a backend and names no tool in it. The plugin types assert a name.
     if ba.tool_name.trim().is_empty() {
@@ -1045,9 +1053,14 @@ pub(crate) fn install_time_option_keys_for_type(backend_type: &BackendType) -> V
     match backend_type {
         BackendType::Http => http::install_time_option_keys(),
         BackendType::S3 => s3::install_time_option_keys(),
-        BackendType::Github | BackendType::Gitlab | BackendType::Forgejo => {
-            github::install_time_option_keys()
+        BackendType::Github => {
+            let mut keys = github::install_time_option_keys();
+            // Not part of the artifact's identity, but a requirement removed
+            // from config must not come back from cached install options.
+            keys.push("attestations_since".into());
+            keys
         }
+        BackendType::Gitlab | BackendType::Forgejo => github::install_time_option_keys(),
         BackendType::Cargo => cargo::install_time_option_keys(),
         BackendType::Go => go::install_time_option_keys(),
         BackendType::Npm => npm::install_time_option_keys(),
@@ -1537,7 +1550,16 @@ pub(crate) fn which_in_path_value_no_shims_spawnable(
     bin: &str,
     path: &std::ffi::OsStr,
 ) -> Option<PathBuf> {
-    let dirs = std::env::split_paths(path)
+    which_in_dirs_no_shims_spawnable(bin, std::env::split_paths(path))
+}
+
+/// [`which_no_shims_spawnable`] over explicit directories, in order.
+pub(crate) fn which_in_dirs_no_shims_spawnable(
+    bin: &str,
+    dirs: impl IntoIterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let dirs = dirs
+        .into_iter()
         .filter(|p| !file::is_mise_dispatch_dir(p))
         .collect::<Vec<_>>();
     which_in_dirs(dirs, bin, true)
@@ -6677,6 +6699,16 @@ pub trait Backend: Debug + Send + Sync {
         _tv: &ToolVersion,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Why this backend cannot install `version` on the current platform, when
+    /// that is known without downloading anything. Asked before recommending
+    /// or moving a tool to this backend.
+    ///
+    /// As with [`Self::verify_install_feasible`], the default says nothing: `None`
+    /// is not a claim that the install would work.
+    async fn platform_unsupported_reason(&self, _version: &str) -> Option<String> {
+        None
     }
 
     /// Finalize backend-specific install identity before the generic installer

@@ -294,7 +294,12 @@ fn expand_group(
     // a table that leaves `root` out deploys the directory named after the
     // group, as a selected name with no table does
     let root = group_root(group.root.as_deref().unwrap_or(name));
-    let target_raw = group.target.unwrap_or_else(|| "~".to_string());
+    // a template target is rendered as a variant's is, so the tree, its
+    // entries, and what the group records all use the rendered directory
+    let target_raw = match group.target {
+        Some(target) => files::render_group_target(&target, origin)?,
+        None => "~".to_string(),
+    };
     let target = files::resolve_target_arg(&target_raw);
     if mode == FileMode::Symlink && !group.entries.is_empty() {
         bail!("entries need a mode that walks the tree (symlink-each or copy)");
@@ -1417,7 +1422,7 @@ fn remove_no_follow(root: &Path, target: &Path) -> Result<()> {
 }
 
 /// Remove empty directories from `dir` up to, but not including, `root`,
-/// and never the home directory. Under a root that records the directories
+/// and never the home directory (`~` or the user's own). Under a root that records the directories
 /// mise created there, only those go: an empty one of the user's stays.
 fn remove_empty_dirs(dir: &Path, root: &Path, created: &CreatedDirs) -> Result<()> {
     let mut removed = vec![];
@@ -1425,6 +1430,7 @@ fn remove_empty_dirs(dir: &Path, root: &Path, created: &CreatedDirs) -> Result<(
     while let Some(d) = dir {
         if d == root
             || !d.starts_with(root)
+            || d == *dirs::TILDE_HOME
             || d == *dirs::HOME
             || !created.may_remove(root, d)
             || !d.is_dir()

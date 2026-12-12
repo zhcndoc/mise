@@ -607,6 +607,10 @@ fn range_not_satisfiable_response() -> &'static str {
         "\r\n"
     )
 }
+/// What GitHub's release-asset CDN sends when a signed redirect has lapsed.
+fn jwt_expired_response() -> &'static str {
+    "HTTP/1.1 618 \r\nContent-Length: 11\r\nConnection: close\r\n\r\njwt:expired"
+}
 fn bad_gateway_response() -> &'static str {
     "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 }
@@ -1409,4 +1413,49 @@ fn a_new_folder_is_claimed_after_the_staging_root_is_cleared() {
     tempfile::tempdir_in(&second).unwrap();
 
     slot.take().unwrap().remove();
+}
+
+// Installs of the same URL share its staged download. Another install keeps
+// it locked until the file is in the store or in place, and a download waits
+// for that instead of writing over it or taking it away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_linked_download_waits_while_its_staged_file_is_in_use() {
+    let _settings = set_test_http_retries(0);
+    let cache = tempfile::tempdir().unwrap();
+    *cas::TEST_ROOT.lock().unwrap() = Some(cache.path().to_path_buf());
+    // Without a validator the staged file is placed and removed; with one it
+    // is moved into the store.
+    for (response, body) in [
+        (ok_response(), &b"OK"[..]),
+        (cacheable_download_response(), &b"hello"[..]),
+    ] {
+        let (port, count) = spawn_canned_server(vec![response]).await;
+        let url = format!("http://127.0.0.1:{port}/artifact.bin");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("artifact.bin");
+        let request_hash = download_request_hash(&Url::parse(&url).unwrap(), &HeaderMap::new());
+        let staging = cas::staging_path(&request_hash, "artifact.bin").unwrap();
+        let in_use = crate::lock_file::LockFile::new(&staging).lock().unwrap();
+
+        let client = Client::new(Duration::from_secs(5), ClientKind::Http).unwrap();
+        let download = {
+            let dest = dest.clone();
+            tokio::spawn(async move {
+                client
+                    .download_file_linked(&url, &dest, &HeaderMap::new(), None, None)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!download.is_finished());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        drop(in_use);
+        download.await.unwrap().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // The lock is free again once the file is in place.
+        drop(crate::lock_file::LockFile::new(&staging).lock().unwrap());
+    }
+
+    *cas::TEST_ROOT.lock().unwrap() = None;
 }

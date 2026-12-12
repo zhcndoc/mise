@@ -16,7 +16,8 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
             .and_then(super::super::api::github_raw_base)
     {
         let url = format!("{raw_base}/api/cask/{name}.json");
-        match fetch_cask_url(name, &url, Some(normalize_cask_raw_base(raw_base)), false).await {
+        let raw_base = Some(normalize_cask_raw_base(raw_base));
+        match fetch_tap_cask_url(("", ""), req.tap_url.as_deref(), name, &url, raw_base).await {
             Ok(cask) => return Ok(cask),
             Err(err) => debug!(
                 "brew-cask: {name} unavailable in parent tap metadata ({err}); falling back to official metadata"
@@ -65,7 +66,21 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
             Some(HOMEBREW_CASK_RAW.to_string()),
         ),
     };
-    match fetch_cask_url(requested_token, &url, raw_base.clone(), official_api).await {
+    let fetched = match tap_name {
+        Some((owner, tap, _)) if owner != "homebrew" || tap != "cask" => {
+            let tap_url = req.tap_url.as_deref();
+            fetch_tap_cask_url(
+                (owner, tap),
+                tap_url,
+                requested_token,
+                &url,
+                raw_base.clone(),
+            )
+            .await
+        }
+        _ => fetch_cask_url(requested_token, &url, raw_base.clone(), official_api).await,
+    };
+    match fetched {
         Ok(cask) => Ok(cask),
         Err(api_err) => {
             let (owner, tap) = match tap_name {
@@ -96,6 +111,27 @@ pub(super) async fn fetch_cask(req: &PackageRequest, provision_ruby: bool) -> Re
             Ok(cask)
         }
     }
+}
+
+/// A tap's published cask metadata at `url`, which names the tap's `HEAD`.
+/// A tap that had none at its current head is not asked again until it moves;
+/// see [`super::super::tap::published_metadata_url`]. `(owner, tap)` is empty
+/// when `tap_url` names the repository.
+async fn fetch_tap_cask_url(
+    (owner, tap): (&str, &str),
+    tap_url: Option<&str>,
+    requested_token: &str,
+    url: &str,
+    raw_base: Option<String>,
+) -> Result<Cask> {
+    use super::super::tap;
+    let probe = tap::published_metadata_url(owner, tap, tap_url, url).await;
+    let Some(probe_url) = &probe.url else {
+        bail!("the tap publishes no API metadata for '{requested_token}'");
+    };
+    let fetched = fetch_cask_url(requested_token, probe_url, raw_base, false).await;
+    tap::remember_no_published_metadata(&probe, url, fetched.as_ref().err());
+    fetched
 }
 
 pub(super) fn normalize_cask_raw_base(mut raw_base: String) -> String {
@@ -308,6 +344,9 @@ pub(super) async fn fetch_archive(cask: &Cask, pr: Option<&dyn SingleReport>) ->
         cask.token, cask.version
     ));
     if !archive.exists() {
+        if let Some(pr) = pr {
+            pr.set_message(format!("download {filename}"));
+        }
         HTTP.download_file(&cask.url, &archive, pr).await?;
         // Strip macOS quarantine so it doesn't propagate into extracted/copied artifacts.
         let _ = std::process::Command::new("xattr")
@@ -319,7 +358,14 @@ pub(super) async fn fetch_archive(cask: &Cask, pr: Option<&dyn SingleReport>) ->
     }
     match cask.sha256.as_deref() {
         Some("no_check") => {}
-        Some(sha256) => hash::ensure_checksum(&archive, sha256, pr, "sha256")?,
+        Some(sha256) => {
+            if let Some(pr) = pr {
+                pr.set_message(format!("checksum {filename}"));
+                // The download left the position at the full size.
+                pr.set_position(0);
+            }
+            hash::ensure_checksum(&archive, sha256, pr, "sha256")?
+        }
         None => bail!(
             "{}:{}: no sha256 to verify the download against",
             cask.label(),
@@ -335,14 +381,25 @@ pub(super) fn extract_archive(
     pr: Option<&dyn SingleReport>,
 ) -> Result<PathBuf> {
     let extract_dir = cask_staging_dir(cask, "cask-extract");
-    file::remove_all(&extract_dir)?;
-    file::create_dir_all(&extract_dir)?;
+    extract_archive_into(cask, archive, &extract_dir, pr)?;
+    Ok(extract_dir)
+}
+
+/// Extracts `archive` into `extract_dir`, replacing whatever was there.
+pub(super) fn extract_archive_into(
+    cask: &Cask,
+    archive: &Path,
+    extract_dir: &Path,
+    pr: Option<&dyn SingleReport>,
+) -> Result<()> {
+    file::remove_all(extract_dir)?;
+    file::create_dir_all(extract_dir)?;
     let filename = archive
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or_default();
     if is_dmg_archive(archive, filename)? {
-        file::un_dmg(archive, &extract_dir)?;
+        file::un_dmg(archive, extract_dir, pr)?;
     } else {
         let format = ExtractionFormat::detect(archive, filename)?;
         if format == ExtractionFormat::Raw {
@@ -366,7 +423,7 @@ pub(super) fn extract_archive(
         } else {
             file::extract_archive(
                 archive,
-                &extract_dir,
+                extract_dir,
                 format,
                 &ExtractOptions {
                     pr,
@@ -375,8 +432,45 @@ pub(super) fn extract_archive(
             )?;
         }
     }
-    extract_nested_cask_archives(&extract_dir, pr)?;
-    Ok(extract_dir)
+    extract_nested_cask_archives(extract_dir, pr)?;
+    clear_shared_write_bits(extract_dir)?;
+    Ok(())
+}
+
+/// Clears the group and other write bits on everything under `root`, which
+/// mise just extracted. Some vendors ship archives with world-writable entries
+/// (WhatsApp's zip stores its directories as 777), and installing those modes
+/// as-is lets any local process modify the app, and makes mise's own trusted
+/// directory checks refuse to read the bundle on the next upgrade. Clearing
+/// write bits does not change a code signature. Symlinks are skipped: their
+/// mode is not used, and changing it would follow the link.
+#[cfg(unix)]
+pub(super) fn clear_shared_write_bits(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry?;
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o022 != 0 {
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(mode & !0o022))
+                .wrap_err_with(|| {
+                    format!(
+                        "brew-cask: cannot clear write bits on {}",
+                        entry.path().display()
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn clear_shared_write_bits(_root: &Path) -> Result<()> {
+    Ok(())
 }
 
 pub(super) fn extract_nested_cask_archives(
@@ -454,7 +548,7 @@ pub(super) fn extract_nested_cask_archive(
     pr: Option<&dyn SingleReport>,
 ) -> Result<()> {
     if is_dmg_archive(archive, filename)? {
-        file::un_dmg(archive, extract_dir)
+        file::un_dmg(archive, extract_dir, pr)
     } else {
         file::extract_archive(
             archive,

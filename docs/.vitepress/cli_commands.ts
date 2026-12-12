@@ -40,6 +40,9 @@ export const commands: { [key: string]: Command } = {
   bootstrap: {
     hide: false,
     subcommands: {
+      "__account-tools-plan": {
+        hide: true,
+      },
       "__apply-account-plan": {
         hide: true,
       },
@@ -52,10 +55,19 @@ export const commands: { [key: string]: Command } = {
       "__apply-system-plan": {
         hide: true,
       },
+      "__as-user": {
+        hide: true,
+      },
       "__inspect-firewall-plan": {
         hide: true,
       },
       "__inspect-system-files": {
+        hide: true,
+      },
+      "__install-command-line-tools": {
+        hide: true,
+      },
+      "__read-authorized-keys": {
         hide: true,
       },
       "__service-exec": {
@@ -237,6 +249,17 @@ export const commands: { [key: string]: Command } = {
       macos: {
         hide: false,
         subcommands: {
+          "command-line-tools": {
+            hide: false,
+            subcommands: {
+              apply: {
+                hide: false,
+              },
+              status: {
+                hide: false,
+              },
+            },
+          },
           defaults: {
             hide: false,
             subcommands: {
@@ -249,6 +272,17 @@ export const commands: { [key: string]: Command } = {
             },
           },
           "launchd-agents": {
+            hide: false,
+            subcommands: {
+              apply: {
+                hide: false,
+              },
+              status: {
+                hide: false,
+              },
+            },
+          },
+          "launchd-daemons": {
             hide: false,
             subcommands: {
               apply: {
@@ -337,8 +371,33 @@ export const commands: { [key: string]: Command } = {
           },
         },
       },
+      pull: {
+        hide: false,
+        subcommands: {
+          install: {
+            hide: false,
+          },
+          run: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+          uninstall: {
+            hide: false,
+          },
+        },
+      },
       remote: {
         hide: false,
+        subcommands: {
+          exec: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+        },
       },
       repos: {
         hide: false,
@@ -380,6 +439,17 @@ export const commands: { [key: string]: Command } = {
         },
       },
       settings: {
+        hide: false,
+        subcommands: {
+          apply: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+        },
+      },
+      ssh: {
         hide: false,
         subcommands: {
           apply: {
@@ -463,6 +533,9 @@ export const commands: { [key: string]: Command } = {
   daemons: {
     hide: false,
     subcommands: {
+      __container: {
+        hide: true,
+      },
       __init: {
         hide: true,
       },
@@ -902,10 +975,16 @@ export const commands: { [key: string]: Command } = {
   skills: {
     hide: false,
     subcommands: {
+      add: {
+        hide: false,
+      },
       ls: {
         hide: false,
       },
       sync: {
+        hide: false,
+      },
+      upgrade: {
         hide: false,
       },
     },

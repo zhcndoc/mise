@@ -59,6 +59,8 @@ fn raise_nofile_limit() {
 fn main() -> ExitCode {
     #[cfg(unix)]
     raise_nofile_limit();
+    // First, while this is the only thread and before any command lookup has read it.
+    env::default_missing_pathext();
     cli::register_frontend();
     register_util_hooks();
     // Same reason, different caller: `self-replace` spawns a copy of this binary under a generated
@@ -91,6 +93,8 @@ fn main() -> ExitCode {
     if cli::Cli::exit_early_for_unchanged_hook_env(&early_args) {
         return ExitCode::SUCCESS;
     }
+    #[cfg(unix)]
+    cli::Cli::replay_command_wrapper(&early_args);
     let nprocs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or_default();

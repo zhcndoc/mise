@@ -13,20 +13,25 @@ use crate::toolset::{ToolVersion, ToolVersionOptions};
 use crate::{backend::Backend, dirs, parallel};
 use crate::{file, hash};
 use async_trait::async_trait;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, WrapErr};
-use http::Extensions;
+use http::header::{AUTHORIZATION, HeaderValue};
+use http::{Extensions, StatusCode};
 use itertools::Itertools;
+use mise_util::untrusted_hosts::{current_tool_scope, in_tool_scope};
 use rattler::install::{InstallDriver, InstallOptions, PythonInfo, link_package};
 use rattler_conda_types::package::{
     IndexJson, LinkJson, NoArchLinks, PackageFile, PathType, PathsJson, PythonEntryPoints,
 };
 use rattler_conda_types::{
-    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, PackageRecord, ParseStrictness,
-    RepoDataRecord, Subdir as CondaPlatform, prefix::Prefix, prefix_record::PathsEntry,
+    Channel, ChannelConfig, GenericVirtualPackage, MatchSpec, Matches, PackageRecord,
+    ParseStrictness, RepoDataRecord, Subdir as CondaPlatform, prefix::Prefix,
+    prefix_record::PathsEntry,
 };
 use rattler_repodata_gateway::{Gateway, RepoData};
 use rattler_solve::{
-    ChannelPriority, SolveStrategy, SolverImpl, SolverTask, resolvo::Solver as ResolvoSolver,
+    ChannelPriority, RepoDataIter, SolveError, SolveStrategy, SolverImpl, SolverTask,
+    resolvo::Solver as ResolvoSolver,
 };
 use rattler_virtual_packages::{VirtualPackageOverrides, VirtualPackages};
 use reqwest_middleware::{ClientBuilder as MiddlewareClientBuilder, Middleware, Next};
@@ -38,7 +43,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
-use versions::Versioning;
 
 /// Where rattler links the files of a package whose path an earlier package already owns,
 /// as `__clobbers__/<package name>/<path>` (its `CLOBBERS_DIR_NAME`, which is not exported).
@@ -72,6 +76,12 @@ impl PartialEq for CondaPackageInfo {
     }
 }
 
+/// A package linked into the prefix: what it is and the files it put there.
+struct InstalledPackage {
+    index: IndexJson,
+    paths: Vec<PathsEntry>,
+}
+
 #[derive(Debug)]
 pub(crate) struct CondaBackend {
     ba: Arc<BackendArg>,
@@ -82,10 +92,16 @@ struct CondaOptions<'a> {
     values: BackendOptions<'a>,
 }
 
+/// Does for rattler's repodata requests what [`crate::http::Client`] does for mise's
+/// own: applies `url_replacements`, then netrc.
 #[derive(Debug)]
-struct UrlReplacementMiddleware;
+struct HttpPolicyMiddleware {
+    /// The safe mode scope of the tool the gateway was made for. rattler fetches on
+    /// tasks it spawns, which the scope does not pass to.
+    tool_scope: Option<bool>,
+}
 
-/// A `url_replacements` rewrite that [`UrlReplacementMiddleware`] refused to send.
+/// A `url_replacements` rewrite that [`HttpPolicyMiddleware`] refused to send.
 ///
 /// `reqwest_middleware` wants a `std::error::Error`, which `eyre::Report` is not.
 #[derive(Debug, thiserror::Error)]
@@ -111,18 +127,76 @@ fn rewrite_request_url(
     Ok(())
 }
 
+/// Add the netrc login for the URL `request` goes to, which
+/// [`rewrite_request_url`] may have moved from `original`. Returns the request as it
+/// was when a login was added, to send if the server rejects that login.
+fn add_netrc_login(
+    request: &mut reqwest::Request,
+    original: &url::Url,
+) -> Result<Option<reqwest::Request>> {
+    let url = request.url().clone();
+    let headers = crate::http::with_netrc_fallback(request.headers().clone(), original, &url)?;
+    if headers.get(AUTHORIZATION) == request.headers().get(AUTHORIZATION) {
+        return Ok(None);
+    }
+    let anonymous = request.try_clone();
+    *request.headers_mut() = headers;
+    Ok(anonymous)
+}
+
+/// Send the login in the request's URL, such as one a `url_replacements` rule wrote,
+/// unless the request already has an `Authorization` header. reqwest reads a URL's
+/// login only when it builds a request, so one a rewrite added would not be sent.
+fn add_url_login(request: &mut reqwest::Request) -> Result<()> {
+    let url = request.url();
+    if request.headers().contains_key(AUTHORIZATION)
+        || (url.username().is_empty() && url.password().is_none())
+    {
+        return Ok(());
+    }
+    let decode = |part: &str| urlencoding::decode(part).map(Cow::into_owned);
+    let login = format!(
+        "{}:{}",
+        decode(url.username())?,
+        decode(url.password().unwrap_or_default())?
+    );
+    let mut value = HeaderValue::from_str(&format!("Basic {}", BASE64_STANDARD.encode(login)))?;
+    value.set_sensitive(true);
+    request.headers_mut().insert(AUTHORIZATION, value);
+    Ok(())
+}
+
 #[async_trait]
-impl Middleware for UrlReplacementMiddleware {
+impl Middleware for HttpPolicyMiddleware {
     async fn handle(
         &self,
         mut request: reqwest::Request,
         extensions: &mut Extensions,
         next: Next<'_>,
     ) -> reqwest_middleware::Result<reqwest::Response> {
-        rewrite_request_url(&mut request, apply_url_replacements).map_err(|err| {
+        let original = request.url().clone();
+        let refused = |err: eyre::Report| {
             reqwest_middleware::Error::middleware(UrlReplacementRefused(format!("{err:#}")))
-        })?;
-        next.run(request, extensions).await
+        };
+        rewrite_request_url(&mut request, apply_url_replacements).map_err(refused)?;
+        let anonymous = in_tool_scope(self.tool_scope, || add_netrc_login(&mut request, &original))
+            .map_err(refused)?;
+        add_url_login(&mut request).map_err(refused)?;
+        let url = request.url().clone();
+        let response = next.clone().run(request, extensions).await?;
+        // As in `crate::http::Client`: a stale netrc login earns a 401 even from a
+        // server that serves the channel anonymously, so try once without it. A
+        // response from another origin after a redirect never saw the login.
+        match anonymous {
+            Some(anonymous)
+                if response.status() == StatusCode::UNAUTHORIZED
+                    && response.url().origin() == url.origin() =>
+            {
+                debug!("retrying conda request without netrc credentials after 401");
+                next.run(anonymous, extensions).await
+            }
+            _ => Ok(response),
+        }
     }
 }
 
@@ -173,7 +247,9 @@ impl CondaBackend {
 
     fn create_gateway() -> Result<Gateway> {
         let client = MiddlewareClientBuilder::new(HTTP.reqwest()?.clone())
-            .with(UrlReplacementMiddleware)
+            .with(HttpPolicyMiddleware {
+                tool_scope: current_tool_scope(),
+            })
             .build();
         Ok(Gateway::builder()
             .with_client(client)
@@ -243,36 +319,44 @@ impl CondaBackend {
             .filter(|t| t.as_second() > 0)
     }
 
-    /// The records the solver may choose from under the `minimum_release_age`
-    /// cutoff `before`: none released after it, whether a build of the tool or of
-    /// a dependency. A record with no release date is kept, as it is when versions
-    /// are listed.
-    fn released_before(
-        records: Vec<RepoDataRecord>,
-        before: Option<jiff::Timestamp>,
-    ) -> Vec<RepoDataRecord> {
-        let Some(before) = before else {
-            return records;
+    /// The records a solve under the `minimum_release_age` `cutoff` starts with:
+    /// none released after it, whether a build of the tool or of a dependency. A
+    /// record with no release date is kept, as it is when versions are listed.
+    ///
+    /// The exception is a version the request names exactly that has no build
+    /// old enough: naming it asks for it whatever its age, so its builds are
+    /// kept. A pattern such as `3.12.*` names no version.
+    fn released_before<'a>(
+        records: &'a [RepoDataRecord],
+        specs: &[MatchSpec],
+        cutoff: Option<ReleaseCutoff>,
+    ) -> Vec<&'a RepoDataRecord> {
+        let Some(cutoff) = cutoff else {
+            return records.iter().collect();
         };
+        let old_enough = |record: &RepoDataRecord| cutoff.is_old_enough(&record.package_record);
+        let newer_builds = cutoff.exact_version
+            && specs.iter().all(names_one_version)
+            && !records
+                .iter()
+                .any(|record| is_requested(specs, record) && old_enough(record));
         records
-            .into_iter()
-            .filter(|record| {
-                Self::record_released_at(&record.package_record).is_none_or(|t| t <= before)
-            })
+            .iter()
+            .filter(|record| old_enough(record) || newer_builds && is_requested(specs, record))
             .collect()
     }
 
     /// Fetch repodata and solve the conda environment for the given specs and platform,
-    /// choosing only from packages released by `before` (the `minimum_release_age` cutoff).
+    /// choosing from the packages the `minimum_release_age` `cutoff` admits.
     async fn solve_packages(
         &self,
         specs: Vec<MatchSpec>,
         platform: CondaPlatform,
         opts: CondaOptions<'_>,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
         let records = Self::fetch_records(&specs, platform, opts).await?;
-        Self::solve_records(records, specs, platform, before)
+        Self::solve_records(records, specs, platform, cutoff)
     }
 
     /// Fetch the channel's repodata for `specs` and their dependencies on
@@ -295,7 +379,7 @@ impl CondaBackend {
     }
 
     /// The records `mise lock` locks: those `fetch` returns, solved for `specs` on
-    /// `platform` under the `before` cutoff. Each failure says which step failed. The
+    /// `platform` under the `minimum_release_age` `cutoff`. Each failure says which step failed. The
     /// fetch's and the solver's own errors can quote a channel URL with a token in it,
     /// so they are dropped, chain and all, rather than masked.
     async fn lock_records(
@@ -304,30 +388,119 @@ impl CondaBackend {
         platform: CondaPlatform,
         tool_name: &str,
         target: &str,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
         let fetched = fetch.await.map_err(|_| {
             eyre::eyre!("failed to fetch conda repodata for {tool_name} for {target}")
         })?;
-        Self::solve_records(fetched, specs, platform, before)
-            .map_err(|_| eyre::eyre!("{}", lock_solve_failure(tool_name, target, before)))
+        Self::solve_records(fetched, specs, platform, cutoff).map_err(|_| {
+            let before = cutoff.map(|c| c.before);
+            eyre::eyre!("{}", lock_solve_failure(tool_name, target, before))
+        })
     }
 
     /// Solve the conda environment for `specs` on `platform` from `records`,
-    /// choosing only from packages released by `before`.
+    /// choosing from the packages [`Self::released_before`] keeps. Where those
+    /// include newer builds of an exact version and they cannot be solved, newer
+    /// dependencies are let in as far as the solve cannot do without them.
     fn solve_records(
         records: Vec<RepoDataRecord>,
         specs: Vec<MatchSpec>,
         platform: CondaPlatform,
-        before: Option<jiff::Timestamp>,
+        cutoff: Option<ReleaseCutoff>,
     ) -> Result<Vec<RepoDataRecord>> {
-        let flat_records = Self::released_before(records, before);
         let virtual_packages = Self::detect_virtual_packages(platform)?;
+        let start = Self::released_before(&records, &specs, cutoff);
+        let Some(cutoff) = cutoff else {
+            return Self::solve_available(start, &specs, &virtual_packages)
+                .map_err(|e| eyre::eyre!("conda solve failed: {}", e));
+        };
+        let has_newer_builds = start
+            .iter()
+            .any(|record| !cutoff.is_old_enough(&record.package_record));
+        let failed = |e: SolveError| {
+            eyre::eyre!(
+                "conda solve failed under the minimum_release_age cutoff {}: {e}",
+                cutoff.before
+            )
+        };
+        match Self::solve_available(start, &specs, &virtual_packages) {
+            Ok(solved) => Ok(solved),
+            // The error of the solve that could take newer dependencies says
+            // what stands in the way even with them.
+            Err(_) if has_newer_builds => {
+                Self::solve_with_newer_dependencies(&records, &specs, &virtual_packages, cutoff)
+                    .map_err(failed)
+            }
+            Err(e) => Err(failed(e)),
+        }
+    }
 
+    /// Solves with newer dependencies allowed, then takes away the newer records
+    /// of one package after another for as long as a solve without them exists.
+    /// Each newer dependency left is one the others cannot be solved without, so
+    /// the solver, which knows every rule a package sets, decides what is needed.
+    /// A package may only be given up, never traded for other newer ones.
+    fn solve_with_newer_dependencies(
+        records: &[RepoDataRecord],
+        specs: &[MatchSpec],
+        virtual_packages: &[GenericVirtualPackage],
+        cutoff: ReleaseCutoff,
+    ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
+        let newer_dependency = |record: &RepoDataRecord| {
+            !cutoff.is_old_enough(&record.package_record) && !is_requested(specs, record)
+        };
+        // `allowed` names the packages whose newer records may be chosen; all
+        // of them may when it is `None`.
+        let solve = |allowed: Option<&BTreeSet<String>>| {
+            let available = records
+                .iter()
+                .filter(|record| {
+                    !newer_dependency(record)
+                        || allowed.is_none_or(|allowed| {
+                            allowed.contains(record.package_record.name.as_normalized())
+                        })
+                })
+                .collect();
+            Self::solve_available(available, specs, virtual_packages)
+        };
+        let taken = |solved: &[RepoDataRecord]| -> BTreeSet<String> {
+            solved
+                .iter()
+                .filter(|record| newer_dependency(record))
+                .map(|record| record.package_record.name.as_normalized().to_string())
+                .collect()
+        };
+        let mut solved = solve(None)?;
+        let mut allowed = taken(&solved);
+        let mut needed = BTreeSet::new();
+        // Each pass finds one more package needed or allows fewer, so this ends.
+        while let Some(name) = allowed.difference(&needed).next().cloned() {
+            let mut without = allowed.clone();
+            without.remove(&name);
+            match solve(Some(&without)) {
+                Ok(fewer) => {
+                    allowed = taken(&fewer);
+                    solved = fewer;
+                }
+                Err(_) => {
+                    needed.insert(name);
+                }
+            }
+        }
+        Ok(solved)
+    }
+
+    /// One solve of `specs` choosing from `available`.
+    fn solve_available(
+        available: Vec<&RepoDataRecord>,
+        specs: &[MatchSpec],
+        virtual_packages: &[GenericVirtualPackage],
+    ) -> std::result::Result<Vec<RepoDataRecord>, SolveError> {
         let task = SolverTask {
-            available_packages: [flat_records.as_slice()],
-            specs,
-            virtual_packages,
+            available_packages: [RepoDataIter(available)],
+            specs: specs.to_vec(),
+            virtual_packages: virtual_packages.to_vec(),
             locked_packages: vec![],
             pinned_packages: vec![],
             additional_packages: vec![],
@@ -342,14 +515,7 @@ impl CondaBackend {
         };
 
         let mut solver = ResolvoSolver;
-        let result = solver.solve(task).map_err(|e| match before {
-            Some(before) => eyre::eyre!(
-                "conda solve failed with only packages released before {before} (minimum_release_age): {e}"
-            ),
-            None => eyre::eyre!("conda solve failed: {}", e),
-        })?;
-
-        Ok(result.records)
+        Ok(solver.solve(task)?.records)
     }
 
     /// Shared data dir for all conda package archives (shared across tools)
@@ -777,7 +943,7 @@ impl CondaBackend {
         prefix: &Prefix,
         driver: &InstallDriver,
         python_info: Option<PythonInfo>,
-    ) -> Result<Vec<PathsEntry>> {
+    ) -> Result<InstalledPackage> {
         let temp_dir = tempfile::tempdir()?;
         let package_dir = temp_dir.path();
         Self::extract_package(archive, package_dir).await?;
@@ -837,7 +1003,7 @@ impl CondaBackend {
         }
         let install_options = InstallOptions {
             python_info,
-            index_json: Some(index_json),
+            index_json: Some(index_json.clone()),
             paths_json: Some(PathsJson {
                 paths: files,
                 paths_version,
@@ -848,7 +1014,42 @@ impl CondaBackend {
             .await
             .map_err(|e| eyre::eyre!("failed to link {}: {}", archive.display(), e))?;
         paths.extend(files);
-        Ok(paths)
+        Ok(InstalledPackage {
+            index: index_json,
+            paths,
+        })
+    }
+
+    /// Whether `package` was split out of `main`: `main` names it `<main>-...`, gives it
+    /// its own version and depends on that exact build. conda-forge moved `psql` and
+    /// `pg_isready` out of `postgresql` into such a `postgresql-client`.
+    fn is_split_package(main: &IndexJson, package: &IndexJson) -> bool {
+        let name = package.name.as_normalized();
+        let version = package.version.as_str();
+        package.version == main.version
+            && name
+                .strip_prefix(main.name.as_normalized())
+                .is_some_and(|rest| rest.starts_with('-'))
+            && main.depends.iter().any(|spec| {
+                spec.split_whitespace()
+                    .map(|part| part.trim_start_matches('='))
+                    .eq([name, &*version, package.build.as_str()])
+            })
+    }
+
+    /// The files of the requested tool: those of its own package, which is installed
+    /// last, and of the packages split out of it. Other dependencies are left out.
+    fn requested_paths(mut packages: Vec<InstalledPackage>) -> Vec<PathsEntry> {
+        let Some(main) = packages.pop() else {
+            return Vec::new();
+        };
+        let mut paths = main.paths;
+        for package in packages {
+            if Self::is_split_package(&main.index, &package.index) {
+                paths.extend(package.paths);
+            }
+        }
+        paths
     }
 
     /// Extract PythonInfo from the solved records if a python package is present.
@@ -912,14 +1113,14 @@ impl CondaBackend {
         let raw_opts = tv.request.options().literal();
         let opts = CondaOptions::new(&raw_opts);
         // The tool's cutoff, not `ctx.before_date`, which an exact pin clears: an exact
-        // version names no build, so its builds are held back like any other package,
-        // and the install solves the same packages as `mise lock`.
+        // version names no build, so a newer one is still held back where an older one
+        // exists, and the install solves the same packages as `mise lock`.
         let records = self
             .solve_packages(
                 vec![match_spec],
                 Self::current_conda_platform()?,
                 opts,
-                tv.before_date,
+                ReleaseCutoff::of(tv),
             )
             .await?;
 
@@ -960,20 +1161,16 @@ impl CondaBackend {
             .map_err(|e| eyre::eyre!("failed to create conda prefix: {}", e))?;
         let driver = InstallDriver::default();
 
-        let mut main_paths = Vec::new();
+        let mut packages = Vec::new();
         for (record, archive) in all_records.iter().zip(downloaded.iter()) {
             let name = record.package_record.name.as_normalized();
-            let is_main = name == tool_name_norm;
             ctx.pr.set_message(format!("installing {name}"));
-            let paths =
-                Self::install_package(archive, &prefix, &driver, python_info.clone()).await?;
-            if is_main {
-                main_paths = paths;
-            }
+            packages
+                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
         }
 
         Self::make_bins_executable(&install_path)?;
-        self.create_bin_launcher_dir(tv, &main_paths)?;
+        self.create_bin_launcher_dir(tv, &Self::requested_paths(packages))?;
 
         // Store lockfile info
         let n_deps = all_records.len() - 1; // all except main
@@ -1154,17 +1351,16 @@ impl CondaBackend {
             .map_err(|e| eyre::eyre!("failed to create conda prefix: {}", e))?;
         let driver = InstallDriver::default();
 
-        let mut main_paths = Vec::new();
+        let mut packages = Vec::new();
         for archive in &downloaded {
             let filename = archive.file_name().and_then(|n| n.to_str()).unwrap_or("?");
             ctx.pr.set_message(format!("installing {filename}"));
-            // main package is always last, so main_paths ends up with its entries
-            main_paths =
-                Self::install_package(archive, &prefix, &driver, python_info.clone()).await?;
+            packages
+                .push(Self::install_package(archive, &prefix, &driver, python_info.clone()).await?);
         }
 
         Self::make_bins_executable(&install_path)?;
-        self.create_bin_launcher_dir(tv, &main_paths)?;
+        self.create_bin_launcher_dir(tv, &Self::requested_paths(packages))?;
 
         // Repopulate tv.conda_packages from lockfile so downstream lockfile update preserves entries
         for ((basename, url), archive) in dep_basenames.iter().zip(&download_urls).zip(&downloaded)
@@ -1259,9 +1455,10 @@ impl CondaBackend {
         Ok(())
     }
 
-    /// Creates a `.mise-bins` directory with entries only for binaries from the main package.
-    /// Uses the PathsEntry list returned by rattler's link_package to identify which files
-    /// belong to the main package (excluding transitive dependency binaries). Commands that
+    /// Creates a `.mise-bins` directory with entries only for binaries from the requested
+    /// tool: the main package and the packages split out of it (see `requested_paths`).
+    /// Uses the PathsEntry lists returned by rattler's link_package to identify which files
+    /// belong to them (excluding other transitive dependency binaries). Commands that
     /// need the package prefix get a launcher that activates it only for the command they
     /// start, so dependencies are available to that command without exposing their binaries
     /// on the user's PATH; the rest are plain symlinks. See `package_needs_activation`.
@@ -1415,6 +1612,15 @@ impl CondaBackend {
     /// commands, which this directory holds in full whenever it is symlinked. See
     /// `mise_bins_dir_sits_beside_bin`.
     ///
+    /// Not everything in `bin` is a command. `conda:clangxx` ships its clang configuration,
+    /// `arm64-apple-darwin-clang++.cfg`, beside the compiler, and clang reads that file from
+    /// the directory of the driver path it is given. A tool that reads `compile_commands.json`
+    /// (clang-tidy, clang-query, clang-check) takes that path as `.mise-bins/c++` and reads
+    /// the `.cfg` there, so a launcher in its place hands clang a shell script as options.
+    /// On unix a file that is neither a script nor a native executable therefore gets a
+    /// symlink even when the commands get launchers. Windows decides this in
+    /// `create_bin_launcher`, by extension.
+    ///
     /// `link` is the symlink step, taken as an argument so the fallback below can be tested.
     fn place_bin_entry(
         prefix: &Path,
@@ -1423,10 +1629,21 @@ impl CondaBackend {
         needs_launcher: bool,
         link: impl FnOnce(&Path, &Path) -> Result<()>,
     ) -> Result<()> {
-        if needs_launcher {
+        let is_command = cfg!(windows) || Self::is_unix_executable(src)?;
+        if needs_launcher && is_command {
             return Self::create_bin_launcher(prefix, src, dst);
         }
         if let Err(err) = link(src, dst) {
+            if !is_command {
+                // A launcher would turn the file into a script. A copy reads the same as
+                // the original, and anything it names relative to its own directory still
+                // resolves, because `.mise-bins` is as deep in the prefix as `bin`.
+                debug!(
+                    "conda: symlinking {} failed, copying it instead: {err:#}",
+                    file::display_path(dst)
+                );
+                return file::copy(src, dst);
+            }
             // A filesystem that refuses symlinks would otherwise fail an install that used
             // to work, since every command was a written file before. Fall back to the
             // launcher: for this package its activation is unnecessary rather than wrong,
@@ -1531,27 +1748,54 @@ impl CondaBackend {
 
     /// Whether `path` begins with a `#!` line.
     fn is_script(path: &Path) -> Result<bool> {
+        Ok(Self::magic(path)?.starts_with(b"#!"))
+    }
+
+    /// Whether unix can `exec` the file at `path`: a `#!` script, an ELF binary, or a
+    /// Mach-O binary, thin or universal.
+    fn is_unix_executable(path: &Path) -> Result<bool> {
+        const NATIVE: [[u8; 4]; 7] = [
+            *b"\x7fELF",
+            [0xfe, 0xed, 0xfa, 0xce],
+            [0xfe, 0xed, 0xfa, 0xcf],
+            [0xce, 0xfa, 0xed, 0xfe],
+            [0xcf, 0xfa, 0xed, 0xfe],
+            [0xca, 0xfe, 0xba, 0xbe],
+            [0xca, 0xfe, 0xba, 0xbf],
+        ];
+        let magic = Self::magic(path)?;
+        Ok(magic.starts_with(b"#!") || NATIVE.iter().any(|native| magic == native))
+    }
+
+    /// Up to the first four bytes of `path`, enough to tell scripts and native executables
+    /// from data. Empty for a dangling symlink or a directory (a `bin` entry can be a
+    /// symlink to one): neither is a command anyone can run, so the decision is left to
+    /// the other checks rather than failing an install over it.
+    fn magic(path: &Path) -> Result<Vec<u8>> {
         use std::io::Read;
 
-        let mut file = match std::fs::File::open(path) {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => return Ok(Vec::new()),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err)
+                    .wrap_err_with(|| format!("failed to stat {}", file::display_path(path)));
+            }
+        }
+        let file = match std::fs::File::open(path) {
             Ok(file) => file,
-            // A dangling symlink is not a command anyone can run. Leave the decision to
-            // the other checks rather than failing an otherwise fine install over it.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => {
                 return Err(err)
                     .wrap_err_with(|| format!("failed to open {}", file::display_path(path)));
             }
         };
-        let mut magic = [0u8; 2];
-        match file.read_exact(&mut magic) {
-            Ok(()) => Ok(&magic == b"#!"),
-            // Too short to carry a shebang.
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(err) => {
-                Err(err).wrap_err_with(|| format!("failed to read {}", file::display_path(path)))
-            }
-        }
+        let mut magic = Vec::with_capacity(4);
+        file.take(4)
+            .read_to_end(&mut magic)
+            .wrap_err_with(|| format!("failed to read {}", file::display_path(path)))?;
+        Ok(magic)
     }
 
     fn bin_launcher_path(
@@ -1661,7 +1905,7 @@ impl CondaBackend {
             platform,
             &tool_name,
             &target.to_key(),
-            tv.before_date,
+            ReleaseCutoff::of(tv),
         )
         .await?;
 
@@ -1711,12 +1955,51 @@ impl CondaBackend {
     }
 }
 
+/// The `minimum_release_age` cutoff a solve chooses under.
+#[derive(Debug, Clone, Copy)]
+struct ReleaseCutoff {
+    before: jiff::Timestamp,
+    /// The request names the version being solved, rather than the cutoff
+    /// having chosen it from a prefix or `latest`.
+    exact_version: bool,
+}
+
+impl ReleaseCutoff {
+    /// Whether `record` was released by the cutoff, or has no release date.
+    fn is_old_enough(&self, record: &PackageRecord) -> bool {
+        CondaBackend::record_released_at(record).is_none_or(|t| t <= self.before)
+    }
+
+    fn of(tv: &ToolVersion) -> Option<Self> {
+        tv.before_date.map(|before| Self {
+            before,
+            exact_version: tv.request_pinned_this_version(),
+        })
+    }
+}
+
+/// Whether `record` is one of those `specs` ask for.
+fn is_requested(specs: &[MatchSpec], record: &RepoDataRecord) -> bool {
+    specs
+        .iter()
+        .any(|spec| spec.matches(&record.package_record))
+}
+
+/// Whether `spec` asks for one version, rather than any that starts like it.
+fn names_one_version(spec: &MatchSpec) -> bool {
+    use rattler_conda_types::{EqualityOperator, VersionSpec};
+    matches!(
+        spec.version,
+        Some(VersionSpec::Exact(EqualityOperator::Equals, _))
+    )
+}
+
 /// The message `mise lock` shows when solving `tool_name` for `target` fails:
 /// it names the `minimum_release_age` cutoff the solver chose under, if any.
 fn lock_solve_failure(tool_name: &str, target: &str, before: Option<jiff::Timestamp>) -> String {
     match before {
         Some(before) => format!(
-            "failed to solve {tool_name} for {target} with packages released before {before} (minimum_release_age)"
+            "failed to solve {tool_name} for {target} under the minimum_release_age cutoff {before}"
         ),
         None => format!("failed to solve {tool_name} for {target}"),
     }
@@ -1733,24 +2016,46 @@ fn lock_solve_failure(tool_name: &str, target: &str, before: Option<jiff::Timest
 fn collect_version_infos<'a>(
     records: impl IntoIterator<Item = &'a PackageRecord>,
 ) -> Vec<VersionInfo> {
-    let mut by_version: BTreeMap<String, Option<jiff::Timestamp>> = BTreeMap::new();
+    type Entry = (rattler_conda_types::Version, Option<jiff::Timestamp>);
+    let mut by_version: BTreeMap<String, Entry> = BTreeMap::new();
     for record in records {
         let ts = CondaBackend::record_released_at(record);
-        let earliest = by_version.entry(record.version.to_string()).or_insert(None);
+        let (_, earliest) = by_version
+            .entry(record.version.to_string())
+            .or_insert_with(|| (record.version.version().clone(), None));
         *earliest = match (*earliest, ts) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
     }
+    // Conda's own version order (conda's `VersionOrder`), not semver: channels
+    // spell some versions in ways only conda orders right, such as tmux's
+    // `3.7_`, `3.7b_`, `3.7c_`, `3.8_`, where the trailing underscore puts the
+    // plain release before its letter releases. Versions conda considers
+    // equal (`1.0` and `1.0.0`) keep their spelling order.
     by_version
         .into_iter()
-        .map(|(version, ts)| VersionInfo {
+        .sorted_by(|(a, (va, _)), (b, (vb, _))| va.cmp(vb).then_with(|| a.cmp(b)))
+        .map(|(version, (_, ts))| VersionInfo {
             version,
             created_at: ts.map(|t| t.to_string()),
             ..Default::default()
         })
-        .sorted_by_cached_key(|v| Versioning::new(&v.version))
         .collect()
+}
+
+/// Whether `version` belongs to the fuzzy `query` for a conda package.
+///
+/// conda-forge appends `_` to some versions so that conda orders a plain
+/// release before its letter releases (tmux publishes `3.7_`, `3.7b_`, `3.8_`;
+/// conda puts `3.7` after `3.7b`). Such a version is the release its spelling
+/// without the underscore names, so the query `3.8` selects `3.8_` as it
+/// would `3.8`.
+fn conda_fuzzy_version_matches(query: &str, version: &str) -> bool {
+    crate::backend::fuzzy_version_matches(query, version)
+        || version
+            .strip_suffix('_')
+            .is_some_and(|v| !v.is_empty() && crate::backend::fuzzy_version_matches(query, v))
 }
 
 #[async_trait]
@@ -1856,6 +2161,31 @@ impl Backend for CondaBackend {
         true
     }
 
+    /// The shared matcher, plus conda-forge's trailing-underscore spellings:
+    /// `3.8` selects `3.8_`. See `conda_fuzzy_version_matches`.
+    fn fuzzy_match_filter(
+        &self,
+        versions: Vec<String>,
+        query: &str,
+        filter_prereleases: bool,
+    ) -> Vec<String> {
+        versions
+            .into_iter()
+            .filter(|v| {
+                v == query
+                    || (!(filter_prereleases
+                        && (crate::plugins::VERSION_REGEX.is_match(v)
+                            || self.is_backend_prerelease(v)))
+                        && conda_fuzzy_version_matches(query, v))
+            })
+            .collect()
+    }
+
+    /// `3.8` also selects `3.8_`, which the shared matcher does not.
+    fn fuzzy_match_stays_within_shared_matcher(&self) -> bool {
+        false
+    }
+
     /// The versions available depend on the channel (the `channel` option or
     /// `conda.channel`) and on this machine's platform, which the shared
     /// versions host's one list cannot describe, so conda lists from its
@@ -1916,7 +2246,7 @@ impl Backend for CondaBackend {
             platform,
             &tool_name,
             &target.to_key(),
-            tv.before_date,
+            ReleaseCutoff::of(tv),
         )
         .await?;
 
@@ -2047,7 +2377,10 @@ mod tests {
     #[cfg(unix)]
     use crate::file;
     use crate::toolset::ToolVersionOptions;
-    use rattler_conda_types::package::{ArchiveIdentifier, CondaArchiveType, DistArchiveType};
+    use itertools::Itertools;
+    use rattler_conda_types::package::{
+        ArchiveIdentifier, CondaArchiveType, DistArchiveType, IndexJson,
+    };
     use rattler_conda_types::{
         PackageName, PackageRecord, RepoDataRecord, Version, package::DistArchiveIdentifier,
     };
@@ -2221,6 +2554,76 @@ mod tests {
         assert_eq!(infos[1].created_at.as_deref(), Some("2024-03-01T00:00:00Z"));
     }
 
+    fn listed_order(versions: &[&str]) -> Vec<String> {
+        let records: Vec<_> = versions
+            .iter()
+            .map(|v| make_record("pkg", v, "h0_0", "https://x.invalid/a.conda").package_record)
+            .collect();
+        super::collect_version_infos(&records)
+            .into_iter()
+            .map(|v| v.version)
+            .collect()
+    }
+
+    #[test]
+    fn version_infos_follow_conda_order_for_tmux() {
+        // conda-forge's tmux appends `_` so conda orders `3.7_` before `3.7b_`;
+        // without it `3.6` sorts after `3.6a` and `3.6b`. Checked against
+        // conda's `VersionOrder`.
+        let order = listed_order(&[
+            "3.8_", "2.2", "3.6b", "3.7c_", "3.0a", "3.6a", "3.7_", "3.7b_", "3.0", "2.9a", "3.6",
+        ]);
+        assert_eq!(
+            order,
+            [
+                "2.2", "2.9a", "3.0a", "3.0", "3.6a", "3.6b", "3.6", "3.7_", "3.7b_", "3.7c_",
+                "3.8_"
+            ]
+        );
+    }
+
+    #[test]
+    fn version_infos_follow_conda_order_for_plain_versions() {
+        let order = listed_order(&[
+            "1.10.0",
+            "1.2.0",
+            "1.9.1",
+            "2.0.0rc1",
+            "1.2.0.post1",
+            "2.0.0",
+            "1.2.0dev1",
+            "0.9",
+        ]);
+        assert_eq!(
+            order,
+            [
+                "0.9",
+                "1.2.0dev1",
+                "1.2.0",
+                "1.2.0.post1",
+                "1.9.1",
+                "1.10.0",
+                "2.0.0rc1",
+                "2.0.0"
+            ]
+        );
+    }
+
+    #[test]
+    fn prefix_query_selects_trailing_underscore_version() {
+        use super::conda_fuzzy_version_matches as m;
+        assert!(m("3.8", "3.8_"));
+        assert!(m("3", "3.8_"));
+        assert!(m("3.8_", "3.8_"));
+        assert!(m("latest", "3.8_"));
+        assert!(m("3.7", "3.7_"));
+        assert!(!m("3.7", "3.7b_"));
+        assert!(!m("3.8", "3.80_"));
+        assert!(!m("3.8", "3.7_"));
+        assert!(m("3.8", "3.8.1"));
+        assert!(!m("3.8", "3.81"));
+    }
+
     #[test]
     fn version_infos_prefer_indexed_timestamp() {
         use rattler_conda_types::utils::TimestampMs;
@@ -2268,14 +2671,17 @@ mod tests {
         new.package_record.subdir = "noarch".to_string();
         let cutoff: jiff::Timestamp = "2024-06-01T00:00:00Z".parse().unwrap();
         let spec = || vec![exact_match_spec("vim", "9.2.0").unwrap()];
-        let lock = |fetched: eyre::Result<Vec<_>>, before| {
+        let lock = |fetched: eyre::Result<Vec<_>>, before: Option<jiff::Timestamp>| {
             CondaBackend::lock_records(
                 async { fetched },
                 spec(),
                 CondaPlatform::NoArch,
                 "vim",
                 "linux-x64",
-                before,
+                before.map(|before| super::ReleaseCutoff {
+                    before,
+                    exact_version: false,
+                }),
             )
         };
 
@@ -2283,7 +2689,7 @@ mod tests {
         let err = lock(Ok(vec![new.clone()]), Some(cutoff)).await.unwrap_err();
         assert_eq!(
             format!("{err:#}"),
-            "failed to solve vim for linux-x64 with packages released before 2024-06-01T00:00:00Z (minimum_release_age)"
+            "failed to solve vim for linux-x64 under the minimum_release_age cutoff 2024-06-01T00:00:00Z"
         );
         // A fetch failure says so, with nothing of the fetch's own error, chain
         // included, left to print a channel token.
@@ -2318,19 +2724,179 @@ mod tests {
         let records = vec![old_build, new_build, new_dep, undated];
 
         let cutoff: jiff::Timestamp = "2024-06-01T00:00:00Z".parse().unwrap();
-        let builds = |kept: Vec<RepoDataRecord>| {
+        let builds = |kept: Vec<&RepoDataRecord>| {
             kept.iter()
                 .map(|r| r.package_record.build.to_string())
                 .collect::<Vec<_>>()
         };
+        let spec = [super::exact_match_spec("vim", "9.1.0").unwrap()];
+        // An exact request with a build old enough takes that one.
+        for exact_version in [false, true] {
+            let cutoff = Some(super::ReleaseCutoff {
+                before: cutoff,
+                exact_version,
+            });
+            assert_eq!(
+                builds(CondaBackend::released_before(&records, &spec, cutoff)),
+                ["a_0", "h_0"]
+            );
+        }
         assert_eq!(
-            builds(CondaBackend::released_before(records.clone(), Some(cutoff))),
-            ["a_0", "h_0"]
-        );
-        assert_eq!(
-            builds(CondaBackend::released_before(records, None)).len(),
+            builds(CondaBackend::released_before(&records, &spec, None)).len(),
             4
         );
+    }
+
+    const OLD: &str = "2024-01-01T00:00:00Z";
+    const NEW: &str = "2024-06-10T00:00:00Z";
+
+    /// A noarch record `name-version-build` released at `released`.
+    fn released(package: &str, released: &str, depends: &[&str]) -> RepoDataRecord {
+        use rattler_conda_types::utils::TimestampMs;
+        let mut parts = package.rsplitn(3, '-');
+        let (build, version, name) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        let url = format!("https://conda.anaconda.org/conda-forge/noarch/{package}.conda");
+        let mut record = make_record(name, version, build, &url);
+        record.package_record.subdir = "noarch".to_string();
+        record.package_record.timestamp = Some(TimestampMs::from_timestamp_millis(
+            released.parse().unwrap(),
+        ));
+        record.package_record.depends = depends.iter().map(|d| d.to_string()).collect();
+        record
+    }
+
+    /// What an exact request for `vim` `version` solves to from `records`, under
+    /// a cutoff between [`OLD`] and [`NEW`].
+    fn solve_exact(records: Vec<RepoDataRecord>, version: &str) -> eyre::Result<Vec<String>> {
+        let solved = CondaBackend::solve_records(
+            records,
+            vec![super::exact_match_spec("vim", version).unwrap()],
+            super::CondaPlatform::NoArch,
+            Some(super::ReleaseCutoff {
+                before: "2024-06-01T00:00:00Z".parse().unwrap(),
+                exact_version: true,
+            }),
+        )?;
+        Ok(solved
+            .iter()
+            .map(|r| r.url.path().rsplit('/').next().unwrap().to_string())
+            .map(|file| file.trim_end_matches(".conda").to_string())
+            .sorted()
+            .collect())
+    }
+
+    #[test]
+    fn an_exact_version_with_no_old_build_takes_only_the_newer_packages_it_needs() {
+        let records = vec![
+            released(
+                "vim-9.2-a_0",
+                NEW,
+                &["libfoo >=2", "readline >=8", "bridge"],
+            ),
+            released("libfoo-1.0-h_0", OLD, &[]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+            released("readline-8.2-h_0", OLD, &[]),
+            released("readline-8.3-h_0", NEW, &[]),
+            // an old package can be what needs a newer one
+            released("bridge-1.0-h_0", OLD, &["leaf"]),
+            released("leaf-1.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            [
+                "bridge-1.0-h_0",
+                "leaf-1.0-h_0",
+                "libfoo-2.0-h_0",
+                "readline-8.2-h_0",
+                "vim-9.2-a_0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_build_the_solve_does_not_choose_lets_no_newer_dependency_in() {
+        let mut unusable = released("vim-9.2-b_1", NEW, &["libfoo >=2", "absent"]);
+        unusable.package_record.build_number = 1;
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["libfoo >=1"]),
+            unusable,
+            released("libfoo-1.0-h_0", OLD, &[]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["libfoo-1.0-h_0", "vim-9.2-a_0"]
+        );
+    }
+
+    #[test]
+    fn a_newer_package_is_kept_where_the_old_one_that_would_do_cannot_be_installed() {
+        let mut preferred = released("helper-1.0-a_1", NEW, &["libfoo >=1"]);
+        preferred.package_record.build_number = 1;
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["helper"]),
+            preferred,
+            released("helper-1.0-b_0", NEW, &["libfoo >=2"]),
+            released("libfoo-1.0-h_0", OLD, &["absent"]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["helper-1.0-a_1", "libfoo-2.0-h_0", "vim-9.2-a_0"]
+        );
+    }
+
+    #[test]
+    fn a_constraint_no_old_package_meets_lets_a_newer_one_in() {
+        let mut main = released("vim-9.2-a_0", NEW, &["libfoo"]);
+        main.package_record.constrains = vec!["libfoo >=2".to_string()];
+        let records = vec![
+            main,
+            released("libfoo-1.0-h_0", OLD, &[]),
+            released("libfoo-2.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["libfoo-2.0-h_0", "vim-9.2-a_0"]
+        );
+    }
+
+    #[test]
+    fn dropping_a_newer_package_brings_in_no_other() {
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["helper"]),
+            released("helper-2.0-h_0", NEW, &["x"]),
+            // would do without x, at the price of two other newer packages
+            released("helper-1.0-h_0", NEW, &["y", "z"]),
+            released("x-1.0-h_0", NEW, &[]),
+            released("y-1.0-h_0", NEW, &[]),
+            released("z-1.0-h_0", NEW, &[]),
+        ];
+        assert_eq!(
+            solve_exact(records, "9.2").unwrap(),
+            ["helper-2.0-h_0", "vim-9.2-a_0", "x-1.0-h_0"]
+        );
+    }
+
+    #[test]
+    fn a_failed_exact_solve_names_what_blocked_it_with_newer_dependencies() {
+        let records = vec![
+            released("vim-9.2-a_0", NEW, &["bridge"]),
+            released("bridge-1.0-h_0", NEW, &["leaf"]),
+        ];
+        let err = solve_exact(records, "9.2").unwrap_err();
+        assert!(err.to_string().contains("leaf"), "{err}");
+    }
+
+    #[test]
+    fn a_version_pattern_gets_no_newer_builds() {
+        let records = vec![released("vim-9.2.1-a_0", NEW, &[])];
+        let err = solve_exact(records, "9.2.*").unwrap_err();
+        assert!(err.to_string().contains("minimum_release_age"), "{err}");
     }
 
     #[test]
@@ -2628,6 +3194,122 @@ mod tests {
         assert!(launcher.contains("exec '"));
     }
 
+    /// Places `bin/<name>` holding `contents` in `.mise-bins` for a package whose commands
+    /// need launchers, and reports whether the entry became a launcher.
+    #[cfg(unix)]
+    fn gets_a_launcher(temp: &Path, name: &str, contents: &[u8]) -> bool {
+        let prefix = temp.join("prefix");
+        let src = prefix.join("bin").join(name);
+        let dst = prefix.join(MISE_BINS_DIR).join(name);
+        file::create_dir_all(src.parent().unwrap()).unwrap();
+        file::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&src, contents).unwrap();
+        file::make_executable(&src).unwrap();
+
+        CondaBackend::place_bin_entry(&prefix, &src, &dst, true, file::make_symlink_or_copy)
+            .unwrap();
+
+        if dst.is_symlink() {
+            assert_eq!(std::fs::read_link(&dst).unwrap(), src);
+            false
+        } else {
+            assert!(
+                std::fs::read_to_string(&dst)
+                    .unwrap()
+                    .contains("export CONDA_PREFIX")
+            );
+            true
+        }
+    }
+
+    /// https://github.com/jdx/mise/issues/16517: clang reads `<target>-clang++.cfg` from
+    /// the directory of the driver path. A tool that takes that path from
+    /// `compile_commands.json` reads it from `.mise-bins`, where a launcher in its place
+    /// fed clang a shell script as options.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_file_beside_launchers_is_symlinked() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!gets_a_launcher(
+            temp.path(),
+            "arm64-apple-darwin-clang++.cfg",
+            b"-isystem <CFGDIR>/../include\n"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scripts_and_native_executables_get_launchers() {
+        let cases: [(&str, &[u8]); 5] = [
+            ("script", b"#!/bin/sh\nexit 0\n"),
+            ("elf", b"\x7fELF\x02\x01\x01"),
+            (
+                "macho-arm64",
+                &[0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01],
+            ),
+            (
+                "macho-x86",
+                &[0xce, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x00],
+            ),
+            (
+                "macho-universal",
+                &[0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02],
+            ),
+        ];
+        for (name, contents) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            assert!(gets_a_launcher(temp.path(), name, contents), "{name}");
+        }
+    }
+
+    /// On a filesystem that refuses symlinks, a data file is copied, not wrapped in a
+    /// launcher, so it still reads the same from `.mise-bins`.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_symlink_copies_a_data_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("prefix");
+        let src = prefix.join("bin/clang++.cfg");
+        let dst = prefix.join(MISE_BINS_DIR).join("clang++.cfg");
+        file::create_dir_all(src.parent().unwrap()).unwrap();
+        file::create_dir_all(dst.parent().unwrap()).unwrap();
+        file::write(&src, "-isystem <CFGDIR>/../include\n").unwrap();
+
+        CondaBackend::place_bin_entry(&prefix, &src, &dst, true, |_, _| {
+            Err(eyre::eyre!("read-only or symlink-hostile filesystem"))
+        })
+        .unwrap();
+
+        assert!(!dst.is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "-isystem <CFGDIR>/../include\n"
+        );
+    }
+
+    /// A `bin` entry that is a symlink to a directory is not a command, and reading it to
+    /// find out must not fail the install.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_symlink_in_bin_is_linked() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().join("prefix");
+        let resources = prefix.join("share/resources");
+        let src = prefix.join("bin/resources");
+        let dst = prefix.join(MISE_BINS_DIR).join("resources");
+        file::create_dir_all(&resources).unwrap();
+        file::create_dir_all(src.parent().unwrap()).unwrap();
+        file::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../share/resources", &src).unwrap();
+
+        let main_bin_names = BTreeSet::from([std::ffi::OsString::from("resources")]);
+        assert!(!CondaBackend::package_needs_activation(&prefix, &main_bin_names).unwrap());
+        CondaBackend::place_bin_entry(&prefix, &src, &dst, true, file::make_symlink_or_copy)
+            .unwrap();
+
+        assert_eq!(std::fs::read_link(&dst).unwrap(), src);
+    }
+
     /// A tool that resolves its resources relative to `argv[0]` without following the
     /// symlink — `dirname(argv[0])/../share` is the common shape — keeps working through
     /// `.mise-bins` only while that directory is as deep in the prefix as `bin` is. Moving
@@ -2722,6 +3404,46 @@ mod tests {
             "\x7fELF-ish binary",
             &["libxml2-split_activate.sh"]
         ));
+    }
+
+    fn index_json(name: &str, version: &str, build: &str, depends: &[&str]) -> IndexJson {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "version": version,
+            "build": build,
+            "build_number": 0,
+            "depends": depends,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn split_package_is_part_of_the_requested_tool() {
+        let main = index_json(
+            "postgresql",
+            "19.0",
+            "hd68c0a2_4",
+            &[
+                "libpq 19.0 hf93e2bc_4",
+                "postgresql-client 19.0 h14bf09d_4",
+                "postgresql-pinned >=19.0",
+                "readline >=8.3,<9.0a0",
+            ],
+        );
+        let split = |name, version, build| {
+            CondaBackend::is_split_package(&main, &index_json(name, version, build, &[]))
+        };
+        assert!(split("postgresql-client", "19.0", "h14bf09d_4"));
+        // not named after the tool
+        assert!(!split("libpq", "19.0", "hf93e2bc_4"));
+        assert!(!split("readline", "8.3", "h853b02a_0"));
+        // not pinned to one build
+        assert!(!split("postgresql-pinned", "19.0", "h14bf09d_4"));
+        // not the build or version the tool depends on
+        assert!(!split("postgresql-client", "19.0", "h14bf09d_3"));
+        assert!(!split("postgresql-client", "18.6", "h14bf09d_4"));
+        // not a dependency of the tool
+        assert!(!split("postgresql-devel", "19.0", "h14bf09d_4"));
     }
 
     /// Only `.sh` scripts are sourced by the unix launcher, so a stray `.bat` beside them

@@ -1,12 +1,10 @@
 ---
-description: "在已激活 shell 切换目录、检测到受监视文件变化或 mise 安装工具时运行命令。"
+description: "在已激活的 Shell 切换目录或监视文件变更时，以及 mise 安装或移除工具时运行命令。"
 ---
 
 # 钩子
 
-钩子会在特定事件发生时运行命令：启用了 `mise activate` 的 Shell 切换目录（包括进入或离开项目）、
-检测到受监视文件发生变化，或 mise 安装工具时。请在 `mise.toml` 的 `[hooks]` 下定义；文件变更钩子
-使用单独的 `[[watch_files]]` 表。
+当发生某些事件时，钩子会运行命令：启用了 `mise activate` 的 Shell 切换目录或检测到监视文件变更，或者 mise 安装或移除工具。请在 `mise.toml` 的 `[hooks]` 中定义钩子；文件变更钩子使用独立的 `[[watch_files]]` 表。
 
 ```toml [mise.toml]
 [hooks]
@@ -21,6 +19,8 @@ postinstall = "npm install"
 | `cd`              | Shell 切换到项目内的目录           | 是                       |
 | `preinstall`      | mise 即将安装工具                  | 否                       |
 | `postinstall`     | mise 已安装工具                    | 否                       |
+| `preuninstall` | mise 即将移除已安装的工具版本 | 否 |
+| `postuninstall` | mise 已移除已安装的工具版本 | 否 |
 | `[[watch_files]]` | Shell 检测到匹配模式的文件发生变化 | 是                       |
 
 需要按需运行的命令请使用[任务](/tasks/)；编辑期间要重新运行任务，请使用 [`mise watch`](/cli/watch.html)。
@@ -89,7 +89,7 @@ enter = { task = "setup" }
 mise 会在子进程中通过 `mise run` 运行任务，因此依赖项、任务环境和文件任务都照常生效。任务钩子适用于
 所有事件。
 
-与手动输入的 `mise run` 不同，该调用不会隐式[信任](/security.html#implicit-trust)所加载的配置：如果配置不受信任，或 hook 任务将运行或依赖不受信任的任务，hook 会发出警告并失败。全局配置中的任务 hook 只有在项目配置和任务目录都受信任后，才会在当前项目中运行，这样不受信任的项目就无法用同名任务替换它。在此之前，该 hook 会在全局配置根目录中运行。
+这个 `mise run` 与手动输入的命令不同，不会[信任](/security.html#implicit-trust)它加载的配置：存在不受信任的配置，或钩子的任务要运行或依赖不受信任的任务时，钩子会失败并发出警告。`.tool-versions` 等纯工具列表无须信任即可加载，但只有你已信任的配置才可用于安装任务缺少的工具。全局配置中的任务钩子只有在你信任活动项目的配置和任务目录后才会在其中运行，避免不受信任的项目用同名任务替换它。此前，它在全局配置根目录运行。
 
 As a `preinstall` hook, a task runs without installing its missing tools first,
 because the install it prepares has not happened yet. The commands it needs must
@@ -189,6 +189,30 @@ postinstall = "echo 'installed tools'"
 [`postinstall` 选项](/dev-tools/tool-options.html#tool-postinstall-commands)。该选项会在工具安装完成后立即运行，而
 `[hooks].postinstall` 则会在整个安装过程中运行一次。
 
+## 卸载钩子 {#preuninstall-postuninstall-hook}
+
+mise 移除已安装版本时会运行 `preuninstall` 和 `postuninstall`，因此可以清理 `postinstall` 在安装目录之外创建的文件：
+
+```toml [~/.config/mise/config.toml]
+[hooks]
+postuninstall = '''
+echo "$MISE_UNINSTALLED_TOOLS" | jq -r '.[] | "\(.name)-\(.version)"' |
+  while read -r id; do rm -f "$HOME/.local/share/bash-completion/completions/$id"; done
+'''
+```
+
+它们会在以下操作中运行：
+
+- [`mise uninstall`](/cli/uninstall.html)
+- [`mise prune`](/cli/prune.html)，以及会移除版本的 [`mise unuse`](/cli/unuse.html)
+- 移除 `mise upgrade` 替换的版本时：使用 `--prune` 会立即移除，否则在超过 [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after) 后由后续 mise 命令移除
+
+从配置中删除工具但保留已安装版本时不会运行这些钩子。通过 `mise install --force` 等方式重新安装，以及执行 `mise plugins uninstall --purge`，也不会运行它们。
+
+每批移除操作会各运行一次钩子，[`MISE_UNINSTALLED_TOOLS`](#mise-uninstalled-tools) 包含该批的全部版本。如果命令先移除超过 `upgrade.prune_after` 的版本，会为这些版本运行单独的一对钩子。移除可从任何目录发起，因此请将必须始终运行的清理操作写入全局配置：如同安装钩子，项目的卸载钩子仅在当前目录位于该项目中时运行，项目根目录也适用。
+
+`preuninstall` 钩子失败会打印警告，但仍会继续移除。如果带 `tools = true` 的 [`[env]`](/environments/#lazy-eval) 条目失败，例如依赖已移除的工具，钩子会发出警告，并跳过这些条目继续运行。移除操作失败时，`postuninstall` 仍会为已移除安装内容的版本运行，包括未能清理下载文件或缓存的版本。以任务形式运行这些钩子时，不会安装任务所缺少的工具。`--dry-run` 会打印将要运行的钩子。
+
 ## 监视文件 {#watch-files-hook}
 
 激活 mise 后，`[[watch_files]]` 条目会在符合其某个模式的文件发生变化时运行命令或任务：
@@ -233,6 +257,7 @@ run = '[ -n "$MISE_WATCH_FILES_GIT_REWRITTEN" ] || { IFS=:; hk fix $MISE_WATCH_F
 | `MISE_ORIGINAL_CWD`              | 所有钩子和 `watch_files`                                     | 运行 mise 时所在的目录                                                     |
 | `MISE_PREVIOUS_DIR`              | `enter`、`leave`、`cd`                                      | 切换前所在的目录                                                            |
 | `MISE_INSTALLED_TOOLS`           | `postinstall`                                               | 已安装工具的 JSON 数组；参阅[下文](#mise-installed-tools)                 |
+| `MISE_UNINSTALLED_TOOLS` | `preuninstall`、`postuninstall` | 被移除的版本组成的 JSON 数组；见[下文](#mise-uninstalled-tools) |
 | `MISE_WATCH_FILES_MODIFIED`      | `watch_files`                                               | 发生变化的文件，以 `:` 分隔；名称中的 `:` 会转义为 `\:`                    |
 | `MISE_WATCH_FILES_GIT_REWRITTEN` | `watch_files`                                               | 若 git 重写了所有已更改文件则为 `1`；否则未设置                            |
 | `MISE_NO_HOOKS`                  | 新建进程运行的 `[hooks]` 命令、任务钩子、`watch_files` 任务 | 值为 `1`；钩子中运行的 `mise` 命令不会再次运行钩子                      |
@@ -251,11 +276,7 @@ run = '[ -n "$MISE_WATCH_FILES_GIT_REWRITTEN" ] || { IFS=:; hk fix $MISE_WATCH_F
 
 ## 关闭钩子 {#disable-hooks}
 
-传入 `--no-hooks`、设置 `MISE_NO_HOOKS=1`，或设置
-[`no_hooks = true`](/configuration/settings.html#no_hooks)，即可跳过 `[hooks]` 条目（`enter`、`leave`、
-`cd`、`preinstall` 和 `postinstall`）以及 `[[watch_files]]` 条目中的命令和任务。
-[安全模式](/security.html#safe-mode)（`MISE_SAFE=1`）也会跳过这些钩子。钩子关闭期间发生的文件变化，
-之后不会触发相应条目。
+传入 `--no-hooks`、设置 `MISE_NO_HOOKS=1` 或设置 [`no_hooks = true`](/configuration/settings.html#no_hooks)，可跳过 `[hooks]` 条目（`enter`、`leave`、`cd` 及安装和卸载钩子）和 `[[watch_files]]` 条目中的命令及任务。[安全模式](/security.html#safe-mode)（`MISE_SAFE=1`）也会跳过它们。禁用钩子期间发生的文件变更，之后也不会触发其条目。
 
 此标志、环境变量和设置不会影响工具自身的 `postinstall` 选项。
 
@@ -298,12 +319,18 @@ echo "$MISE_INSTALLED_TOOLS" | jq -r '
 若只想对实际安装执行操作，请先检查数组是否为 `[]`。部分安装失败时，数组会列出成功安装的工具，
 mise 会在钩子运行后报告失败。
 
+## `MISE_UNINSTALLED_TOOLS` {#mise-uninstalled-tools}
+
+`preuninstall` 和 `postuninstall` 钩子会收到 `MISE_UNINSTALLED_TOOLS`，这是每个版本各占一条的 JSON 数组。`preuninstall` 列出 mise 即将移除的版本，`postuninstall` 列出已移除的版本：
+
+```text
+[{"name":"node","version":"24.4.1","backend":"core:node","install_path":"/home/user/.local/share/mise/installs/node/24.4.1"}]
+```
+
+字段含义与 [`MISE_INSTALLED_TOOLS`](#mise-installed-tools) 相同。`postuninstall` 运行时，`install_path` 已不存在。
+
 ## 已弃用语法 {#deprecated-syntax}
 
-在 `preinstall` 和 `postinstall` 中，`script` 或 `scripts` 表会像 `run` 一样以新建进程运行；在未设置
-`shell` 的 `enter`、`leave` 或 `cd` 钩子中也如此。此形式已弃用，请改用 `run`，并将在 mise 2027.3.0
-中移除。
+在安装和卸载钩子上，或未设置 `shell` 的 `enter`、`leave` 或 `cd` 钩子上，`script` 或 `scripts` 表与 `run` 一样会创建子进程执行命令。此形式已弃用，请使用 `run`，并将在 mise 2027.3.0 中移除。
 
-在 `preinstall` 和 `postinstall` 中，与 `script` 或 `scripts` 一同设置的 `shell` 会被忽略，mise 也会发出
-警告。在 `enter`、`leave` 或 `cd` 中使用 `script` 或 `scripts` 并设置 `shell`（例如 `shell = "bash"`），
-则属于[当前 Shell 形式](#shell-hooks)，并未弃用。
+在安装和卸载钩子中，如果 `script` 或 `scripts` 同时设置了 `shell`，mise 会忽略该设置并发出警告。在 `enter`、`leave` 或 `cd` 中，`script` 或 `scripts` 配合 `shell`（例如 `shell = "bash"`）是[当前 Shell 形式](#shell-hooks)，仍可使用。

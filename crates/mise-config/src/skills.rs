@@ -1,0 +1,437 @@
+//! `[skills]`: agent skills mise fetches from a repository, optionally with
+//! local patches, or links from a local directory, keyed by the name each one
+//! is linked under.
+
+use indexmap::IndexMap;
+use schemars::JsonSchema;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+
+// The doc comments on these types are their descriptions in schema/mise.json, which editors show
+// to users. Notes for Rust readers go in plain comments.
+
+/// A skill directory, in a GitHub or GitHub Enterprise repository or on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "not" = {"required": ["ref", "version"]},
+    "if" = {"properties": {"source": {"type": "string", "pattern": "^path:"}}, "required": ["source"]},
+    "then" = {"properties": {"path": false, "ref": false, "version": false, "patches": {"type": "array", "maxItems": 0}}}
+))]
+pub struct SkillDecl {
+    /// the repository that holds the skill, as `github:owner/repo` (`github:host/owner/repo` for a host in `github.enterprise_hosts`), or the skill's directory as `path:dir`, relative to the config root
+    #[serde(deserialize_with = "deserialize_source")]
+    #[schemars(regex(
+        pattern = r"^(github:(?![Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/)([A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+/)?(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+|path:[^\x00-\x1f\x7f-\x9f]+)$"
+    ))]
+    pub source: String,
+    /// the skill's directory in the repository, the one that holds SKILL.md, or `.` for the repository's root; `skills/<name>` when omitted
+    #[serde(default, deserialize_with = "deserialize_path")]
+    #[schemars(regex(pattern = r"^(\.|(?!.*(^|/)\.{0,2}(/|$))[^\\:\x00-\x1f\x7f-\x9f]+)$"))]
+    pub path: Option<String>,
+    /// a branch, tag or commit; the repository's default branch when omitted
+    #[serde(default, rename = "ref", deserialize_with = "deserialize_ref")]
+    #[schemars(regex(
+        pattern = r"^(?!-)(?!HEAD$)(?!.*(^|/)\.{0,2}(/|$))[^\s\x00-\x1f\x7f-\x9f]+$"
+    ))]
+    pub git_ref: Option<String>,
+    /// a release to follow instead of a `ref`: `latest`, or a version or version prefix such as `2`, matched against the repository's GitHub releases as for a `github:` tool
+    #[serde(default, deserialize_with = "deserialize_version")]
+    #[schemars(regex(pattern = r"^(?!-)(?!system$)[^\s:\x00-\x1f\x7f-\x9f]+$"))]
+    pub version: Option<String>,
+    /// patch files to apply, in order, to the skill mise fetched, relative to the config root; each is a unified diff such as `git diff` writes, with its paths relative to the skill's directory
+    #[serde(default, deserialize_with = "deserialize_patches")]
+    #[schemars(inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
+    pub patches: Vec<String>,
+}
+
+impl SkillDecl {
+    /// The directory a `path:` source names, as written.
+    pub fn local_dir(&self) -> Option<&str> {
+        self.source.strip_prefix(PATH_PREFIX)
+    }
+
+    /// The entry `[skills.<name>]` would hold, checked as parsing it would be.
+    /// A `path` that is the default for `name` is left out.
+    pub fn new(
+        name: &str,
+        repo: &str,
+        path: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Self, toml::de::Error> {
+        let mut entry = toml::Table::new();
+        entry.insert("source".into(), format!("{GITHUB_PREFIX}{repo}").into());
+        entry.insert("path".into(), path.into());
+        if let Some(git_ref) = git_ref {
+            entry.insert("ref".into(), git_ref.into());
+        }
+        let mut skills = toml::Table::new();
+        skills.insert(name.into(), entry.into());
+        let mut skills = deserialize_skills(toml::Value::Table(skills))?;
+        let mut decl = skills.swap_remove(name).expect("the entry just inserted");
+        if path == format!("skills/{name}") {
+            decl.path = None;
+        }
+        Ok(decl)
+    }
+
+    /// What follows `github:` in `source`.
+    pub fn repo_spec(&self) -> &str {
+        self.source
+            .strip_prefix(GITHUB_PREFIX)
+            .unwrap_or(&self.source)
+    }
+
+    /// The GitHub Enterprise host `source` names, `None` for github.com.
+    pub fn host(&self) -> Option<&str> {
+        split_host(self.repo_spec()).0
+    }
+
+    /// `owner/repo` of the repository `source` names.
+    pub fn repo(&self) -> &str {
+        split_host(self.repo_spec()).1
+    }
+
+    /// The skill's directory in the repository, for the skill called `name`.
+    pub fn path_for(&self, name: &str) -> String {
+        self.path
+            .clone()
+            .unwrap_or_else(|| format!("skills/{name}"))
+    }
+}
+
+/// The `path` of a skill whose SKILL.md is at the root of its repository.
+pub const ROOT_PATH: &str = ".";
+
+/// A skill's `path` as a directory under the repository's root, which is
+/// empty for [`ROOT_PATH`]. A URL takes this rather than the `path`, since a
+/// `.` segment in one would be collapsed away.
+pub fn dir_in_repo(path: &str) -> &str {
+    if path == ROOT_PATH { "" } else { path }
+}
+
+const GITHUB_PREFIX: &str = "github:";
+const PATH_PREFIX: &str = "path:";
+
+/// The names of [`is_skill_name`], for the schema.
+pub(crate) const SKILL_NAME_PATTERN: &str = r#"^(?!\.)(?!.*[. ]$)(?!([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|([Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(\.|$))[^/\\:<>"|?*\x00-\x1f\x7f-\x9f]+$"#;
+
+/// A device name Windows keeps for itself, with or without an extension.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            // the superscripts count as digits too
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+}
+
+/// A name that is safe as one file name in a skills directory on every platform.
+fn is_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && !is_windows_device(name)
+        && !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        && !name.chars().any(char::is_control)
+}
+
+/// `[host/]owner/repo` as the host, if one is named, and `owner/repo`.
+fn split_host(spec: &str) -> (Option<&str>, &str) {
+    match spec.split_once('/') {
+        Some((host, repo)) if repo.contains('/') => (Some(host), repo),
+        _ => (None, spec),
+    }
+}
+
+/// A host name with a domain, which no GitHub owner can be mistaken for.
+/// github.com is left out: `github:owner/repo` is how its repositories are
+/// written.
+fn is_enterprise_host(host: &str) -> bool {
+    !host.eq_ignore_ascii_case("github.com")
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && !host.starts_with('-')
+}
+
+fn is_repo_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+// Both a path and a ref end up in a URL path, where an empty, `.` or `..`
+// segment would be collapsed into a request for something else.
+fn has_plain_segments(value: &str) -> bool {
+    value
+        .split('/')
+        .all(|segment| !matches!(segment, "" | "." | ".."))
+        && !value.chars().any(char::is_control)
+}
+
+fn deserialize_source<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let source = String::deserialize(deserializer)?;
+    let valid = match source.strip_prefix(PATH_PREFIX) {
+        Some(dir) => !dir.is_empty() && !dir.chars().any(char::is_control),
+        None => source.strip_prefix(GITHUB_PREFIX).is_some_and(|spec| {
+            let (host, repo) = split_host(spec);
+            host.is_none_or(is_enterprise_host)
+                && repo
+                    .split_once('/')
+                    .is_some_and(|(owner, repo)| is_repo_part(owner) && is_repo_part(repo))
+        }),
+    };
+    if !valid {
+        return Err(D::Error::custom(format!(
+            "invalid skill source {source:?}: expected github:owner/repo, github:host/owner/repo or path:dir"
+        )));
+    }
+    Ok(source)
+}
+
+fn deserialize_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let path = Option::<String>::deserialize(deserializer)?;
+    if let Some(path) = &path
+        && path != ROOT_PATH
+        && (!has_plain_segments(path) || path.contains(['\\', ':']))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill path {path:?}: expected a directory relative to the repository root, with `/` between its parts, or `.` for the root"
+        )));
+    }
+    Ok(path)
+}
+
+fn deserialize_ref<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let git_ref = Option::<String>::deserialize(deserializer)?;
+    if let Some(git_ref) = &git_ref
+        && (!has_plain_segments(git_ref)
+            || git_ref == "HEAD"
+            || git_ref.starts_with('-')
+            || git_ref.contains(char::is_whitespace))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill ref {git_ref:?}: expected a branch, tag or commit; omit `ref` for the default branch"
+        )));
+    }
+    Ok(git_ref)
+}
+
+fn deserialize_version<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let version = Option::<String>::deserialize(deserializer)?;
+    if let Some(version) = &version
+        && (version.is_empty()
+            || version == "system"
+            || version.starts_with('-')
+            || version.contains(|c: char| c == ':' || c.is_whitespace() || c.is_control()))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill version {version:?}: expected `latest`, a version or a version prefix; use `ref` for a branch, tag or commit"
+        )));
+    }
+    Ok(version)
+}
+
+fn deserialize_patches<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let patches = Vec::<String>::deserialize(deserializer)?;
+    if let Some(patch) = patches
+        .iter()
+        .find(|p| p.is_empty() || p.chars().any(char::is_control))
+    {
+        return Err(D::Error::custom(format!(
+            "invalid skill patch {patch:?}: expected the path of a patch file"
+        )));
+    }
+    Ok(patches)
+}
+
+/// The `[skills]` table, refusing a name that could not be linked.
+pub fn deserialize_skills<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<IndexMap<String, SkillDecl>, D::Error> {
+    let skills = IndexMap::<String, SkillDecl>::deserialize(deserializer)?;
+    if let Some(name) = skills.keys().find(|name| !is_skill_name(name)) {
+        return Err(D::Error::custom(format!(
+            "invalid skill name {name:?}: it is the name of the link, so it cannot start or end with `.`, end with a space, be a Windows device name such as `CON` or `COM1`, or hold control characters or any of `/ \\ : < > \" | ? *`"
+        )));
+    }
+    if let Some((name, _)) = skills.iter().find(|(_, s)| {
+        s.local_dir().is_some()
+            && (s.path.is_some()
+                || s.git_ref.is_some()
+                || s.version.is_some()
+                || !s.patches.is_empty())
+    }) {
+        return Err(D::Error::custom(format!(
+            "invalid skill {name:?}: a `path:` source is the skill's directory, so it takes no `path`, `ref`, `version` or `patches`; edit the directory instead"
+        )));
+    }
+    if let Some((name, _)) = skills
+        .iter()
+        .find(|(_, decl)| decl.git_ref.is_some() && decl.version.is_some())
+    {
+        return Err(D::Error::custom(format!(
+            "skill {name:?} sets both `ref` and `version`: keep `ref` to pin it, or `version` to follow releases"
+        )));
+    }
+    Ok(skills)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(deserialize_with = "deserialize_skills")]
+        skills: IndexMap<String, SkillDecl>,
+    }
+
+    fn parse(body: &str) -> Result<IndexMap<String, SkillDecl>, toml::de::Error> {
+        toml::from_str::<Config>(body).map(|c| c.skills)
+    }
+
+    #[test]
+    fn a_skill_defaults_to_the_skills_directory() {
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
+        assert_eq!(skills["web"].repo(), "o/r");
+        assert_eq!(skills["web"].path_for("web"), "skills/web");
+        assert_eq!(skills["web"].git_ref, None);
+    }
+
+    #[test]
+    fn a_skill_names_its_path_and_ref() {
+        let skills =
+            parse("[skills.web]\nsource = \"github:o/r\"\npath = \"a/b\"\nref = \"release/1.x\"\n")
+                .unwrap();
+        assert_eq!(skills["web"].path_for("web"), "a/b");
+        assert_eq!(skills["web"].git_ref.as_deref(), Some("release/1.x"));
+    }
+
+    #[test]
+    fn a_skill_can_be_the_root_of_its_repository() {
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\npath = \".\"\n").unwrap();
+        assert_eq!(skills["web"].path_for("web"), ROOT_PATH);
+        assert_eq!(dir_in_repo(&skills["web"].path_for("web")), "");
+        assert_eq!(dir_in_repo("a/b"), "a/b");
+        let decl = SkillDecl::new("web", "o/r", ".", None).unwrap();
+        assert_eq!(decl.path.as_deref(), Some("."));
+    }
+
+    #[test]
+    fn a_skill_can_be_a_local_directory() {
+        let skills = parse("[skills.web]\nsource = \"path:../skills/web\"\n").unwrap();
+        assert_eq!(skills["web"].local_dir(), Some("../skills/web"));
+    }
+
+    #[test]
+    fn a_skill_follows_releases() {
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\nversion = \"2\"\n").unwrap();
+        assert_eq!(skills["web"].version.as_deref(), Some("2"));
+        assert_eq!(skills["web"].git_ref, None);
+    }
+
+    #[test]
+    fn a_skill_names_its_patches_in_order() {
+        let skills =
+            parse("[skills.web]\nsource = \"github:o/r\"\npatches = [\"b.patch\", \"a.patch\"]\n")
+                .unwrap();
+        assert_eq!(skills["web"].patches, ["b.patch", "a.patch"]);
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
+        assert!(skills["web"].patches.is_empty());
+    }
+
+    #[test]
+    fn a_skill_can_come_from_an_enterprise_host() {
+        let skills = parse("[skills.web]\nsource = \"github:ghe.example.com/o/r\"\n").unwrap();
+        assert_eq!(skills["web"].host(), Some("ghe.example.com"));
+        assert_eq!(skills["web"].repo(), "o/r");
+        let skills = parse("[skills.web]\nsource = \"github:o/r\"\n").unwrap();
+        assert_eq!(skills["web"].host(), None);
+    }
+
+    #[test]
+    fn a_new_entry_is_checked_and_omits_the_default_path() {
+        let decl = SkillDecl::new("web", "o/r", "skills/web", Some("main")).unwrap();
+        assert_eq!(decl.source, "github:o/r");
+        assert_eq!(decl.path, None);
+        assert_eq!(decl.git_ref.as_deref(), Some("main"));
+        let decl = SkillDecl::new("web", "o/r", "a/web", None).unwrap();
+        assert_eq!(decl.path.as_deref(), Some("a/web"));
+        assert!(SkillDecl::new("web", "o", "a/web", None).is_err());
+        assert!(SkillDecl::new("web", "o/r", "../web", None).is_err());
+        assert!(SkillDecl::new(".web", "o/r", "a/.web", None).is_err());
+    }
+
+    #[test]
+    fn names_close_to_a_device_are_skills() {
+        for name in ["console", "com10", "com", "a.con"] {
+            let body = format!("[skills.\"{name}\"]\nsource = \"github:o/r\"\n");
+            assert!(parse(&body).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn values_that_would_escape_are_refused() {
+        for body in [
+            "[skills.web]\nsource = \"o/r\"\n",
+            "[skills.web]\nsource = \"path:\"\n",
+            "[skills.web]\nsource = \"path:x\"\npath = \"y\"\n",
+            "[skills.web]\nsource = \"path:x\"\nref = \"main\"\n",
+            "[skills.web]\nsource = \"path:x\"\nversion = \"2\"\n",
+            "[skills.web]\nsource = \"path:x\"\npatches = [\"a.patch\"]\n",
+            "[skills.web]\nsource = \"github:o/r\"\npatches = \"a.patch\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npatches = [\"\"]\n",
+            "[skills.web]\nsource = \"github:o\"\n",
+            "[skills.web]\nsource = \"github:o/r/s\"\n",
+            "[skills.web]\nsource = \"github:github.com/o/r\"\n",
+            "[skills.web]\nsource = \"github:GitHub.com/o/r\"\n",
+            "[skills.web]\nsource = \"github:a..b/o/r\"\n",
+            "[skills.web]\nsource = \"github:ghe.example.com/o/r/s\"\n",
+            "[skills.web]\nsource = \"github:../r\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"../x\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"/x\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"a//b\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"./a\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"a/.\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = \"..\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\npath = 'a\\b'\n",
+            "[skills.web]\nsource = \"github:o/r\"\nref = \"HEAD\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nref = \"-x\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nref = \"a/../b\"\n",
+            "[skills.\"a/b\"]\nsource = \"github:o/r\"\n",
+            "[skills.\".hidden\"]\nsource = \"github:o/r\"\n",
+            "[skills.\"web?\"]\nsource = \"github:o/r\"\n",
+            "[skills.\"web.\"]\nsource = \"github:o/r\"\n",
+            "[skills.CON]\nsource = \"github:o/r\"\n",
+            "[skills.\"aux.md\"]\nsource = \"github:o/r\"\n",
+            "[skills.lpt1]\nsource = \"github:o/r\"\n",
+            "[skills.\"COM¹\"]\nsource = \"github:o/r\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nbranch = \"main\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nref = \"main\"\nversion = \"2\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nversion = \"\"\n",
+            "[skills.web]\nsource = \"github:o/r\"\nversion = \"ref:main\"\n",
+        ] {
+            assert!(parse(body).is_err(), "{body}");
+        }
+    }
+}

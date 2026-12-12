@@ -150,6 +150,58 @@ GitHub 返回 403 通常是因为触发了速率限制，在 CI 中尤其常见�
 
 哪些工具和后端支持 Windows，请参阅[mise 是否支持 Windows？](/faq.html#windows-support)。
 
+### Windows 应用控制策略阻止程序运行 {#app-control-blocks-mise}
+
+如果 Windows 拒绝启动 `mise.exe`、shim 或 mise 安装的工具，会显示以下消息之一：
+
+```text
+An Application Control policy has blocked this file.
+Your organization used Device Guard to block this app.
+```
+
+两条消息都是 [App Control for Business](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/appcontrol)（以前称为 Windows Defender Application Control）的 Windows 错误 4551。Windows 11 的智能应用控制使用相同引擎，因此即使在个人电脑上，消息也会提到组织。此错误与 SmartScreen 无关：`Unblock-File` 会移除文件来自互联网的标记，通常不会改变应用控制的判断。
+
+Windows 会记录每次拦截的文件和策略。重现错误后，在 PowerShell 中运行：
+
+```powershell
+Get-WinEvent -FilterHashtable @{
+    LogName = 'Microsoft-Windows-CodeIntegrity/Operational'
+    Id      = 3077, 3076   # 3077 = blocked, 3076 = audit only (allowed)
+} -MaxEvents 500 |
+  Where-Object { $_.Message -match 'mise' } |
+  ForEach-Object {
+    $d = @{}
+    ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }
+    [pscustomobject]@{
+      Time       = $_.TimeCreated
+      EventId    = $_.Id
+      File       = $d['File Name']
+      Process    = $d['Process Name']
+      PolicyName = $d['PolicyName']
+      PolicyGUID = $d['PolicyGUID']
+    }
+  } | Format-List
+```
+
+`No events were found that match the specified selection criteria` 表示 Windows 未记录任何拦截或审核事件。`Where-Object` 行只保留提到 `mise` 的事件；如果输出不包含刚刚重现的拦截，例如使用 `MISE_INSTALLS_DIR` 移动过 mise 目录，可删除该行以查看近期全部拦截。
+
+如果 PowerShell 以 `Method invocation is supported only on core types in this language mode` 拒绝查询，则表示应用控制策略也限制了 PowerShell。请打开事件查看器，前往**应用程序和服务日志 → Microsoft → Windows → CodeIntegrity → Operational**；各事件的**详细信息**选项卡会显示相同字段。
+
+- `File` 是 Windows 阻止的程序。如果它是 mise 的 `installs` 目录下的工具，而非 `mise.exe`，重新安装 mise 无法解决。
+- `PolicyName` 和 `PolicyGUID` 显示策略来源：智能应用控制，或管理员或设备管理部署的策略，例如**设置 → 帐户 → 访问工作或学校**中的工作或学校帐户。在 Windows 11 22H2 及更高版本中，可在提升权限的终端运行 `CiTool.exe --list-policies`，按 ID 和名称列出有效的策略。
+- 只有事件 3077 表示程序被拦截。事件 3076 记录仅审核策略原本会拦截的内容，该策略并未阻止程序运行。
+
+若要确认 Windows 是否对程序强制实施策略：
+
+```powershell
+Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_DeviceGuard |
+  Select-Object UsermodeCodeIntegrityPolicyEnforcementStatus
+```
+
+`0` 表示关闭，`1` 表示仅审核，`2` 表示强制执行。名称相似的 `CodeIntegrityPolicyEnforcementStatus` 用于驱动程序。
+
+通过管理员或设备管理部署的策略只有部署方能更改，请联系他们放行对应文件。有关智能应用控制，见 Microsoft 的[智能应用控制常见问题](https://support.microsoft.com/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)。Microsoft 在[了解应用控制事件 ID](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/operations/event-id-explanations)中解释了事件字段。
+
 ### `PATH` 过长导致 `cmd.exe` 找不到程序 {#path-limits}
 
 mise 构建出的 `PATH` 超出 `cmd.exe` 可接受的长度时会显示警告：
@@ -175,6 +227,25 @@ mise exec -- cmd.exe /d /s /c "git --version"
 ```
 
 如果 `git --version` 在当前 Shell 中可以运行，但上述命令输出 `'git' is not recognized as an internal or external command`，说明 `PATH` 已超过长度限制。
+
+### 在 MSIX 应用中运行 mise 时内核内存增长 {#msix-kernel-memory}
+
+每次打包（MSIX）应用启动的进程（例如 Claude 桌面应用运行的命令）访问 `%LOCALAPPDATA%` 下的目录联接或符号链接，Windows 都会泄漏非分页池内存（标记 `NtFC`）。只有重启才能释放。泄漏[源自 Windows](https://github.com/anthropics/claude-code/issues/96870)，而 mise 的默认数据目录是 `%LOCALAPPDATA%\mise`。
+
+如果 mise 在打包应用内运行且安装目录位于 `%LOCALAPPDATA%` 下，它会将 `installs\gh\2.80.0` 等具体版本的目录加入 `PATH`，以避开 `installs\gh\latest` 等链接。如果某处保存了指向具体版本的路径（如虚拟环境的解释器路径），该版本被移除后，路径就会失效。
+
+这样无法让 mise 或它运行的工具避开所有链接。若要避免泄漏，请将数据目录移到 `AppData` 以外，重新安装工具，再将用户 `Path` 中旧的 `shims` 目录替换为新的：
+
+```powershell
+setx MISE_DATA_DIR "$env:USERPROFILE\.local\share\mise"
+```
+
+然后在新的终端中：
+
+```powershell
+mise install
+mise reshim
+```
 
 ### 编辑器报告 `spawn EINVAL` {#vscode-for-windows-extension-with-error-spawn-einval}
 

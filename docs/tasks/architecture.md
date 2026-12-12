@@ -103,6 +103,8 @@ run = [
 ]
 ```
 
+`{ parallel = ["...", "..."] }` 步骤以相同方式并行运行脚本，无需为每个脚本创建任务；见 [`run`](/tasks/task-configuration.html#run)。
+
 需要控制顺序时请使用运行步骤。`depends = ["example1", "example2", "example3"]` 也会先运行这三个任务，但它们会并行执行，彼此之间没有先后顺序。
 
 运行步骤属于任务本身，而不属于依赖图，因此 `mise tasks deps one_by_one` 会显示 `one_by_one` 没有依赖项。每个步骤中的任务仍会运行自己的 `depends`。步骤可以传递参数和环境变量，例如 `{ task = "build", args = ["--release"] }`；详见[`run`](/tasks/task-configuration.html#run)。

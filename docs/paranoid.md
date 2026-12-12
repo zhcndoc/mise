@@ -72,9 +72,11 @@ mise trust .env
   `mise.local.toml` beside it, 也不会信任旁边的任务文件或它指定的本地
   [`aqua.registries`](/dev-tools/backends/aqua.html) 文件。请分别运行
   `mise trust <file>` 信任这些文件。
+- 信任 `mise.toml` 不会信任其中的任务通过 [`file`](/tasks/toml-tasks.html) 指定的脚本。你仍能运行该任务，但在执行 `mise trust <script>` 前，Shell 补全会跳过该脚本的 `#USAGE` 规范中的命令，例如 `complete run=` 和 `mount`。每次编辑后都需要重新信任。
 - `mise run`, `mise install`, `mise exec`, `mise watch` and the `mise daemons`
   start, restart and register commands do not trust the config they load.
 - CI 不会使配置自动受信任，`--yes`、`MISE_YES=1` 和 `CI` 也不会代答信任提示。在终端中，mise 仍会询问。你键入的命令不会[自动信任项目](/security.html#typed-in-a-terminal)。
+- [`[skills]`](/dev-tools/packslip-resources.html#declared-skills) 条目必须将 `ref` 设为完整的提交 SHA，使受信任的文件明确指定其内容。
 - Trust is not shared between git worktrees.
 - Trusting a monorepo root trusts only that file. Trust each subproject's config
   separately.
@@ -136,7 +138,7 @@ mise 2026.11.14 及更早版本使用相同格式保存环境文件批准和启�
 
 普通模式下，通过简称安装社区插件会要求确认。开启 `plugins` 类别后，mise 会拒绝此类安装。这里仍可通过 `--yes`、`MISE_YES=1`、CI 或 `--force` 允许安装，配置信任采用不同规则。
 
-如果简称对应的 URL 与 mise 注册表中的 asdf 或 vfox 插件匹配，或插件属于 GitHub 的 `mise-plugins` 组织，该简称就受信任。要安装其他插件，可将完整 Git URL 传给 `mise plugins install`，或在 `[plugins]` 中列出它后运行 `mise install`。指定 URL 表示你信任该来源：
+如果短名称的 URL 与 mise 注册表中的 asdf 或 vfox 插件匹配，或该插件位于 GitHub 的 `mise-plugins` 组织下，则会信任这个短名称。注册表只列出托管在 `jdx` 或 `mise-plugins` 下的 asdf 插件，因此不会以此方式信任第三方 asdf 插件。要安装其他插件，请将其完整 Git URL 传给 `mise plugins install`，或将其列在 `[plugins]` 中并运行 `mise install`。指定 URL 表明你信任该来源：
 
 ```sh
 mise plugins install example https://github.com/example/asdf-example
@@ -162,7 +164,7 @@ accepts that answer, and a lockfile written afterwards records no provenance.
 
 `provenance` 类别会在跳过验证前，通过 GitHub 确认“无 attestation”的结果。每个没有 attestations 的资源文件会额外消耗一次 GitHub API 请求。
 
-如果 mise 注册表要求发行版提供构件证明，两种模式都不接受“没有证明”。这适用于已达到后端 [`attestations_since`](/contributing/registry.html#required-attestations) 版本的 `github:`，以及配方声明了证明的 `aqua:`。缺少证明会使安装和 `mise lock` 失败。仅由数字组成的发行版版本（`v0.72`）按数字比较，`nightly` 等频道或引用不参与比较，因而不受影响。
+如果 mise 注册表要求某个发行版具备证明，两种模式都不会接受「none」：使用 `github:` 后端，或配方声明了证明的 `aqua:` 后端，且版本不早于相应后端的 [`attestations_since`](/contributing/registry.html#required-attestations) 版本。`github:` 工具可使用自身的 [`attestations_since`](/dev-tools/backends/github.html#attestations-since) 选项提出同样的要求。缺少证明会使安装和 `mise lock` 失败。仅以数字标识版本的发行版（`v0.72`）会按数字比较，`nightly` 等渠道或引用不参与比较，因而不受影响。
 
 In either mode, when mise-versions fails to answer (a timeout, a lost
 connection, or a `429` or `5xx` response), mise asks GitHub's attestation API

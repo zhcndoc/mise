@@ -1,4 +1,5 @@
 use super::*;
+use crate::unzip::extract_zip;
 
 impl Vfox {
     pub async fn install<ID: AsRef<Path>>(
@@ -52,6 +53,13 @@ impl Vfox {
         {
             return Err(crate::VfoxError::Error(format!(
                 "the lockfile records checksum {locked} for {sdk}@{version}, but the plugin's PreInstall returned no URL, so there is nothing to check it against; if the plugin no longer downloads this version, remove the checksum from its entry in mise.lock"
+            )));
+        }
+        if let Some(url) = &pre_install.url
+            && self.locked_without_url
+        {
+            return Err(crate::VfoxError::Error(format!(
+                "No lockfile URL found for {sdk}@{version}, but the plugin's PreInstall returns {url} (--locked mode)\nhint: Run `mise lock` to record the URL, or disable locked mode"
             )));
         }
         if pre_install.url.is_some() {
@@ -465,10 +473,10 @@ impl Vfox {
             xx::archive::untar_bz2(file, tmp.path())?;
             move_to_install()?;
         } else if filename.ends_with(".zip") {
-            // `ZipArchive::extract` creates symlink entries (rejecting ones that escape the
+            // `extract_zip` creates symlink entries (rejecting ones that escape the
             // destination); `xx::archive::unzip` would write them as regular files.
             zip::ZipArchive::new(std::fs::File::open(file)?)
-                .and_then(|mut archive| archive.extract(tmp.path()))
+                .and_then(|mut archive| extract_zip(&mut archive, tmp.path()))
                 .map_err(|err| format!("failed to extract {file:?}: {err}"))?;
             move_to_install()?;
         } else {

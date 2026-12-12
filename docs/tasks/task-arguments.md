@@ -358,28 +358,28 @@ mise run deploy prod v2.0 --approve
 
 例如，在项目根目录中保存以下 `flagset`：
 
-~~~kdl [shared.usage.kdl]
+```kdl [shared.usage.kdl]
 flagset "common" {
-  flag "--env <env>" help="目标环境" {
+  flag "--env <env>" help="Target environment" {
     arg "<env>" {
       choices "dev" "staging" "prod"
     }
   }
-  flag "--dry-run" help="只显示将要执行的操作"
+  flag "--dry-run" help="Print what would happen"
 }
-~~~
+```
 
 ### 在任务中引入共享选项
 
 在文件任务的 `#USAGE` 注释中引入该文件。使用 `$MISE_CONFIG_ROOT` 从任务的配置根目录定位文件：
 
-~~~bash [mise-tasks/deploy]
+```bash [mise-tasks/deploy]
 #!/usr/bin/env bash
 #USAGE include file="$MISE_CONFIG_ROOT/shared.usage.kdl"
 #USAGE use "common"
-#USAGE flag "--replicas <n>" help="要运行的副本数"
-echo "env=$usage_env replicas=$usage_replicas"
-~~~
+#USAGE flag "--replicas <n>" help="How many to run"
+echo "env=${usage_env?} replicas=${usage_replicas?}"
+```
 
 对于 TOML 任务，请改用 <span v-pre>{{ config_root }}</span> 模板变量构造 include 路径：
 
@@ -406,9 +406,9 @@ mise run deploy --help
 
 相对路径始终以任务文件所在目录为基准，与运行 mise 时所在的目录无关。对于 `mise-tasks/deploy`，下面的写法会从项目根目录引入 `shared.usage.kdl`：
 
-~~~bash
+```bash
 #USAGE include file="../shared.usage.kdl"
-~~~
+```
 
 引入路径还会展开 `$NAME` 和 `${NAME}` 环境变量引用，使用 `$$` 表示字面量美元符号。mise 解析文件任务的 usage 规范时，可以使用以下变量：
 
@@ -419,6 +419,8 @@ mise run deploy --help
 这些路径在任务执行、帮助信息、任务列表和校验中都以相同方式解析。文件任务的 `#USAGE` 注释不会作为 Tera 模板渲染，因此应使用 `$MISE_CONFIG_ROOT`，而不是 <span v-pre>`{{ config_root }}`</span>。
 
 mise 解析 usage 规范后才会应用任务和项目的 `env` 指令，因此这些指令不能为引入路径提供变量。如果引入路径引用了未定义的变量，mise 会报告 usage 规范无效。任务仍会加载，但不再解析参数、显示帮助或校验输入。
+
+`include` 让 mise 读取另一个文件，`output` 中的 `schema file=` 也是如此。对于项目任务，列出任务、Shell 补全、`--help`、`mise tasks info`、`mise tasks deps` 和 `mise tasks validate` 只有在项目[受信任](/security.html#what-needs-trust)后才会读取这些文件，在安全模式下也不会读取。在此之前，mise 会将任务的用法规范报告为无效。通过 `mise run` 运行此任务仍会照常读取这些文件。
 
 如需在同一项目的多个任务间共享工具、环境变量或依赖，请使用[任务模板](/tasks/templates.html)。
 
@@ -454,19 +456,19 @@ task.disable_spec_from_run_scripts = true
 
 ::: code-group
 
-```mise-toml [新写法]
+```mise-toml [Usage]
 [tasks.test]
-usage = 'arg "<file>" help="测试文件" default="all"'
+usage = 'arg "<file>" help="Test file" default="all"'
 run = 'cargo test "${usage_file?}"'
 ```
 
-```mise-toml [旧写法]
+```mise-toml [Deprecated]
 [tasks.test]
 run = '''
 cargo test {{arg(
   name="file",
   default="all",
-  help="测试文件"
+  help="Test file"
 )}}
 '''
 ```
@@ -477,7 +479,7 @@ cargo test {{arg(
 
 ::: code-group
 
-```mise-toml [新写法]
+```mise-toml [Usage]
 [tasks.build]
 usage = '''
 arg "<profile>" default="dev"
@@ -494,7 +496,7 @@ cargo build --profile "${usage_profile?}"
 '''
 ```
 
-```mise-toml [旧写法]
+```mise-toml [Deprecated]
 [tasks.build]
 run = [
   'cargo build --profile {{arg(name="profile", default="dev")}}',
@@ -508,7 +510,7 @@ run = [
 
 ::: code-group
 
-```mise-toml [新写法]
+```mise-toml [Usage]
 [tasks.deploy]
 usage = '''
 flag "--env <env>" required=#true {
@@ -526,7 +528,7 @@ deploy "${args[@]}"
 '''
 ```
 
-```mise-toml [旧写法]
+```mise-toml [Deprecated]
 [tasks.deploy]
 run = '''
 deploy {{option(
@@ -542,7 +544,7 @@ deploy {{option(
 
 ::: code-group
 
-```mise-toml [新写法]
+```mise-toml [Usage]
 [tasks.lint]
 usage = 'arg "<files>" var=#true'
 run = '''
@@ -552,7 +554,7 @@ eslint "${files[@]}"
 '''
 ```
 
-```mise-toml [旧写法]
+```mise-toml [Deprecated]
 [tasks.lint]
 run = 'eslint {{arg(name="files", var=true)}}'
 ```

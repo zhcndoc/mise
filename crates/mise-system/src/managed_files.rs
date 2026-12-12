@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::collections::HashSet;
 
 use eyre::{Result, WrapErr, bail, eyre};
@@ -106,7 +106,25 @@ pub(crate) enum PrivilegedAction {
         path: PathBuf,
         recursive: bool,
     },
+    /// Write machine-wide macOS preferences, the ones in /Library/Preferences.
+    WriteSystemPreferences {
+        domain: String,
+        values: Vec<crate::defaults::SystemPreference>,
+    },
+    /// Change macOS power settings with `pmset -a`.
+    SetPower {
+        settings: Vec<crate::power::PowerSetting>,
+    },
+    /// Turn Spotlight indexing on or off for every mounted volume with
+    /// `mdutil -a -i`.
+    SetSpotlightIndexing {
+        enabled: bool,
+    },
 }
+
+/// The current state of a resource that only root can inspect, in a plan
+/// that may not ask for a password.
+pub const NEEDS_SUDO: &str = "unknown (needs sudo)";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct PrivilegedPlan {
@@ -187,6 +205,9 @@ enum PathInspection {
     UntrustedParent {
         symlink: PathBuf,
     },
+    /// Only root can read the path, and this run may not ask for a password
+    /// (`mise bootstrap plan --unprivileged`). Never produced by the helper.
+    NeedsElevation,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -256,7 +277,7 @@ pub fn status_requests_from_config(
             Err(error) => return Err(error),
         }
     }
-    ignore_non_linux_account_principals(config, &mut files, &mut directories);
+    ignore_unsupported_account_principals(config, &mut files, &mut directories);
     validate_requests(&files, &directories)?;
     inspect_paths(&mut files, &mut directories)?;
     Ok((files, directories, unavailable))
@@ -268,21 +289,21 @@ pub fn prepare_requests_from_config(
 ) -> Result<(Vec<ManagedFileRequest>, Vec<ManagedDirectoryRequest>)> {
     let mut files = files_from_config(config, secrets)?;
     let mut directories = directories_from_config(config)?;
-    ignore_non_linux_account_principals(config, &mut files, &mut directories);
+    ignore_unsupported_account_principals(config, &mut files, &mut directories);
     validate_requests(&files, &directories)?;
     Ok((files, directories))
 }
 
-#[cfg(target_os = "linux")]
-fn ignore_non_linux_account_principals(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ignore_unsupported_account_principals(
     _config: &Config,
     _files: &mut [ManagedFileRequest],
     _directories: &mut [ManagedDirectoryRequest],
 ) {
 }
 
-#[cfg(not(target_os = "linux"))]
-fn ignore_non_linux_account_principals(
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ignore_unsupported_account_principals(
     config: &Config,
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
@@ -298,7 +319,7 @@ fn ignore_non_linux_account_principals(
     clear_ignored_principals(files, directories, &users, &groups);
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
 fn clear_ignored_principals(
     files: &mut [ManagedFileRequest],
     directories: &mut [ManagedDirectoryRequest],
@@ -326,7 +347,7 @@ fn clear_ignored_principals(
     {
         if owner.as_ref().is_some_and(|owner| users.contains(owner)) {
             warn!(
-                "ignoring owner '{}' for managed {kind} '{}' because [bootstrap.users] is Linux-only",
+                "ignoring owner '{}' for managed {kind} '{}' because this platform does not support [bootstrap.users]",
                 owner.as_deref().expect("matching owner is present"),
                 path.display()
             );
@@ -334,7 +355,7 @@ fn clear_ignored_principals(
         }
         if group.as_ref().is_some_and(|group| groups.contains(group)) {
             warn!(
-                "ignoring group '{}' for managed {kind} '{}' because [bootstrap.groups] is Linux-only",
+                "ignoring group '{}' for managed {kind} '{}' because this platform does not support [bootstrap.groups]",
                 group.as_deref().expect("matching group is present"),
                 path.display()
             );
@@ -360,6 +381,13 @@ fn files_from_config(
             ManagedFileRequest::from_toml(config, path, file, &base, origin, secrets)
         })
         .collect()
+}
+
+/// Whether a `[bootstrap.files]` entry is rendered as a template.
+pub fn has_template_files(config: &Config) -> Result<bool> {
+    Ok(merged_files_from_config(config)?
+        .values()
+        .any(|(file, _, _)| file.template))
 }
 
 fn merged_files_from_config(
@@ -601,6 +629,38 @@ fn validate_present_ancestors(
 }
 
 impl ManagedFileRequest {
+    /// A file another bootstrap section declares, such as `[bootstrap.ssh]`, with the content
+    /// it computed. With `block_id`, `content` is the body of that marked block.
+    pub(crate) fn generated(
+        path: PathBuf,
+        content: String,
+        owner: Option<String>,
+        group: Option<String>,
+        mode: Option<u32>,
+        block_id: Option<&str>,
+        origin: ResourceOrigin,
+    ) -> Self {
+        let block = block_id.map(|id| BlockEdit {
+            id: id.to_string(),
+            comment: crate::edits::infer_comment(&path).to_string(),
+        });
+        Self {
+            phase: ManagedFilePhase::PostPackages,
+            mode: mode.or((block.is_none()).then_some(DEFAULT_FILE_MODE)),
+            path,
+            content: Some(content),
+            owner,
+            group,
+            state: ManagedState::Present,
+            replace: false,
+            notify: vec![],
+            origin,
+            rendered_empty: false,
+            block,
+            inspection: None,
+        }
+    }
+
     fn from_toml(
         root_config: &Config,
         path: PathBuf,
@@ -669,7 +729,16 @@ impl ManagedFileRequest {
         if config.template {
             let rendered = content
                 .as_deref()
-                .map(|content| secrets.render(root_config, content, base, &path, &origin.config))
+                .map(|content| {
+                    secrets.render(
+                        root_config,
+                        content,
+                        base,
+                        &path,
+                        &origin.config,
+                        config.repeat.as_ref(),
+                    )
+                })
                 .transpose()
                 .wrap_err_with(|| {
                     format!(
@@ -905,6 +974,29 @@ fn resolve_source_path(base: &Path, source: &str) -> PathBuf {
 }
 
 impl ManagedDirectoryRequest {
+    /// A directory another bootstrap section needs, such as `~/.ssh` for `[bootstrap.ssh]`.
+    pub(crate) fn generated(
+        path: PathBuf,
+        owner: Option<String>,
+        group: Option<String>,
+        mode: u32,
+        origin: ResourceOrigin,
+    ) -> Self {
+        Self {
+            path,
+            phase: ManagedFilePhase::PostPackages,
+            owner,
+            group,
+            mode,
+            state: ManagedState::Present,
+            recursive: false,
+            replace: false,
+            notify: vec![],
+            origin,
+            inspection: None,
+        }
+    }
+
     fn from_toml(
         path: PathBuf,
         config: ManagedDirectoryTomlConfig,
@@ -1012,10 +1104,32 @@ pub fn apply_with_accounts(
     directories: &[ManagedDirectoryRequest],
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
+    missing_principals: MissingPrincipals,
     dry_run: bool,
     yes: bool,
 ) -> Result<ApplyReport> {
-    validate_principals(files, directories, accounts, allow_pending_accounts)?;
+    check_principals(
+        files,
+        directories,
+        accounts,
+        allow_pending_accounts,
+        missing_principals,
+    )?;
+    apply_labeled(files, directories, "system files", dry_run, yes, true)
+}
+
+/// Apply files and directories, naming them `label` in the prompt and the
+/// summary. With `elevate` false, a change mise cannot make as the current
+/// user is an error instead of a step through the privileged helper, so the
+/// files stay owned by that user.
+pub(crate) fn apply_labeled(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    label: &str,
+    dry_run: bool,
+    yes: bool,
+    elevate: bool,
+) -> Result<ApplyReport> {
     let mut plan = PrivilegedPlan::default();
     let mut report = ApplyReport::default();
     let mut unknown = vec![];
@@ -1103,28 +1217,43 @@ pub fn apply_with_accounts(
             );
         }
         if plan.actions.is_empty() && unknown.is_empty() {
-            info!("system files: already converged");
+            info!("{label}: already converged");
         }
         return Ok(report);
     }
     if plan.actions.is_empty() {
-        info!("system files: already converged");
+        info!("{label}: already converged");
         return Ok(report);
     }
     if !yes
         && console::user_attended_stderr()
-        && !mise_ui::prompt::confirm(format!(
-            "system files: apply {} change(s)?",
-            plan.actions.len()
-        ))?
-        .is_yes()
+        && !mise_ui::prompt::confirm(format!("{label}: apply {} change(s)?", plan.actions.len()))?
+            .is_yes()
     {
-        info!("system files: skipped");
+        info!("{label}: skipped");
         return Ok(ApplyReport::default());
     }
     let change_count = plan.actions.len();
-    let privileged_plan = plan.apply_until_elevation_required()?;
-    if !privileged_plan.actions.is_empty() {
+    if elevate {
+        plan.run()?;
+    } else if let Some(action) = plan.apply_until_elevation_required()?.actions.first() {
+        bail!(
+            "{label}: cannot {} as the current user; fix its owner or permissions and run the apply again",
+            action.description()
+        );
+    }
+    info!("{label}: applied {change_count} change(s)");
+    Ok(report)
+}
+
+impl PrivilegedPlan {
+    /// Apply the plan, as the current user until a change needs root, and the
+    /// rest through the privileged helper.
+    pub(crate) fn run(self) -> Result<()> {
+        let privileged_plan = self.apply_until_elevation_required()?;
+        if privileged_plan.actions.is_empty() {
+            return Ok(());
+        }
         let input = serde_json::to_vec(&privileged_plan)?;
         let executable = std::env::current_exe()?.to_string_lossy().to_string();
         crate::sudo::run_with_input(
@@ -1137,10 +1266,97 @@ pub fn apply_with_accounts(
                 "__apply-system-plan".to_string(),
             ],
             &input,
-        )?;
+        )
     }
-    info!("system files: applied {change_count} change(s)");
-    Ok(report)
+}
+
+/// A system file whose content mise renders itself, such as a LaunchDaemon
+/// plist. It is inspected and written like a `[bootstrap.files]` entry, through
+/// the same privileged helper, which runs only when the file has to change.
+#[derive(Clone, Debug)]
+pub(crate) struct SystemFile {
+    request: ManagedFileRequest,
+}
+
+impl SystemFile {
+    pub(crate) fn new(path: PathBuf, content: String, owner: &str, group: &str, mode: u32) -> Self {
+        Self {
+            request: ManagedFileRequest {
+                phase: ManagedFilePhase::default(),
+                path,
+                content: Some(content),
+                owner: Some(owner.to_string()),
+                group: Some(group.to_string()),
+                mode: Some(mode),
+                state: ManagedState::Present,
+                replace: false,
+                notify: vec![],
+                origin: ResourceOrigin {
+                    config: PathBuf::new(),
+                    config_root: PathBuf::new(),
+                    environment: vec![],
+                    source: None,
+                },
+                rendered_empty: false,
+                block: None,
+                inspection: None,
+            },
+        }
+    }
+
+    /// Compare the file on disk with its content, owner, group, and mode:
+    /// `Noop` when they match, `Create` when it is missing, `Update` when it
+    /// differs, and `Unknown` when something other than a regular file is there.
+    pub(crate) fn inspect(&mut self) -> Result<ResourceAction> {
+        inspect_paths(std::slice::from_mut(&mut self.request), &mut [])?;
+        Ok(self.request.plan()?.action)
+    }
+
+    /// Fail with the reason if the write would be refused, such as a
+    /// directory at the path, without changing anything.
+    pub(crate) fn check_writable(&mut self) -> Result<()> {
+        if self.request.inspection.is_none() {
+            self.inspect()?;
+        }
+        self.request.operation().map(|_| ())
+    }
+
+    /// Write the file if [`Self::inspect`] found it different. Returns whether
+    /// anything changed.
+    pub(crate) fn write(&mut self) -> Result<bool> {
+        if self.request.inspection.is_none() {
+            self.inspect()?;
+        }
+        let Some(action) = self.request.operation()? else {
+            return Ok(false);
+        };
+        PrivilegedPlan {
+            actions: vec![action],
+        }
+        .run()?;
+        Ok(true)
+    }
+}
+
+/// How a step treats an owner or group that no `[bootstrap.users]` or
+/// `[bootstrap.groups]` entry declares and that the system does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingPrincipals {
+    /// The entry cannot be applied: refuse the step.
+    Fail,
+    /// A dry run skipped a step that runs before this one and may create the
+    /// account (system packages or a hook). Warn and plan the change anyway.
+    MayBeCreatedEarlier,
+}
+
+/// Whether a plan requires every owner and group to exist now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedPrincipals {
+    /// `mise bootstrap plan`: the plan is of the system as it is.
+    MustExist,
+    /// A preview inside `mise bootstrap`, whose files step checks them after
+    /// the steps before it.
+    CheckedByFilesStep,
 }
 
 #[cfg(unix)]
@@ -1150,61 +1366,247 @@ pub fn validate_principals(
     accounts: Option<&super::accounts::AccountRequests>,
     allow_pending_accounts: bool,
 ) -> Result<()> {
-    for (owner, group) in files
+    match missing_principals(files, directories, accounts, allow_pending_accounts)?
+        .into_iter()
+        .next()
+    {
+        Some(missing) => bail!("{missing}"),
+        None => Ok(()),
+    }
+}
+
+/// Refuse owners and groups that name a `[bootstrap.users]` or
+/// `[bootstrap.groups]` entry that is absent or cannot be converged, before
+/// any step runs. Whether other names exist is left to the files step.
+#[cfg(unix)]
+pub fn validate_account_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    missing_principals(files, directories, accounts, allow_pending_accounts).map(|_| ())
+}
+
+#[cfg(not(unix))]
+pub fn validate_account_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    validate_principals(files, directories, accounts, allow_pending_accounts)
+}
+
+/// The owners and groups that managed entries name but that neither the
+/// system nor a pending bootstrap account provides, one message each. A
+/// bootstrap account that is absent or cannot be converged is an error.
+#[cfg(unix)]
+fn missing_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<Vec<String>> {
+    let mut missing = vec![];
+    for (kind, path, owner, group) in files
         .iter()
         .filter(|request| request.state == ManagedState::Present)
-        .map(|request| (request.owner.as_deref(), request.group.as_deref()))
+        .map(|request| {
+            (
+                "file",
+                &request.path,
+                request.owner.as_deref(),
+                request.group.as_deref(),
+            )
+        })
         .chain(
             directories
                 .iter()
                 .filter(|request| request.state == ManagedState::Present)
-                .map(|request| (request.owner.as_deref(), request.group.as_deref())),
+                .map(|request| {
+                    (
+                        "directory",
+                        &request.path,
+                        request.owner.as_deref(),
+                        request.group.as_deref(),
+                    )
+                }),
         )
     {
         if let Some(owner) = owner {
-            match accounts
-                .and_then(|accounts| accounts.users.iter().find(|request| request.name == owner))
+            if is_numeric_id(owner) && numeric_id(owner).is_none() {
+                bail!(
+                    "owner '{owner}' of managed {kind} {} is not a usable UID",
+                    path.display()
+                );
+            }
+            if user_must_exist(
+                "managed system files require owner",
+                owner,
+                accounts,
+                allow_pending_accounts,
+            )? && lookup_user(owner)?.is_none()
             {
-                Some(request) if request.state == super::accounts::AccountState::Absent => bail!(
-                    "managed system files require owner '{owner}', but that bootstrap user is absent"
-                ),
-                Some(request)
-                    if allow_pending_accounts
-                        && request.plan().action == ResourceAction::Unknown =>
-                {
-                    bail!(
-                        "managed system files require owner '{owner}', but that bootstrap user cannot be safely converged"
-                    )
-                }
-                Some(_) if allow_pending_accounts => {}
-                Some(_) | None => {
-                    resolve_user(owner)?;
-                }
+                missing.push(format!(
+                    "user '{owner}' does not exist; managed {kind} {} names it as its owner",
+                    path.display()
+                ));
             }
         }
         if let Some(group) = group {
-            match accounts
-                .and_then(|accounts| accounts.groups.iter().find(|request| request.name == group))
+            if is_numeric_id(group) && numeric_id(group).is_none() {
+                bail!(
+                    "group '{group}' of managed {kind} {} is not a usable GID",
+                    path.display()
+                );
+            }
+            if group_must_exist(
+                "managed system files require group",
+                group,
+                accounts,
+                allow_pending_accounts,
+            )? && lookup_group(group)?.is_none()
             {
-                Some(request) if request.state == super::accounts::AccountState::Absent => bail!(
-                    "managed system files require group '{group}', but that bootstrap group is absent"
-                ),
-                Some(request)
-                    if allow_pending_accounts
-                        && request.plan().action == ResourceAction::Unknown =>
-                {
-                    bail!(
-                        "managed system files require group '{group}', but that bootstrap group cannot be safely converged"
-                    )
-                }
-                Some(_) if allow_pending_accounts => {}
-                Some(_) | None => {
-                    resolve_group(group)?;
-                }
+                missing.push(format!(
+                    "group '{group}' does not exist; managed {kind} {} names it as its group",
+                    path.display()
+                ));
             }
         }
     }
+    Ok(missing)
+}
+
+#[cfg(unix)]
+fn check_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+    missing: MissingPrincipals,
+) -> Result<()> {
+    match missing {
+        MissingPrincipals::Fail => {
+            validate_principals(files, directories, accounts, allow_pending_accounts)
+        }
+        MissingPrincipals::MayBeCreatedEarlier => {
+            for message in missing_principals(files, directories, accounts, allow_pending_accounts)?
+            {
+                warn!(
+                    "{message}; this dry run did not run the system packages or hooks before this step, which a real run needs to create it"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn check_principals(
+    files: &[ManagedFileRequest],
+    directories: &[ManagedDirectoryRequest],
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+    _missing: MissingPrincipals,
+) -> Result<()> {
+    validate_principals(files, directories, accounts, allow_pending_accounts)
+}
+
+/// Check that the account `name` exists, or, with `allow_pending_accounts`,
+/// that `[bootstrap.users]` declares it and this run can create it. `needs`
+/// begins the error, such as "LaunchDaemon 'x' runs as user". The name must
+/// be an account name: an all-digit value is refused.
+#[cfg(unix)]
+pub(crate) fn validate_user(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    // launchd reads UserName and GroupName as names, so unlike a file owner
+    // an all-digit value is not taken as a numeric ID.
+    if is_numeric_id(name) {
+        bail!("{needs} '{name}', but that is a numeric ID and an account name is needed");
+    }
+    if user_must_exist(needs, name, accounts, allow_pending_accounts)? {
+        resolve_user(name)
+            .map(|_| ())
+            .wrap_err_with(|| format!("{needs} '{name}'"))?;
+    }
     Ok(())
+}
+
+/// Whether the user `name` has to exist already: false when, with
+/// `allow_pending_accounts`, `[bootstrap.users]` declares it and this run can
+/// create it. A bootstrap user that is absent or cannot be converged is an
+/// error that begins with `needs`.
+#[cfg(unix)]
+fn user_must_exist(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<bool> {
+    match accounts.and_then(|accounts| accounts.users.iter().find(|request| request.name == name)) {
+        Some(request) if request.state == super::accounts::AccountState::Absent => {
+            bail!("{needs} '{name}', but that bootstrap user is absent")
+        }
+        Some(request)
+            if allow_pending_accounts && request.plan().action == ResourceAction::Unknown =>
+        {
+            bail!("{needs} '{name}', but that bootstrap user cannot be safely converged")
+        }
+        Some(_) if allow_pending_accounts => Ok(false),
+        Some(_) | None => Ok(true),
+    }
+}
+
+/// [`validate_user`] for a group in `[bootstrap.groups]`.
+#[cfg(unix)]
+pub(crate) fn validate_group(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<()> {
+    // launchd reads UserName and GroupName as names, so unlike a file owner
+    // an all-digit value is not taken as a numeric ID.
+    if is_numeric_id(name) {
+        bail!("{needs} '{name}', but that is a numeric ID and an account name is needed");
+    }
+    if group_must_exist(needs, name, accounts, allow_pending_accounts)? {
+        resolve_group(name)
+            .map(|_| ())
+            .wrap_err_with(|| format!("{needs} '{name}'"))?;
+    }
+    Ok(())
+}
+
+/// Whether the group `name` has to exist already: false when, with
+/// `allow_pending_accounts`, `[bootstrap.groups]` declares it and this run can
+/// create it. A bootstrap group that is absent or cannot be converged is an
+/// error that begins with `needs`.
+#[cfg(unix)]
+fn group_must_exist(
+    needs: &str,
+    name: &str,
+    accounts: Option<&super::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+) -> Result<bool> {
+    match accounts.and_then(|accounts| accounts.groups.iter().find(|request| request.name == name))
+    {
+        Some(request) if request.state == super::accounts::AccountState::Absent => {
+            bail!("{needs} '{name}', but that bootstrap group is absent")
+        }
+        Some(request)
+            if allow_pending_accounts && request.plan().action == ResourceAction::Unknown =>
+        {
+            bail!("{needs} '{name}', but that bootstrap group cannot be safely converged")
+        }
+        Some(_) if allow_pending_accounts => Ok(false),
+        Some(_) | None => Ok(true),
+    }
 }
 
 #[cfg(not(unix))]
@@ -1252,6 +1654,11 @@ impl PrivilegedAction {
                 recursive: true, ..
             } => Ok(true),
             Self::RemoveFile { .. } | Self::RemoveDirectory { .. } => Ok(false),
+            // Core Foundation and pmset do not fail with a permission error that
+            // could be retried: they need root from the start.
+            Self::WriteSystemPreferences { .. }
+            | Self::SetPower { .. }
+            | Self::SetSpotlightIndexing { .. } => Ok(!is_root()),
         }
     }
 
@@ -1271,8 +1678,38 @@ impl PrivilegedAction {
                 path.display(),
                 if *recursive { " recursively" } else { "" }
             ),
+            Self::WriteSystemPreferences { domain, values } => format!(
+                "write system preferences {} in {domain}",
+                values
+                    .iter()
+                    .map(|value| value.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::SetPower { settings } => format!(
+                "set power settings {}",
+                settings
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Self::SetSpotlightIndexing { enabled } => format!(
+                "turn Spotlight indexing {}",
+                crate::spotlight::on_off(*enabled)
+            ),
         }
     }
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    nix::unistd::geteuid().is_root()
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
 }
 
 fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
@@ -1282,6 +1719,58 @@ fn replacement_is_not(path: &Path, expected: ManagedPathKind) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Write `content` to `path` as a root-owned file, creating `directories`
+/// (root-owned, mode 0755) first. Runs the writes directly as root, and
+/// otherwise through the `__apply-system-plan` helper, which elevates.
+///
+/// For a file mise keeps for itself rather than a change the user asked for:
+/// the helper never prompts, and neither its command line nor a refusal
+/// reaches the terminal. A refusal is in the error.
+#[cfg(unix)]
+pub fn write_root_owned_file_quietly(
+    directories: &[PathBuf],
+    path: &Path,
+    content: &str,
+) -> Result<()> {
+    let mut actions = directories
+        .iter()
+        .map(|directory| PrivilegedAction::CreateDirectory {
+            path: directory.clone(),
+            owner: Some("root".to_string()),
+            group: None,
+            mode: 0o755,
+            replace: false,
+        })
+        .collect::<Vec<_>>();
+    actions.push(PrivilegedAction::WriteFile {
+        path: path.to_path_buf(),
+        content: content.to_string(),
+        owner: Some("root".to_string()),
+        group: None,
+        mode: 0o644,
+        replace: true,
+    });
+    if runs_as_root() {
+        for action in actions {
+            action.apply()?;
+        }
+        return Ok(());
+    }
+    let input = serde_json::to_vec(&PrivilegedPlan { actions })?;
+    let executable = std::env::current_exe()?.to_string_lossy().to_string();
+    crate::sudo::run_with_input_quietly(
+        &executable,
+        &[
+            "--no-config".to_string(),
+            "--no-env".to_string(),
+            "--no-hooks".to_string(),
+            "bootstrap".to_string(),
+            "__apply-system-plan".to_string(),
+        ],
+        &input,
+    )
 }
 
 pub fn apply_privileged_plan_from_stdin() -> Result<()> {
@@ -1364,6 +1853,11 @@ impl PrivilegedAction {
             Self::RemoveDirectory { path, recursive } => {
                 remove_directory(&validate_privileged_target(path)?, *recursive)
             }
+            Self::WriteSystemPreferences { domain, values } => {
+                crate::defaults::write_system_preferences(domain, values)
+            }
+            Self::SetPower { settings } => crate::power::set(settings),
+            Self::SetSpotlightIndexing { enabled } => crate::spotlight::set(*enabled),
         }
     }
 }
@@ -1396,6 +1890,12 @@ fn plan_file(request: &ManagedFileRequest) -> Result<ResourcePlan> {
         .as_ref()
         .ok_or_else(|| eyre!("managed file was not inspected: {}", request.path.display()))?;
     match (request.state, inspection) {
+        (_, PathInspection::NeedsElevation) => Ok(ResourcePlan::new(
+            id,
+            NEEDS_SUDO,
+            desired,
+            ResourceAction::Unknown,
+        )),
         (ManagedState::Absent, PathInspection::Missing) => Ok(ResourcePlan::new(
             id,
             "absent",
@@ -1527,9 +2027,22 @@ fn inspect_paths(
     if privileged.is_empty() {
         return Ok(());
     }
+    if crate::sudo::inspection_needs_prompt() {
+        for target in targets {
+            match target {
+                Target::File(index) => {
+                    files[index].inspection = Some(PathInspection::NeedsElevation)
+                }
+                Target::Directory(index) => {
+                    directories[index].inspection = Some(PathInspection::NeedsElevation)
+                }
+            }
+        }
+        return Ok(());
+    }
     let input = serde_json::to_vec(&PrivilegedInspectionPlan { paths: privileged })?;
     let executable = std::env::current_exe()?.to_string_lossy().to_string();
-    let output = crate::sudo::run_with_input_output(
+    let output = match crate::sudo::run_with_input_output(
         &executable,
         &[
             "--no-config".to_string(),
@@ -1539,7 +2052,24 @@ fn inspect_paths(
             "__inspect-system-files".to_string(),
         ],
         &input,
-    )?;
+    ) {
+        Ok(output) => output,
+        // `sudo -n` refused the helper even though `sudo -n true` worked
+        Err(error) if error.is::<crate::sudo::PasswordRequired>() => {
+            for target in targets {
+                match target {
+                    Target::File(index) => {
+                        files[index].inspection = Some(PathInspection::NeedsElevation)
+                    }
+                    Target::Directory(index) => {
+                        directories[index].inspection = Some(PathInspection::NeedsElevation)
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let inspections: Vec<PathInspection> = serde_json::from_slice(&output)?;
     if inspections.len() != targets.len() {
         bail!("privileged path inspection returned an unexpected result count");
@@ -1571,6 +2101,12 @@ fn plan_directory(request: &ManagedDirectoryRequest) -> Result<ResourcePlan> {
         )
     })?;
     match (request.state, inspection) {
+        (_, PathInspection::NeedsElevation) => Ok(ResourcePlan::new(
+            id,
+            NEEDS_SUDO,
+            desired,
+            ResourceAction::Unknown,
+        )),
         (_, PathInspection::UntrustedParent { symlink }) => Ok(ResourcePlan::new(
             id,
             format!("unknown ({})", untrusted_parent_reason(symlink)),
@@ -1899,7 +2435,7 @@ fn user_can_modify_entry(path: &Path, entry: Option<&EntryMetadata>, uid: u32) -
         || entry.is_none_or(|entry| entry.uid == uid))
 }
 
-fn is_permission_denied(error: &eyre::Report) -> bool {
+pub(crate) fn is_permission_denied(error: &eyre::Report) -> bool {
     error.chain().any(|error| {
         let io_permission_denied = error
             .downcast_ref::<std::io::Error>()
@@ -2109,14 +2645,42 @@ fn resolve_group(name: &str) -> Result<u32> {
     lookup_group(name)?.ok_or_else(|| eyre!("group '{name}' does not exist"))
 }
 
+/// An owner or group written only in digits is a numeric ID, used as given
+/// whether or not the account database names it, like `chown 450`. It is
+/// never looked up as a name.
+#[cfg(unix)]
+fn is_numeric_id(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The ID a principal names, if it can own a file: (uid_t)-1 tells chown to
+/// leave the owner unchanged, so it names no one, whether written in digits
+/// or returned for a name.
+#[cfg(unix)]
+fn usable_id(id: u32) -> Option<u32> {
+    (id != u32::MAX).then_some(id)
+}
+
+#[cfg(unix)]
+fn numeric_id(name: &str) -> Option<u32> {
+    name.parse().ok().and_then(usable_id)
+}
+
 #[cfg(unix)]
 fn lookup_user(name: &str) -> Result<Option<u32>> {
-    Ok(nix::unistd::User::from_name(name)?.map(|user| user.uid.as_raw()))
+    if is_numeric_id(name) {
+        return Ok(numeric_id(name));
+    }
+    Ok(mise_util::unix_accounts::user_by_name(name)?.and_then(|user| usable_id(user.uid.as_raw())))
 }
 
 #[cfg(unix)]
 fn lookup_group(name: &str) -> Result<Option<u32>> {
-    Ok(nix::unistd::Group::from_name(name)?.map(|group| group.gid.as_raw()))
+    if is_numeric_id(name) {
+        return Ok(numeric_id(name));
+    }
+    Ok(mise_util::unix_accounts::group_by_name(name)?
+        .and_then(|group| usable_id(group.gid.as_raw())))
 }
 
 #[cfg(unix)]
@@ -2267,22 +2831,9 @@ fn edit_block(
         owner.is_none() && (runs_as_root() || entry.uid != nix::unistd::geteuid().as_raw());
     let keep_group =
         group.is_none() && (runs_as_root() || entry.gid != nix::unistd::getegid().as_raw());
-    let current_owner = if keep_owner {
-        nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(entry.uid))?.map(|user| user.name)
-    } else {
-        None
-    };
-    let current_group = if keep_group {
-        nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(entry.gid))?.map(|group| group.name)
-    } else {
-        None
-    };
-    if (keep_owner && current_owner.is_none()) || (keep_group && current_group.is_none()) {
-        bail!(
-            "{} is owned by an unnamed user or group; declare owner and group to edit it",
-            path.display()
-        );
-    }
+    // An ID the account database does not name is kept by number.
+    let current_owner = keep_owner.then(|| entry.uid.to_string());
+    let current_group = keep_group.then(|| entry.gid.to_string());
     write_file(
         path,
         updated.as_bytes(),
@@ -2303,6 +2854,13 @@ fn edit_block(
     _mode: Option<u32>,
 ) -> Result<()> {
     bail!("managed system files are only supported on Unix")
+}
+
+/// The text of the regular file at `path`, or `None` when it is missing, read
+/// the way a block edit reads it: as root, without following untrusted symlinks.
+#[cfg(unix)]
+pub(crate) fn read_regular_file(path: &Path) -> Result<Option<String>> {
+    Ok(read_file_for_edit(path)?.map(|(text, _)| text))
 }
 
 /// The text and metadata of the regular file at `path`, or `None` when it is
@@ -3952,7 +4510,7 @@ mod tests {
         if nix::unistd::geteuid().is_root() {
             return;
         }
-        let user = nix::unistd::User::from_uid(nix::unistd::geteuid())
+        let user = mise_util::unix_accounts::user_by_uid(nix::unistd::geteuid())
             .unwrap()
             .unwrap()
             .name;
@@ -4859,5 +5417,122 @@ mod tests {
         assert_eq!(files[0].group.as_deref(), Some("local-group"));
         assert_eq!(directories[0].owner.as_deref(), Some("local-user"));
         assert_eq!(directories[0].group, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn numeric_owner_and_group_are_ids() {
+        assert!(is_numeric_id("450"));
+        assert!(!is_numeric_id(""));
+        assert!(!is_numeric_id("+450"));
+        assert!(!is_numeric_id("-1"));
+        assert!(!is_numeric_id("mise-ci"));
+        assert_eq!(numeric_id("450"), Some(450));
+        assert_eq!(numeric_id("0"), Some(0));
+        assert_eq!(numeric_id("99999999999"), None);
+        assert_eq!(numeric_id("4294967295"), None);
+        // Reserved or out-of-range digits are never looked up as a name.
+        assert_eq!(lookup_user("4294967295").unwrap(), None);
+        assert_eq!(lookup_group("4294967295").unwrap(), None);
+        assert_eq!(lookup_user("99999999999").unwrap(), None);
+        // An unused ID needs no account to name it.
+        assert_eq!(lookup_user("4294967000").unwrap(), Some(4294967000));
+        assert_eq!(lookup_group("4294967000").unwrap(), Some(4294967000));
+
+        let mut files = vec![file("/opt/example/config", ManagedState::Present)];
+        files[0].owner = Some("4294967000".to_string());
+        files[0].group = Some("4294967000".to_string());
+        assert!(validate_principals(&files, &[], None, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_principals_fail_or_warn_by_step() {
+        let owner = format!("mise-missing-owner-{}", std::process::id());
+        let group = format!("mise-missing-group-{}", std::process::id());
+        let mut files = vec![file("/opt/example/config", ManagedState::Present)];
+        files[0].owner = Some(owner.clone());
+        let mut directories = vec![directory("/opt/example", ManagedState::Present)];
+        directories[0].group = Some(group.clone());
+
+        let missing = missing_principals(&files, &directories, None, false).unwrap();
+        assert_eq!(
+            missing,
+            vec![
+                format!(
+                    "user '{owner}' does not exist; managed file /opt/example/config names it as its owner"
+                ),
+                format!(
+                    "group '{group}' does not exist; managed directory /opt/example names it as its group"
+                ),
+            ]
+        );
+        let error = check_principals(&files, &directories, None, false, MissingPrincipals::Fail)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("user '{owner}' does not exist"))
+        );
+        assert!(
+            check_principals(
+                &files,
+                &directories,
+                None,
+                false,
+                MissingPrincipals::MayBeCreatedEarlier,
+            )
+            .is_ok()
+        );
+
+        // An entry that is being removed does not need its owner.
+        files[0].state = ManagedState::Absent;
+        directories[0].state = ManagedState::Absent;
+        assert!(validate_principals(&files, &directories, None, false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserved_numeric_ids_fail_before_any_change() {
+        let temp = tempfile::tempdir().unwrap();
+        for id in ["4294967295", "99999999999"] {
+            for (owner, group) in [(Some(id), None), (None, Some(id))] {
+                // An earlier step can create a missing name, but never make an
+                // unusable number usable, so even a dry run fails.
+                for missing in [
+                    MissingPrincipals::Fail,
+                    MissingPrincipals::MayBeCreatedEarlier,
+                ] {
+                    let directory_path = temp.path().join("dir");
+                    let file_path = directory_path.join("file");
+                    let mut directory =
+                        directory(directory_path.to_str().unwrap(), ManagedState::Present);
+                    let mut file = file(file_path.to_str().unwrap(), ManagedState::Present);
+                    file.owner = owner.map(str::to_string);
+                    file.group = group.map(str::to_string);
+                    directory.mode = 0o755;
+                    let error = apply_with_accounts(
+                        &[file],
+                        &[directory],
+                        None,
+                        false,
+                        missing,
+                        false,
+                        true,
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains("is not a usable"), "{error}");
+                    assert!(!directory_path.exists());
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn launchd_accounts_need_names_not_numeric_ids() {
+        let error = validate_user("LaunchDaemon 'x' runs as user", "0", None, false).unwrap_err();
+        assert!(error.to_string().contains("numeric ID"), "{error}");
+        let error = validate_group("LaunchDaemon 'x' runs as group", "0", None, false).unwrap_err();
+        assert!(error.to_string().contains("numeric ID"), "{error}");
     }
 }

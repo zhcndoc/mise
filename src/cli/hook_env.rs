@@ -3,11 +3,10 @@ use crate::direnv::DirenvDiff;
 use crate::env::{__MISE_DIFF, PATH_KEY, TERM_WIDTH};
 use crate::env::{join_paths, split_paths};
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvMap, env_value_matches};
-use crate::errors::Untrusted;
 use crate::file::{self, canonicalize_path_entry, display_rel_path};
 use crate::hook_env::{PREV_SESSION, WatchFilePattern};
 use crate::shell::{EXAMPLE_SHELL, ShellType, require_shell};
-use crate::toolset::{ResolveOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, SplitEnv, Toolset, ToolsetBuilder};
 use crate::ui::style;
 use crate::{env, hook_env, hooks, watch_files};
 use console::truncate_str;
@@ -126,8 +125,16 @@ impl HookEnv {
         let old_output = hook_env::build_env_commands(&*shell, &old_patches);
 
         // Use env_with_path_and_split which handles caching internally
-        let (mut mise_env, env_remove, user_paths, tool_paths, env_watch_files) =
-            ts.env_with_path_and_split(&config).await?;
+        let SplitEnv {
+            env: mut mise_env,
+            env_remove,
+            mut caller_env_keys,
+            user_paths,
+            tool_paths,
+            watch_files: env_watch_files,
+        } = ts.env_with_path_and_split(&config).await?;
+        caller_env_keys.extend(config.env_results().await?.caller_env_keys.iter().cloned());
+        caller_env_keys.retain(|key| !env_remove.contains(key));
         let daemon_commands = match crate::daemons::hook_env::emit(
             &config,
             &ts,
@@ -144,12 +151,23 @@ impl HookEnv {
                 String::new()
             }
         };
-        mise_env.remove(&*PATH_KEY);
+        // PATH is emitted separately below, but the deps staleness check needs
+        // the new tool paths to see which runtimes the project now resolves.
+        let mise_path = mise_env.remove(&*PATH_KEY);
 
         // Create config_paths from user_paths for display_status and build_session
         let config_paths: IndexSet<PathBuf> = user_paths.iter().cloned().collect();
         self.display_status(&config, &ts, &mise_env, &config_paths)
             .await?;
+        let deps_sources = if Settings::get().status.show_deps_stale {
+            let mut deps_env = mise_env.clone();
+            if let Some(path) = mise_path {
+                deps_env.insert(PATH_KEY.to_string(), path);
+            }
+            crate::deps::notify_if_stale(&config, &deps_env)
+        } else {
+            Default::default()
+        };
 
         let mut diff = EnvDiff::new(&env::PRISTINE_ENV, mise_env.clone());
         for key in env_remove {
@@ -172,7 +190,11 @@ impl HookEnv {
             EnvDiffOperation::Remove(key) => !cleared_keys.contains(key.as_str()),
             _ => true,
         });
+        let kept = kept_override_patches(&old_patches, &env::PRISTINE_ENV, &diff_patches, |key| {
+            mise_env.contains_key(key) || caller_env_keys.contains(key)
+        });
         let mut patches = diff_patches;
+        patches.extend(kept);
 
         // Combine paths for __MISE_DIFF tracking (all mise-managed paths)
         let all_paths: Vec<PathBuf> = user_paths
@@ -208,17 +230,20 @@ impl HookEnv {
             retain_shims,
         )?);
         patches.push(self.build_diff_operation(&diff)?);
-        patches.push(
-            self.build_session_operation(
-                &config,
-                &ts,
-                mise_env,
-                new_aliases.clone(),
-                watch_files,
-                &config_paths,
-            )
-            .await?,
-        );
+        let session = hook_env::build_session(
+            &config,
+            mise_env,
+            new_aliases.clone(),
+            self.loaded_tools(&ts),
+            watch_files,
+            deps_sources,
+            config_paths.clone(),
+        )
+        .await?;
+        patches.push(EnvDiffOperation::Add(
+            "__MISE_SESSION".into(),
+            hook_env::serialize(&session)?,
+        ));
 
         // Clear the precmd run flag after running once from precmd
         if self.reason == Some(HookReason::Precmd) && !*env::__MISE_ZSH_PRECMD_RUN {
@@ -246,18 +271,12 @@ impl HookEnv {
             // [settings] (e.g. quiet, log_level) are applied before the trust
             // check and must not be able to silence this notice.
             for (config_path, why) in crate::config::skipped_untrusted_configs_with_reasons() {
-                let problem = match &why {
-                    Untrusted::NotTrusted => "is not trusted,".to_string(),
-                    Untrusted::LinkedInProject(project) => format!(
-                        "is reached through a symlink inside {}, which paranoid mode cannot approve.",
-                        style::display_path_escaped(project)
-                    ),
-                };
                 safe_eprintln!(
-                    "{} {} {} {problem} {}",
+                    "{} {} {} {} {}",
                     style::eyellow("mise"),
                     style::eyellow("WARN"),
                     style::display_path_escaped(&config_path),
+                    why.problem(),
                     why.remedy(&config_path)
                 );
             }
@@ -375,7 +394,6 @@ impl HookEnv {
             }
         }
         ts.notify_if_versions_missing(config).await;
-        crate::deps::notify_if_stale(config, cur_env);
         Ok(())
     }
 
@@ -642,36 +660,57 @@ impl HookEnv {
         ))
     }
 
-    async fn build_session_operation(
-        &self,
-        config: &Arc<Config>,
-        ts: &Toolset,
-        env: EnvMap,
-        aliases: indexmap::IndexMap<String, String>,
-        watch_files: BTreeSet<WatchFilePattern>,
-        config_paths: &IndexSet<PathBuf>,
-    ) -> Result<EnvDiffOperation> {
-        let loaded_tools = if self.status || Settings::get().status.show_tools {
+    /// The tools the session records, which the next run compares to show
+    /// which ones changed. Empty unless that status is shown.
+    fn loaded_tools(&self, ts: &Toolset) -> IndexSet<String> {
+        if self.status || Settings::get().status.show_tools {
             ts.list_current_versions()
                 .into_iter()
                 .map(|(_, tv)| format!("{}@{}", tv.short(), tv.version))
                 .collect()
         } else {
             Default::default()
-        };
-        let session = hook_env::build_session(
-            config,
-            env,
-            aliases,
-            loaded_tools,
-            watch_files,
-            config_paths.clone(),
-        )
-        .await?;
-        Ok(EnvDiffOperation::Add(
-            "__MISE_SESSION".into(),
-            hook_env::serialize(&session)?,
-        ))
+        }
+    }
+}
+
+/// `old_patches` revert every variable the last run set, including one the user has since
+/// changed, while the new environment is computed from the changed value (`pristine`). A
+/// variable the config still declares then needs no patch of its own when it takes that value
+/// as it is (a `get_env` template, a `default` or `required` directive), so give the value
+/// back, or the revert would be the last word.
+fn kept_override_patches(
+    old_patches: &[EnvDiffOperation],
+    pristine: &EnvMap,
+    new_patches: &[EnvDiffOperation],
+    is_declared: impl Fn(&str) -> bool,
+) -> Vec<EnvDiffOperation> {
+    let patched: HashSet<&str> = new_patches.iter().map(patch_key).collect();
+    old_patches
+        .iter()
+        .filter_map(|old| {
+            let key = patch_key(old);
+            if key == PATH_KEY.as_str() || patched.contains(key) || !is_declared(key) {
+                return None;
+            }
+            let value = pristine.get(key)?;
+            match old {
+                EnvDiffOperation::Add(_, reverted) | EnvDiffOperation::Change(_, reverted)
+                    if reverted == value =>
+                {
+                    None
+                }
+                _ => Some(EnvDiffOperation::Add(key.into(), value.clone())),
+            }
+        })
+        .collect()
+}
+
+fn patch_key(patch: &EnvDiffOperation) -> &str {
+    match patch {
+        EnvDiffOperation::Add(k, _)
+        | EnvDiffOperation::Change(k, _)
+        | EnvDiffOperation::Remove(k) => k,
     }
 }
 

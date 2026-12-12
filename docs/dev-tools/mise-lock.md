@@ -219,22 +219,26 @@ mise lock node@24.11.0      # updates mise.lock without installing
 | `mise lock --bump`          | 否       | 否                                         | 是（请求范围内的最新版本）                  |
 | `mise lock node@24.11.0`    | 否       | 仅当版本超出请求范围时                       | 是                                         |
 
+同一文件也会固定[已声明技能](/dev-tools/packslip-resources.html#locking-declared-skills)：不带工具参数的 `mise install`、`mise lock` 和 `mise lock --bump` 会记录它们。不带工具参数的 `mise upgrade` 和 `mise skills upgrade` 会更新其锁定版本。
+
 ### 切换到新的注册表后端 {#registry-backend-changes}
 
 注册表有时会将工具迁移到其他后端，例如从 `github:jdx/communique` 迁移到 `packslip:github.com/jdx/communique`。通过简称配置的工具会继续使用 `mise.lock` 中记录的后端；即使 `mise lock --bump` 或 `mise upgrade` 选择了更新版本，注册表更新也不会改变锁定工具的安装来源。发生这种情况时，`mise install` 和 `mise lock` 会发出警告：
 
-~~~text
+```text
 mise WARN  communique is locked to github:jdx/communique, but the registry now installs it from packslip:github.com/jdx/communique. Run `mise backends switch communique` to switch.
-~~~
+```
 
 这在项目获得[信任](/security.html#configuration-trust)后生效。此前，如果锁文件条目的后端与注册表选中的后端不同，即使仍列在注册表的备选中，mise 也会忽略它并提示该条目需要授予信任。
 
 [`mise backends switch`](/cli/backends/switch.html) 会将锁定条目切换到注册表指定的后端，同时保持版本不变，记录新后端的校验和与 URL，并从新后端重新安装已安装版本：
 
-~~~sh
-mise backends switch communique   # 切换一个工具
-mise backends switch --dry-run    # 列出有新后端的所有锁定工具
-~~~
+```sh
+mise backends switch communique   # switch one tool
+mise backends switch --dry-run    # list every locked tool with a newer backend
+```
+
+如果注册表的后端为 `aqua:` 且其配方无法在当前平台安装该版本，工具会保留锁定的后端：mise 不会建议切换，`mise backends switch` 会跳过它，显式指定该工具会报错。这种情况下，`mise doctor` 也不会建议迁移已安装版本。
 
 ## 严格锁文件模式 {#strict-lockfile-mode}
 
@@ -257,6 +261,8 @@ To make locked mode your personal default, set
 [`locked = true`](/configuration/settings.html#locked) in your global config.
 Locked mode reads the lockfile, so it fails when `lockfile = false`.
 
+<a id="locking-selected-scopes"></a>
+
 ### 指定锁定范围
 
 默认情况下，`--locked`、`MISE_LOCKED=1` 和 `locked = true` 会应用于项目、用户全局和系统配置中的工具。若某些配置范围有意使用滚动版本或由发行版管理的工具，可通过 [`locked_scopes`](/configuration/settings.html#locked_scopes) 将其排除：
@@ -267,7 +273,9 @@ locked = true
 locked_scopes = ["project"]
 ```
 
-有效范围为 `project`、`global` 和 `system`。在命令行或环境变量中指定的工具仍会被锁定，因为它们不属于任何配置范围。排除某个范围只会放宽该范围的锁定模式；若该范围存在锁文件，mise 仍会使用它。如果全局工具应被锁定但锁文件中缺少对应条目，请运行 `mise lock --global`。`locked_scopes` 仅限全局配置设置，因此项目无法削弱你的锁定策略。
+有效范围为 `project`、`global` 和 `system`。从命令行或环境变量指定的工具保持锁定，因为它们不属于某个配置范围。[已声明技能](/dev-tools/packslip-resources.html#declared-skills)采用其声明所在配置的范围。排除某个范围会放宽该范围的锁定模式，mise 仍会使用其中已有的锁文件。全局工具需要锁定但锁文件缺少它们时，请运行 `mise lock --global`。`locked_scopes` 仅限全局设置，因此项目无法削弱你的锁定模式策略。
+
+<a id="locking-one-configuration-root"></a>
 
 ### 锁定单个配置根目录
 
@@ -281,7 +289,7 @@ locked = true
 node = "24"
 ```
 
-此策略涵盖该根目录下所有配置（例如 `mise.toml` 和 `mise.local.toml`）声明的工具，并分别使用各自的锁文件检查。继承自全局配置或父配置根目录的工具仍遵循原有策略。即使 `locked_scopes` 排除了该范围，此策略仍然生效。
+该策略适用于此根目录中每个配置声明的工具，例如 `mise.toml` 和 `mise.local.toml`，每个配置分别按自己的锁文件检查。它也涵盖这些配置的[已声明技能](/dev-tools/packslip-resources.html#declared-skills)。从全局配置或上级配置根目录继承的工具继续遵循自己的策略。即使 `locked_scopes` 排除了对应范围，该策略仍适用。
 
 与锁定模式相同，安装或运行工具时不会更新该根目录的锁文件。可以运行 `mise lock` 记录新版本或新平台并清理已移除工具的条目，也可以用 `mise upgrade` 更新版本。如果多个配置根目录共享锁文件，例如 monorepo 的锁文件，只有所有写入它的根目录都设置了 `tool_config.locked` 时，安装才不更新该文件。否则安装仍会更新它，但不会写入已锁定根目录固定的新版本。
 

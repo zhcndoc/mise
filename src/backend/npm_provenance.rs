@@ -9,10 +9,11 @@
 //! the bytes that get installed.
 //!
 //! Only the tool's own package is checked. A package that publishes no
-//! provenance, and a private registry that serves none, install as they do
-//! with verification off, unless `mise.lock` pins the package to a source
-//! repository: then the provenance must show that repository, and a package
-//! that no longer publishes any is refused.
+//! provenance, and one from a registry other than npmjs.org or a mirror
+//! `npm.provenance_mirrors` lists, install as they do with verification off,
+//! unless `mise.lock` pins the package to a source repository: then the
+//! provenance must show that repository, whichever registry serves it, and a
+//! package that no longer publishes any is refused.
 
 use std::sync::{Arc, Mutex};
 
@@ -136,28 +137,59 @@ async fn verify_subject(
 ) -> eyre::Result<Option<String>> {
     let (name, version) = (&subject.name, &subject.version);
     let registry = npm_registry::package_registry(name);
-    if !npm_registry::is_public_registry(&registry) {
+    let public = npm_registry::is_public_registry(&registry);
+    // Another registry is asked only when it is listed as a mirror of the
+    // public one, or when the lockfile pins a repository: that install fails
+    // without attestations, and the ones a registry serves are checked against
+    // the integrity aube pins, so asking it cannot let anything through.
+    if !public && pinned.is_none() && !npm_registry::is_provenance_mirror(&registry) {
         return unverified(
             pinned,
             name,
             version,
-            &format!("comes from {registry}, which is not the public registry"),
+            &format!(
+                "comes from {registry}, which is neither the public registry nor listed in npm.provenance_mirrors"
+            ),
         );
     }
 
     let url = attestations_url(&registry, name, version);
-    let body = match HTTP.get_text(&url).await {
+    // The public registry needs no credentials. Any other gets the TLS, proxy
+    // and credentials `.npmrc` gives it, as for its metadata and tarballs.
+    let fetched = if public {
+        HTTP.get_text(&url).await
+    } else {
+        npm_registry::get_text_for_package(name, &url).await
+    };
+    let body = match fetched {
         Ok(body) => body,
         Err(err) if is_not_found(&err) => {
-            return unverified(pinned, name, version, "publishes no attestations");
+            let why = if public {
+                "publishes no attestations".to_string()
+            } else {
+                format!("has no attestations on {registry}")
+            };
+            return unverified(pinned, name, version, &why);
+        }
+        // A registry that answered with more than can be read answered, so
+        // this is refused like a malformed body, not a failed lookup.
+        Err(err) if mise_util::http::BodyTooLarge::is_cause_of(&err) => {
+            return Err(err.wrap_err(format!(
+                "npm attestations for {name}@{version} are malformed"
+            )));
         }
         Err(err) => {
             // As for the other provenance lookups, an unreachable API is
             // `provenance_api_failures_fatal`'s to say, unless the lockfile
             // pins a repository, which only a lookup can satisfy.
             if pinned.is_some() || Settings::get().provenance_api_failures_fatal {
+                let from = if public {
+                    String::new()
+                } else {
+                    format!(" from {registry}")
+                };
                 return Err(err.wrap_err(format!(
-                    "failed to fetch npm attestations for {name}@{version}"
+                    "failed to fetch npm attestations for {name}@{version}{from}"
                 )));
             }
             warn!(
@@ -167,9 +199,28 @@ async fn verify_subject(
         }
     };
     // An answer that arrived but cannot be read is never a lookup failure:
-    // it is refused whatever `provenance_api_failures_fatal` says.
-    let response: AttestationsResponse = mise_util::http::parse_json(body.as_bytes())
+    // it is refused whatever `provenance_api_failures_fatal` says. The one
+    // exception is a body that does not parse as JSON, such as the `OK` npm has
+    // served for some releases whose metadata advertises attestations: that
+    // is the registry serving none, as a 404 is, and whoever could forge it
+    // could forge the 404 too. A body too large to read is refused first, so
+    // it never reaches that exception.
+    mise_util::http::ensure_json_values_bounded(body.as_bytes())
         .map_err(|e| eyre::eyre!("npm attestations for {name}@{version} are malformed: {e:#}"))?;
+    let response: AttestationsResponse = match mise_util::http::parse_json(body.as_bytes()) {
+        Ok(response) => response,
+        Err(_) if is_not_json(body.as_bytes()) => {
+            if pinned.is_none() {
+                warn!(
+                    "npm:{name}@{version} advertises attestations, but the registry served no readable attestations; installing without verifying its provenance"
+                );
+            }
+            return unverified(pinned, name, version, "serves no readable attestations");
+        }
+        Err(err) => {
+            eyre::bail!("npm attestations for {name}@{version} are malformed: {err:#}")
+        }
+    };
     // npm also returns its own publish attestation, which names no repository
     // and is not provenance; a package with only that has none to verify.
     let provenance = select_provenance(response.attestations)
@@ -209,6 +260,15 @@ async fn verify_subject(
         ),
         None => Ok(sources.into_iter().next()),
     }
+}
+
+/// Whether an attestations answer that did not parse is not JSON at all,
+/// rather than JSON of the wrong shape or too large to read. The whole body is
+/// checked, since a body such as `200 OK` or `"OK"` starts with a valid token
+/// and only fails the typed parse with a data error.
+fn is_not_json(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(body)
+        .is_err_and(|e| e.is_syntax() || e.is_eof())
 }
 
 fn is_not_found(err: &eyre::Report) -> bool {
@@ -299,6 +359,19 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(pinned.contains("pins its provenance to github.com/cloudflare/workers-sdk"));
+    }
+
+    #[test]
+    fn only_a_body_that_is_not_json_counts_as_no_attestations() {
+        // `oxlint@1.95.0`: npm answered 200 with a plain-text `OK`.
+        for body in ["OK", "", "200 OK", "null OK", "{\"attestations\":"] {
+            assert!(is_not_json(body.as_bytes()), "{body:?}");
+        }
+        // JSON of the wrong shape is still refused.
+        for body in [r#"{"attestations":"OK"}"#, "{}", "true", "null", r#""OK""#] {
+            assert!(!is_not_json(body.as_bytes()), "{body:?}");
+            assert!(mise_util::http::parse_json::<AttestationsResponse>(body.as_bytes()).is_err());
+        }
     }
 
     #[test]

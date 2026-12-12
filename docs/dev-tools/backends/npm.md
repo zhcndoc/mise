@@ -182,8 +182,14 @@ aube 的[信任策略文档](https://aube.sh/security#trust-policy)。
 
 信任策略会读取发布的证明元数据结构，但不会验证签名包。默认情况下，mise 会验证它（[`npm.provenance`](/configuration/settings.html#npm.provenance)；即使该项关闭，[`paranoid`](/configuration/settings.html#paranoid) 的 `provenance` 类别也会启用验证）。mise 会验证 npm 为工具自身软件包发布的 Sigstore 来源证明。证明中必须包含与安装锁定值相同的 sha512 完整性摘要；aube 会在解压前对每个 tarball 进行核对。
 
-如果软件包未发布来源证明，或私有注册表未提供证明，安装行为与关闭该设置时相同。如果 `mise.lock` 固定了工具的[来源证明仓库](/dev-tools/mise-lock-reference.html#npm-package-provenance)，软件包停止发布证明后就无法安装。依赖包不在检查范围。只有内嵌的 aube 包管理器支持此验证，使用其他 [`npm.package_manager`](/configuration/settings.html#npm.package_manager) 时不会检查。如果 `package.json` 通过[校验和后缀](/lang/node.html#package-manager-versions-in-package-json)固定包管理器，下载的安装归档不会提供可验证的来源证明，除非该包管理器已锁定。在偏执模式的 `provenance` 类别开启时，上述两类未经检查的安装会直接失败，使用其他包管理器安装已在 `mise.lock` 中固定来源证明仓库的工具也会失败。
-设置 `npm.provenance = false` 可以跳过验证，但偏执模式的 `provenance` 类别开启时仍会验证。
+不发布来源证明的软件包通常会按关闭此设置时的行为安装。如果 `mise.lock` 固定了该工具的[来源证明仓库](/dev-tools/mise-lock-reference.html#npm-package-provenance)，之前发布证明的软件包不再发布时会安装失败。mise 默认从 `https://registry.npmjs.org/` 请求证明，因此通过 `.npmrc` 路由到其他注册表的软件包通常也会跳过检查。若 `mise.lock` 固定了其仓库，mise 会使用 `.npmrc` 提供的凭据向该注册表请求证明，未提供证明时安装会失败。若要验证也提供证明的公共注册表镜像中的包，例如需要认证的 Artifactory 或 Nexus npm 远程仓库，请将镜像加入 [`npm.provenance_mirrors`](/configuration/settings.html#npm.provenance_mirrors)：
+
+```toml
+[settings.npm]
+provenance_mirrors = ["https://artifactory.example.com/artifactory/api/npm/npm-remote/"]
+```
+
+依赖项不参与检查。仅内嵌的 aube 软件包管理器支持此功能；其他 [`npm.package_manager`](/configuration/settings.html#npm.package_manager) 会跳过检查。如果 `package.json` 通过[校验和后缀](/lang/node.html#package-manager-versions-in-package-json)固定软件包管理器，它会从下载的归档安装，未锁定时没有可验证的来源证明。启用偏执模式的 `provenance` 类别时，上述两类安装都会失败。如果工具的 `mise.lock` 条目固定了来源证明仓库，通过其他软件包管理器安装该工具也会失败。可设置 `npm.provenance = false` 跳过验证，不过偏执模式的 `provenance` 类别启用时仍会验证。
 
 ### Low-download and new packages
 

@@ -24,12 +24,11 @@ disabled for this install, update mise the same way you installed it".
 
 | Feature             | Effect                                                                                 |
 | ------------------- | -------------------------------------------------------------------------------------- |
-| `native-tls`        | TLS through the platform library, which is OpenSSL on Linux                            |
+| `native-tls` | 通过平台库使用 TLS，在 Linux 上为 OpenSSL（macOS 不使用此选项） |
 | `vfox/vendored-lua` | Compiles the Lua 5.1 that vfox plugins run on; without it, mise links a system Lua 5.1 |
 | `self_update`       | The `mise self-update` implementation                                                  |
 
-The `rustls` and `rustls-native-roots` features use rustls in place of
-`native-tls`。官方发布二进制文件使用 `--no-default-features` 构建，并在功能列表中启用 `rustls-native-roots`（完整列表见 `scripts/build-tarball.sh`，其中还包括 `self_update`、`vfox/vendored-lua` 和各目标平台的额外功能），因此 TLS 使用 rustls。两种 TLS 方案都会根据操作系统的信任库验证证书；详见[mise 如何处理 TLS 证书？](/faq.html#tls-certificates)。
+`rustls` 和 `rustls-native-roots` 功能会用 rustls 代替 `native-tls`。官方发行版二进制文件构建时传入 `--no-default-features`，并启用 `rustls-native-roots`（完整列表见 `scripts/build-tarball.sh`，还包括 `self_update`、`vfox/vendored-lua` 及各目标的其他功能），因此使用 rustls 处理 TLS。在 macOS 上，mise 的 HTTP 客户端在两种选择下均使用 rustls，因为当地平台库不支持一些服务器要求的 TLS 1.3。两种 TLS 方案都通过操作系统信任存储验证证书，见 [mise 如何处理 TLS 证书？](/faq.html#tls-certificates)。
 
 The build needs Rust at or above the `rust-version` in `Cargo.toml`, a C
 compiler, and, with `native-tls` on Linux, `pkg-config` and the OpenSSL

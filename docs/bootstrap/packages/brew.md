@@ -71,6 +71,12 @@ Homebrew 只为 formula 的当前版本发布瓶装包，因此 mise 无法安�
 
 `mise bootstrap packages upgrade --manager brew` 会为每个已配置且安装版本与 Homebrew API 不一致的 formula 安装当前瓶装包，然后像 `brew upgrade` 一样将链接指向新版本。
 
+### 旧版本 {#old-versions}
+
+和 `brew upgrade` 一样，mise 会在新版安装并链接后移除被替换的版本。`apply` 升级过时的依赖项时也会这样做。先前由 mise 安装的同一 formula 的更早版本也会同时被移除。mise 会保留已固定或已链接的 keg、包含非空 `.keepme` 文件的 keg、`HEAD` keg、正在运行的 `mise` 所属的 keg，以及 Homebrew 安装的更早版本 keg（刚被替换的版本除外）。如果本次运行中有任意 formula 失败，mise 不会移除任何旧版本；被替换的版本会在下次安装该 formula 的更新版本时移除。formula 的别名与旧名称的 `opt` 链接会指向新版。
+
+要保留旧版本，请将环境变量 `HOMEBREW_NO_INSTALL_CLEANUP=1` 设好，或在 `HOMEBREW_NO_CLEANUP_FORMULAE` 中以逗号分隔列出各 formula。
+
 ## 第三方 tap
 
 要使用其他 tap 中的 formula，请像传给 Homebrew 一样使用完整名称：
@@ -102,6 +108,12 @@ mise bootstrap packages brew tap railwaycat/emacsmacport
 mise bootstrap packages brew tap acme/tools https://github.com/acme/tools.git --local
 mise bootstrap packages brew untap acme/tools
 ```
+
+## 安装说明 {#caveats}
+
+mise 安装或升级 formula 时会打印随之发布的安装说明（「caveats」），例如要加入 `PATH` 的目录。作为依赖项安装的 formula 也会打印说明。说明只在安装后打印一次；后续运行发现 formula 已安装时就不再打印。要重新查看，请访问 [formulae.brew.sh](https://formulae.brew.sh/) 上的 formula 页面。
+
+mise 会显示 Homebrew JSON 元数据中的安装说明。由 `brew` 自行生成的说明（例如关于 keg-only formula 或服务的说明）和 mise 从 Ruby 源码读取的 tap formula 的安装说明不会显示。
 
 ## 仅 keg formula
 
@@ -154,7 +166,7 @@ mise bootstrap packages prune --manager brew
 
 如果当前平台没有可用的瓶装包，mise 会从源码构建 formula。它会通过 mise 安装 Ruby（或使用你配置的版本）来解析 formula，根据 Homebrew API 中的校验和下载 formula 定义及源码归档，将构建依赖作为瓶装包安装，然后在前缀目录中执行 formula 的安装步骤。最终会像瓶装包一样生成兼容 Homebrew 的收据。
 
-从源码构建需要 macOS 上的 Xcode Command Line Tools，或 Linux 上的 gcc 和 make。mise 实现了 Homebrew formula 语言中常用的功能，例如 configure、CMake 和 Meson 构建、resources 及 patches。若 formula 使用了其他功能（例如 `virtualenv_install_with_resources` 或 VCS 下载），mise 会以 `formula uses ...` 错误中止，而不会错误构建。
+从源码构建需要在 macOS 上安装 Xcode Command Line Tools，或在 Linux 上安装 gcc 和 make。请在 `[bootstrap.macos]` 中设置 [`command_line_tools = true`](/bootstrap/command-line-tools.html)，让 `mise bootstrap` 提前安装这些工具。mise 实现了 Homebrew formula 语言中常用的部分，包括 configure、CMake 和 Meson 构建、资源以及补丁。如果 formula 使用 `virtualenv_install_with_resources` 或通过版本控制系统下载等其他功能，会提示 `formula uses ...` 并停止，避免得到错误的构建结果。
 
 ## mise 如何安装 formula {#how-pouring-works}
 

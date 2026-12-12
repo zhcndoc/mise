@@ -157,7 +157,7 @@ mise install
 
 ### mise 如何处理 TLS 证书？{#tls-certificates}
 
-mise 会使用操作系统的信任库验证 HTTPS 连接，因此安装在其中的证书颁发机构（CA）也会受信任，例如企业 CA 或流量检查代理的 CA。官方发布的二进制文件（包括据此构建的 deb 和 rpm 软件包）同样适用此规则。它们使用 rustls 和平台证书验证器。使用默认 Cargo 功能从源码构建（例如 `cargo install`）时，则使用平台 TLS 库（Linux 上为 OpenSSL）。详见[构建功能](/packaging.html#build-features)。
+mise 使用操作系统的信任存储验证 HTTPS 连接，因此会信任安装到其中的证书颁发机构（CA），例如企业内部 CA 或流量检查代理的 CA。官方发行版二进制文件都采用此行为，包括由其构建的 deb 和 rpm 软件包。它们使用 rustls 和平台的证书验证器。使用默认 Cargo 功能从源码构建（例如 `cargo install`）时，会使用平台的 TLS 库（Linux 上为 OpenSSL），但 macOS 仍使用 rustls。见[构建功能](/packaging.html#build-features)。
 
 在 Linux 上，发布二进制文件还会遵循 `SSL_CERT_FILE` 和 `SSL_CERT_DIR`。设置其中任一项都会**替换**系统信任库，而非在其上追加；因此，如果证书包中只有私有 CA，访问所有公共网站都会因 `UnknownIssuer` 而失败：
 

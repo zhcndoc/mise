@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use eyre::{Result, bail};
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+use notify_debouncer_full::{Config, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -24,6 +24,7 @@ use crate::history::describe_command;
 use crate::history::health::{self, Health, ThrottledPath};
 use crate::history::store::{self, Trigger};
 use crate::history::sync::apply::{self, ApplyRequest};
+use crate::history::sync::network::FormatMismatch;
 use crate::history::sync::run::{self as sync_run, SyncOutcome, SyncRequest};
 use crate::history::sync::{Automatic, SyncMode};
 use crate::history::tracked::{
@@ -204,13 +205,13 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<DebounceEventResult>();
     let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
-        COALESCE,
-        None,
+        Config::default()
+            .with_timeout(COALESCE)
+            .with_notify_config(notify::Config::default()),
         move |result| {
             let _ = tx.send(result);
         },
         NoCache,
-        notify::Config::default(),
     )?;
     let mut installed = match install(&mut debouncer, &[], &state.plan.anchors, &mut capture) {
         Ok(installed) if !installed.is_empty() => installed,
@@ -386,8 +387,49 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                         }
                     }
                     Err(errors) => {
+                        let mut health_changed = false;
                         for err in errors {
                             capture.out.emit("error", &format!("watch error: {err}"), json!({ "message": err.to_string() }));
+                            // a recursive watch whose root was installed can
+                            // still miss a subdirectory: the failure only
+                            // arrives here, so it is kept as degraded
+                            // coverage until the watches are reinstalled
+                            if !err.paths.is_empty() {
+                                let paths = err.paths.iter().map(display_path).collect::<Vec<_>>().join(", ");
+                                let recovery = if intervals.reconcile.is_some() {
+                                    "reconciliation still saves it"
+                                } else {
+                                    "changes there can be missed until the watches are reinstalled"
+                                };
+                                let message = format!("{PARTIAL_WATCH}{paths}: {err}; {recovery}");
+                                // the owner is the deepest installed anchor covering the path
+                                let owner = err
+                                    .paths
+                                    .iter()
+                                    .filter_map(|path| {
+                                        installed
+                                            .iter()
+                                            .filter(|a| match a.mode {
+                                                Mode::Recursive => path.starts_with(&a.path),
+                                                // a flat watch owns only errors about its own root
+                                                Mode::Flat => *path == a.path,
+                                            })
+                                            .max_by_key(|a| a.path.components().count())
+                                    })
+                                    .next();
+                                if let Some(owner) = owner
+                                    && !capture.partial_watch.iter().any(|(a, m)| a == owner && *m == message)
+                                {
+                                    capture.partial_watch.push((owner.clone(), message.clone()));
+                                }
+                                if !capture.health.watcher.degraded.contains(&message) {
+                                    capture.health.watcher.degraded.push(message);
+                                    health_changed = true;
+                                }
+                            }
+                        }
+                        if health_changed {
+                            capture.write_health();
                         }
                     }
                 }
@@ -806,6 +848,19 @@ async fn finish_sync(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
+            if let Some(mismatch) = err.downcast_ref::<FormatMismatch>() {
+                let next = if capture.sync_halted(&mismatch.url) {
+                    "automatic synchronization is paused until the origin changes or the watcher restarts"
+                } else {
+                    "the origin has changed since"
+                };
+                capture.out.emit(
+                    "sync-error",
+                    &format!("could not synchronize: {err:#}; {next} (saving continues meanwhile)"),
+                    json!({ "message": format!("{err:#}") }),
+                );
+                return None;
+            }
             let retry_in = capture.sync_failed(now);
             capture.out.emit(
                 "sync-error",
@@ -899,6 +954,9 @@ struct SyncPlan {
     next_publish: Option<Instant>,
     next_fetch: Option<Instant>,
     backoff: Duration,
+    /// Synchronizing with this origin cannot succeed: nothing is scheduled
+    /// until another origin replaces this plan, or the watcher restarts.
+    halted: bool,
 }
 
 /// What `settings.history.sync` and `[history.origin]` say. Compared after a
@@ -960,6 +1018,7 @@ impl SyncPlan {
                 .fetch
                 .then(|| now + SYNC_FIRST_FETCH.min(config.fetch_every)),
             backoff: SYNC_BACKOFF_MIN.min(config.fetch_every),
+            halted: false,
             config,
         }
     }
@@ -997,6 +1056,9 @@ impl SyncPlan {
             self.next_fetch = Some(self.next_fetch.map_or(at, |due| due.min(at)));
         }
         self.backoff = self.backoff.min(SYNC_BACKOFF_MAX).max(self.backoff_floor());
+        if self.halted {
+            self.halt();
+        }
     }
 
     /// The shortest backoff: a minute, or the fetch interval when that is
@@ -1015,7 +1077,7 @@ impl SyncPlan {
     /// A checkpoint was saved: publish it soon, unless a publication is
     /// already due sooner.
     fn saved(&mut self, now: Instant) {
-        if !self.config.automatic.publish {
+        if self.halted || !self.config.automatic.publish {
             return;
         }
         let at = now + self.config.publish_after;
@@ -1024,6 +1086,9 @@ impl SyncPlan {
 
     /// An incoming configuration changed the tracked set: fetch again soon.
     fn follow_up(&mut self, now: Instant) {
+        if self.halted {
+            return;
+        }
         let at = now + SYNC_FOLLOW_UP;
         self.next_fetch = Some(self.next_fetch.map_or(at, |due| due.min(at)));
     }
@@ -1036,7 +1101,25 @@ impl SyncPlan {
         retry_in
     }
 
+    /// Halts the plan after a failure no retry can change with the
+    /// repository at `url`. A synchronization that was still running when
+    /// another origin was connected leaves the new plan alone.
+    fn halt_for(&mut self, url: &str) -> bool {
+        let current = self.config.origin.0 == url;
+        if current {
+            self.halt();
+        }
+        current
+    }
+
+    fn halt(&mut self) {
+        self.halted = true;
+        self.next_publish = None;
+        self.next_fetch = None;
+    }
+
     fn succeeded(&mut self, now: Instant) {
+        self.halted = false;
         self.backoff = self.backoff_floor();
         // start_sync consumed the old deadline. A new one belongs to a
         // checkpoint saved while that synchronization was in flight.
@@ -1309,7 +1392,10 @@ impl State {
                 .excluded_by_lists(&self.exclude, path, tracked::Asked::Possibly))
             || (self.tracked.entry_for(path).is_some_and(|entry| {
                 entry.policy.autosave
-                    && !tracked::is_refused_root(&entry.path, &normalize(&mise_util::dirs::HOME))
+                    && !tracked::is_refused_root(
+                        &entry.path,
+                        &normalize(&mise_util::dirs::TILDE_HOME),
+                    )
             }) && !self.tracked.excluded_by_lists(
                 &self.exclude,
                 path,
@@ -1342,7 +1428,7 @@ fn watched_set(tracked: &TrackedSet) -> Result<(TrackedSet, Vec<PathBuf>)> {
     // an entry the walker refuses (the home directory or above) captures
     // nothing, so it is not watched either: a watch there would schedule
     // the whole tree for captures that cannot store it
-    let home = normalize(&mise_util::dirs::HOME);
+    let home = normalize(&mise_util::dirs::TILDE_HOME);
     watched.entries = walk
         .entries
         .into_iter()
@@ -1454,6 +1540,10 @@ fn reinstall(
     install(debouncer, &[], wanted, capture)
 }
 
+/// Opens the degraded-coverage message for a recursive watch that was
+/// installed for its root but missed paths below it.
+const PARTIAL_WATCH: &str = "part of the watch could not be set up: ";
+
 fn install(
     debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
     installed: &[Anchor],
@@ -1461,10 +1551,23 @@ fn install(
     capture: &mut Capture,
 ) -> Result<Vec<Anchor>> {
     let mut current: Vec<Anchor> = vec![];
+    // a retained anchor is not watched again, so a subdirectory it failed to
+    // register stays unwatched: its warning has to outlive this install
     capture.health.watcher.degraded.clear();
+    let previous = std::mem::take(&mut capture.partial_watch);
     for anchor in installed {
         if wanted.contains(anchor) {
             current.push(anchor.clone());
+            // a warning belongs to the exact anchor that missed the path, so
+            // a similarly named or enclosing anchor never keeps it alive
+            for (owner, message) in &previous {
+                if owner == anchor {
+                    capture.partial_watch.push((owner.clone(), message.clone()));
+                    if !capture.health.watcher.degraded.contains(message) {
+                        capture.health.watcher.degraded.push(message.clone());
+                    }
+                }
+            }
         } else if let Err(err) = debouncer.unwatch(&anchor.path) {
             debug!("history watch: unwatch {}: {err}", anchor.path.display());
         }
@@ -1554,6 +1657,10 @@ struct Capture {
     /// Why the last attempt did not run, while a retry is pending.
     retry_kind: Option<Attempt>,
     anchor_ids: std::collections::BTreeMap<PathBuf, file_id::FileId>,
+    /// The recursive anchor that failed to register something below its root,
+    /// with the degraded message that produced; kept until that exact anchor
+    /// is reinstalled or removed.
+    partial_watch: Vec<(Anchor, String)>,
 }
 
 impl Capture {
@@ -1596,6 +1703,7 @@ impl Capture {
             retry_at: None,
             retry_kind: None,
             anchor_ids: Default::default(),
+            partial_watch: Vec::new(),
             sync: SyncPlan::from_settings(&Settings::get(), Instant::now()),
             describe_next: std::collections::VecDeque::new(),
         }
@@ -1744,6 +1852,10 @@ impl Capture {
             debug!("history watch: could not record the sync backoff: {err}");
         }
         retry_in
+    }
+
+    fn sync_halted(&mut self, url: &str) -> bool {
+        self.sync.as_mut().is_some_and(|plan| plan.halt_for(url))
     }
 
     fn sync_succeeded(&mut self, now: Instant) {
@@ -2347,6 +2459,24 @@ mod sync_plan_tests {
         assert_eq!(plan.next_fetch, None);
         plan.reconfigure(config(SyncMode::Sync, 300, 900), start + secs(5));
         assert_eq!(plan.next_fetch, Some(start + secs(5) + SYNC_FIRST_FETCH));
+    }
+
+    #[test]
+    fn a_halted_plan_schedules_nothing_until_the_origin_changes() {
+        let start = Instant::now();
+        let mut plan = SyncPlan::new(config(SyncMode::Sync, 300, 900), start);
+        assert!(plan.halt_for("file:///setup.git"));
+        plan.saved(start);
+        plan.follow_up(start);
+        plan.reconfigure(config(SyncMode::Sync, 10, 20), start);
+        assert_eq!(plan.deadline(), None);
+        let mut moved = config(SyncMode::Sync, 300, 900);
+        moved.origin.0 = "file:///other.git".to_string();
+        plan.reconfigure(moved, start);
+        assert_eq!(plan.next_fetch, Some(start + SYNC_FIRST_FETCH));
+        // the previous origin's synchronization finishes late
+        assert!(!plan.halt_for("file:///setup.git"));
+        assert_eq!(plan.next_fetch, Some(start + SYNC_FIRST_FETCH));
     }
 
     #[test]

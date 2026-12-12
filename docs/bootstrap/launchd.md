@@ -1,13 +1,15 @@
 ---
-description: "在 mise.toml 中声明 macOS LaunchAgent，再使用 launchctl 将其写入并加载到登录会话。"
-socialDescription: "在 mise.toml 中声明 macOS LaunchAgent 并使用 launchctl 加载。"
+description: "在 mise.toml 中声明 macOS LaunchAgent 和 LaunchDaemon，然后使用 launchctl 写入和加载。"
+socialDescription: "在 mise.toml 中声明 macOS LaunchAgent 和 LaunchDaemon，并用 launchctl 加载。"
 ---
 
-# macOS LaunchAgents（启动代理）
+# macOS LaunchAgent 和 LaunchDaemon
 
 在 `[bootstrap.macos.launchd.agents]` 中为 macOS 用户声明 LaunchAgent。运行 [`mise bootstrap`](/bootstrap.html) 或 [`mise bootstrap macos launchd-agents apply`](/cli/bootstrap/macos/launchd-agents/apply.html) 后，每个代理都会写入 `~/Library/LaunchAgents/dev.mise.<name>.plist` 并加载到当前登录会话。
 
 若要用同一份声明在 macOS、Linux 和 Windows 后台运行程序，请改用[用户服务](/bootstrap/services.html#user-services)。需要日历计划、启动事件、队列目录、进程类型或资源限制等 launchd 功能时，请使用 LaunchAgent。两个位置不能声明相同名称，因为它们会写入同一个 plist。
+
+如果程序要在开机时以 root 或服务账户运行，且无需任何人登录，请声明一个 [LaunchDaemon](#launchdaemons)。
 
 ## 示例
 
@@ -25,14 +27,16 @@ stdout_path = "~/Library/Logs/my-sync.log"
 stderr_path = "~/Library/Logs/my-sync.err.log"
 ```
 
-请在代理所属用户已登录 Mac 桌面的情况下，以该用户身份运行 apply：代理会加载到 `gui/<uid>` launchd 域中，该域仅在用户登录时存在。
+请以代理的所有者身份运行应用命令。如果该用户已登录 macOS 桌面，代理会加载到其 `gui/<uid>` launchd 域。
+
+没有桌面登录的用户（例如服务账户或仅通过 SSH 访问的账户）没有 `gui/<uid>` 域。对此，mise 会将代理加载到后台 `user/<uid>` 域，并按 launchd 的要求在 plist 中添加 `LimitLoadToSessionType = Background`。代理会立即运行，但重启后 launchd 可能要等用户登录才会再次启动它，应用时会给出相应警告。用户登录桌面后，下次应用会重写 plist，并将代理移到 `gui/<uid>`。
 
 ```sh
 mise bootstrap macos launchd-agents apply --dry-run
 mise bootstrap macos launchd-agents apply
 ```
 
-mise 会写入 `~/Library/LaunchAgents/dev.mise.my-sync.plist`，并通过 `launchctl bootstrap gui/<uid>` 加载。代理会立即启动，并在每次登录时启动；如果运行失败，launchd 会重新启动它。
+mise 会写入 `~/Library/LaunchAgents/dev.mise.my-sync.plist`，并使用 `launchctl bootstrap gui/<uid>` 加载它（没有桌面登录时使用 `user/<uid>`）。代理会立即启动，发生故障后由 launchd 重启。`gui/<uid>` 中的代理每次登录桌面时也会启动；在没有桌面登录时安装的代理，需要像上文所述先通过应用操作移到 `gui/<uid>`，之后才会在登录时启动。
 
 代理使用 launchd 的环境，而不是 shell 环境，因此不会自动获得 mise 激活环境或 `[tools]` 中工具所在的 `PATH`。请使用绝对路径，并声明程序所需的环境变量。`program` 和 `args` 会直接组成参数列表，不经过 shell；若需管道或重定向，请运行 `/bin/sh -c '...'` 或使用包装脚本。
 
@@ -90,6 +94,19 @@ process_type = "Background"
 nice = 10
 ```
 
+`low_priority_io = true` 仅按 launchd 处理后台工作的方式限制任务的磁盘 I/O，CPU 优先级保持原值。如果任务需要保留 CPU 份额，同时减少对其他任务磁盘访问的影响，可以启用此项。
+
+## 让后台工作在任务退出后继续运行 {#keep-background-work-running-after-the-job-exits}
+
+任务退出时，launchd 会终止其进程组中剩余的所有进程，因此它启动的后台工作也会中止。`abandon_process_group = true` 可让这些进程继续运行。可将它用于启动长时间任务后便退出的短时轮询程序：
+
+```toml
+[bootstrap.macos.launchd.agents.pr-poll]
+program = "~/.local/bin/pr-poll"
+start_interval = 300
+abandon_process_group = true
+```
+
 ## 提高资源限制
 
 launchd 默认以最多打开 256 个文件的软限制启动代理，持有大量连接的服务器可能会超过此值。`soft_resource_limits` 用于设置程序启动时的限制，`hard_resource_limits` 用于设置程序无法提升到的上限。两者均为表，可设置 `core`、`cpu`、`data`、`file_size`、`memory_lock`、`number_of_files`、`number_of_processes`、`resident_set_size` 和 `stack`，并分别写入 plist 中 launchd 的 `SoftResourceLimits` 和 `HardResourceLimits`。请仅设置需要的限制，其余值保持 launchd 默认值。大小以字节为单位，`cpu` 以秒为单位；同一键的软限制不能高于硬限制。
@@ -120,7 +137,7 @@ stdout_path = "{{ config_root }}/log/sync.log"
 
 代理会按名称跨[配置层级](/configuration.html#configuration-hierarchy)合并。更接近项目的配置会整体替换该名称对应的声明；mise 不会跨文件逐键合并。如果某代理校验失败或模板渲染失败，mise 会发出警告并跳过它，其他代理仍会照常应用。
 
-mise 只管理 `~/Library/LaunchAgents` 中标签以 `dev.mise.` 开头的 plist。它不会更改其他代理，也不支持 `/Library/LaunchDaemons` 中的系统守护进程。
+mise 只管理 `~/Library/LaunchAgents` 中标签以 `dev.mise.` 开头的 plist，其余代理会保持原状。`/Library/LaunchDaemons` 中的守护进程需要[单独声明](#launchdaemons)。
 
 ## 移除代理
 
@@ -152,7 +169,7 @@ mise bootstrap macos launchd-agents apply --yes       # apply without prompting
 ## 参考
 
 | Key                       | plist key                                | Notes                                                                      |
-| ------------------------- | ---------------------------------------- | -------------------------------------------------------------------------- |
+| ------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `program`                 | `ProgramArguments[0]`                    | Required; `~` expanded                                                     |
 | `args`                    | `ProgramArguments[1..]`                  | Passed as written                                                          |
 | `run_at_load`             | `RunAtLoad`                              | Start when loaded                                                          |
@@ -165,6 +182,8 @@ mise bootstrap macos launchd-agents apply --yes       # apply without prompting
 | `throttle_interval`       | `ThrottleInterval`                       | Minimum seconds between launches                                           |
 | `process_type`            | `ProcessType`                            | `Background`, `Standard`, `Adaptive`, or `Interactive`                     |
 | `nice`                    | `Nice`                                   | -20 to 20                                                                  |
+| `low_priority_io` | `LowPriorityIO` | 仅限制磁盘 I/O |
+| `abandon_process_group` | `AbandonProcessGroup` | 任务退出后仍保留它启动的进程 |
 | `soft_resource_limits`    | `SoftResourceLimits`                     | 表，可设置 `number_of_files`、`stack`、`core` 等；见上文                  |
 | `hard_resource_limits`    | `HardResourceLimits`                     | 键相同；各软限制不能高于对应硬限制                                        |
 | `environment`             | `EnvironmentVariables`                   | Table of variables                                                         |
@@ -172,15 +191,14 @@ mise bootstrap macos launchd-agents apply --yes       # apply without prompting
 | `stdout_path`             | `StandardOutPath`                        | `~` expanded                                                               |
 | `stderr_path`             | `StandardErrorPath`                      | `~` expanded                                                               |
 | `kickstart`               | Not written to the plist                 | Run `launchctl kickstart` after loading                                    |
+| `restart_when` | 不写入 plist | mise 重新加载正在运行的任务前必须通过的检查；见[仅在安全时重启](/bootstrap/services.html#restart-when) |
 
 Agent names may contain letters, numbers, `.`, `_`, and `-`. Each agent's label
 is `dev.mise.<name>`.
 
 ## On Linux and Windows
 
-The section is ignored on other platforms, so one config can serve several
-machines. `status` lists each agent as skipped, `apply` does nothing, and the
-full `mise bootstrap` notes the skipped agents in its follow-up summary.
+其他平台会忽略此配置段，因此可以在多台机器上共用一份配置。`status` 将每个代理列为已跳过，`apply` 和完整的 `mise bootstrap` 都不会应用它们。
 
 ## Troubleshooting
 
@@ -192,10 +210,73 @@ launchctl print gui/$(id -u)/dev.mise.my-sync
 tail ~/Library/Logs/my-sync.err.log
 ```
 
-`launchctl print` 会显示任务状态、上次退出状态，以及 launchd 运行的程序和参数。在终端中可正常运行、但在此处失败的程序，通常需要使用绝对路径或在 `environment` 中声明变量。
+如果用户未登录桌面，请查看 `user/$(id -u)/dev.mise.my-sync`。`launchctl print` 会显示任务状态、上次退出状态，以及 launchd 运行的程序和参数。如果程序能在终端运行却在这里失败，通常需要使用绝对路径，或在 `environment` 中设置变量。
+
+## LaunchDaemon {#launchdaemons}
+
+LaunchDaemon 在 launchd 的系统域运行：launchd 开机时就会加载它，无须任何人登录，并以 root 或 `user` 指定的账户执行程序。只有设置了 `run_at_load`（或 `keep_alive`）时程序才会在开机时启动；否则会等待 `start_interval` 等触发条件。它适合无人登录的 Mac 上的服务器或 CI 运行器。请在 `[bootstrap.macos.launchd.daemons]` 中声明它，用与代理相同的键，并可额外设置 `user`、`group` 和 `requires_paths`：
+
+```toml
+[bootstrap.macos.launchd.daemons."ci.actions-runner"]
+user = "mise-ci"
+group = "mise-ci"
+program = "/opt/mise-ci/actions-runner/run.sh"
+working_directory = "/opt/mise-ci/actions-runner"
+environment = { HOME = "/opt/mise-ci/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+run_at_load = true
+keep_alive = true
+stdout_path = "/opt/mise-ci/log/actions-runner.log"
+stderr_path = "/opt/mise-ci/log/actions-runner.log"
+# load it only once the runner is registered
+requires_paths = ["/opt/mise-ci/actions-runner/.runner"]
+```
+
+[`mise bootstrap`](/bootstrap.html) 或 [`mise bootstrap macos launchd-daemons apply`](/cli/bootstrap/macos/launchd-daemons/apply.html) 会将 `/Library/LaunchDaemons/dev.mise.ci.actions-runner.plist` 写为 `root:wheel` 所有，权限模式为 `0644`（launchd 拒绝加载其他用户可写入的守护进程 plist），再用 `launchctl bootstrap system` 加载。写入 plist 和运行 `launchctl` 需要 root 权限，因此 mise 会在守护进程确实需要变更时使用 `sudo`，已加载且 plist 匹配的守护进程不受影响。mise 通过与 [`[bootstrap.files]`](/bootstrap/files.html) 相同的特权辅助程序写入 plist。
+
+```sh
+mise bootstrap macos launchd-daemons status            # state of each daemon
+mise bootstrap macos launchd-daemons status --json     # the same, as JSON
+mise bootstrap macos launchd-daemons status --missing  # exit 1 if any daemon differs from the config
+mise bootstrap macos launchd-daemons apply --dry-run   # print the commands
+mise bootstrap macos launchd-daemons apply             # apply after a confirmation prompt
+```
+
+状态会将每个守护进程报告为 `loaded`、`unloaded`、`differs`（plist 的内容、所有者或权限模式不匹配）、`missing` 或 `waiting`（见下文）。launchd 只在加载任务时读取 plist，因此 plist 变更后，应用会先运行 `launchctl bootout system/<label>`，等任务退出，再写入 plist 并重新加载。如果运行中途停止，守护进程会保持卸载状态，直到下次运行加载它。未加载的守护进程会通过 `launchctl enable` 启用，并通过 `launchctl bootstrap` 加载，`kickstart = true` 会在此后执行 `launchctl kickstart`。卸载会终止正在运行的守护进程。若要等待其工作结束，例如让 CI 运行器跑完当前任务，请设置 [`restart_when`](/bootstrap/services.html#restart-when)。
+
+### 运行账户 {#who-it-runs-as}
+
+`user` 和 `group` 会分别写入 `UserName` 和 `GroupName`。省略 `user` 时守护进程以 root 身份运行；省略 `group` 时使用用户的主组。mise 加载守护进程前，该账户必须已经存在；否则应用和试运行都会停止并在错误中指出守护进程。[`[bootstrap.users]` 和 `[bootstrap.groups]`](/bootstrap/accounts.html) 仅在 Linux 上创建账户，因此在 macOS 上应提前创建服务账户，例如通过软件包安装之前运行的[钩子](/bootstrap.html#hooks)。
+
+守护进程不会继承你的环境或主目录。它的 `program`、`working_directory`、`stdout_path`、`stderr_path` 和 `queue_directories` 必须为绝对路径：mise 不会为守护进程展开 `~`，也会拒绝以 `~` 开头的值和相对路径。
+
+### 等待文件就绪后再加载 {#requires-paths}
+
+如果设置了 `keep_alive = true` 的守护进程还没有安装程序，它就会不断重启。`requires_paths` 列出必须全部存在的绝对路径，之后 mise 才会写入并加载守护进程。在此之前，状态显示 `waiting for <path>`，应用会跳过它，`--missing` 也不将其视为缺失。路径就绪后请重新应用，例如在安装程序的脚本末尾执行。只有需要变更的守护进程才会通过 `sudo` 检查当前用户看不到的路径，已加载且 plist 匹配的守护进程会直接报告为 `loaded`。
+
+`requires_paths` 仅由 mise 检查，且不会写入 plist。守护进程加载后，即使其中某个路径消失，launchd 也会继续运行它。
+
+如果要运行多个守护进程副本，例如按主机指定数量、每个槽位运行一个 CI 运行器，可在 [`[bootstrap.repeat]`](/bootstrap/repeat.html) 块中声明一次。
+
+### 移除守护进程 {#remove-a-daemon}
+
+删除声明后，守护进程仍会保持安装和加载状态，`mise bootstrap unapply` 也不会将其移除。要移除守护进程：
+
+```sh
+sudo launchctl bootout system/dev.mise.ci.actions-runner
+sudo rm /Library/LaunchDaemons/dev.mise.ci.actions-runner.plist
+```
+
+与代理一样，守护进程的声明会跨配置文件合并、渲染模板，并在其他平台上跳过。如果守护进程没有运行，可以通过 `sudo launchctl print system/dev.mise.ci.actions-runner` 查看原因。
+
+| Key                       | plist key                                | Notes                                                                      |
+| ---------------- | ------------- | -------------------------------------------------------------------- |
+| `user` | `UserName` | 账户名，不接受数字 UID。未设置时为 root |
+| `group` | `GroupName` | 组名，不接受数字 GID。未设置时为该用户的主组 |
+| `requires_paths` | 不写入 | 必须在 mise 加载守护进程前存在的绝对路径 |
+| 任意代理键 | 与代理相同 | 不展开 `~` |
 
 ## 另请参阅
 
-- [Bootstrap](/bootstrap.html#how-it-runs)：了解代理在执行顺序中的位置。
+- [机器初始化](/bootstrap.html#how-it-runs)介绍了代理和守护进程在运行顺序中的位置。
 - [服务](/bootstrap/services.html)：了解如何用一份声明在各平台运行后台程序。
 - [macOS 默认设置](/bootstrap/macos-defaults.html)：管理用户偏好设置。

@@ -142,7 +142,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bolt-19
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+        uses: jdx/workflows/retry@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
           MISE_BOLT: ${{ matrix.bolt || '' }}
@@ -225,7 +225,7 @@ jobs:
         if: matrix.pgo
         run: rustup component add --toolchain stable llvm-tools
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+        uses: jdx/workflows/retry@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
         with:
@@ -437,12 +437,12 @@ jobs:
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    container: ghcr.io/jdx/mise:rpm@sha256:ccef57bae09f4ab3fc4a5a4623804f8c6c8c4733d9c5e62cb048aea7384a4455
+    container: ghcr.io/jdx/mise:rpm@sha256:50280d527f3a2cbd05a8b5b5cdaa3499fa157cc64f03db9e38a6396042e8ff55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -463,13 +463,13 @@ jobs:
     needs: [gate, build-tarball-linux]
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
-    container: ghcr.io/jdx/mise:deb@sha256:b51def6f55de67d7dd5d548ce6631c00c61ea71947fbbc9d0e792f061a7f6fe6
+    container: ghcr.io/jdx/mise:deb@sha256:db813ea8cc007968fdb92d504cd5a482e03a64a4b343bd541e02fcd7c2d13f7b
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -570,7 +570,7 @@ jobs:
             echo "No release found for $VERSION"
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: jdx/workflows/gpg-import@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
@@ -765,7 +765,8 @@ jobs:
             bin/mise/bin/mise completion "$shell" > "mise.$shell"
             test -s "mise.$shell"
             grep -Fq '__complete_word__' "mise.$shell"
-            bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins' | grep -Fq -- 'install'
+            completion=$(bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins')
+            grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
       - name: Publish the CLI specification and completions
@@ -777,7 +778,7 @@ jobs:
       # writing it under packslip/, and an artifact holding files at two
       # depths keeps the directory, which the flat `sha256sum ./*` below
       # would then choke on.
-      - uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
+      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
         with:
           artifacts: release-assets/mise-*
           bin: mise
@@ -944,7 +945,8 @@ jobs:
             bin/mise/bin/mise completion "$shell" > "mise.$shell"
             test -s "mise.$shell"
             grep -Fq '__complete_word__' "mise.$shell"
-            bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins' | grep -Fq -- 'install'
+            completion=$(bin/mise/bin/mise __complete_word__ --shell "$shell" --line 'mise ins')
+            grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
       - name: Publish the CLI specification and completions
@@ -953,7 +955,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.finish-draft-resolve.outputs.tag }}
         run: gh release upload "$TAG" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell --clobber
-      - uses: jdx/packslip@e0340e0c1d10c90a434de2b90f3a1ba345923564 # v1.11.4
+      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
         with:
           artifacts: release-assets/mise-*
           bin: mise

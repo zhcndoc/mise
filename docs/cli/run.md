@@ -41,6 +41,8 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 - **`--affected-json`** — Print the affected projects and tasks as JSON without running tasks
+
+  Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
 - **`--at <REV>`** — 在另一个 Git 修订版中通过临时 worktree 运行任务
 
   mise 会将 REV 检出为其临时目录下的分离 `git worktree`（包括初始化子模块），然后使用该修订版自己的配置和任务运行。完成后会删除 worktree，即使任务失败或中断也会清理。构建缓存等忽略文件不会出现在 worktree 中；可使用 `--at-setup` 准备。

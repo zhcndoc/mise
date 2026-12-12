@@ -457,6 +457,25 @@ strip_components = 1
 会自动移除一层目录。ripgrep 归档就是这种结构：
 `ripgrep-14.1.1-x86_64-unknown-linux-musl/rg`。
 
+### Windows Installer 软件包 {#msi}
+
+有些工具在 Windows 上只提供 `.msi` 软件包。mise 会像解包归档一样处理它：读取包中的表，并将各文件写到管理安装（`msiexec /a`）会放置它的位置，无需实际安装。由于不运行 Windows Installer，它不会写入注册表项、快捷方式或服务，也不会执行自定义操作，工具也不会出现在已安装程序列表中。
+
+软件包会将文件放在原安装目录对应的子目录下，例如 AWS CLI 的 `Amazon/AWSCLIV2/aws.exe` 或 Node.js 的 `PFiles64/nodejs/node.exe`，可用 `strip_components` 去除这些目录层级：
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+url = "https://example.com/releases/my-tool-1.0.0.msi"
+strip_components = 2
+```
+
+若要查看文件所在的层级，可先以 `strip_components = 0` 安装一次，关闭自动去除目录层级，再查看 `mise where http:my-tool` 输出的目录。
+
+如果软件包将文件保存在 `.msi` 之外（独立 cabinet 或散装文件）、将 cabinet 拆分为多个文件，或使用 Quantum 压缩，mise 会拒绝此包。若包通过自定义操作创建文件，这些文件不会随包安装。
+
+通过 `asset_pattern` 或 aqua 软件包的 `format: msi` 显式选中 `.msi` 时，`github` 和 `aqua` 后端也会以相同方式解包。自动选择资产时依然不会选中 `.msi`。
+
 ### `bin_path` {#bin-path}
 
 The directory, relative to the install directory, that holds the executables,

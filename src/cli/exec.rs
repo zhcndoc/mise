@@ -275,9 +275,26 @@ impl Exec {
             resolve_options,
             has_explicit_latest,
             BTreeMap::new(),
-            false,
         )
         .await
+    }
+
+    /// Applies `shims.untrusted_config` when a shim runs this `mise x`. Called before any
+    /// config loads.
+    pub(crate) fn apply_native_shim_untrusted_config(&self) -> eyre::Result<()> {
+        if env::MISE_SHIM_PATH.read().unwrap().is_none() {
+            return Ok(());
+        }
+        let Some(command) = self.command.as_deref() else {
+            return Ok(());
+        };
+        let Some(program) = command.first() else {
+            return Ok(());
+        };
+        super::shim::apply_untrusted_config_setting(
+            crate::shims::command_name_without_exe_suffix(program),
+            command,
+        )
     }
 
     /// The bare command name `mise x -- <cmd>` launches, which `auto_update`
@@ -307,7 +324,6 @@ impl Exec {
             ResolveOptions::default(),
             false,
             BTreeMap::new(),
-            false,
         )
         .await
     }
@@ -318,15 +334,8 @@ impl Exec {
         ts: Toolset,
         wrapper_env: BTreeMap<String, String>,
     ) -> eyre::Result<()> {
-        self.run_with_context(
-            config,
-            ts,
-            ResolveOptions::default(),
-            false,
-            wrapper_env,
-            true,
-        )
-        .await
+        self.run_with_context(config, ts, ResolveOptions::default(), false, wrapper_env)
+            .await
     }
 
     async fn run_with_context(
@@ -336,7 +345,6 @@ impl Exec {
         resolve_options: ResolveOptions,
         has_explicit_latest: bool,
         wrapper_env: BTreeMap<String, String>,
-        wrapper_dispatch: bool,
     ) -> eyre::Result<()> {
         let opts = InstallOptions {
             force: false,
@@ -413,6 +421,15 @@ impl Exec {
             warn!("failed to create shims for lazy tools: {err:#}");
         }
 
+        // A replay of this dispatch would not repeat the warning about a missing tool. A
+        // missing lazy tool is the intended state until one of its commands runs.
+        #[cfg(unix)]
+        if missing
+            .iter()
+            .any(|tv| tv.request.options().lazy != Some(true))
+        {
+            super::shim::replay::disarm("a tool version is missing");
+        }
         let warned = warn_if_command_falls_back(&config, &ts, &opts, &missing, &program).await?;
         // Those were just named; the generic notice below would repeat them.
         missing.retain(|tv| !warned.contains(tv));
@@ -448,12 +465,6 @@ impl Exec {
                 env.insert(crate::shims::TASK_TOOL_ARGS_ENV.into(), value);
             }
         }
-        // The wrapper directory stays: a wrapper this command runs still applies, and one that is
-        // already running is skipped by name.
-        if wrapper_dispatch && let Some(path) = env.get_mut(&*env::PATH_KEY) {
-            *path = crate::file::strip_shims_dir_from_path(path);
-        }
-
         // Run auto-enabled deps steps (unless --no-deps)
         if !self.no_deps {
             let engine = DepsEngine::new(&config)?;
@@ -495,12 +506,9 @@ impl Exec {
         // Not mise-managed env: a hook-env in the child would revert it from the diff and the
         // child's descendants would apply the running wrapper again.
         let active_wrappers_marker = env.remove(crate::shims::ACTIVE_WRAPPERS_ENV);
-        let mut final_env = env::PRISTINE_ENV.clone();
-        for key in &env_remove {
-            final_env.remove(key);
-        }
-        final_env.extend(env.clone());
-        let serialized = EnvDiff::from_final_env(&env::PRISTINE_ENV, &final_env).serialize();
+        #[cfg(unix)]
+        super::shim::replay::note_child_env(&env, &env_remove);
+        let serialized = child_env_diff(&env::PRISTINE_ENV, &env_remove, &env);
         env.extend(removed_mise_env);
         if let Some(marker) = active_wrappers_marker {
             env.insert(crate::shims::ACTIVE_WRAPPERS_ENV.to_string(), marker);
@@ -553,6 +561,10 @@ impl Exec {
         )
         .await?;
 
+        #[cfg(unix)]
+        if sandbox.is_active() || secrets.is_some() {
+            super::shim::replay::disarm("the command runs sandboxed or with secrets");
+        }
         // A sandbox that denies env would drop the marker that makes a wrapper's command skip
         // that wrapper, so its descendants would reach the wrapper again. A wrapper dispatch sets
         // it; a command that skipped its wrapper only inherits it.
@@ -653,6 +665,21 @@ impl Exec {
     }
 }
 
+/// The `__MISE_DIFF` for a command whose environment is `pristine` without `env_remove` and
+/// with `env` set: what a mise the command starts takes back out to get `pristine` again.
+pub(crate) fn child_env_diff(
+    pristine: &BTreeMap<String, String>,
+    env_remove: &std::collections::BTreeSet<String>,
+    env: &BTreeMap<String, String>,
+) -> Result<String> {
+    let mut final_env = pristine.clone();
+    for key in env_remove {
+        final_env.remove(key);
+    }
+    final_env.extend(env.clone());
+    EnvDiff::from_final_env(pristine, &final_env).serialize()
+}
+
 /// The temporary variable that carries `key`'s value to fish. A key that is granted now, or was
 /// already marked secret by a parent mise (a sandbox may restore it from the live environment),
 /// gets the name a nested mise treats as a secret; plain values get the ordinary name.
@@ -676,7 +703,7 @@ fn fish_copy_name(
 /// Set by pitchfork when it passes a daemon command through unrendered because it
 /// uses variables only mise knows. Its value is pitchfork's template context as
 /// JSON.
-const PITCHFORK_TEMPLATE_CONTEXT_ENV: &str = "PITCHFORK_TEMPLATE_CONTEXT";
+pub(crate) const PITCHFORK_TEMPLATE_CONTEXT_ENV: &str = "PITCHFORK_TEMPLATE_CONTEXT";
 
 /// The template context for a daemon command: mise's own, with pitchfork's
 /// variables added. `env` is both: a value the daemon declares wins, as it does
@@ -922,32 +949,28 @@ where
                 .iter()
                 .filter(|p| !configured_paths.contains(p))
                 .collect();
-            let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
-            let wrappers: Vec<_> = all_paths
-                .iter()
-                .filter(|p| !skip_wrapper_dirs && crate::file::is_command_wrapper_dir(p))
-                .cloned()
-                .collect();
+            // Each entry is sorted once: telling a wrapper or shims directory apart resolves
+            // the entry, and asking again for each of the three lists did that five times.
+            let shims = crate::file::ShimsDirs::current();
+            let mut wrappers = vec![];
             // Mise-added paths first (preserving relative order)
-            let mise_added: Vec<_> = all_paths
-                .iter()
-                .filter(|p| {
-                    !pristine.contains(p)
-                        && !crate::file::is_mise_shims_dir(p)
-                        && !crate::file::is_command_wrapper_dir(p)
-                })
-                .cloned()
-                .collect();
+            let mut mise_added = vec![];
             // Then original system paths (minus shims)
-            let original: Vec<_> = all_paths
-                .iter()
-                .filter(|p| {
-                    pristine.contains(p)
-                        && !crate::file::is_mise_shims_dir(p)
-                        && !crate::file::is_command_wrapper_dir(p)
-                })
-                .cloned()
-                .collect();
+            let mut original = vec![];
+            let all_paths: Vec<_> = std::env::split_paths(&OsString::from(path_val)).collect();
+            for p in &all_paths {
+                if crate::file::is_command_wrapper_dir(p) {
+                    if !skip_wrapper_dirs {
+                        wrappers.push(p);
+                    }
+                } else if shims.contains(p) {
+                    // never searched
+                } else if pristine.contains(&p) {
+                    original.push(p);
+                } else {
+                    mise_added.push(p);
+                }
+            }
             std::env::join_paths(
                 wrappers
                     .iter()
@@ -1024,6 +1047,12 @@ where
         bail!("{} {err}", sandboxed.program);
     }
 
+    // The process now holds the environment the command gets. A name that was not found is
+    // not something to run again: the exec below fails, and a replay would look it up on a
+    // `PATH` mise did not order.
+    if !resolution_failed {
+        super::shim::replay::save(&program);
+    }
     let err = exec::Command::new(program.clone()).args(&args).exec();
     scrub_env(scrub_on_failure);
     let mut msg = format!("{:?} {err}", program.to_string_lossy());
@@ -1280,7 +1309,11 @@ where
     // caller's pipe open until it exits (#15582).
     debug!("$ {} {}", program.display(), args.len());
     mise_util::windows_process::disinherit_std_handles();
-    let status = std::process::Command::new(&program).args(&args).status()?;
+    let mut command = std::process::Command::new(&program);
+    command.args(&args);
+    let status = command
+        .status()
+        .map_err(|err| crate::cmd::explain_spawn_error(&command, err))?;
     match status.code() {
         Some(code) => Err(crate::request_exit(code)),
         None => Err(eyre!("command failed: terminated by signal")),

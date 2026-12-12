@@ -1,11 +1,11 @@
 ---
-description: 使用 Docker 或 Podman 将容器镜像作为项目守护进程运行，并为各工作树分配端口、清理过期容器和有序关闭。
-socialDescription: 将 Docker 和 Podman 容器用作项目守护进程。
+description: 使用 Docker、Podman 或 wslc 将容器镜像作为项目守护进程运行，支持工作树独立端口、清理残留容器和平稳关闭。
+socialDescription: 将 Docker、Podman 和 wslc 容器作为项目守护进程运行。
 ---
 
 # 容器守护进程 <Badge type="warning" text="实验性" />
 
-容器守护进程使用 Docker 或 Podman 运行镜像，而不是运行 mise 安装的工具。配置时使用 `image` 声明；除此之外，它与其他守护进程的行为相同：端口会随工作树变化，并导出对应的环境变量；服务会等待就绪检查通过，并通过 `mise daemons` 和 [`daemons` 任务](/daemons.html#tasks-that-require-daemons)启动和停止。
+容器守护进程通过 Docker、Podman 或 Windows 上的 [wslc](#windows) 运行镜像，无需由 mise 安装工具。它通过 `image` 声明，其余行为与其他守护进程相同：它拥有随工作树分配的[端口](/daemons/worktrees.html#ports)，导出对应变量，等待就绪检查，并可通过 `mise daemons` 和 [`daemons` 任务](/daemons.html#tasks-that-require-daemons)启动和停止。
 
 ::: warning 实验性功能
 守护进程目前仍属实验性功能。请在 `[settings]` 下设置 `experimental = true` 以启用；详见[要求](/daemons.html#requirements)。
@@ -42,7 +42,7 @@ mise 会在前台运行容器并使用 `--rm`，因此容器输出就是守护�
 | `volumes`        | `source:target[:options]` 格式的挂载项。以 `.`、`/` 或 `~` 开头的来源是路径（相对于项目根目录）；如果路径不存在则会创建。其他来源会作为命名卷处理。 |
 | `data_mount`     | 用于在容器内持久保存数据的路径，详见[保留数据](#keep-data)。 |
 | `data_dir` | `data_mount` 对应的宿主机目录，可用相对于项目根目录的路径或绝对路径。需要同时设置 `data_mount`。 |
-| `runtime`        | `"auto"`（默认值）、`"docker"` 或 `"podman"`，详见[Docker 与 Podman](#docker-and-podman)。 |
+| `runtime` | `"auto"`（默认）、`"docker"`、`"podman"` 或 `"wslc"`。参见 [Docker 和 Podman](#docker-and-podman)及 [Windows](#windows)。 |
 | `runtime_args`   | 传给 `<runtime> run` 的额外参数，例如 `["--shm-size=1g"]`；这些参数会放在镜像名称之前。 |
 
 `init`、`depends`、`ready_port`、`ready_cmd`、`proxy` 及其他[守护进程配置项](/daemons.html#daemon-keys)的行为与自定义守护进程相同。容器启动前会先在主机上运行 `init`。与其他带端口的守护进程一样，容器也会获得[代理主机名](/daemons/worktrees.html#stable-urls-per-worktree)；对于不使用 HTTP 的数据库或消息代理，请设置 `proxy = false`。
@@ -67,7 +67,7 @@ ready_cmd = "{{ runtime }} exec {{ container }} cockroach sql --insecure -e 'sel
 
 ## 就绪检查
 
-容器启动后，映射端口会立即在主机上开放，此时容器内的服务器可能还无法响应，因此 `ready_port` 检查可能过早通过。建议使用会实际查询服务器状态的 `ready_cmd`。`ready_cmd` 和 `health_cmd` 可以使用下表中的变量，mise 会替换这些变量；其他模板（例如 pitchfork 的 <code v-pre>{{ name }}</code>）仍由 pitchfork 处理。`runtime` 是一段 Shell 表达式，因此请在命令字符串中使用，或将它作为 `["sh", "-c", "..."]` 的脚本，而不要把它作为参数数组中的另一个参数：
+容器一启动，发布的端口就会在主机上开启，彼时容器中的服务器可能尚未可用，所以 `ready_port` 检查可能过早通过。优先使用向服务器发出请求的 `ready_cmd`。`ready_cmd` 和 `health_cmd` 可使用以下由 mise 填充的变量，pitchfork 的 <code v-pre>{{ name }}</code> 等其他模板仍由 pitchfork 处理。`runtime` 是 Shell 表达式，请在字符串形式的命令或 `["sh", "-c", "..."]` 的脚本中使用，无需单独放在参数数组中。在 Windows 上，它会是运行时的名称，例如 `wslc`：
 
 | Variable                           | Value                                                |
 | ---------------------------------- | ---------------------------------------------------- |
@@ -105,11 +105,29 @@ data_dir = ".data/postgres"
 
 mise 不会替你启动运行时：Docker 或 Podman 自己的服务（Docker Desktop、`podman machine`）必须已经运行。
 
+## Windows
+
+在 Windows 上，`runtime = "auto"` 会依次尝试 `docker`、`podman` 和 `wslc`。最后一个是 WSL 2.9.3 及更高版本安装的容器 CLI。设置 `runtime = "wslc"` 可在 Docker 已安装的情况下仍使用它：
+
+```toml
+[daemons.web]
+image = "nginx:alpine"
+runtime = "wslc"
+port = 8080
+container_port = 80
+```
+
+由于没有用于运行容器的 POSIX Shell，mise 会自行运行容器：守护进程的 `run` 是隐藏的 `mise daemons __container` 命令，先移除残留的容器，再启动新的容器，停止时会在退出前运行 `<runtime> stop`。由此：
+
+- 守护进程的默认 `stop_signal` 是 `SIGINT`，pitchfork 在 Windows 上以 Ctrl+C 传递。其他信号会结束进程但不停止容器，下次启动时会将其移除。
+- 字符串形式的 `command` 按 POSIX Shell 的方式拆分成词，但不会展开变量或通配符。请使用数组，或使用 `["sh", "-c", "..."]` 在容器内运行 Shell。
+- `volumes` 的源路径以驱动器号（`D:\data`）、`\`、`.` 或 `~` 开头时会视为主机路径。
+- `ready_cmd` 和 `health_cmd` 中的 <code v-pre>{{ runtime }}</code> 会替换为运行时名称或 `MISE_CONTAINER_RUNTIME`，含有空格或其他 cmd 特殊字符时，会按 cmd 的规则引用。
+
 <a id="limitations"></a>
 
 ## 限制
 
-- 不支持 Windows。容器命令是 POSIX Shell 脚本；在 Windows 上仍会加载配置，但启动守护进程时会报错。
 - 只映射 TCP 端口，且仅绑定到 `127.0.0.1`。
 - 容器守护进程不是[共享服务器](/daemons/sharing.html#shared-server-providers)，mise 也不会拉取或构建镜像；首次使用时由 `docker run` 拉取镜像。
 - `[env]` 中的变量不会传入容器。请在守护进程的 `env` 中设置变量。

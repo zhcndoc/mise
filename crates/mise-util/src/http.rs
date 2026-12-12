@@ -258,6 +258,10 @@ impl SendOnceOptions {
     }
 }
 
+/// Initial HTTP/2 flow-control windows; see `Client::_new_with`.
+const HTTP2_STREAM_WINDOW: u32 = 32 * 1024 * 1024;
+const HTTP2_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+
 const PARTIAL_DOWNLOAD_STATE_VERSION: u8 = 3;
 const PARTIAL_DOWNLOAD_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -415,6 +419,37 @@ impl std::fmt::Display for GithubRateLimited {
 
 impl std::error::Error for GithubRateLimited {}
 
+/// A response whose status is outside HTTP's 100–599 range.
+///
+/// reqwest's `error_for_status` only flags 4xx and 5xx, so a status such as
+/// 618 passes as success and its body is taken for the content asked for.
+/// GitHub's release-asset CDN answers some downloads with `618 jwt:expired`
+/// when the signed redirect it just issued has already lapsed; mise then saved
+/// that body as the artifact and failed later on a checksum or JSON parse.
+/// A fresh request gets a fresh redirect, so [`is_transient`] retries this.
+#[derive(Debug)]
+struct NonstandardStatus {
+    status: StatusCode,
+    url: Url,
+}
+
+impl std::fmt::Display for NonstandardStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HTTP status {} is not a valid response for {}",
+            self.status.as_u16(),
+            self.url
+        )
+    }
+}
+
+impl std::error::Error for NonstandardStatus {}
+
+fn is_nonstandard_status(status: StatusCode) -> bool {
+    !(100..600).contains(&status.as_u16())
+}
+
 /// Longest `Retry-After` the retry loop will wait out. Past this, retrying
 /// within the backoff schedule only adds requests to a limiter that is still
 /// blocking us, so the 429 is returned for the caller to fall back on.
@@ -459,6 +494,15 @@ pub fn check_status(response: &Response) -> Result<()> {
             }
             None => err.into(),
         });
+    }
+    if is_nonstandard_status(response.status()) {
+        let mut url = response.url().clone();
+        redact_url(&mut url);
+        return Err(NonstandardStatus {
+            status: response.status(),
+            url,
+        }
+        .into());
     }
     Ok(())
 }
@@ -1481,7 +1525,12 @@ impl Client {
     /// Without it, no `Content-Encoding` is: brotli and deflate are compiled
     /// in through other dependencies and are on by default once they are.
     fn _new_with(decode: bool) -> ClientBuilder {
-        let builder = ClientBuilder::new().user_agent(crate::user_agent::get());
+        // hyper's default HTTP/2 flow-control windows (64 KiB) stall large
+        // downloads on high-latency links at under half of curl's speed.
+        let builder = ClientBuilder::new()
+            .user_agent(crate::user_agent::get())
+            .http2_initial_stream_window_size(HTTP2_STREAM_WINDOW)
+            .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
         if decode {
             builder.gzip(true).zstd(true)
         } else {
@@ -1534,6 +1583,44 @@ impl Client {
         .await
     }
 
+    /// [`Client::get_bytes_with_headers`], also returning the status and the
+    /// response headers. For a conditional request: a 304 is not an error
+    /// status, so it comes back with an empty body, while a failure gets the
+    /// same retries and credential handling as any checked request.
+    pub async fn get_bytes_with_response_headers<U: IntoUrl>(
+        &self,
+        url: U,
+        headers: HeaderMap,
+    ) -> Result<(StatusCode, HeaderMap, Vec<u8>)> {
+        ensure!(
+            !crate::network::offline(&Settings::get()),
+            "offline mode is enabled"
+        );
+        let url = url.into_url()?;
+        let headers = with_host_auth(&url, &headers)?;
+        self.send_with_retries(
+            RetryableRequest {
+                method: Method::GET,
+                url,
+                headers: &headers,
+                verb_label: "GET",
+                retries: crate::network::http_retries(&Settings::get()),
+                error_for_status: true,
+            },
+            |resp| async move {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let body = buffer_body(resp)
+                    .await?
+                    .bytes()
+                    .await
+                    .map_err(redact_error_url)?;
+                Ok((status, headers, body.to_vec()))
+            },
+        )
+        .await
+    }
+
     pub async fn get_async<U: IntoUrl>(&self, url: U) -> Result<Response> {
         let url = url.into_url()?;
         let headers = host_auth_headers(&url)?;
@@ -1553,7 +1640,7 @@ impl Client {
         let resp = self
             .send_with_https_fallback(Method::GET, url, headers, "GET")
             .await?;
-        resp.error_for_status_ref().map_err(redact_error_url)?;
+        check_status(&resp)?;
         Ok(resp)
     }
 
@@ -1569,6 +1656,49 @@ impl Client {
         let url = url.into_url()?;
         self.send_with_https_fallback_allow_error_status(Method::GET, url, headers, "GET")
             .await
+    }
+
+    /// [`Self::get_async_with_headers_allow_error_status`] for a request the
+    /// caller can send elsewhere: at most `max_retries` retries, a 5xx among
+    /// what is retried. The last attempt's response is returned whatever its
+    /// status. A 429 is returned at once: another host beats waiting it out.
+    pub(crate) async fn get_async_with_bounded_retries<U: IntoUrl>(
+        &self,
+        url: U,
+        headers: &HeaderMap,
+        max_retries: i64,
+    ) -> Result<Response> {
+        let settings = Settings::get();
+        ensure!(
+            !crate::network::offline(&settings),
+            "offline mode is enabled"
+        );
+        let url = url.into_url()?;
+        let retries = crate::network::http_retries(&settings).min(max_retries);
+        let retry_state = new_retry_state(headers, false);
+        let mut retries_left = retries;
+        retry_async_with_retries("GET", &url, retries, || {
+            let may_retry = retries_left > 0;
+            retries_left -= 1;
+            let url = url.clone();
+            let (headers, options) = attempt_options(&retry_state, false);
+            async move {
+                let resp = self
+                    .send_once_with_https_fallback_with_retry_headers(
+                        Method::GET,
+                        url,
+                        &headers,
+                        "GET",
+                        options,
+                    )
+                    .await?;
+                if may_retry && resp.status().is_server_error() {
+                    check_status(&resp)?;
+                }
+                Ok(resp)
+            }
+        })
+        .await
     }
 
     pub async fn head<U: IntoUrl>(&self, url: U) -> Result<Response> {
@@ -1644,7 +1774,7 @@ impl Client {
             },
         )
         .await?;
-        resp.error_for_status_ref().map_err(redact_error_url)?;
+        check_status(&resp)?;
         Ok(resp)
     }
 
@@ -1661,7 +1791,7 @@ impl Client {
         let resp = self
             .send_with_https_fallback(Method::HEAD, url, headers, "HEAD")
             .await?;
-        resp.error_for_status_ref().map_err(redact_error_url)?;
+        check_status(&resp)?;
         Ok(resp)
     }
 
@@ -2151,6 +2281,14 @@ impl Client {
                 .download_file_with_pin_limited(url, dest, headers, pin, pr, options)
                 .await;
         };
+        // Installs of the same request share `staging`. Hold it from the
+        // download until the file is in the store or in place, so another
+        // install can't replace or remove it in between. The download itself
+        // locks its partial file, a different lock.
+        let lock_path = staging.clone();
+        let _staging_lock =
+            tokio::task::spawn_blocking(move || crate::lock_file::LockFile::new(&lock_path).lock())
+                .await??;
         let cache = CacheMode { pin, enabled: true };
         let fetched = self
             .download_file_inner(
@@ -2934,17 +3072,7 @@ impl Client {
             && !(options.netrc_replacement_only && url.host() == original_url.host())
         {
             let before = final_headers.get(AUTHORIZATION).cloned();
-            // In safe mode a project tool gets netrc credentials only on a host that
-            // an operator's replacement rule sent the request to.
-            let netrc = || {
-                if url.host() == original_url.host() {
-                    netrc_headers(&url)
-                } else {
-                    replacement_netrc_headers(&url)
-                }
-            };
-            final_headers =
-                replacement_netrc_credentials(final_headers, &original_url, &url, netrc)?;
+            final_headers = with_netrc_fallback(final_headers, &original_url, &url)?;
             netrc_fallback_used = final_headers.get(AUTHORIZATION) != before.as_ref();
         }
 
@@ -3974,6 +4102,23 @@ pub fn clear_cross_host_credentials(headers: &mut HeaderMap, original_url: &Url,
     }
 }
 
+/// The headers of a request for `original_url` that the URL replacements sent
+/// to `url` (the same URL when no rule applied), with the netrc login for `url`
+/// added where netrc applies ([`replacement_netrc_credentials`]). For
+/// [`Client`] and for a library that drives a client of its own.
+pub fn with_netrc_fallback(headers: HeaderMap, original_url: &Url, url: &Url) -> Result<HeaderMap> {
+    // In safe mode a project tool gets netrc credentials only on a host that
+    // an operator's replacement rule sent the request to.
+    let netrc = || {
+        if url.host() == original_url.host() {
+            netrc_headers(url)
+        } else {
+            replacement_netrc_headers(url)
+        }
+    };
+    replacement_netrc_credentials(headers, original_url, url, netrc)
+}
+
 /// Add the netrc credentials `netrc` looks up to a request rewritten from
 /// `original_url` to `url` ([`apply_netrc_credentials`]).
 ///
@@ -4106,7 +4251,7 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
 fn netrc_credential_headers(url: &Url) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Some(host) = url.host_str()
-        && let Some((login, password)) = netrc::get_credentials(host)
+        && let Some((login, password)) = netrc::get_credentials(host, url.port_or_known_default())
         && let Some(value) = netrc_authorization(url, &login, &password)
     {
         headers.insert(reqwest::header::AUTHORIZATION, value);
@@ -4512,14 +4657,20 @@ fn redact_query(query: &str) -> String {
 /// keeps its kind and status, so retry decisions are unaffected.
 pub fn redact_error_url(mut err: reqwest::Error) -> reqwest::Error {
     if let Some(url) = err.url_mut() {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        if let Some(query) = url.query().map(redact_query) {
-            url.set_query(Some(&query));
-        }
-        redact_path_token(url);
+        redact_url(url);
     }
     err
+}
+
+/// Strips credentials, secret query values and path tokens from a URL that
+/// goes into an error message.
+fn redact_url(url: &mut Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    if let Some(query) = url.query().map(redact_query) {
+        url.set_query(Some(&query));
+    }
+    redact_path_token(url);
 }
 
 fn display_github_rate_limit(resp: &Response) {
@@ -4675,7 +4826,9 @@ pub fn is_transient(err: &Report) -> bool {
         }
         // GitHub answers a rate limit with 403, which the status check below
         // treats as deterministic. Classify it with the 429 it means.
-        if e.downcast_ref::<GithubRateLimited>().is_some() {
+        if e.downcast_ref::<GithubRateLimited>().is_some()
+            || e.downcast_ref::<NonstandardStatus>().is_some()
+        {
             return true;
         }
         let Some(reqwest_err) = e.downcast_ref::<reqwest::Error>() else {

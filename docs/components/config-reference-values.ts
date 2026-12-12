@@ -14,6 +14,12 @@ const under = (prefix: string, entries: Record<string, string>) =>
   Object.fromEntries(Object.entries(entries).map(([k, v]) => [prefix + k, v]));
 
 export const values: Record<string, string> = {
+  // ---------------------------------------------------------------- skills
+  "skills.<key>.source": '"github:vercel-labs/agent-skills"',
+  "skills.<key>.path": '"skills/web-design-guidelines"',
+  "skills.<key>.ref": '"main"',
+  "skills.<key>.patches": '["patches/web-design-guidelines.patch"]',
+
   // ---------------------------------------------------------------- tools
   "tools.<tool>.ref": '"main"',
   "tools.<tool>.prefix": '"20"',
@@ -48,6 +54,7 @@ export const values: Record<string, string> = {
   "tools.<*:…>.version_json_path": '".[].version"',
   "tools.<*:…>.version_expr": '"versions"',
   "tools.<github:…>.github_attestations": "true",
+  "tools.<github:…>.attestations_since": '"1.2.0"',
   "tools.<github:…>.slsa_signer_identity":
     '"https://github.com/owner/tool/.github/workflows/release.yml@refs/tags/v{{ version }}"',
   "tools.<github:…>.slsa_signer_issuer":
@@ -82,6 +89,7 @@ export const values: Record<string, string> = {
   "tools.<aqua:…>.vars.<name>": '"full"',
   "tools.<cargo:…>.default-features": "false",
   "tools.<cargo:…>.crate": '"cargo-edit"',
+  "tools.<cargo:…>.registry": '"my-registry"',
   "tools.<cargo:…>.locked": "false",
   "tools.<npm:…>.allow_builds": '["esbuild"]',
   "tools.<npm:…>.trust_policy_excludes": '["chokidar@4.0.0"]',
@@ -125,6 +133,7 @@ export const values: Record<string, string> = {
     '"https://github.com/vendor/releases/.github/workflows/"',
   "tools.<packslip:…>.issuer": '"https://token.actions.githubusercontent.com"',
   "tools.<packslip:…>.allow_unlogged": "true",
+  "tools.<packslip:…>.trusted_root": '"/etc/acme/sigstore/trusted_root.json"',
   "tools.<packslip:…>.ignore_requirements": "true",
   "tools.<packslip:…>.trust": '"vendor"',
   "tools.<spinel:…>.entrypoint": '"src/main.rb"',
@@ -165,6 +174,7 @@ export const values: Record<string, string> = {
   "tasks.<name>.run.env": '{ CI = "1" }',
   "tasks.<name>.run.env.<NAME>": '"1"',
   "tasks.<name>.run.tasks": '["lint", "test"]',
+  "tasks.<name>.run.parallel": '["cargo fmt --check", "cargo clippy"]',
   "tasks.<name>.watch.no_vcs_ignore": "true",
   "tasks.<name>.deny_all": "true",
   "tasks.<name>.deny_read": "true",
@@ -261,6 +271,11 @@ export const values: Record<string, string> = {
   "deps.npm.description": '"Install the web dependencies"',
   "deps.npm.depends": '["uv"]',
   "deps.npm.timeout": '"5m"',
+  "bootstrap.remote.rollout.health_check.local":
+    '"./scripts/runners-online.sh"',
+  "bootstrap.remote.rollout.health_check.host":
+    '"launchctl print system/dev.mise.ci.actions-runner"',
+  "bootstrap.remote.rollout.health_check.interval": '"15s"',
   "oci.tag": '"ghcr.io/my-org/devenv:v1"',
   "oci.workdir": '"/workspace"',
   "oci.entrypoint": '["/bin/bash", "-lc"]',
@@ -312,6 +327,7 @@ export const values: Record<string, string> = {
   "daemons.<name>.resource": '"app"',
   "daemon_providers.<name>.preset": '"postgres"',
   "daemon_providers.<name>.port": '"auto"',
+  "daemon_providers.<name>.ready_timeout": '"15m"',
   "daemon_providers.<name>.tool": '"postgres"',
   "doctor.checks.<key>.run": '"pg_isready --quiet"',
   "doctor.checks.<key>.description": '"PostgreSQL accepts connections"',
@@ -544,6 +560,25 @@ export const values: Record<string, string> = {
     "macos.launchd.agents.<key>.stdout_path": '"~/Library/Logs/backup.log"',
     "macos.launchd.agents.<key>.stderr_path": '"~/Library/Logs/backup.err"',
     "macos.launchd.agents.<key>.kickstart": "true",
+    "macos.launchd.daemons.<name>.user": '"_runner"',
+    "macos.launchd.daemons.<name>.group": '"staff"',
+    "macos.launchd.daemons.<name>.requires_paths": '["/opt/runner/.runner"]',
+    "macos.launchd.daemons.<name>.program": '"/opt/runner/run.sh"',
+    "macos.launchd.daemons.<name>.args": '["--once"]',
+    "macos.launchd.daemons.<name>.queue_directories": '["/var/spool/runner"]',
+    "macos.launchd.daemons.<name>.environment": '{ HOME = "/opt/runner/home" }',
+    "macos.launchd.daemons.<name>.environment.<key>": '"/opt/runner/home"',
+    "macos.launchd.daemons.<name>.working_directory": '"/opt/runner"',
+    "macos.launchd.daemons.<name>.stdout_path": '"/opt/runner/log/runner.log"',
+    "macos.launchd.daemons.<name>.stderr_path": '"/opt/runner/log/runner.err"',
+    "macos.firewall.state": '"enabled"',
+    "macos.firewall.block_all": "false",
+    "macos.firewall.stealth_mode": "true",
+    "macos.firewall.allow_signed": "true",
+    "macos.firewall.allow_signed_downloaded": "false",
+    "macos.firewall.allow_lockout": "false",
+    "macos.firewall.apps": '{ "/opt/homebrew/bin/node" = "allow" }',
+    "macos.firewall.apps.<key>": '"allow"',
     "settings.macos.login_items.apps": '["/Applications/Rectangle.app"]',
     "settings.macos.login_items.exclusive": "true",
     "linux.firewall.backend": '"ufw"',

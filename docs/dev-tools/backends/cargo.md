@@ -75,7 +75,7 @@ mise uses the first method that applies:
    cargo-binstall with its compile strategy turned off. When cargo-binstall
    reports that no prebuilt binary exists (exit code 94), mise runs
    `cargo install` instead. Other cargo-binstall errors fail the install.
-4. 如果未安装 cargo-binstall，且设置了 [`cargo.binstall_native = true`](/dev-tools/backends/cargo.html#cargo.binstall_native)，mise 会尝试使用自带的预构建二进制文件安装器。找不到预构建文件时会运行 `cargo install`。该安装器只读取 crates.io。如果设置了 [`cargo.registry_name`](/dev-tools/backends/cargo.html#cargo.registry_name)，或 Cargo 配置将 `registry.default`（或 `CARGO_REGISTRY_DEFAULT`）设为 `crates-io` 以外的注册表，或替换了 crates.io 来源，mise 会跳过该安装器。crate 的 `pkg-url` 必须使用 `https`，其他协议的 crate 通过 `cargo install` 构建。[`url_replacements`](/url-replacements.html) 仍适用于该 URL，如果有规则将它改为 `http`，则通过 `http` 下载二进制文件。如果 crate 在 `package.metadata.binstall.signing` 中声明了 Minisign 密钥，签名无法用该密钥验证时，mise 会改用 `cargo install`。
+4. 如果未安装 cargo-binstall 且设置了 [`cargo.binstall_native = true`](/dev-tools/backends/cargo.html#cargo.binstall_native)，mise 会先尝试使用自带的预编译二进制安装器，找不到对应二进制文件时会运行 `cargo install`。该安装器仅读取 crates.io，所以在工具的 [`registry`](#registry) 选项或 [`cargo.registry_name`](/dev-tools/backends/cargo.html#cargo.registry_name) 指定其他注册表，或 Cargo 配置将 `registry.default`（或 `CARGO_REGISTRY_DEFAULT`）设为 `crates-io` 以外的注册表，或替换了 crates.io 源时，mise 会跳过该安装器。crate 的 `pkg-url` 必须是 `https` URL：`pkg-url` 使用其他协议时会通过 `cargo install` 构建 crate。你的 [`url_replacements`](/url-replacements.html) 仍适用于该 URL，将其重写为 `http` 的规则会通过 `http` 下载二进制文件。如果 crate 在 `package.metadata.binstall.signing` 中声明了 minisign 密钥，二进制文件的签名无法以该密钥验证时不会安装它，而会运行 `cargo install`。
 5. Otherwise mise runs `cargo install`.
 
 设置 [`cargo.binstall_only = true`](/dev-tools/backends/cargo.html#cargo.binstall_only) 后，无法安装预构建二进制文件时会直接失败，此时需要从源码构建的选项也会失败。Git 来源仍通过 `cargo install --git` 构建。若要始终从源码构建，请设置 `cargo.binstall = false`。预构建二进制文件不会应用你的 Cargo 构建配置，需要该配置时请关闭 binstall。
@@ -176,6 +176,40 @@ default; set `false` to let Cargo resolve dependencies again:
 
 This is the crate's `Cargo.lock`, not [`mise.lock`](/dev-tools/mise-lock.html),
 which records the version of the tool mise installed.
+
+### `registry`
+
+从与其他 crate 不同的注册表安装某个 crate。该值是 Cargo 配置中[备用注册表](https://doc.rust-lang.org/cargo/reference/registries.html#using-an-alternate-registry)的名称，会覆盖 [`cargo.registry_name`](/dev-tools/backends/cargo.html#cargo.registry_name)。当该设置指定其他注册表时，可通过 `crates-io` 从 crates.io 获取单个工具。
+
+```toml
+[settings]
+cargo.registry_name = "mirror"
+
+[tools]
+"cargo:ripgrep" = "latest"                                # from mirror
+"cargo:my-tool" = { version = "0.2", registry = "corp" }  # from corp
+"cargo:eza" = { version = "latest", registry = "crates-io" }
+```
+
+在 `$CARGO_HOME/config.toml` 中定义每个注册表，或使用 `CARGO_REGISTRIES_<NAME>_INDEX`：
+
+<!-- schema: skip -->
+
+```toml
+[registries.corp]
+index = "sparse+https://cargo.example.com/index/"
+```
+
+mise 从稀疏索引列出版本。若注册表要求身份验证，mise 会发送取自 `CARGO_REGISTRIES_<NAME>_TOKEN` 或 `$CARGO_HOME/credentials.toml`（由 `cargo login --registry <name>` 写入）的令牌。它不会运行其他 Cargo 凭据提供程序。使用 Git 索引，或需要令牌的注册表未提供令牌时，mise 无法列出设有 `registry` 选项的工具版本，请请求 `"0.2.1"` 等确切版本。对于通过 `cargo.registry_name` 选择的注册表，这两种情况下的版本列表均取自 crates.io。
+
+如果多个项目将同一个注册表名称指向不同索引，请在工具的 [`install_env`](/dev-tools/backends/cargo.html#install-env) 中指定索引，或为各索引使用独立名称：
+
+```toml
+[tools]
+"cargo:my-tool" = { version = "0.2.1", registry = "corp", install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://a.example.com/index/" } }
+```
+
+使用 [`install_layout = "identity"`](/configuration/settings.html#install_layout) 时，`install_env` 是安装标识的一部分，因此各索引各有一份安装。在 `[env]`、Shell 或 Cargo 配置文件中设置的索引不计入安装标识，仅这些位置不同的项目会共享安装。默认的 `legacy` 布局在两种情况下都对每个工具版本只保留一份安装。
 
 ## Settings
 

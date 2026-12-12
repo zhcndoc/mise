@@ -295,7 +295,7 @@ impl Doctor {
         self.analyze_env_modules(&config);
         self.analyze_package_json_files(&config);
         self.analyze_plugin_drift(&config);
-        self.analyze_backend_mismatches();
+        self.analyze_backend_mismatches().await;
         self.analyze_system_deps(ts).await;
         self.analyze_new_version().await;
         self.analyze_tool_updates().await;
@@ -445,7 +445,7 @@ impl Doctor {
         }
 
         self.analyze_plugins();
-        self.analyze_backend_mismatches();
+        self.analyze_backend_mismatches().await;
         if let Ok(config) = Config::get().await {
             self.analyze_plugin_drift(&config);
             if let Ok(ts) = config.get_toolset().await {
@@ -791,6 +791,7 @@ impl Doctor {
         &mut self,
         config: &Arc<Config>,
     ) -> Option<SystemDefaultsDiagnosis> {
+        self.check_macos_host(config);
         let defaults = crate::system::defaults_from_config(config);
         if defaults.is_empty() {
             return None;
@@ -825,6 +826,53 @@ impl Doctor {
                     requested,
                     error: err.to_string(),
                 })
+            }
+        }
+    }
+
+    /// Warn about `[bootstrap.settings.macos.power]` drift and failed
+    /// `[bootstrap.settings.macos.expect]` checks.
+    fn check_macos_host(&mut self, config: &Arc<Config>) {
+        use crate::system::{expect, power};
+        if power::is_available() {
+            match power::requests_from_config(config).and_then(|s| power::status(&s)) {
+                Ok(statuses) => {
+                    let differs = statuses
+                        .iter()
+                        .filter(|status| status.state != power::PowerState::Set)
+                        .count();
+                    if differs > 0 {
+                        self.warnings.push(format!(
+                            "{differs} macOS power setting(s) are out of sync, apply them with `mise bootstrap macos defaults apply`"
+                        ));
+                    }
+                }
+                Err(err) => self
+                    .warnings
+                    .push(format!("failed to check macOS power settings: {err}")),
+            }
+        }
+        let checks = match expect::from_config(config) {
+            Ok(checks) => checks,
+            Err(err) => {
+                self.warnings
+                    .push(format!("failed to read macOS host checks: {err}"));
+                return;
+            }
+        };
+        if expect::is_available() && !checks.is_empty() {
+            match expect::status(&checks) {
+                Ok(statuses) => {
+                    for status in statuses.iter().filter(|status| !status.ok) {
+                        self.warnings.push(format!(
+                            "macOS host check {} failed: expected {}, found {}; fix by hand: {}",
+                            status.name, status.expected, status.current, status.fix
+                        ));
+                    }
+                }
+                Err(err) => self
+                    .warnings
+                    .push(format!("failed to run macOS host checks: {err}")),
             }
         }
     }
@@ -1405,13 +1453,13 @@ impl Doctor {
         );
     }
 
-    fn analyze_backend_mismatches(&mut self) {
+    async fn analyze_backend_mismatches(&mut self) {
         self.warnings
-            .extend(backend_mismatch_warnings(&install_state::list_tools()));
+            .extend(backend_mismatch_warnings(&install_state::list_tools()).await);
     }
 }
 
-fn backend_mismatch_warnings(
+async fn backend_mismatch_warnings(
     tools: &std::collections::BTreeMap<String, install_state::InstallStateTool>,
 ) -> Vec<String> {
     let mut warnings = vec![];
@@ -1462,6 +1510,11 @@ fn backend_mismatch_warnings(
             let Some(registry_full) = recommended.first() else {
                 continue;
             };
+            // Both remedies below replace the installs, so there is no advice
+            // to give when the recommended backend cannot install one here.
+            if recommends_unsupported_backend(short, &ist.versions, &per_version).await {
+                continue;
+            }
             let msg = if ist.explicit_backend {
                 formatdoc!(
                     r#"tool '{short}' installed with explicit backend '{stored_full}'
@@ -1481,6 +1534,28 @@ fn backend_mismatch_warnings(
         }
     }
     warnings
+}
+
+/// Whether the backend the registry recommends for any of `versions` cannot
+/// install it on this platform. `per_version` holds each version's registry
+/// backends, in the same order.
+async fn recommends_unsupported_backend(
+    short: &str,
+    versions: &[String],
+    per_version: &[Vec<&str>],
+) -> bool {
+    for (version, backends) in versions.iter().zip(per_version) {
+        let Some(full) = backends.first() else {
+            continue;
+        };
+        if let Some(reason) =
+            crate::backend::platform_unsupported_reason(short, full, version).await
+        {
+            debug!("not recommending {full} for {short}@{version}: {reason}");
+            return true;
+        }
+    }
+    false
 }
 
 impl Doctor {
@@ -1948,8 +2023,8 @@ mod tests {
     /// A `packageManager` checksum records the backend it forces, which the
     /// registry does not recommend; doctor must not suggest a switch that the
     /// next install from that file undoes. An unrelated mismatch still warns.
-    #[test]
-    fn checksum_forced_backends_are_not_mismatches() {
+    #[tokio::test]
+    async fn checksum_forced_backends_are_not_mismatches() {
         use crate::toolset::install_state::InstallStateTool;
         let record = |short: &str, full: &str| {
             (
@@ -1972,12 +2047,12 @@ mod tests {
         ]
         .into();
         assert_eq!(
-            super::backend_mismatch_warnings(&forced),
+            super::backend_mismatch_warnings(&forced).await,
             Vec::<String>::new()
         );
 
         let unrelated: std::collections::BTreeMap<_, _> = [record("yarn", "cargo:yarn")].into();
-        let warnings = super::backend_mismatch_warnings(&unrelated);
+        let warnings = super::backend_mismatch_warnings(&unrelated).await;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("tool 'yarn' installed with backend 'cargo:yarn'"));
     }

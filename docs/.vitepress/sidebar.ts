@@ -220,6 +220,7 @@ export const sidebar: SidebarItem[] = [
           { text: "GitHub 中继（mise ssh）", link: "/bootstrap/github-relay" },
         ],
       },
+      { text: "拉取模式", link: "/bootstrap/pull" },
       {
         text: "软件包",
         link: "/bootstrap/packages/",
@@ -252,11 +253,17 @@ export const sidebar: SidebarItem[] = [
         text: "主机设置",
         items: [
           { text: "Linux 用户和用户组", link: "/bootstrap/accounts" },
+          {
+            text: "其他账户的工具",
+            link: "/bootstrap/account-tools",
+          },
           { text: "系统文件和目录", link: "/bootstrap/files" },
+          { text: "SSH 密钥与代理", link: "/bootstrap/ssh" },
           { text: "机密输入", link: "/bootstrap/secrets" },
           { text: "服务", link: "/bootstrap/services" },
-          { text: "Linux 防火墙", link: "/bootstrap/firewall" },
+          { text: "主机防火墙", link: "/bootstrap/firewall" },
           { text: "Docker Compose 项目", link: "/bootstrap/compose" },
+          { text: "重复条目", link: "/bootstrap/repeat" },
         ],
       },
       {
@@ -273,7 +280,15 @@ export const sidebar: SidebarItem[] = [
       {
         text: "特定平台",
         items: [
+          {
+            text: "Xcode Command Line Tools",
+            link: "/bootstrap/command-line-tools",
+          },
           { text: "macOS 默认设置", link: "/bootstrap/macos-defaults" },
+          {
+            text: "macOS 电源设置和主机检查",
+            link: "/bootstrap/macos-host",
+          },
           { text: "macOS LaunchAgents", link: "/bootstrap/launchd" },
           { text: "systemd 用户单元", link: "/bootstrap/systemd" },
           {

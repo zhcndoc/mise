@@ -560,8 +560,13 @@ pub(super) fn remove_obsolete_binary_links(
         let Ok(link_target) = std::fs::read_link(target) else {
             continue;
         };
-        let resolved = resolve_symlink_target(target, link_target);
-        if file::desymlink_path(&resolved).starts_with(&token_dir) {
+        // Only the link mise made is read: an `$APPDIR` binary's Caskroom entry
+        // is itself a link, into the installed app.
+        let entry = resolve_symlink_target(target, link_target);
+        let (Ok(parent), Some(name)) = (resolved_parent(&entry), entry.file_name()) else {
+            continue;
+        };
+        if path_is_below(&parent.join(name), &token_dir) {
             remove_artifact_target_elevating(target)?;
         }
     }
@@ -755,6 +760,7 @@ pub(super) fn write_receipt_with_flight_targets(
         targets,
         prune_safe: prune_blocker.is_none(),
         prune_blocker,
+        zap: Some(CaskZapRecord::from_cask(cask)),
     };
     let body = toml::to_string_pretty(&receipt)?;
     write_durable_file(&caskroom.join(".mise-cask.toml"), body.as_bytes())?;
@@ -834,36 +840,82 @@ pub(super) fn cask_directory_digest(root: &Path) -> Result<String> {
         .into_iter()
         .collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by(|a, b| a.path().cmp(b.path()));
+    let paths = entries
+        .iter()
+        .map(|entry| entry.path())
+        .filter(|path| *path != root)
+        .collect::<Vec<_>>();
+    // Hashing file bytes dominates for a large bundle, so entries are measured
+    // on several threads. Each thread owns a contiguous chunk and the results
+    // are folded into the digest in sorted order, so the digest is unchanged.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    let chunk_size = paths.len().div_ceil(threads).max(1);
+    let measured = std::thread::scope(|scope| {
+        let handles = paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| measure_entry(root, path))
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        // Join every worker before looking at any result, so an early error
+        // does not leave a later worker to be joined (and re-panicked) by the
+        // scope itself.
+        let joined = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| bail!("brew-cask: fingerprint thread panicked"))
+            })
+            .collect::<Vec<_>>();
+        joined.into_iter().collect::<Result<Vec<_>>>()
+    })?;
     let mut digest = Sha256::new();
-    for entry in entries {
-        let path = entry.path();
-        let relative = path.strip_prefix(root)?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        let metadata = path.symlink_metadata()?;
-        digest.update([if metadata.file_type().is_symlink() {
-            b'l'
-        } else if metadata.is_dir() {
-            b'd'
-        } else if metadata.is_file() {
-            b'f'
-        } else {
-            bail!(
-                "brew-cask: unsupported directory entry '{}'",
-                path.display()
-            );
+    for (relative, entry) in measured.into_iter().flatten() {
+        digest.update([match entry {
+            DigestEntry::Symlink(_) => b'l',
+            DigestEntry::Directory => b'd',
+            DigestEntry::File(_) => b'f',
         }]);
         hash_digest_field(&mut digest, relative.as_os_str().as_encoded_bytes());
-        if metadata.file_type().is_symlink() {
-            let target = std::fs::read_link(path)?;
-            hash_digest_field(&mut digest, target.as_os_str().as_encoded_bytes());
-        } else if metadata.is_dir() {
-        } else if metadata.is_file() {
-            hash_digest_field(&mut digest, hash::file_hash_sha256(path, None)?.as_bytes());
+        match entry {
+            DigestEntry::Symlink(target) => hash_digest_field(&mut digest, &target),
+            DigestEntry::Directory => {}
+            DigestEntry::File(hash) => hash_digest_field(&mut digest, hash.as_bytes()),
         }
     }
     Ok(hex::encode(digest.finalize()))
+}
+
+/// Measure one entry under `root` for [`cask_directory_digest`].
+fn measure_entry(root: &Path, path: &Path) -> Result<(PathBuf, DigestEntry)> {
+    let relative = path.strip_prefix(root)?.to_path_buf();
+    let metadata = path.symlink_metadata()?;
+    let entry = if metadata.file_type().is_symlink() {
+        DigestEntry::Symlink(
+            std::fs::read_link(path)?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )
+    } else if metadata.is_dir() {
+        DigestEntry::Directory
+    } else if metadata.is_file() {
+        DigestEntry::File(hash::file_hash_sha256(path, None)?)
+    } else {
+        bail!(
+            "brew-cask: unsupported directory entry '{}'",
+            path.display()
+        );
+    };
+    Ok((relative, entry))
 }
 
 /// What a directory entry contributes to the digest.
@@ -1482,6 +1534,7 @@ pub(super) fn cask_prune_plan_from_tokens(
             token,
             version,
             forced: None,
+            zap: None,
             version_dir,
             receipt,
         };
@@ -1592,6 +1645,9 @@ pub(super) fn apply_cask_prune_plan_in(
     if dry_run {
         for candidate in &plan.remove {
             miseprintln!("remove brew-cask:{}@{}", candidate.token, candidate.version);
+            for action in candidate.zap.iter().flat_map(CaskZapPlan::describe) {
+                miseprintln!("  zap: {action}");
+            }
         }
         return Ok(0);
     }
@@ -1602,7 +1658,8 @@ pub(super) fn apply_cask_prune_plan_in(
     let _app_lock = lock_app_mutations()?;
     let _caskroom_lock = lock_caskroom(CaskManager::BrewCask)?;
     let all_claims = CaskClaims::read_in(state_dir)?;
-    let mut removed = 0;
+    let mut removed = Vec::new();
+    let mut left = Vec::new();
     for candidate in &plan.remove {
         let validated = if candidate.forced.is_some() {
             validate_cask_prune_ownership(candidate)
@@ -1618,7 +1675,7 @@ pub(super) fn apply_cask_prune_plan_in(
             );
             continue;
         }
-        let remove = || -> Result<()> {
+        let mut remove = || -> Result<()> {
             let mut journal = CaskTransactionJournal {
                 schema_version: 1,
                 token: &candidate.token,
@@ -1635,6 +1692,7 @@ pub(super) fn apply_cask_prune_plan_in(
                         candidate.token,
                         target.path.display()
                     );
+                    left.push(target.path.clone());
                 }
                 record_cask_action_in(
                     state_dir,
@@ -1661,14 +1719,20 @@ pub(super) fn apply_cask_prune_plan_in(
             remove_cask_journals_in(state_dir, CaskManager::BrewCask, &candidate.token)
         };
         match remove() {
-            Ok(()) => removed += 1,
+            Ok(()) => removed.push(candidate),
             Err(err) => warn!(
                 "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
                 candidate.token
             ),
         }
     }
-    Ok(removed)
+    // Only now is it known which casks stayed, and so what they share.
+    for candidate in &removed {
+        if let Some(zap) = &candidate.zap {
+            apply_cask_zap(&candidate.token, zap, state_dir, &left);
+        }
+    }
+    Ok(removed.len())
 }
 
 /// Serialize every app-directory mutation, across managers.
@@ -1802,6 +1866,23 @@ impl CaskClaims {
         Ok(Self(claims))
     }
 
+    /// Whether a `brew-cask` token outside `removing`, or any `macos-app`,
+    /// claims `path`, something inside it, or a directory around it
+    pub(super) fn overlaps_other(&self, removing: &BTreeSet<String>, path: &Path) -> bool {
+        self.0
+            .iter()
+            .filter(|claim| {
+                claim.manager != CaskManager::BrewCask || !removing.contains(&claim.token)
+            })
+            .any(|claim| {
+                overlaps_file(path, &claim.path)
+                    || claim
+                        .canonical
+                        .as_ref()
+                        .is_some_and(|claimed| paths_overlap(claimed, path))
+            })
+    }
+
     /// Whether a cask other than `manager:token` claims `target`, with the
     /// same matching as [`paths_resolve_to_same_target`].
     pub(super) fn claimed_by_another(
@@ -1839,7 +1920,7 @@ pub(super) fn validate_cask_prune_ownership(candidate: &CaskPruneCandidate) -> R
 /// binary or completion link must still point where mise left it. Targets a
 /// cask's install scripts recorded are never removed, because mise cannot
 /// tell what they are.
-fn forced_prune_target_removable(
+pub(super) fn forced_prune_target_removable(
     candidate: &CaskPruneCandidate,
     record: &CaskTargetRecord,
 ) -> Result<bool> {
@@ -1850,7 +1931,7 @@ fn forced_prune_target_removable(
     let receipt = &candidate.receipt;
     if receipt.apps.contains(path) {
         return Ok(metadata.is_dir()
-            && allowed_appdir_roots()?
+            && allowed_app_target_roots()?
                 .iter()
                 .any(|root| path_is_below(path, root)));
     }
@@ -1908,7 +1989,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
             .get(path)
             .ok_or_else(|| eyre!("missing app target record"))?;
         if record.fingerprint.kind != CaskTargetKind::Directory
-            || !allowed_appdir_roots()?
+            || !allowed_app_target_roots()?
                 .iter()
                 .any(|root| path_is_below(path, root))
             || !path.file_name().is_some_and(|name| {
@@ -1929,7 +2010,7 @@ pub(super) fn validate_cask_prune_candidate(candidate: &CaskPruneCandidate) -> R
             || !allowed_binary_target_roots()
                 .iter()
                 .any(|root| path_is_below(path, root))
-            || !symlink_resolves_below(path, &candidate.version_dir)
+            || !binary_link_is_owned(path, &candidate.version_dir, &receipt.apps)
         {
             bail!(
                 "binary target is not an owned Caskroom symlink: {}",
@@ -2012,16 +2093,40 @@ pub(super) fn staged_app_matches_target(record: &CaskTargetRecord, staged: &Path
         .unwrap_or(false)
 }
 
-pub(super) fn symlink_resolves_below(path: &Path, root: &Path) -> bool {
-    let Ok(target) = std::fs::read_link(path) else {
+/// Whether a binary link leads to something the cask installed.
+///
+/// Either the whole chain stays in the versioned Caskroom directory, or it is
+/// the two links mise makes for an `$APPDIR` binary: the target points to an
+/// entry in that directory, and the entry points into one of the receipt's own
+/// apps, which the caller verifies separately. The second link is read rather
+/// than resolved, because an app may ship the binary as a link of its own.
+pub(super) fn binary_link_is_owned(path: &Path, version_dir: &Path, apps: &[PathBuf]) -> bool {
+    if symlink_resolves_below(path, version_dir) {
+        return true;
+    }
+    let Some(staged) = symlink_destination(path) else {
         return false;
     };
-    let target = if target.is_absolute() {
-        target
-    } else {
-        path.parent().unwrap_or_else(|| Path::new("/")).join(target)
-    };
-    path_starts_with_resolved_root(&target, root)
+    if !path_is_below(&staged, version_dir)
+        || !staged
+            .parent()
+            .is_some_and(|parent| path_starts_with_resolved_root(parent, version_dir))
+    {
+        return false;
+    }
+    symlink_destination(&staged)
+        .is_some_and(|source| apps.iter().any(|app| path_is_below(&source, app)))
+}
+
+/// Where the link at `path` points, following only that one link.
+fn symlink_destination(path: &Path) -> Option<PathBuf> {
+    std::fs::read_link(path)
+        .ok()
+        .map(|target| resolve_symlink_target(path, target))
+}
+
+pub(super) fn symlink_resolves_below(path: &Path, root: &Path) -> bool {
+    symlink_destination(path).is_some_and(|target| path_starts_with_resolved_root(&target, root))
 }
 
 /// Root holding `manager`'s per-token install records.

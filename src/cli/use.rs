@@ -19,7 +19,7 @@ use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
 use crate::toolset::{
     ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolSource, ToolVersion,
-    ToolVersionOptions, ToolsetBuilder,
+    ToolVersionOptions, ToolsetBuilder, parse_toml_keeping_float_spelling,
 };
 use crate::ui::ctrlc;
 use crate::{config, env, exit, file};
@@ -216,8 +216,7 @@ impl UseTool {
             if key.is_empty() {
                 bail!("--tool-option requires a non-empty key");
             }
-            let value = toml::from_str::<toml::Table>(&format!("value = {value}"))
-                .ok()
+            let value = parse_toml_keeping_float_spelling(&format!("value = {value}"))
                 .filter(|table| table.len() == 1)
                 .and_then(|mut table| table.remove("value"))
                 .unwrap_or_else(|| toml::Value::String(value.to_string()));
@@ -311,6 +310,12 @@ impl Use {
             && !matches!(cf.source(), ToolSource::MiseToml(_))
         {
             bail!("--tool-option requires a TOML config file");
+        }
+        // Refuse a destination the save would refuse before installing anything, so a refused
+        // write leaves the installed tools as they were. The save checks again, as the links can
+        // change while the tools install.
+        if !self.is_dry_run() {
+            config_file::symlink_check_before_write(cf.get_path())?;
         }
         let pin = self.pin || !self.fuzzy && (Settings::get().pin || Settings::get().asdf_compat);
         let mut resolve_options = ResolveOptions {
@@ -446,9 +451,9 @@ impl Use {
             )
             .await?;
             if self.global {
-                crate::packslip::auto_sync_global_skills(&config).await;
+                crate::skills::auto_sync_global_skills(&config).await;
             } else {
-                crate::packslip::auto_sync_skills(&config).await;
+                crate::skills::auto_sync_skills(&config).await;
             }
         }
 
@@ -472,6 +477,8 @@ impl Use {
             global_write_section: Some(GlobalWriteSection::Tools),
             existing_global_paths,
             has_new_global_entries,
+            // A dry run writes nothing, so it previews a path the write check would refuse.
+            read_only: self.is_dry_run(),
         };
         let mut path = resolve_target_config_path(opts)?;
         if has_options && !explicit_file && path.extension().is_none_or(|ext| ext != "toml") {
@@ -481,6 +488,11 @@ impl Use {
             path.set_file_name(&*env::MISE_DEFAULT_CONFIG_FILENAME);
         }
 
+        // A dry run writes nothing, so it previews a dangling link's new config instead of
+        // refusing it the way a write does. A real run refuses it here and again when it saves.
+        if self.is_dry_run() && path.is_symlink() && !path.exists() {
+            return config_file::init(&path).await;
+        }
         config_file::parse_or_init(&path).await
     }
 

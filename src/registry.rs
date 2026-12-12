@@ -193,36 +193,41 @@ fn padded_numbers<'a>(parts: &[&'a str], len: usize) -> Vec<(usize, &'a str)> {
         .collect()
 }
 
+/// Whether `version` is at or after an `attestations_since` boundary. A
+/// semantic version is compared with it, and so is a version made only of
+/// dot-separated numbers (`0.72`, `2.50.0.1`), a missing number counting as 0.
+/// Anything else (a ref, a channel, a pre-release the boundary can't place) is
+/// not: the boundary never orders opaque versions.
+pub(crate) fn version_requires_attestations(since: &semver::Version, version: &str) -> bool {
+    let version = version.trim_start_matches(['v', 'V']);
+    if let Ok(version) = semver::Version::parse(version) {
+        return !version.cmp_precedence(since).is_lt();
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if !parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    // A pre-release boundary sorts before its release, and a list of numbers
+    // equal to that release is required either way, so only the three numbers
+    // of the boundary matter.
+    let since = [since.major, since.minor, since.patch].map(|n| n.to_string());
+    let since: Vec<&str> = since.iter().map(String::as_str).collect();
+    let len = parts.len().max(since.len());
+    padded_numbers(&parts, len) >= padded_numbers(&since, len)
+}
+
 impl RegistryBackend {
     /// Whether the concrete, installed `version` must carry GitHub artifact
-    /// attestations. A semantic version is compared with the boundary, and
-    /// so is a version made only of dot-separated numbers (`0.72`,
-    /// `2.50.0.1`), a missing number counting as 0. Anything else (a ref, a
-    /// channel, a pre-release the boundary can't place) is not required:
-    /// the boundary never orders opaque versions.
+    /// attestations (see [`version_requires_attestations`]).
     fn requires_github_attestations(&self, version: &str) -> bool {
         let Some(since) = self.attestations_since else {
             return false;
         };
         let since = semver::Version::parse(since).expect("validated registry attestations_since");
-        let version = version.trim_start_matches(['v', 'V']);
-        if let Ok(version) = semver::Version::parse(version) {
-            return !version.cmp_precedence(&since).is_lt();
-        }
-        let parts: Vec<&str> = version.split('.').collect();
-        if !parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        // A pre-release boundary sorts before its release, and a list of
-        // numbers equal to that release is required either way, so only the
-        // three numbers of the boundary matter.
-        let since = [since.major, since.minor, since.patch].map(|n| n.to_string());
-        let since: Vec<&str> = since.iter().map(String::as_str).collect();
-        let len = parts.len().max(since.len());
-        padded_numbers(&parts, len) >= padded_numbers(&since, len)
+        version_requires_attestations(&since, version)
     }
 
     /// Whether this entry's version range shares any version with `other`'s.
@@ -665,10 +670,16 @@ fn parse_registry_idiomatic_file(value: &toml::Value) -> Result<RegistryIdiomati
     }
 }
 
+/// A backend as the baked registry stores it: build.rs writes `pipx:` as
+/// `pypi:`, the name registry filtering looks for.
+fn registry_backend_full(full: &str) -> &'static str {
+    leak_string(crate::backend::canonical_backend_full(full).into_owned())
+}
+
 fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
     match value {
         toml::Value::String(full) => Ok(RegistryBackend {
-            full: leak_string(full.clone()),
+            full: registry_backend_full(full),
             platforms: &[],
             min_version: None,
             max_version: None,
@@ -736,7 +747,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                 .transpose()?
                 .unwrap_or_default();
             Ok(RegistryBackend {
-                full: leak_string(full.to_string()),
+                full: registry_backend_full(full),
                 platforms: leak_vec(platforms),
                 min_version,
                 max_version,
@@ -1016,6 +1027,8 @@ impl RegistryTool {
     /// when none is for this platform.
     fn entries_for(&self, full: &str) -> Vec<&'static RegistryBackend> {
         let settings = Settings::get();
+        // the registry stores `pipx:` as `pypi:`, so a `pipx:` request finds its entry too
+        let full = crate::backend::canonical_backend_full(full);
         let entries: Vec<_> = self.backends.iter().filter(|rb| rb.full == full).collect();
         let here: Vec<_> = entries
             .iter()
@@ -1026,7 +1039,13 @@ impl RegistryTool {
     }
 
     pub fn is_supported_os(&self) -> bool {
-        self.os.is_empty() || self.os.contains(&OS)
+        self.is_supported_os_on(OS)
+    }
+
+    /// Like [`Self::is_supported_os`], for a platform other than the current
+    /// one (such as a `mise lock` target). `os` is the target's normalized name.
+    pub fn is_supported_os_on(&self, os: &str) -> bool {
+        self.os.is_empty() || self.os.contains(&os)
     }
 
     pub(crate) fn ba(&self) -> Option<BackendArg> {
@@ -1292,6 +1311,23 @@ pub(crate) fn shorts_for_full(full: &str) -> &'static Vec<&'static str> {
     FULL_TO_SHORT.get(full).unwrap_or(&EMPTY)
 }
 
+/// The remote of a registry asdf or vfox plugin that mise trusts. An asdf
+/// plugin counts only when jdx or mise-plugins hosts it: the baked registry
+/// lists no other, but a floating registry cache written by an older registry
+/// still can, and a third-party account can be renamed and its name claimed.
+fn trusted_registry_plugin_remote(full: &str) -> Option<String> {
+    if !full.starts_with("asdf:") && !full.starts_with("vfox:") {
+        return None;
+    }
+    let remote = normalize_remote(&full_to_url(full)).ok()?;
+    (!full.starts_with("asdf:") || is_first_party_remote(&remote)).then_some(remote)
+}
+
+fn is_first_party_remote(normalized_remote: &str) -> bool {
+    normalized_remote.starts_with("github.com/jdx/")
+        || normalized_remote.starts_with("github.com/mise-plugins/")
+}
+
 pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
     let Ok(normalized_url) = normalize_remote(remote) else {
         return false;
@@ -1305,8 +1341,7 @@ pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
             REGISTRY
                 .values()
                 .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
-                .filter(|full| full.starts_with("asdf:") || full.starts_with("vfox:"))
-                .filter_map(|full| normalize_remote(&full_to_url(full)).ok())
+                .filter_map(trusted_registry_plugin_remote)
                 .collect()
         });
         &*REMOTES
@@ -1316,8 +1351,7 @@ pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
         tool.backends
             .iter()
             .map(|backend| backend.full)
-            .filter(|full| full.starts_with("asdf:") || full.starts_with("vfox:"))
-            .filter_map(|full| normalize_remote(&full_to_url(full)).ok())
+            .filter_map(trusted_registry_plugin_remote)
             .any(|official_remote| official_remote == normalized_url)
     });
 
@@ -1945,6 +1979,32 @@ version_order = "source"
         .unwrap();
 
         assert_eq!(registry.get("jq").unwrap().bins, &["jq"]);
+    }
+
+    /// The floating registry keeps a pipx-only tool such as copier: it names
+    /// the backend `pypi:` as the baked registry does, which is the name the
+    /// backend filter knows.
+    #[test]
+    fn floating_registry_names_pipx_backends_pypi() {
+        let registry = registry_from_sources(BTreeMap::from([(
+            "copier".to_string(),
+            r#"
+backends = ["pipx:copier", { full = "pipx:copier-cli", platforms = ["linux"] }]
+version_order = "source"
+"#
+            .to_string(),
+        )]))
+        .unwrap();
+
+        let tool = registry.get("copier").unwrap();
+        let fulls: Vec<_> = tool.backends.iter().map(|b| b.full).collect();
+        assert_eq!(fulls, ["pypi:copier", "pypi:copier-cli"]);
+        // not `backends()`, which a MISE_BACKENDS_COPIER override would answer
+        assert_eq!(
+            tool.registry_backends_where(|_| true).first().copied(),
+            Some("pypi:copier")
+        );
+        assert_eq!(tool.entries_for("pipx:copier").len(), 1);
     }
 
     fn registry_archive(entries: &[(&str, &str)]) -> tempfile::NamedTempFile {
@@ -2656,6 +2716,54 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             "vfox-jdx-vfox-mongod",
             "https://github.com/jdx/vfox-mongod.git"
         ));
+    }
+
+    /// The registry trusts every asdf plugin it lists, even in paranoid mode, so it
+    /// lists only plugins hosted by jdx or mise-plugins. A third-party owner can rename
+    /// their account, and whoever registers the old name then serves the plugin.
+    #[test]
+    fn test_registry_asdf_plugins_are_first_party() {
+        use super::*;
+
+        // the registry this commit ships, not a floating registry cache
+        let third_party: Vec<_> = BAKED_REGISTRY
+            .values()
+            .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
+            .filter(|full| full.starts_with("asdf:"))
+            .filter(|full| {
+                !normalize_remote(&full_to_url(full)).is_ok_and(|r| is_first_party_remote(&r))
+            })
+            .collect();
+        assert!(
+            third_party.is_empty(),
+            "registry lists third-party asdf plugins: {third_party:?}"
+        );
+    }
+
+    /// A floating registry cache can still list a third-party asdf plugin; it
+    /// is never trusted through the registry.
+    #[test]
+    fn test_registry_trusts_only_first_party_asdf_plugins() {
+        use super::*;
+
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:someone/asdf-tool"),
+            None
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:https://gitlab.com/someone/asdf-tool"),
+            None
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:jdx/mise-julia").as_deref(),
+            Some("github.com/jdx/mise-julia")
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:mise-plugins/asdf-jq").as_deref(),
+            Some("github.com/mise-plugins/asdf-jq")
+        );
+        assert!(trusted_registry_plugin_remote("vfox:someone/vfox-tool").is_some());
+        assert_eq!(trusted_registry_plugin_remote("aqua:jqlang/jq"), None);
     }
 
     #[test]

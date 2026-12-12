@@ -22,6 +22,97 @@ local function homebrew_prefix_dir()
     return "/opt/homebrew"
 end
 
+--- Quote a string as one cmd.exe argument (Windows paths cannot contain `"`)
+local function windows_quote(value)
+    return '"' .. value .. '"'
+end
+
+-- Extensions the Unix build compiles in, enabled on Windows when the build
+-- ships them. Order matters: exif needs mbstring loaded first.
+local WINDOWS_EXTENSIONS = {
+    "bz2",
+    "curl",
+    "fileinfo",
+    "ftp",
+    "gd",
+    "gettext",
+    "gmp",
+    "intl",
+    "mbstring",
+    "exif",
+    "mysqli",
+    "openssl",
+    "pdo_mysql",
+    "pdo_pgsql",
+    "pdo_sqlite",
+    "soap",
+    "sockets",
+    "sodium",
+    "sqlite3",
+    "zip",
+}
+
+local function file_exists(path)
+    local f = io.open(path, "rb")
+    if f == nil then
+        return false
+    end
+    f:close()
+    return true
+end
+
+local function read_file(path)
+    local f = io.open(path, "rb")
+    if f == nil then
+        return nil
+    end
+    local content = f:read("*a")
+    f:close()
+    return content
+end
+
+--- Sets up the official prebuilt Windows binaries extracted to `sdkPath`:
+--- writes a php.ini next to php.exe (where PHP looks for it) and installs
+--- Composer with a composer.bat launcher.
+local function post_install_windows(sdkPath)
+    local ext_dir = sdkPath .. "\\ext"
+    local lines = {
+        "",
+        "; Added by vfox-php",
+        'extension_dir = "' .. ext_dir .. '"',
+    }
+    for _, name in ipairs(WINDOWS_EXTENSIONS) do
+        if file_exists(ext_dir .. "\\php_" .. name .. ".dll") then
+            table.insert(lines, "extension=" .. name)
+        end
+    end
+
+    local ini_path = sdkPath .. "\\php.ini"
+    if not file_exists(ini_path) then
+        local base = read_file(sdkPath .. "\\php.ini-production") or ""
+        local ini, err = io.open(ini_path, "wb")
+        if ini == nil then
+            error("Failed to write " .. ini_path .. ": " .. tostring(err))
+        end
+        ini:write(base .. table.concat(lines, "\r\n") .. "\r\n")
+        ini:close()
+    end
+
+    install_composer(sdkPath .. "\\php.exe", sdkPath, windows_quote)
+
+    local bat_path = sdkPath .. "\\composer.bat"
+    if file_exists(sdkPath .. "\\composer") then
+        local bat, err = io.open(bat_path, "wb")
+        if bat == nil then
+            error("Failed to write " .. bat_path .. ": " .. tostring(err))
+        end
+        bat:write('@"%~dp0php.exe" "%~dp0composer" %*\r\n')
+        bat:close()
+    end
+
+    print("PHP installation complete!")
+end
+
 --- Compiles and installs PHP from source
 --- @param ctx table Context provided by vfox
 --- @field ctx.sdkInfo table SDK information with version and path
@@ -29,6 +120,12 @@ function PLUGIN:PostInstall(ctx)
     local sdkInfo = ctx.sdkInfo["php"]
     local version = sdkInfo.version
     local sdkPath = sdkInfo.path
+
+    -- Windows installs prebuilt binaries (see PreInstall); nothing to compile
+    if RUNTIME.osType == "windows" then
+        post_install_windows(sdkPath)
+        return
+    end
 
     -- mise extracts tarball to sdkPath, with top-level directory stripped
     -- So sdkPath IS the source directory (php-src-php-X.Y.Z contents)
@@ -145,7 +242,7 @@ function PLUGIN:PostInstall(ctx)
     end
 
     -- Install Composer
-    install_composer(sdkPath)
+    install_composer(sdkPath .. "/bin/php", sdkPath .. "/bin", shell_quote)
 
     -- Clean up source files to save space
     print("Cleaning up source files...")
@@ -288,6 +385,25 @@ function configure_macos(configureOptions, homebrew_prefix)
         configureOptions = configureOptions .. " --with-external-gd"
     end
 
+    -- Enable zip when libzip is installed, as configure_linux does. libzip is
+    -- already on PKG_CONFIG_PATH above, which is how ext/zip finds it.
+    -- Ask pkg-config in the same environment configure will run in (envPrefix
+    -- exports the Homebrew PKG_CONFIG_PATH), so a lib dir without a usable
+    -- libzip.pc does not enable --with-zip.
+    local zip_check = os.execute(envPrefix .. "pkg-config --exists libzip 2>/dev/null")
+    local has_libzip = zip_check == 0 or zip_check == true
+    -- configure also accepts explicit LIBZIP_CFLAGS/LIBZIP_LIBS instead of a .pc file
+    local zip_cflags = os.getenv("LIBZIP_CFLAGS")
+    local zip_libs = os.getenv("LIBZIP_LIBS")
+    if zip_cflags ~= nil and zip_cflags ~= "" and zip_libs ~= nil and zip_libs ~= "" then
+        has_libzip = true
+    end
+    if has_libzip then
+        configureOptions = configureOptions .. " --with-zip"
+    else
+        io.stderr:write("Info: libzip not found, skipping --with-zip\n")
+    end
+
     return configureOptions, envPrefix
 end
 
@@ -360,12 +476,14 @@ local function download_https_file(url, path)
     return true
 end
 
-function install_composer(sdkPath)
+--- Downloads and verifies the Composer installer, then installs composer
+--- into `bin_dir`. `quote` quotes one argument for the platform's shell.
+function install_composer(php_path, bin_dir, quote)
     print("Installing Composer...")
 
-    local php_bin = shell_quote(sdkPath .. "/bin/php")
+    local php_bin = quote(php_path)
 
-    local installer_path = sdkPath .. "/composer-setup.php"
+    local installer_path = bin_dir .. "/composer-setup.php"
     local downloaded, download_err = download_https_file("https://getcomposer.org/installer", installer_path)
     if downloaded == nil then
         io.stderr:write("Warning: Failed to download Composer installer: " .. tostring(download_err) .. "\n")
@@ -389,27 +507,21 @@ function install_composer(sdkPath)
     local verify_cmd = string.format(
         "%s -r %s",
         php_bin,
-        shell_quote(
-            "if (hash_file('sha384', '" .. php_path_literal .. "') !== '" .. expected_signature .. "') { exit(1); }"
-        )
+        quote("if (hash_file('sha384', '" .. php_path_literal .. "') !== '" .. expected_signature .. "') { exit(1); }")
     )
     local status = os.execute(verify_cmd)
     if status ~= 0 and status ~= true then
-        os.remove(sdkPath .. "/composer-setup.php")
+        os.remove(installer_path)
         error("Composer installer signature verification failed")
     end
 
-    local install_cmd = string.format(
-        "%s %s --install-dir=%s --filename=composer",
-        php_bin,
-        shell_quote(installer_path),
-        shell_quote(sdkPath .. "/bin")
-    )
+    local install_cmd =
+        string.format("%s %s --install-dir=%s --filename=composer", php_bin, quote(installer_path), quote(bin_dir))
     status = os.execute(install_cmd)
     if status ~= 0 and status ~= true then
         io.stderr:write("Warning: Failed to install Composer\n")
     end
 
     -- Cleanup
-    os.remove(sdkPath .. "/composer-setup.php")
+    os.remove(installer_path)
 end

@@ -164,7 +164,7 @@ pub async fn install_missing_wrapper_command(
             .should_install_missing_registry_bin_provider(config, command)
             .await?
     {
-        ts.install_missing_bin(config, command).await?;
+        ts.install_missing_bin(config, command, true).await?;
         return Ok(());
     }
     if ts.which(config, command).await.is_some() {
@@ -173,7 +173,7 @@ pub async fn install_missing_wrapper_command(
     if ts.has_missing_lazy_bin_provider(config, command).await? {
         ts.install_missing_lazy_bin(config, command).await?;
     } else if Settings::get().not_found_auto_install {
-        ts.install_missing_bin(config, command).await?;
+        ts.install_missing_bin(config, command, true).await?;
     }
     Ok(())
 }
@@ -1060,12 +1060,35 @@ fn is_legacy_windows_cmd_shim(contents: &[u8]) -> bool {
 
 /// Create wrappers needed by a runtime toolset without removing another task's wrappers.
 pub fn ensure_command_wrapper_shims(config: &Config, ts: &Toolset) -> Result<()> {
+    ensure_command_wrapper_shims_for(&config.config_files, ts)
+}
+
+/// `ensure_command_wrapper_shims` for the wrappers of a given set of config files, such as a
+/// monorepo task's own config hierarchy.
+pub fn ensure_command_wrapper_shims_for(
+    config_files: &crate::config::ConfigMap,
+    ts: &Toolset,
+) -> Result<()> {
     let wrappers = load_command_wrappers(
-        &config.config_files,
+        config_files,
         ts.versions.values().flat_map(|versions| &versions.requests),
     )?;
     validate_wrapper_names(wrappers.keys())?;
     if wrappers.is_empty() {
+        return Ok(());
+    }
+    // Every `mise x`, task and shim comes through here, nearly always with nothing to write.
+    // Finding the mise executable walks `PATH`, so it waits until a shim is missing. Only
+    // Windows names a shim after the executable (its shim mode), so only there it comes first.
+    #[cfg(not(windows))]
+    if bootstrap_shims_current(
+        &dirs::COMMAND_WRAPPERS,
+        &wrappers
+            .keys()
+            .flat_map(|name| platform_shim_names(Path::new(""), name))
+            .collect(),
+        false,
+    ) {
         return Ok(());
     }
     let Some(mise_bin) = shim_target()? else {
@@ -1083,16 +1106,30 @@ pub fn ensure_command_wrapper_shims(config: &Config, ts: &Toolset) -> Result<()>
     Ok(())
 }
 
+/// Wrappers defined by tracked configs outside the current directory.
+struct TrackedWrappers {
+    wrappers: IndexMap<String, crate::config::CommandWrapper>,
+    /// A tracked config whose wrappers could not be read: one this process does not trust, or
+    /// one that fails to load. It may want any wrapper, so none may be removed.
+    unknown: Option<PathBuf>,
+}
+
 /// Wrappers defined by tracked configs outside the current directory. Explicit
 /// `[wrappers]` are read per file. The built-in rust wrapper looks at the tool
 /// requests of every config together, since `mr-boxington` may be declared in a
 /// different file (e.g. globally) than `rust`. A tracked config that fails to
-/// load is skipped: it must not break a reshim run from somewhere else.
+/// load is skipped: it must not break a reshim run from somewhere else. It is
+/// reported as `unknown` instead.
 async fn tracked_command_wrappers(
     config: &Config,
     current_requests: Vec<&crate::toolset::ToolRequest>,
-) -> Result<IndexMap<String, crate::config::CommandWrapper>> {
-    let tracked = config.get_tracked_config_files().await?;
+) -> Result<TrackedWrappers> {
+    let tracked = config.get_tracked_config_files_and_unread().await?;
+    let mut unknown = tracked
+        .unread
+        .into_iter()
+        .find(|path| !config.config_files.contains_key(path));
+    let tracked = tracked.files;
     let mut out = IndexMap::new();
     let mut request_sets = vec![];
     for (path, cf) in &tracked {
@@ -1102,13 +1139,19 @@ async fn tracked_command_wrappers(
         let one: ConfigMap = std::iter::once((path.clone(), cf.clone())).collect();
         match load_command_wrappers(&one, std::iter::empty()) {
             Ok(wrappers) => out.extend(wrappers),
-            Err(err) => debug!("skipping wrappers of {}: {err:#}", display_path(path)),
+            Err(err) => {
+                debug!("skipping wrappers of {}: {err:#}", display_path(path));
+                unknown.get_or_insert_with(|| path.clone());
+            }
         }
         // Tools may fail to resolve here (e.g. templates that need that
         // project's env); the explicit wrappers above are kept regardless.
         match cf.to_tool_request_set() {
-            Ok(set) => request_sets.push(set),
-            Err(err) => debug!("ignoring tools of {}: {err:#}", display_path(path)),
+            Ok(set) => request_sets.push((path, set)),
+            Err(err) => {
+                debug!("ignoring tools of {}: {err:#}", display_path(path));
+                unknown.get_or_insert_with(|| path.clone());
+            }
         }
     }
     // `add_rust_wrapper` decides per toolset, so judge each project's own `rust`; only the
@@ -1124,17 +1167,26 @@ async fn tracked_command_wrappers(
         .chain(
             request_sets
                 .iter()
-                .flat_map(|set| set.tools.values().flatten()),
+                .flat_map(|(_, set)| set.tools.values().flatten()),
         )
         .find(|tool| is_mbx(tool) && tool.is_os_supported());
-    for set in &request_sets {
+    for (path, set) in &request_sets {
         let own: Vec<&crate::toolset::ToolRequest> = set.tools.values().flatten().collect();
         let requests = own.iter().copied().chain(mbx_request);
+        // Its `mr-boxington` may come from a config this process cannot see, so
+        // whether it wants `cargo` is unknown.
         if let Err(err) = crate::config::command_wrapper::add_rust_wrapper(&mut out, requests) {
-            debug!("skipping tracked rust wrapper: {err:#}");
+            debug!(
+                "skipping tracked rust wrapper of {}: {err:#}",
+                display_path(path)
+            );
+            unknown.get_or_insert_with(|| (*path).clone());
         }
     }
-    Ok(out)
+    Ok(TrackedWrappers {
+        wrappers: out,
+        unknown,
+    })
 }
 
 async fn sync_command_wrapper_shims(
@@ -1152,15 +1204,15 @@ async fn sync_command_wrapper_shims(
     // behind for a project that is not active falls through to the next PATH
     // entry. Only wrapper names matter here, so the first definition wins.
     validate_wrapper_names(wrappers.keys())?;
-    for (name, wrapper) in tracked_command_wrappers(
+    let tracked = tracked_command_wrappers(
         config,
         ts.versions
             .values()
             .flat_map(|versions| &versions.requests)
             .collect(),
     )
-    .await?
-    {
+    .await?;
+    for (name, wrapper) in tracked.wrappers {
         if wrappers.contains_key(&name) {
             continue;
         }
@@ -1229,6 +1281,19 @@ async fn sync_command_wrapper_shims(
         if let Err(err) = staging.close() {
             warn!("failed to remove wrapper staging directory: {err}");
         }
+    }
+    // A project this process cannot read may be running one of the wrappers it
+    // does not know about: a reshim from another directory, or by a process that
+    // does not share the trust given to that project through
+    // `MISE_TRUSTED_CONFIG_PATHS`, used to delete a running task's `cargo`.
+    // Leaving an unwanted wrapper costs nothing, since a project without it
+    // skips the shim, so keep them all until every tracked config can be read.
+    if let Some(path) = &tracked.unknown {
+        debug!(
+            "keeping every command wrapper: the wrappers of {} are unknown",
+            display_path(path)
+        );
+        return Ok(());
     }
     for shim in actual.difference(&desired) {
         let path = wrappers_dir.join(shim);

@@ -47,6 +47,17 @@ options.database = "analytics"
 
 预设会使用上表中的工具安装对应服务。若要改用其他工具安装，请设置 `tool`。预设接受的所有键请参阅 [Daemon 配置键](/daemons.html#daemon-keys)。
 
+预设最多等待 5 分钟让 `ready_cmd` 成功，随后会停止守护进程并报告启动失败，避免永远无法通过的检查使 `mise daemons start` 或任务一直等待。等待时间包括首次启动的初始化过程和 `init` 步骤。设置 `timeout` 可以更改时限：
+
+```toml
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+ready_cmd = { run = "pg_isready -h 127.0.0.1 -p {{ port }} -U postgres", timeout = "15m" }
+```
+
+[共享服务器提供程序](/daemons/sharing.html#shared-server-providers)通过 `ready_timeout` 指定时限。
+
 由于这些服务的客户端不使用 HTTP，预设不会获得代理主机名。若要更改此行为，请参阅[单个 daemon 的代理设置](/daemons/worktrees.html#per-daemon-proxy-settings)。
 
 ## 连接变量与工具版本 {#connection-variables-and-tool-versions}

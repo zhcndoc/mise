@@ -6,6 +6,8 @@ description: "在 mise.toml 中声明 Homebrew cask，例如 macOS 应用和字�
 
 `brew-cask` 管理器无需安装 Homebrew，即可安装其 cask，主要包括 macOS 应用和字体。mise 会从 Homebrew API 读取 cask、下载其制品，并在 cask 提供 sha256 时进行校验，最后将应用包安装到 `/Applications`。
 
+需要安装多个 cask 时，mise 会同时下载并解包最多 [`jobs`](/configuration/settings.html#jobs) 个，然后逐个安装。等待安装的解包副本会存放在 mise 缓存中，因此批量安装需要足够容纳所有副本的磁盘空间。使用 `jobs = 1` 可改为逐个在安装时下载和解包。
+
 ```toml
 [bootstrap.packages]
 "brew-cask:firefox" = "latest"
@@ -94,7 +96,7 @@ mise bootstrap packages apply brew-cask:firefox
 
 在 Homebrew 中标记为 `auto_updates: true` 的 cask（如 `firefox` 和 `visual-studio-code`）会自行更新。mise 只会安装一次当前版本，之后运行 `apply` 时不会更改该应用。
 
-只有当应用报告的已安装版本早于 cask 版本，且应用当前未运行时，`upgrade` 才会替换此类应用。否则 mise 会跳过它，交由应用自身的更新器处理。对于基于 pkg 的 cask（如 `tailscale-app`），mise 会改为比较已安装软件包的收据。该行为由 cask 定义决定，无法按条目覆盖。
+仅当已安装应用报告的版本早于 cask，且应用未运行时，`upgrade` 才会替换此类应用，否则会跳过并交由应用自己的更新程序处理。对于 `tailscale-app` 等仅提供 pkg 的 cask，mise 会比较已安装的软件包收据。`fiji` 等应用套件没有可比较的版本，因此 `upgrade` 始终会跳过自行更新的套件。这一行为由 cask 定义决定，无法按条目覆盖。
 
 状态会将这些条目标记为 `installed (auto-updates)`，`--json` 输出中也会包含 `"auto_updates": true`。显示的版本是 mise 安装的版本；应用之后可能已自行更新。
 
@@ -107,6 +109,8 @@ mise 替换应用包时（例如升级过程中），macOS 可能会清除你授
 | Cask 制品                         | macOS                                                             | Linux                  |
 | --------------------------------- | ----------------------------------------------------------------- | ---------------------- |
 | App bundles (`app`)               | Installed into the application directory                          | No                     |
+| 应用套件（`suite`） | 以单个文件夹安装到应用程序目录 | 否 |
+| 输入法（`input_method`） | 安装到 `~/Library/Input Methods` | 否 |
 | Binaries and command wrappers     | Linked into `<prefix>/bin`                                        | No                     |
 | Fonts (`font`)                    | Installed into `~/Library/Fonts`                                  | `$XDG_DATA_HOME/fonts` |
 | Installer packages (`pkg`)        | Installed with `installer`, when the cask lists its `pkgutil` IDs | No                     |
@@ -116,6 +120,8 @@ mise 替换应用包时（例如升级过程中），macOS 可能会清除你授
 | Manual pages (`manpage`)          | Not linked                                                        | Not linked             |
 | Services and other artifact types | Not supported                                                     | Not supported          |
 
+和 Homebrew 一样，无论如何设置[应用程序目录](#overriding-the-application-directory)，输入法始终会安装到 `~/Library/Input Methods`。不支持安装到整机目录 `/Library/Input Methods` 的 cask。首次安装后，请前往「系统设置」→「键盘」→「输入源」添加输入法。
+
 mise installs a cask's formula and cask dependencies first, and a declared
 cask conflict fails before anything changes. It runs a cask's `preflight` and
 `postflight` steps itself. Pkg installers and steps that need root go through
@@ -123,6 +129,10 @@ cask conflict fails before anything changes. It runs a cask's `preflight` and
 needs passwordless sudo or root, and fails instead of waiting for a password. A
 cask that needs an artifact type or step mise does not implement fails with an
 error; mise never falls back to running `brew`.
+
+## 安装说明 {#caveats}
+
+安装或升级 cask 后，mise 会打印 Homebrew JSON 元数据中的安装说明（「caveats」）。若后续运行发现 cask 已安装，就不会再次打印。由 `brew` 自行生成的提示（例如 Rosetta 2 提示）以及 mise 从 Ruby 源码中读取的 tap cask 的安装说明不会显示。
 
 ## Casks installed by Homebrew
 
@@ -173,7 +183,7 @@ mise tracks:
 mise bootstrap packages prune --manager brew-cask --dry-run
 ```
 
-Prune 会跳过以下项目并逐项说明原因：由 Homebrew 安装的 cask；已接管的应用和自动更新应用；包含 pkg 安装器、脚本安装器、命令包装器或通用制品的 cask；包含安装或卸载步骤的 cask；文件已更改或与其他 cask 共用文件的 cask；安装过程被中断的 cask；以及由未记录 prune 信息的旧版 mise 安装的 cask（升级刷新记录后即可清理）。Prune 不会运行 cask 的 `zap` 清理步骤。无法导入 cask。
+清理时会跳过以下项目，并逐一打印原因：由 Homebrew 安装的 cask；接管的应用和自行更新的应用；包含 pkg 安装器、脚本安装器、命令包装器或通用产物的 cask；包含安装或卸载步骤的 cask；文件已更改或与其他 cask 共享的 cask；中断的安装；以及由未记录清理信息的 mise 版本安装且尚未通过升级刷新记录的 cask。不支持导入 cask。
 
 如果 prune 仅因 mise 无法确认 cask 未更改而跳过它（例如会自行更新的应用，或包含安装步骤的 cask），请传入 `--force` 移除：
 
@@ -186,6 +196,23 @@ Prune 会列出因上述原因跳过、但传入 `--force` 后会移除的 cask�
 删除 `brew-cask:` 条目后，cask 仍处于安装状态。运行 prune 可移除符合条件的 cask。
 
 prune 会保留从 `.pkg` 安装的 cask，即使传入 `--force` 也是如此。请参照供应商的卸载说明移除相应软件。
+
+### 清除数据 {#prune-zap}
+
+默认情况下，清理会保留 cask 的偏好设置、缓存和其他数据。在 macOS 上，`--zap` 还会移除各个被清理的 cask 在 [`zap` 段落](https://docs.brew.sh/Cask-Cookbook#stanza-zap)中列出的文件。请先预览所有路径：
+
+```sh
+mise bootstrap packages prune --manager brew-cask --zap --dry-run
+```
+
+它执行的操作比 `brew uninstall --zap` 更少：
+
+- 只运行 `trash`、`delete` 和 `rmdir`。`trash` 和 `delete` 都会将文件移到 `~/.Trash` 中的新文件夹，便于恢复；Homebrew 会永久移除 `delete` 指定的路径。无法移入废纸篓的路径（例如在其他卷上的路径）将留在原处。`rmdir` 只移除空目录。`script`、`pkgutil` 和 `launchctl` 等其他指令只会列出。
+- 只移除主目录内的路径，无需 `sudo`。它会保留 `~/Library/Preferences` 等许多应用共用的目录，以及 `~/.ssh`、`~/.gnupg`、`~/Library/Keychains` 和范围足以匹配其他应用文件的通配符路径。
+- 保留与其他已安装 cask 的文件重叠的路径，也保留仍需安装的 cask 在其 `zap` 段落中也列为待清除的路径。对于通过 Homebrew 安装的 cask，mise 无法读取该段落。
+- 使用 mise 安装 cask 时记录的段落。较早版本的 mise 安装的 cask 只会被清理，不会清除其数据。
+
+`--zap` 不会扩大可清理的 cask 范围。对于需要强制清理的 cask，请结合 `--force` 使用。若要清除通过 Homebrew 安装的 cask 的数据，请在 Homebrew 仍然可用时运行 `brew uninstall --cask --zap <token>`。终端没有完全磁盘访问权限时，macOS 可能拒绝移除某些应用容器，mise 会报告这些容器并移除其余项。
 
 ## 故障排除
 

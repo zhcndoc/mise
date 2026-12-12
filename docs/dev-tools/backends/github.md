@@ -85,6 +85,7 @@ mise install github:user/repo
 | [`filter_bins`](#filter-bins)                                                                | Put only some executables on `PATH`                                |
 | [`checksum`](#checksum), [`size`](#size)                                                     | Pin the artifact's digest and size                                 |
 | [`github_attestations`](#github-attestations)                                                | Skip GitHub artifact attestation checks for one tool (GitHub only) |
+| [`attestations_since`](#attestations-since) | 从指定版本开始要求提供证明（仅 GitHub） |
 | [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer) | Verify SLSA provenance (GitHub only)                               |
 | [`api_url`](#api-url)                                                                        | Use GitHub Enterprise Server or another forge host                 |
 
@@ -252,11 +253,11 @@ macos-arm64 = {
 `{{ version }}` 表示解析后的版本，即使你请求的是 `latest` 也是如此。
 :::
 
-~~~toml
+```toml
 [tools."github:owner/repo"]
 version = "latest"
 platforms.macos-arm64.url = "https://downloads.example.com/tool/{{ version }}/tool-macos-arm64.tar.gz"
-~~~
+```
 
 URL 中必须自行包含 `v` 等标签前缀。此后端会忽略顶层的 `url`，因此应在每个平台下分别设置。mise 只解压下载内容，不会构建，因此 URL 必须指向预编译归档或二进制文件。你可以使用 [`additional_asset_patterns`](#additional-asset-patterns) 在其上叠加发行版资源文件。如果所有受支持的平台都设置了 `url`，即使发行版没有资源文件，mise 也会列出这些版本；参阅[版本列表的生成方式](#version-listing)。
 
@@ -409,6 +410,19 @@ checksum = "sha256:REPLACE_WITH_THE_64_HEX_DIGIT_DIGEST"
 如果 GitHub 证明服务或受信任根数据导致安装失败，可将此选项作为临时解决办法。校验和以及已配置的 SLSA 来源信息仍会检查。如果 `mise.lock` 为该工具记录了 `github-attestations` 来源信息，设置此选项后请重新运行 `mise lock`；否则安装会失败，因为锁文件要求执行已关闭的检查。设置 [`github.github_attestations`](/configuration/settings.html#github.github_attestations) 可对所有工具关闭检查。此选项仅适用于 GitHub。
 
 如果证明指定了标签，该标签就必须与要安装的发行版一致。GitHub 为不可变发行版生成的发行证明始终包含标签，由标签启动的工作流所生成的构建来源证明也是如此。此检查可避免旧版的资源和证明被当作新版使用。从分支运行生成的构建来源证明不含标签，仍然有效。
+
+#### `attestations_since` {#attestations-since}
+
+通常没有证明的发布资产会跳过这项检查后安装。如果项目从某个版本开始为所有发布资产提供证明，请将 `attestations_since` 设为该版本，使缺少证明时安装失败：
+
+```toml
+[tools]
+"github:myorg/mytool" = { version = "latest", attestations_since = "1.2.0" }
+```
+
+从该版本开始，每个资产都必须通过 GitHub 证明验证，包括 [`additional_asset_patterns`](#additional-asset-patterns) 指定的资产，否则 `mise install` 会失败。平台资产无法验证时，`mise lock` 会发出警告且不为该平台写入条目。SLSA 来源证明不计入。该值必须是加引号的完整语义化版本。版本比较方式与注册表的[必需证明](/contributing/registry.html#required-attestations)相同：更早的版本和 `nightly` 等非数字名称不会受影响。此选项可补充注册表对该工具已有的要求，但不能放宽要求。
+
+通过 [`github_attestations`](#github-attestations) 选项、[`github_attestations`](/configuration/settings.html#github_attestations) 设置或 [`github.github_attestations`](/configuration/settings.html#github.github_attestations) 设置关闭证明时，此选项不生效。自定义 [`api_url`](#api-url) 不提供证明，因此要求证明的版本会失败。已安装的版本要等到重新安装时才会再次检查。该选项仅适用于 GitHub。
 
 #### `slsa_signer_identity` 与 `slsa_signer_issuer` {#slsa-signer-identity-and-slsa-signer-issuer}
 

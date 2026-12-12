@@ -1,5 +1,5 @@
 ---
-description: "创建、更新或移除已配置的 Linux 用户和用户组"
+description: "Create, update, or remove the configured Linux and macOS users and groups"
 ---
 
 <!-- 由 usage-cli 根据 usage 规范生成 -->
@@ -9,7 +9,7 @@ description: "创建、更新或移除已配置的 Linux 用户和用户组"
 - **影响：** 具有破坏性 — 可能删除或不可逆地覆盖
 - **源代码：** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
-Create, update, or remove the configured Linux users and groups
+Create, update, or remove the configured Linux and macOS users and groups
 
 ## Flags
 - **`-n --dry-run`** — Show what would change without changing anything

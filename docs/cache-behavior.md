@@ -102,6 +102,8 @@ mise cache prune --dry-run
 mise cache prune
 ```
 
+[任务产物缓存](/tasks/caching.html)按条目清理：如果条目超过 [`task.cache_max_age`](/configuration/settings.html#task.cache_max_age) 指定的时间未使用（未设该值时采用 `cache_prune_age`），它的归档和日志会一起清理。恢复缓存或运行时发现输出已是最新，均计为一次使用。
+
 无论清理时限如何，缓存环境都会根据自身 TTL 过期。设置 `cache_prune_age = "0s"` 可关闭基于时限的清理；定期清理和 `mise cache prune` 都会随之停止。
 
 有关 CI 中的缓存键，请参阅[持续集成](/continuous-integration.html)。

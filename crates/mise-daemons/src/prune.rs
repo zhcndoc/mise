@@ -271,12 +271,19 @@ pub fn describe(entries: &[(Entry, u64)]) -> Vec<String> {
     entries
         .iter()
         .map(|(entry, size)| {
-            format!(
+            let mut line = format!(
                 "{} ({}) from deleted {}",
                 display_path(&entry.dir),
                 human_size(*size),
                 display_path(&entry.state.root)
-            )
+            );
+            for owned in &entry.state.resources {
+                line.push_str(&format!(
+                    ", and database {} on provider {}",
+                    owned.resource, owned.provider
+                ));
+            }
+            line
         })
         .collect()
 }
@@ -399,6 +406,20 @@ pub async fn remove(entry: &Entry, runtime: Option<&Runtime>) -> Result<Outcome>
             display_path(entry.config_file())
         );
         return Ok(Outcome::Kept);
+    }
+    // The databases this root owned on shared servers go before its state does,
+    // because the state is the only record of them. One that cannot be dropped
+    // keeps everything for a later run, and dropping is idempotent, so the ones
+    // already gone cost nothing then. Whether the root is still gone is asked
+    // again right before each drop: stopping the daemons above can take a
+    // while, and a restored checkout has the same path, so the same database.
+    // Nothing can close that window entirely, since restoring a checkout takes
+    // no lock of mise's.
+    for owned in &entry.state.resources {
+        if let Err(err) = super::providers::drop_owned(owned, || entry.orphaned()).await {
+            warn!("keeping {}: {err:#}", display_path(cwd));
+            return Ok(Outcome::Kept);
+        }
     }
     // Last thing before anything goes: a database writes a lock file beside its
     // data while it is alive, and one still sitting there means a process may be
@@ -683,6 +704,18 @@ fn delete_state_dir(dir: &Path, lock: super::ProjectLock) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Makes a directory a test locked down removable again when dropped.
+    #[cfg(unix)]
+    struct RestoreMode<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
     fn write_state(base: &Path, name: &str, root: &Path, data: &[(&str, usize)]) -> PathBuf {
         // Named by the hash of the canonical root, as `state_dir` names it.
         let dir = base.join(mise_util::hash::hash_to_str(
@@ -744,6 +777,19 @@ mod tests {
         assert!(lines[0].contains("from deleted"), "{}", lines[0]);
         assert!(
             lines[0].ends_with(&display_path(&deleted_root)),
+            "{}",
+            lines[0]
+        );
+
+        // A database it owned on a shared server is named in the same line.
+        let mut owner = orphans[0].clone();
+        owner.state.resources = vec![super::super::providers::OwnedResource {
+            provider: "pg".into(),
+            resource: "mise_abc".into(),
+        }];
+        let lines = describe(&[(owner, 0)]);
+        assert!(
+            lines[0].ends_with("and database mise_abc on provider pg"),
             "{}",
             lines[0]
         );
@@ -827,6 +873,10 @@ mod tests {
         let mut perms = std::fs::metadata(&busy).unwrap().permissions();
         perms.set_mode(0o000);
         std::fs::set_permissions(&busy, perms).unwrap();
+        // The temporary directory cannot remove what its owner cannot read,
+        // and fails silently, leaving it behind for the next job on a shared
+        // runner. Give access back however the test ends.
+        let _restore = RestoreMode(&busy);
 
         let lock = super::super::ProjectLock::try_acquire(&dir)
             .unwrap()

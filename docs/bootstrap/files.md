@@ -63,6 +63,8 @@ fs.inotify.max_user_watches = 524288
 
 目标必须是绝对路径，或以 `~/` 开头。mise 拒绝管理 `/` 本身。如果文件声明未设置 `source`、`content` 或 [`block`](#blocks)，mise 只管理该文件的[权限](#permissions-without-content)。
 
+<a id="render-content-as-a-template"></a>
+
 ### 将内容渲染为模板
 
 设置 `template = true` 可使用 mise 的[模板引擎](/templates.html)渲染内容。否则，内容中的字面值 <code v-pre>{{ ... }}</code> 会原样写入。
@@ -177,6 +179,25 @@ owner = "root"
 
 更改你拥有的文件权限时，会以你的身份运行。声明了 `owner` 或 `group`，或要更改其他用户拥有的文件权限时，则以 root 身份运行。在 Linux 和 macOS 上，即使文件所有者无法读取文件，也可以不使用 `sudo` 更改其权限；其他 Unix 系统可能会通过 `sudo` 重试该操作。如果 root 操作需要经过不受信任的符号链接（参见[mise 如何应用更改](#how-mise-applies-changes)），应用操作会发出警告并保留仅管理权限的文件，而不会失败。
 
+## 所有者和所属组 {#owners-and-groups}
+
+`owner` 和 `group` 接受用户名、组名或仅由数字组成的 ID，例如 `owner = "450"`。即使没有账户使用该 ID，mise 也会按原值使用，和 `chown 450` 一样。
+
+进入文件步骤后，mise 会先确认每个所有者和组都存在，再更改该步骤中的任何路径。此前的步骤和[钩子](/bootstrap.html#hooks)已经执行，所以 `[bootstrap.users]`、系统软件包或 `pre-packages` 钩子在同次运行中创建的账户都能成为文件所有者。如果未配置插件软件包，`post-packages` 钩子创建的账户也可以；配置了此类软件包时，该钩子会移到文件步骤之后：
+
+```toml
+[bootstrap.hooks]
+pre-packages = "id ci-runner >/dev/null 2>&1 || sudo useradd --system ci-runner"
+
+[bootstrap.directories."/var/lib/ci-runner"]
+owner = "ci-runner"
+mode = "0750"
+```
+
+如果此时仍找不到该名称，步骤就会失败，避免因拼写错误写入文件。`mise bootstrap --dry-run` 不安装软件包也不执行钩子，因此如果系统软件包或这些钩子本应先执行，它会就缺失的所有者或组发出警告，并继续显示计划其余部分。`mise bootstrap files apply` 会按当前存在的账户检查。`mise bootstrap status`、`mise bootstrap files status` 和 `mise bootstrap plan` 也接受账户步骤将根据 `[bootstrap.users]` 或 `[bootstrap.groups]` 创建的所有者或组，并将文件列为待应用的变更。
+
+如果全数字的 `owner` 或 `group` 不是可用 ID（大于 `4294967294`），包括试运行在内，都会在执行任何步骤前失败。
+
 ## 在软件包前应用文件 {#files-before-packages}
 
 对于包管理器所需的文件和目录（例如仓库定义和签名密钥），请设置 `phase = "pre-packages"`：
@@ -221,7 +242,9 @@ state = "running"
 
 每个名称都必须是 `[bootstrap.services]` 中声明的系统服务；用户服务或未声明的名称会在更改任何内容前导致验证失败。服务的 `on_change` 设置决定重新加载、重启或不作处理；声明为 `state = "stopped"` 的服务绝不会因通知而启动。
 
-通知只会在更改成功后运行。`mise bootstrap` 会收集两个文件阶段的通知，并在服务步骤中运行。`mise bootstrap files apply` 会在自身更改后立即运行通知；它还会询问是否将其他待处理的更改通知给已声明的系统服务，`--yes` 会自动确认。`mise bootstrap services apply` 不会运行通知，因为它没有文件更改需要响应。`mise bootstrap status` 和 `mise bootstrap plan` 会显示待处理的文件更改将触发哪些重新加载和重启。
+变更成功后才会执行通知。`mise bootstrap` 会从两个文件阶段收集通知，然后在服务步骤中执行。`mise bootstrap files apply` 会在自己的变更完成后立即执行通知；它还会单独询问是否应用已声明系统服务的其他待处理变更，`--yes` 可自动确认。`mise bootstrap services apply` 不更改文件，因此不会产生新的通知。
+
+通知要求的重新加载或重启会保持待处理状态，直到执行。若因服务的 [`restart_when`](/bootstrap/services.html#restart-when) 检查超时、应用失败或运行中止而未执行，mise 会将它记录在状态目录中，下次运行 `mise bootstrap`、`mise bootstrap files apply` 或 `mise bootstrap services apply` 时，即使该文件没有新的变更，也会执行操作。`mise bootstrap status` 和 `mise bootstrap plan` 会显示待处理的文件变更和通知将触发的重新加载和重启。
 
 ## 配置合并方式
 
@@ -265,6 +288,8 @@ mise bootstrap files apply --yes       # apply without prompting
 
 在 `status` 和 `apply` 中使用 `--prompt-secrets`，可提示输入缺失的[密钥输入](/bootstrap/secrets.html)，而不是直接失败。`mise bootstrap plan` 会按顺序先创建受管理的父目录，再创建文件；删除时则先移除子项，再移除父目录。
 
+<a id="how-mise-applies-changes"></a>
+
 ## mise 如何应用更改
 
 mise 会比较内容、类型、权限模式、所有者和用户组，只更改不一致的项目。文件会先写入目标目录下的临时文件，再重命名覆盖目标，因此读取者不会看到只写入了一部分的文件。
@@ -285,8 +310,8 @@ mise 会比较内容、类型、权限模式、所有者和用户组，只更改
 | `id` | 文件 | 文件标记注释中的名称，不能含空白，需同时设置 `block` | |
 | `template`     | 文件        | `true` 表示将内容作为模板渲染                                                  | `false`                                                   |
 | `remove_empty` | 文件        | `true` 表示模板渲染结果为空时删除目标；需要设置 `template`                     | `false`                                                   |
-| `owner`        | 两者        | 用户名                                                                        | 不管理                                                    |
-| `group`        | 两者        | 用户组名称                                                                    | 不管理                                                    |
+| `owner` | 两者 | 用户名或数字 UID | 不管理 |
+| `group` | 两者 | 组名或数字 GID | 不管理 |
 | `mode`         | 两者        | 八进制字符串，例如 `"0640"`                                                  | 有内容的文件为 `"0644"`，目录为 `"0755"`               |
 | `permissions` | 两者 | 与 `[dotfiles]` 一样，它是 `mode` 的别名。二者任选其一 | |
 | `state`        | 两者        | `"present"` 或 `"absent"`                                                   | `"present"`                                              |
@@ -305,12 +330,13 @@ mise 会比较内容、类型、权限模式、所有者和用户组，只更改
 ## 故障排查
 
 | 问题                                                     | 处理方法                                                                                                                             |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | 应用操作因文件父目录不存在而失败                         | 在 `[bootstrap.directories]` 中声明父目录；参见[创建目录](#create-directories)                                                        |
 | 路径状态显示为 `unknown`                                 | 在 `mise bootstrap files status` 中查看原因。类型不符时设置 `replace = true`，或声明经过符号链接解析后的路径                         |
 | 需要 root 权限的更改在无终端时失败                       | 只有无需密码时，mise 才会在此处使用 `sudo`。请以 root 运行 mise、配置免密 `sudo`，或以交互方式应用                                   |
 | 状态中缺少某个条目                                       | 该条目的 `os` 选择器与当前机器不匹配                                                                                                  |
 | Windows 上的 Bootstrap 报错 "only supported on Unix"    | 在 Windows 机器加载的配置条目中添加 `os = "unix"`                                                                                    |
+| 钩子创建的账户提示「user '...' does not exist」 | 运行完整的 `mise bootstrap`，或将 `packages` 加入 `--only`，让钩子先执行；参见[所有者和所属组](#owners-and-groups) |
 
 ## 另请参阅
 

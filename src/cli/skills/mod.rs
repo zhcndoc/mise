@@ -1,14 +1,19 @@
 use eyre::Result;
 
+mod add;
 mod ls;
 mod sync;
+mod upgrade;
 
-/// List and link the agent skills that active tools ship
+/// Add, list and link agent skills
 ///
-/// A tool installed with the `packslip:` backend may declare an agent skill: a
-/// directory holding `SKILL.md` and whatever it references, in the Agent Skills
-/// format. mise knows which version of each tool is active here, so it can hand
-/// an agent the skill for exactly that version.
+/// An agent skill is a directory holding `SKILL.md` and whatever it references,
+/// in the Agent Skills format. A tool installed with the `packslip:` backend may
+/// ship one, and mise knows which version of each tool is active here, so it can
+/// hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
+/// declares others, from GitHub repositories.
+///
+/// `mise skills add` writes such an entry from a GitHub URL.
 ///
 /// With no subcommand, lists the skills (same as `mise skills ls`).
 /// See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
@@ -21,15 +26,19 @@ pub(crate) struct Skills {
 
 #[derive(Debug, usage_rs::Subcommands)]
 enum Commands {
+    Add(add::SkillsAdd),
     Ls(ls::SkillsLs),
     Sync(sync::SkillsSync),
+    Upgrade(upgrade::SkillsUpgrade),
 }
 
 impl Commands {
     async fn run(self) -> Result<()> {
         match self {
+            Self::Add(cmd) => cmd.run().await,
             Self::Ls(cmd) => cmd.run().await,
             Self::Sync(cmd) => cmd.run().await,
+            Self::Upgrade(cmd) => cmd.run().await,
         }
     }
 }

@@ -2,7 +2,7 @@
 name = "mise-brew-relocation"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.97"
 license = "MIT"
 description = "Homebrew bottle placeholder and binary relocation for mise"
 documentation = "https://docs.rs/mise-brew-relocation"
@@ -10,7 +10,8 @@ homepage = "https://mise.jdx.dev"
 repository = "https://github.com/jdx/mise"
 readme = "README.md"
 
-[dependencies]
+# The crate is `#![cfg(unix)]`, so its dependencies are unused on other targets.
+[target.'cfg(unix)'.dependencies]
 eyre = "0.6"
 log = "0.4"
 walkdir = "2"

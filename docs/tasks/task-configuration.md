@@ -44,7 +44,7 @@ The rest of the page covers [`[task_config]` options](#task-config-options),
 
 ### `run`
 
-- **类型**: `string | (string | { task: string, args?: string[], env?: { [key: string]: string } } | { tasks: string[] })[]`
+- **类型**：`string | (string | { task: string, args?: string[], env?: { [key]: string } } | { tasks: string[] } | { parallel: string[] })[]`
 
 要运行的命令。字符串表示运行一个脚本；数组中的条目按顺序运行，遇到第一个失败项时停止。
 
@@ -69,6 +69,18 @@ run = [
 ```
 
 这些步骤不是 [`depends`](#depends) 依赖边，因此 [`mise tasks deps`](/cli/tasks/deps.html) 不会显示它们。
+
+`{ parallel = [...] }` 可并行运行脚本，无需为每个脚本定义任务：
+
+```mise-toml
+[tasks.check]
+run = [
+  { parallel = ["cargo fmt --check", "cargo clippy"] },
+  { parallel = ["cargo test", "cargo doc"] },
+]
+```
+
+各脚本像任务自身的脚本一样运行：在任务的目录中，使用其 `env`、`tools`、`shell`、`secrets` 和 [`usage`](#usage) 值，以及它的 [`cache.sandbox`](/tasks/caching.html#cache-sandbox)。任务的 `sources` 检查和缓存条目也涵盖并行脚本。输出使用任务名加数字作为标签，例如 `[check#1]`。与 `{ tasks = [...] }` 一样，所有脚本结束后步骤才结束，其中一个脚本失败会停止其余脚本，[`jobs`](/configuration/settings.html#jobs) 限制同时运行的数量。传入 `--continue-on-error` 后会让其他脚本继续运行，全部完成后任务仍会报告失败。没有 `usage` 规范的任务会将参数追加到最后一个脚本中，不会追加到并行脚本中。
 
 任务可以使用 [`file`](#file) 代替 `run`，通过 [`extends`](#extends) 从模板继承 `run`，也可以只设置 `depends` 来组合其他任务。
 如果任务只需要 `run`，可以用一行定义，例如 `tasks.lint = "eslint ."` 或
@@ -404,9 +416,7 @@ run = "npm test"
 depends_post = ["stop-services"]
 ```
 
-只要当前任务已经启动，后置依赖会在任务成功或失败后运行。如果某个 `depends` 先失败，则不会运行后置依赖。后置依赖自身的依赖也会等待当前任务，
-因此整条清理链会在主要工作结束后运行。同一任务同时列在 `depends` 和 `depends_post` 中时，会分别在前后各运行一次。条目接受与 `depends` 相同的参数、
-环境变量和 `optional` 标志。
+只要任务已经启动，无论它成功还是失败，后置依赖任务都会运行。如果它的某个 `depends` 先失败，则会跳过这些后置依赖任务。后置依赖任务自己的依赖也会等待此任务，从而在主要工作完成后运行整个清理链。后置依赖任务自己的 `depends` 与其他依赖一样，任一失败都会跳过对应的后置依赖任务，其余后置依赖任务仍会运行。使用 `--continue-on-error` 时，即使依赖失败，后置依赖任务仍会像其他任务一样执行（见[任务失败时](/tasks/running-tasks.html#when-a-task-fails)）。同时列入 `depends` 和 `depends_post` 的任务会运行两次，在本任务之前和之后各运行一次。条目接受与 `depends` 相同的参数、环境变量和 `optional` 标志。
 
 ### `wait_for`
 
@@ -1060,6 +1070,8 @@ outputs = ["target/debug/mycli"]
 ```
 
 分组条目以定义它们的文件所在配置根目录为基准解析，即使任务设置了不同的 `dir` 也如此。直接写在任务 `sources` 中的条目仍以任务目录为基准。
+
+模板条目只有在任务的项目受信任后才能访问该任务的 `vars` 和 `env`。对于无需信任即可加载的任务，例如位于受信任的父级项目向下传递分组的子项目中，mise 会在没有这两个值的情况下渲染；需要它们的条目会按原样保留，因此列出任务时不会执行该任务定义的内容。
 
 ### `task_config.global_env` <Badge type="warning" text="experimental" /> {#task_config.global_env}
 

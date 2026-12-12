@@ -569,6 +569,7 @@ impl ToolRequest {
         };
         let project = !crate::config::is_global_config(path);
         record_safe_mode_credential_hosts(&self.options().opts, project);
+        crate::config::record_safe_mode_tool(self.ba(), project);
         // A tool key can be the URL itself (an `npm:` tarball, a `pipx:` git source).
         if project
             && let Some(url) = crate::backend::url_logins::tool_key_login_url(&self.ba().full())
@@ -891,14 +892,16 @@ impl ToolRequest {
         Ok(opts)
     }
 
-    /// Whether the tool's `os` option allows `platform`, for platforms other
-    /// than the current one (such as `mise lock` targets).
+    /// Whether the tool's `os` option and its registry entry's `os` list allow
+    /// `platform`, for platforms other than the current one (such as `mise lock`
+    /// targets).
     pub fn is_os_supported_on(&self, platform: &crate::platform::Platform) -> bool {
-        self.os().as_ref().is_none_or(|os_list| {
+        let allowed_by_option = self.os().as_ref().is_none_or(|os_list| {
             os_list.iter().any(|entry| {
                 crate::platform::os_selector_matches_target(entry, &platform.os, &platform.arch)
             })
-        })
+        });
+        allowed_by_option && self.ba().is_os_supported_on(&platform.os)
     }
 
     pub fn is_os_supported(&self) -> bool {
@@ -976,7 +979,7 @@ pub(crate) fn validate_resolved_version(s: &str) -> Result<()> {
 /// (`>=20 <21 || >=22`). A version that gets installed never holds them, nor URL syntax
 /// (`% # ?`), and plugin hooks put the install path into shell commands and the version into
 /// download URLs. A range that never resolved fails here instead of inside a plugin.
-pub(crate) fn validate_installable_version(s: &str) -> Result<()> {
+pub fn validate_installable_version(s: &str) -> Result<()> {
     validate_resolved_version(s)?;
     if let Some(c) = s.chars().find(|c| {
         c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '%' | '#' | '?')
@@ -1188,13 +1191,14 @@ pub(crate) async fn with_safe_mode_tool_scope<T>(
     }
     // Set either way: a project tool reached from a global tool's work (a dependency, say)
     // must not run in that tool's trusted scope.
-    let trusted = !crate::config::is_safe_mode_project_tool(ba);
+    let trusted = !crate::config::safe_mode_withholds_credentials(ba);
     mise_util::untrusted_hosts::with_tool_scope(trusted, future).await
 }
 
 /// Resolve a `path:` tool version request value against the config file's directory.
 ///
-/// - `~/` is expanded to `$HOME`
+/// - `~/` is expanded to the `~` directory (`MISE_TILDE_HOME`, else `$HOME`),
+///   as `ToolRequest::version` abbreviates it
 /// - a leading `./` is stripped
 /// - remaining relative paths are joined with `config_root(source)` when the
 ///   source is a file-based config; otherwise they fall back to the current
@@ -1203,7 +1207,7 @@ pub(crate) async fn with_safe_mode_tool_scope<T>(
 fn resolve_path(p: &str, source: &ToolSource) -> PathBuf {
     let p = Path::new(p);
     if let Ok(rest) = p.strip_prefix("~/") {
-        return dirs::HOME.join(rest);
+        return dirs::TILDE_HOME.join(rest);
     }
     if p.is_absolute() {
         return p.to_path_buf();

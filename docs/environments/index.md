@@ -422,11 +422,8 @@ SOPS 密钥变量是例外：mise 会从 `[env]` 中读取 `MISE_SOPS_AGE_KEY` �
 ## 已弃用语法 {#deprecated-syntax}
 
 | 已弃用语法                                                       | 替代写法     | 移除版本   |
-| --------------------------------------------------------------- | ------------ | ---------- |
-| `env.mise.*`                                                    | `env._.*`    | 2026.12.0  |
-| `_.file`、`_.path` 或 `_.source` 表中的 `value` 或 `values`       | `path`       | 2026.12.0  |
+| -------------------------------- | ------------ | ---------- |
 | 顶层 `env_file` 或 `dotenv`                                     | `env._.file` | 2027.4.0   |
 | 顶层 `env_path`                                                 | `env._.path` | 2027.4.0   |
 
-`value` 和 `values` 规则也适用于 `vars._` 下的指令，但不会影响普通变量表中的 `value`
-（例如 `SECRET = { value = "...", redact = true }`），也不会影响插件指令的选项。
+2026.12.0 移除了 `env.mise.*`（请使用 `env._.*`），以及 `_.file`、`_.path`、`_.source` 表中的 `value` 或 `values`（包括 `vars._` 下相应的表，请使用 `path`）。普通变量表中的 `value` 不受影响，例如 `SECRET = { value = "...", redact = true }`。

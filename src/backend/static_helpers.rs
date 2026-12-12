@@ -309,6 +309,15 @@ impl VerifiableError for eyre::Report {
         {
             return false;
         }
+        // GitHub's answer after mise-versions failed. The status is in the
+        // cause, and the message quotes mise-versions' failure and the tag,
+        // either of which may hold "404".
+        if self
+            .chain()
+            .any(|cause| cause.is::<mise_util::versions_host::GithubRetryFailed>())
+        {
+            return mise_util::versions_host::is_not_found(self);
+        }
         if self.to_string().contains("404") {
             return true;
         }
@@ -531,31 +540,44 @@ where
 /// Returns all possible aliases for the current platform (os, arch),
 /// with the preferred spelling first (macos/x64, linux/x64, etc).
 pub(crate) fn platform_aliases() -> Vec<(String, String)> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    let mut aliases = vec![];
+    os_arch_aliases(std::env::consts::OS, std::env::consts::ARCH)
+}
 
-    // OS aliases
-    let os_aliases = match os {
+/// The spellings an option key may give `os`, the preferred one first.
+fn os_aliases(os: &str) -> Vec<&str> {
+    match os {
         "macos" | "darwin" => vec!["macos", "darwin"],
-        "linux" => vec!["linux"],
-        "windows" => vec!["windows"],
         _ => vec![os],
-    };
+    }
+}
 
-    // Arch aliases
-    let arch_aliases = match arch {
-        "x86_64" | "amd64" => vec!["x64", "amd64", "x86_64"],
-        "aarch64" | "arm64" => vec!["arm64", "aarch64"],
+/// The spellings an option key may give `arch`, the preferred one first.
+fn arch_aliases(arch: &str) -> Vec<&str> {
+    match arch {
+        "x64" | "amd64" | "x86_64" => vec!["x64", "amd64", "x86_64"],
+        "arm64" | "aarch64" => vec!["arm64", "aarch64"],
         _ => vec![arch],
-    };
+    }
+}
 
-    for os in &os_aliases {
-        for arch in &arch_aliases {
+fn os_arch_aliases(os: &str, arch: &str) -> Vec<(String, String)> {
+    let mut aliases = vec![];
+    for os in os_aliases(os) {
+        for arch in arch_aliases(arch) {
             aliases.push((os.to_string(), arch.to_string()));
         }
     }
     aliases
+}
+
+/// The preferred spelling of `platform`, an `os-arch` key such as `darwin-amd64`
+/// (`macos-x64`). The platform option lookups try every spelling of a platform, so
+/// two keys with the same preferred spelling name the same platform.
+pub(crate) fn preferred_platform_spelling(platform: &str) -> String {
+    let Some((os, arch)) = platform.split_once('-') else {
+        return platform.to_string();
+    };
+    format!("{}-{}", os_aliases(os)[0], arch_aliases(arch)[0])
 }
 
 /// Looks up a value in ToolVersionOptions using nested platform key format.
@@ -582,6 +604,70 @@ pub(crate) fn lookup_platform_key(opts: &ToolVersionOptions, key_type: &str) -> 
 /// * `None` if not found
 pub(crate) fn lookup_with_fallback(opts: &ToolVersionOptions, key: &str) -> Option<String> {
     lookup_platform_key(opts, key).or_else(|| opts.get_string(key))
+}
+
+/// The `url` a download for this machine takes, and the `bin` named with it.
+pub(crate) struct PlatformDownload {
+    pub(crate) url: Option<String>,
+    pub(crate) bin: Option<String>,
+}
+
+/// The `url` and `bin` of this machine's download.
+///
+/// The `url` is the one [`lookup_with_fallback`] finds: that of the first spelling of this
+/// machine's platform (`macos-arm64`, then `darwin-arm64`, ...) that sets one, else the
+/// top-level `url`. The `bin` is [`platform_bin`] of the spelling that set the `url`. With no
+/// platform `url`, the `bin` is looked up by itself, as for an install whose artifact does not
+/// come from a `url`.
+pub(crate) fn platform_download(opts: &ToolVersionOptions) -> PlatformDownload {
+    for (os, arch) in platform_aliases() {
+        let platform = format!("{os}-{arch}");
+        if let Some(url) = platform_entry_string(opts, &platform, "url") {
+            return PlatformDownload {
+                url: Some(url),
+                bin: platform_bin(opts, &platform),
+            };
+        }
+    }
+    PlatformDownload {
+        url: opts.get_string("url"),
+        bin: lookup_with_fallback(opts, "bin"),
+    }
+}
+
+/// The `bin` a download for `platform`, the `os-arch` spelling whose `url` is downloaded, names
+/// its binary after: the `bin` of that spelling, else the first `bin` among the other spellings
+/// of the same platform (in the order [`lookup_platform_key`] tries them), else the top-level
+/// `bin`. The installer, a stub run and `generate tool-stub --lock` all read it here, so they
+/// agree on the binary's name.
+///
+/// A spelling's own `bin` comes first, so a spelling that sets only a `bin` does not name the
+/// binary of another spelling's archive that names its own. When the spelling with the `url`
+/// sets none, the first other spelling's `bin` is the one earlier releases installed under.
+pub(crate) fn platform_bin(opts: &ToolVersionOptions, platform: &str) -> Option<String> {
+    let (os, arch) = platform.split_once('-')?;
+    platform_entry_string(opts, platform, "bin")
+        .or_else(|| {
+            os_arch_aliases(os, arch)
+                .into_iter()
+                .find_map(|(os, arch)| platform_entry_string(opts, &format!("{os}-{arch}"), "bin"))
+        })
+        .or_else(|| opts.get_string("bin"))
+}
+
+/// `key` as `platform`, an `os-arch` key, sets it, under any of the spellings
+/// [`lookup_platform_key`] reads, in its order: `platforms.<os>-<arch>.<key>`, the flat
+/// `platforms_<os>_<arch>_<key>`, then the same under `platform`.
+pub(crate) fn platform_entry_string(
+    opts: &ToolVersionOptions,
+    platform: &str,
+    key: &str,
+) -> Option<String> {
+    let (os, arch) = platform.split_once('-')?;
+    ["platforms", "platform"].into_iter().find_map(|prefix| {
+        opts.get_nested_string(&format!("{prefix}.{os}-{arch}.{key}"))
+            .or_else(|| opts.get_string(&format!("{prefix}_{os}_{arch}_{key}")))
+    })
 }
 
 /// Looks up a raw option value with platform-specific fallback.
@@ -632,31 +718,7 @@ fn lookup_platform_value_for_aliases<T>(
 
 /// Returns all possible aliases for a given platform target (os, arch).
 fn target_platform_aliases(target: &PlatformTarget) -> Vec<(String, String)> {
-    let os = target.os_name();
-    let arch = target.arch_name();
-    let mut aliases = vec![];
-
-    // OS aliases
-    let os_aliases = match os {
-        "macos" | "darwin" => vec!["macos", "darwin"],
-        "linux" => vec!["linux"],
-        "windows" => vec!["windows"],
-        _ => vec![os],
-    };
-
-    // Arch aliases
-    let arch_aliases = match arch {
-        "x64" | "amd64" | "x86_64" => vec!["x64", "amd64", "x86_64"],
-        "arm64" | "aarch64" => vec!["arm64", "aarch64"],
-        _ => vec![arch],
-    };
-
-    for os in &os_aliases {
-        for arch in &arch_aliases {
-            aliases.push((os.to_string(), arch.to_string()));
-        }
-    }
-    aliases
+    os_arch_aliases(target.os_name(), target.arch_name())
 }
 
 /// Looks up a value in ToolVersionOptions for a specific target platform.
@@ -1025,7 +1087,7 @@ pub(crate) fn install_artifact(
 
     // `bin` historically accepts a path within the install directory (for
     // example `bin/tiny`), while rename_exe names a file in one search dir.
-    if let Some(name) = lookup_with_fallback(opts, "bin") {
+    if let Some(name) = platform_download(opts).bin {
         ensure_safe_relative_bin_path("bin", &name)?;
     }
     // Table-form rename_exe is not a scalar and is validated in apply_rename_exe.
@@ -1071,7 +1133,7 @@ pub(crate) fn install_artifact(
             } else {
                 bin_dir.join(decompressed_name)
             }
-        } else if let Some(bin_name) = lookup_with_fallback(opts, "bin") {
+        } else if let Some(bin_name) = platform_download(opts).bin {
             install_path.join(bin_name_for_download(decompressed_name, &bin_name))
         } else if let Some(rename_to) = rename_exe {
             install_path.join(rename_binary_name(decompressed_name, &rename_to))
@@ -1096,7 +1158,7 @@ pub(crate) fn install_artifact(
             let dest = bin_dir.join(dest_name);
             file::copy(file_path, &dest)?;
             file::make_executable(&dest)?;
-        } else if let Some(bin_name) = lookup_with_fallback(opts, "bin") {
+        } else if let Some(bin_name) = platform_download(opts).bin {
             // If bin is specified, rename the file to this name
             let original_name = file_path.file_name().unwrap().to_string_lossy();
             let dest = install_path.join(bin_name_for_download(&original_name, &bin_name));
@@ -1148,7 +1210,7 @@ pub(crate) fn install_artifact(
 
         // Handle bin= option for archives (renames executable to specified name)
         // bin= values are relative to install_path, so always use install_path or explicit bin_path
-        if let Some(bin_name) = lookup_with_fallback(opts, "bin") {
+        if let Some(bin_name) = platform_download(opts).bin {
             let search_dir = explicit_bin_path.as_deref().unwrap_or(&install_path);
             make_configured_bin_executable(search_dir, &bin_name)?;
             rename_executable_in_dir(search_dir, &bin_name, Some(tool_name))?;
@@ -1204,7 +1266,7 @@ fn archive_bin_search_dir(install_path: &Path, explicit_bin_path: Option<&Path>)
 /// already names it.
 fn may_clean_archive_binary(layout: ArchiveLayout, opts: &ToolVersionOptions) -> bool {
     layout == ArchiveLayout::Guessed
-        && lookup_with_fallback(opts, "bin").is_none()
+        && platform_download(opts).bin.is_none()
         && lookup_value_with_fallback(opts, "rename_exe").is_none()
 }
 
@@ -4072,6 +4134,37 @@ bin = "tool.exe"
         file::make_executable(macos.join("tool")).unwrap();
         rename_executable_in_dir(&app, "mytool", Some("tool")).unwrap();
         assert!(app.join("mytool").is_file());
+    }
+
+    /// With mise-versions failing, GitHub's 404 for one spelling of a tag
+    /// must still let the next spelling be tried.
+    #[tokio::test]
+    async fn test_github_404_after_mirror_failure_tries_the_next_tag() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/missing")
+            .with_status(404)
+            .create_async()
+            .await;
+        let url = format!("{}/missing", server.url());
+
+        let tag = try_release_tags("0.3.2", None, None, None, None, async |tag| {
+            if tag != "v0.3.2" {
+                return Ok(tag);
+            }
+            let github = reqwest::get(&url).await?.error_for_status().unwrap_err();
+            let mirror = eyre::eyre!("HTTP status server error (502 Bad Gateway)");
+            Err(eyre::Report::from(
+                mise_util::versions_host::GithubRetryFailed::new(
+                    "GitHub release o/r@v0.3.2",
+                    &mirror,
+                    github.into(),
+                ),
+            ))
+        })
+        .await
+        .unwrap();
+        assert_eq!(tag, "0.3.2");
     }
 
     #[test]

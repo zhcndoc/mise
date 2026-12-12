@@ -26,9 +26,11 @@ Reuse an existing age identity, or create one:
 
 ```sh
 mkdir -p ~/.config/mise
-mise exec -- age-keygen -o ~/.config/mise/age.txt
+mise exec -- age-keygen -pq=false -o ~/.config/mise/age.txt
 # Public key: age1...
 ```
+
+`-pq=false` 生成传统 X25519 密钥，这是 mise 内置解密支持的类型。从 age 1.4 起，`age-keygen` 默认生成后量子密钥（`age1pq1...`）；如需使用这类密钥，请通过 `sops` CLI 解密（见[选择解密方式](#choose-a-decryption-method)）。
 
 Keep `age.txt` outside the repository.
 
@@ -84,6 +86,8 @@ install the `sops` CLI, sign in to the provider, and set
 
 The `sops` CLI cannot read TOML. With `sops.rops = false`, use `.env.json` or
 `.env.yaml`; an encrypted `.env.toml` fails with an error.
+
+内置解密仅支持传统的 X25519 age 接收方（`age1...`）。如果文件是为后量子接收方（`age1pq1...`，由 age 1.4 起的 `age-keygen` 生成）加密的，就会失败并指出该接收方；设置 `sops.rops = false` 可通过 `sops` CLI 解密。
 
 By default, mise stops with an error when it cannot decrypt a file, for example
 when no key is found, the key is wrong, or the `sops` CLI is missing. Set

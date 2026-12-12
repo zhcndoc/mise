@@ -65,9 +65,13 @@ const guides: Record<string, [string, string]> = {
   "bootstrap accounts": ["Linux 用户和用户组", "/bootstrap/accounts.html"],
   "bootstrap compose": ["Docker Compose 项目", "/bootstrap/compose.html"],
   "bootstrap files": ["系统文件和目录", "/bootstrap/files.html"],
-  "bootstrap firewall": ["Linux 防火墙", "/bootstrap/firewall.html"],
+  "bootstrap firewall": ["主机防火墙", "/bootstrap/firewall.html"],
   "bootstrap linux": ["systemd 用户单元", "/bootstrap/systemd.html"],
   "bootstrap macos": ["macOS 默认设置", "/bootstrap/macos-defaults.html"],
+  "bootstrap macos command-line-tools": [
+    "Xcode Command Line Tools",
+    "/bootstrap/command-line-tools.html",
+  ],
   "bootstrap macos launchd-agents": ["LaunchAgents", "/bootstrap/launchd.html"],
   "bootstrap mise-shell-activate": [
     "Shell 激活和登录 Shell",
@@ -118,6 +122,7 @@ const guides: Record<string, [string, string]> = {
     "项目本地任务入口",
     "/tips-and-tricks.html#bootstrap-script",
   ],
+  "bootstrap pull": ["拉取模式", "/bootstrap/pull.html"],
   "bootstrap remote": ["远程主机", "/bootstrap/remote.html"],
   "bootstrap repos": ["Git 仓库", "/bootstrap/repos.html"],
   "bootstrap secrets": ["机密输入", "/bootstrap/secrets.html"],

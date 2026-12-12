@@ -101,7 +101,7 @@ To supply one, see
 
 在 `[tools]` 中该工具的条目下设置以下选项。所有后端通用的选项（例如 `install_env` 和 `depends`）请参阅[工具选项](/dev-tools/tool-options.html)。
 
-### `symlink_bins`
+### `symlink_bins` {#symlink-bins}
 
 有些工具会打包你不希望出现在 `PATH` 中的可执行文件。例如，`aws-cli` 会附带 Python，可能会覆盖你原本要使用的 Python。设置 `symlink_bins = true` 后，mise 会创建 `.mise-bins` 目录，只链接该软件包自带的可执行文件，并将此目录加入 `PATH`，而不是将安装目录中的所有可执行文件都加入：
 
@@ -113,6 +113,26 @@ To supply one, see
 注册表中的 `aws-cli` 短名称已默认启用此选项。mise 会链接配方 `files` 字段列出的可执行文件（aws-cli 对应 `aws` 和 `aws_completer`）；如果配方没有列出文件，则链接软件包的主可执行文件。
 
 在 Windows 上，`.mise-bins` 中的条目是文件副本。程序在可执行文件旁边查找 DLL 或数据时，本会到 `.mise-bins` 中查找。因此，`mise x` 和通过它运行的 shims 会启动实际安装的文件。shell 自行从 `PATH` 找到副本时（例如使用 `mise activate` 时）仍会运行副本。每个副本都会记录安装时的来源文件。如果 `mise x` 仍运行副本，请用 `mise install --force` 重新安装工具。
+
+### `rename_exe`
+
+在 `PATH` 上通过另一个名称提供软件包的可执行文件。配方的 `files` 字段决定可执行文件的名称，而有些工具需要改名，例如两个包会安装同名的可执行文件。要在 `PATH` 上以 `helm3` 的名称保留 Helm 3：
+
+```toml
+[tools]
+"aqua:helm/helm" = { version = "3", rename_exe = "helm3" }
+```
+
+字符串会重命名软件包唯一的可执行文件。对于有多个可执行文件的软件包，请用表将可执行文件名称或 `kubectl-*` 一类的通配符模式映射到新名称。未列出的可执行文件会保留原名：
+
+```toml
+[tools]
+"aqua:example/tools" = { version = "latest", rename_exe = { "tool-cli" = "tool" } }
+```
+
+新名称必须是纯文件名。在 Windows 上，名称带不带 `.exe` 均可匹配，新名称会保留扩展名。两个可执行文件可以交换名称，但如果它们最终名称相同（不区分大小写），或者软件包已存在一个使用新名称的文件，安装就会失败。
+
+旧名称通常会从 `PATH` 消失。如果软件包中的其他内容仍会使用旧文件，mise 会保留它并将新名称链接到该文件，例如配方的 `files` 中还有其他条目、归档包含指向它的符号链接，或 Java 启动器会运行某个 `.jar`。`PATH` 中会保留旧文件，除非设置了 [`symlink_bins`](#symlink-bins)。要将变更后的 `rename_exe` 应用于已安装版本，请运行 `mise install --force`。
 
 ### `vars`
 

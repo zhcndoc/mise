@@ -88,6 +88,29 @@ branch = "main"
 "~/src/large" = { url = "git@github.com:example/large.git", filter = "blob:none", depth = 1 }
 ```
 
+## 可选仓库 {#optional}
+
+默认情况下，Git 无法克隆或更新某个仓库时会停止运行，[dotfiles](/dotfiles.html) 等后续步骤也不会执行。如果暂时可能无法访问某个仓库，请设置 `optional = true`。Git 操作失败时，mise 会发出警告，保留仓库原状并继续运行，下次再试。
+
+这适合刚设置的新机器，例如需要手动登录 1Password 并开启其 SSH 代理后，Git 才能访问私有仓库：
+
+```toml
+[bootstrap.ssh.config."*"]
+identity_agent = "1password"
+
+[bootstrap.repos]
+"~/src/dotfiles" = { url = "https://github.com/example/dotfiles.git" }
+"~/src/private" = { url = "git@github.com:example/private.git", optional = true }
+```
+
+[`[bootstrap.ssh]`](/bootstrap/ssh.html) 在处理仓库前执行，因此 mise 克隆时，`IdentityAgent` 行已经写入 `~/.ssh/config`。如果 dotfiles 的源文件位于从未成功克隆的仓库中，仍会失败，因为源文件还不存在。
+
+更新现有检出时，如果切换提交或拉取失败，mise 会将检出恢复到原来的分支和提交，让 dotfiles 能从之前使用的文件应用。恢复不涵盖 Git 忽略的文件：检出新引用可能覆盖这类文件，恢复操作无法找回它们。如果恢复失败，或者原检出尚无提交而无法恢复，运行就会停止。
+
+`optional` 只涵盖 Git 操作失败。检出存在本地改动，或者其 origin 指向不同的仓库，仍会使运行停止。
+
+克隆中途失败时，例如子模块操作失败或无法检出 `ref` 指定的提交，可能留下一份看起来已经是最新的检出。mise 会将其标记为未完成，状态显示为 `differs`，下次 `apply` 或 `update` 会完成它：如果指定了 `ref`，会像处理其他检出一样先获取再更新到 `ref`，然后初始化子模块。未指定 `ref` 时，`apply` 不获取内容，而 `update` 会像平时一样先获取再快进。两步都成功后才会清除标记。如果克隆成功却无法检出 `ref` 指定的提交，即使是可选仓库也会停止运行，因为检出仍位于远程默认分支，后续步骤不得将其用作 `ref`。同理，如果后续运行仍无法将未完成的克隆更新到 `ref`，例如处于离线状态，也会停止运行。可选仓库的其他失败才会在警告后继续。
+
 ## 选择引用版本 {#choose-apply-or-update}
 
 `apply` 和 [`mise bootstrap repos update`](/cli/bootstrap/repos/update.html) 对现有检出项的操作

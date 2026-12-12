@@ -80,6 +80,8 @@ disable = ["npm"]
 
 只有在提供程序成功运行后，mise 才会开始检查可选输出是否被删除。这让默认将依赖安装到项目目录之外的包管理器也能正常使用。`pip` 提供程序不会创建或选择虚拟环境；如果希望 pip 将依赖安装到 `.venv`，请先配置 [Python 虚拟环境激活](/lang/python.html#automatic-virtualenv-activation)。
 
+`bundler` 提供程序还会跟踪其环境实际采用的 `ruby`。Gem（尤其是 `vendor/bundle/ruby/<ABI>/` 中随项目管理的 Gem）属于某个 Ruby 版本，所以项目通过 `mise.toml`、`.tool-versions`、`.ruby-version` 或 `MISE_RUBY_VERSION` 切换 Ruby 时，即使 `Gemfile.lock` 未更改，`bundler` 也会被视为过期。
+
 默认命令执行普通安装，不一定会严格使用锁文件。若要求 npm 根据锁文件执行干净安装，请覆盖 `run`：
 
 ```toml
@@ -190,6 +192,8 @@ mise exec --no-deps -- npm test
 ```text
 mise WARN  deps: npm (package-lock.json changed); run `mise deps`
 ```
+
+mise 会在进入目录时检查，也会在这些提供程序的 `sources` 变更后的下一个提示符出现时再次检查，例如执行 `git pull` 之后。
 
 要关闭此警告，请将 [`status.show_deps_stale`](/configuration/settings.html#status.show_deps_stale) 设为 `false`：
 

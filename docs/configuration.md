@@ -168,7 +168,7 @@ ln -s ~/src/dotfiles/git ~/.config/mise/conf.d/git-tools
 
 mise 在该目录中只读取 `mise.toml`、`mise.local.toml`、`mise.<env>.toml` 和 `mise.<env>.local.toml`，不会递归搜索子目录。目录名称以 `.` 开头时会被忽略。显式[配置环境](/configuration/environments.html)和[平台环境](/configuration/environments.html#platform-environments)对应的 `mise.<env>.toml` 文件都会加载，且不受 `env_conf_d` 迁移影响。
 
-目录片段会在同一 `conf.d` 目录中的单文件片段之后、所在目录自身的配置（例如 `config.toml`）之前，按目录名称的字母顺序加载。目录中的环境文件会占据与 `conf.d/<name>.<env>.toml` 和 `conf.d/<name>.<env>.local.toml` 相同的加载位置。某目录的 `mise.local.toml` 会在所在目录的 `config.local.toml` 前加载：按照[环境文件顺序](/configuration/environments.html#file-names-and-precedence)，它会覆盖该目录片段和所在目录中的 `.<env>.toml` 文件，但不会覆盖 `.<env>.local.toml` 文件。项目目录片段中声明的工具会共用项目锁文件。
+目录形式的片段在同一 `conf.d` 的单文件片段之后加载，按目录名的字母顺序排列，早于该目录自己的配置（例如 `config.toml`）。其环境文件的加载位置与 `conf.d/<name>.<env>.toml` 和 `conf.d/<name>.<env>.local.toml` 相同。目录片段的 `mise.local.toml` 紧挨着该目录自身的 `config.local.toml`，且先于后者加载：根据[环境文件顺序](/configuration/environments.html#file-names-and-precedence)，它会覆盖片段及所在目录中的 `.<env>.toml`，但不会覆盖其中的 `.<env>.local.toml`。启用 [`env_conf_d`](/configuration/environments.html#conf-d-environments) 时，单文件 `conf.d/<name>.local.toml` 片段在同一阶段加载，先于目录片段的 `mise.local.toml`。项目目录片段中声明的工具与项目共用一个锁文件。
 
 对于任务，每个目录都是独立根目录。该目录的 `[task_config]` 只适用于其中定义的任务；`task_config.includes = ["tasks"]` 会从目录的 `tasks/` 中加载文件任务，但不会替换外围配置的默认任务目录，例如 `~/.config/mise/tasks`。外围配置使用 `cascade = true` 设置的 `[task_config]` 值仍会生效，`includes` 除外。如果该目录和其他配置定义了同名任务，则采用优先级更高文件中的任务；如果某任务只在默认任务目录（例如 `.mise/tasks`）中找到，则配置文件中定义的同名任务优先。详见[任务发现与优先级](/tasks/task-discovery.html)。
 
@@ -358,7 +358,7 @@ env = ["development"]
 A file overrides only the keys it sets; the others keep their inherited values.
 `env` 会替换继承的列表，`env = []` 会清空该列表，但有一个例外：从当前目录查找的文件无法移除 `~/.config/mise/miserc.local.toml`、`~/.config/mise/miserc.toml` 或 `/etc/mise/miserc.toml` 选择的环境。这些名称会按各自原有顺序保留在列表中，并排在项目环境之前，因此项目无法关闭从全局环境加载的基线设置，例如 `paranoid = true`。项目的 `env_conf_d` 同样只对项目目录生效：`~/.config/mise/conf.d` 和 `/etc/mise/conf.d` 中的片段仍遵循全局和系统配置。`-E` 标志以及 `MISE_ENV`、`MISE_ENV_CONF_D` 等环境变量会覆盖所有 `.miserc.toml` 文件。
 
-从当前目录找到的文件通过 `env`、`env_sets` 或 `auto_env` 添加或开启的环境只会选择项目文件。`~/.config/mise` 和 `/etc/mise` 中的文件（例如 `config.ci.toml`）遵循全局和系统的 `miserc.toml`、`-E`、`MISE_ENV` 及 `MISE_AUTO_ENV`。这些文件无需授予信任，并且可以设置 `yes` 或 `paranoid`，因此项目无法决定是否加载其中任何一个。
+从当前目录找到的配置文件通过 `env`、`env_sets` 或 `auto_env` 选择环境时，除了项目自己的文件，也会加载 `~/.config/mise` 和 `/etc/mise` 中符合条件的文件，例如 `config.ci.toml`。项目可以启用 `auto_env`，但无法关闭全局或系统 `miserc.toml` 中设置的 `auto_env = true`。
 
 另一个例外是 `ignored_config_paths`。从当前目录找到的文件只能在从全局、系统和父目录文件继承的列表中追加条目。因此，被忽略路径下的检出目录不能通过 `ignored_config_paths = []` 恢复加载自身。全局和系统文件的列表仍会互相覆盖，`MISE_IGNORED_CONFIG_PATHS` 会覆盖所有列表。
 
@@ -500,6 +500,8 @@ node = "https://github.com/my-org/mise-node.git#v1.2.0" # 分支、标签或完�
 固定到某个提交的引用必须使用完整 SHA；mise 会拒绝缩写 SHA，因为无法从远程仓库获取它们。
 `asdf:`、`vfox:` 或 `vfox-backend:` 等插件类型前缀是可选的。省略前缀时，mise 会克隆插件并根据其文件检测类型。
 
+多个配置文件声明同一插件时，以最接近项目的文件为准，因此项目条目会覆盖全局条目。即使只有一个键带类型前缀，规则也相同。
+
 条目只对新安装生效。如果已安装的插件与条目不再匹配（例如 URL 不同，或当前检出的引用不符），
 `mise install`、`mise plugins install` 和 `mise doctor` 会发出警告。运行
 `mise plugins install --force <name>` 可按 `[plugins]` 中的声明重新安装。若只想从 URL 安装一次而不与项目共享，
@@ -516,8 +518,12 @@ example = "./plugins/mise-example"
 mise 会像 [`mise plugins link`](/cli/plugins/link.html) 一样，将本地插件符号链接到插件目录，因此源文件变更会立即生效。
 `file://` URL 表示 Git 仓库，mise 会克隆它。
 
-`[plugins]` 取代了已弃用的 `shorthands_file` 设置（`MISE_SHORTHANDS_FILE`）：请将其中的
-`shortname = "backend-or-url"` 条目移到这里。
+`[plugins]` 取代了在 2026.12.0 移除的 `shorthands_file` 设置（`MISE_SHORTHANDS_FILE`）：请将其中的 `shortname = "backend-or-url"` 行移至此处。如果值以插件类型起头，请将该类型移到键中。已签名的 packslip 来源则从值中去掉 `vfox:`，所以 `foo = "vfox:packslip:github.com/example/tool"` 变为：
+
+```toml
+[plugins]
+"vfox:foo" = "packslip:github.com/example/tool"
+```
 
 ### `include` {#include}
 

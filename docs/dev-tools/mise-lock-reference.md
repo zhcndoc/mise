@@ -71,6 +71,7 @@ url = "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"
 | `[conda-packages.<platform>]` | 按频道区分键的 Conda 依赖包，每项包含 `url` 和 `checksum`。平台条目通过 `conda_deps` 引用它们 |
 | `[package-pins]` | 按后端为键，记录 npm 包在各条目都未指定仓库后仍固定的[源仓库](#npm-package-provenance) |
 | `[[tools.<name>]]`            | 某个工具锁定的一个版本                                                                                                              |
+| `[[skills.<name>]]` | [已声明技能](/dev-tools/packslip-resources.html#locking-declared-skills)锁定的提交和内容 |
 
 `[conda-packages]` 的键由不带扩展名的软件包文件名、`@` 和提供该包的频道子目录的哈希构成，例如 `zlib-1.3.1-hb9d3cd8_2@<hash>`。文件名只在同一频道内唯一，来自不同频道的工具共享这一节。只有工具所属频道中的软件包才会读取仅使用文件名的键。如果条目的 URL 位于工具所属频道之外，或键指定的频道与 URL 不一致，mise 会拒绝该条目，`mise lock` 会重新解析此类工具。
 
@@ -86,8 +87,9 @@ url = "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"
 | 3                  | `repository_ids` for packslip tools                                                  |
 | 4                  | `provenance`：npm 工具的[来源仓库](#npm-package-provenance) |
 | 5 | `[package-pins]`，在 npm 包中带固定来源的条目被移除后保留固定来源 |
+| 6 | `[[skills.<name>]]`，用于固定[已声明技能](#declared-skills) |
 
-新锁文件使用格式版本 5。常规更新会保留已有锁文件的格式版本，以便使用较旧 mise 的成员仍能读取。低于版本 3 的锁文件不保存 packslip 仓库 ID，低于版本 4 的不保存 npm 源仓库，低于版本 5 的会在清理 npm 包所有带固定来源的条目后丢失固定来源。发行版提供这些信息时，mise 会发出警告。mise 也会拒绝读取比自身支持格式更新的锁文件。
+新锁文件使用版本 5。仅记录了[已声明技能](#declared-skills)的锁文件才使用版本 6：记录一项技能时会将版本 5 升为 6，移除最后一项时会降回 5。日常更新时，其余锁文件会保留现有版本，以便使用较旧 mise 的同事仍能读取。早于版本 3 的锁文件不含 packslip 仓库 ID，早于版本 4 的不含 npm 源仓库，早于版本 5 的锁文件在清理已固定条目时会丢失 npm 包的固定信息；发行版提供这些信息时，mise 会发出警告。早于锁文件格式的 mise 会拒绝读取该文件。
 
 运行 `mise lock --upgrade` 将锁文件迁移到最新格式。它会处理配置中的全部工具，不能同时传入工具参数。使用旧格式时，`mise lock` 会发出警告。其他支持锁文件的命令会在新格式发布六个月后开始提示。版本 0 为 2027 年 2 月 23 日后，版本 1 为 2027 年 3 月 13 日后，版本 2 为 2027 年 3 月 27 日后，版本 3 为 2027 年 5 月 3 日后，版本 4 为 2027 年 5 月 28 日后。
 
@@ -209,6 +211,22 @@ backend = "npm:example"
 只要存在这条记录，没有自身条目的版本就没有用于核对的仓库，安装会像锁定前一样失败。请求不会解析到这条记录。要解决冲突，请修正过时的固定来源并删除记录。软件包的条目全部移除后，mise 也会自动删除该记录。
 
 较旧的锁文件无法保存该记录。这时 `mise lock` 会保留软件包的现有条目并发出警告，直到移除过时的固定来源或通过 `mise lock --upgrade` 升级锁文件。如果锁定操作不会替换该软件包的任何条目，例如只锁定其他工具，则无需记录。
+
+## 已声明技能 {#declared-skills}
+
+每个 `[[skills.<name>]]` 条目固定一项[已声明技能](/dev-tools/packslip-resources.html#locking-declared-skills)：
+
+| Field                  | Meaning                                                                                                                                                                                                   |
+| ---------- | ------------------------------------------------------------ |
+| `source` | 配置中指定的仓库 |
+| `path` | 仓库中的技能目录 |
+| `ref` | 配置中的 `ref`；使用默认分支时省略 |
+| `version` | 配置中的 `version`，用于跟踪发行版的技能 |
+| `tag` | `version` 选中的发行版标签 |
+| `commit` | mise 获取的提交 |
+| `checksum` | mise 获取的文件名及内容的摘要 |
+
+只有声明的 `source`、`path`、`ref` 和 `version` 与条目一致时，才会读取该条目。如果[单体仓库](/dev-tools/mise-lock.html#monorepos)的子项目对同一名称有不同声明，该名称可以有多个条目。
 
 ## Platform keys
 

@@ -25,14 +25,16 @@ use std::sync::Arc;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use crate::options::ManagerPackageOptions;
+use caveats::Caveats;
 use eyre::Result;
 use mise_settings::Settings;
 use mise_ui::multi_progress_report::MultiProgressReport;
-use mise_ui::progress_report::{ProgressIcon, SingleReport};
+use mise_ui::progress_report::{ProgressIcon, QuietReport, SingleReport};
 
 mod api;
 mod bulk;
 mod cask;
+mod caveats;
 // For the test harness, which checks a test home as the cask walk would.
 #[cfg(all(test, unix))]
 pub(crate) use cask::current_process_groups;
@@ -54,6 +56,7 @@ pub use api::failed_formula_name;
 pub use cask::paths::package_app_dir;
 pub use cask::{
     BrewCaskManager, apply_cask_prune_plan, cask_formula_dependencies, cask_prune_plan,
+    plan_cask_zap,
 };
 pub use maintenance::{apply_prune_plan, default_tap_url, linked_formulae, prune_plan};
 
@@ -164,12 +167,47 @@ impl BrewManager {
         Ok(repaired)
     }
 
+    /// Pour core and tapped formulae, then remove the versions they replaced.
+    /// If either group fails, the old versions stay to fall back on.
+    async fn pour_all(
+        &self,
+        pkgs: &[PackageRequest],
+        opts: &InstallOpts,
+        tap_urls: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut poured = vec![];
+        // printed when this returns, below everything else
+        let caveats = Caveats::default();
+        let (tapped, core) = self.split_tapped(pkgs);
+        if !core.is_empty() {
+            let core = core
+                .into_iter()
+                .map(normalize_core_request)
+                .collect::<Vec<_>>();
+            self.install_via_pour(&core, opts, tap_urls, &mut poured, &caveats)
+                .await?;
+        }
+        if !tapped.is_empty() {
+            let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
+            self.install_via_pour(&tapped, opts, tap_urls, &mut poured, &caveats)
+                .await?;
+        }
+        // only once every dependent is in place, and after ld.so has moved
+        // waits for the commit lock and walks the prefix
+        mise_util::file::run_blocking(|| {
+            maintenance::remove_superseded_kegs(&poured, &QuietReport::new())
+        });
+        Ok(())
+    }
+
     /// Prefetch bottles concurrently, then install the closure in dependency order.
     async fn install_via_pour(
         &self,
         pkgs: &[PackageRequest],
         opts: &InstallOpts,
         tap_urls: &BTreeMap<String, String>,
+        poured: &mut Vec<(String, Option<String>)>,
+        caveats: &Caveats,
     ) -> Result<()> {
         // bottles only exist for a formula's current version — versioning is
         // expressed in the formula name itself (postgresql@17); the CLI
@@ -181,7 +219,13 @@ impl BrewManager {
             );
         }
         let roots: Vec<String> = pkgs.iter().map(|p| p.name.clone()).collect();
-        let closure = resolve::resolve_closure_with_taps(pkgs, tap_urls, !opts.dry_run).await?;
+        let closure = resolve::resolve_closure_with_taps(
+            pkgs,
+            tap_urls,
+            !opts.dry_run,
+            resolve::ClosurePurpose::Install,
+        )
+        .await?;
         for rf in &closure {
             if rf.on_request
                 && !roots.contains(&rf.formula.name)
@@ -273,6 +317,11 @@ impl BrewManager {
             .iter()
             .map(|rf| rf.formula.pkg_version())
             .collect::<Result<Vec<_>>>()?;
+        // what each formula's `opt` points to before the pour replaces it
+        let previous: Vec<_> = to_pour
+            .iter()
+            .map(|rf| pour::linked_version(&rf.formula.name))
+            .collect();
         // Keep one report for both phases so every concurrent transfer has
         // independent progress, then the same row advances through pouring.
         let reports = to_pour
@@ -410,6 +459,19 @@ impl BrewManager {
             };
             pr.finish_with_message(version);
             completed.insert(index);
+            caveats.add(
+                format!("brew:{}", rf.formula.name),
+                rf.formula.caveats_for(tag::cask_variation_tag().as_deref()),
+                None,
+            );
+            if !maintenance::cleanup_excluded(&rf.formula) {
+                // marked at once, so that nothing failing from here on can
+                // make a later pour forget the old keg
+                if let Some(previous) = &previous[index] {
+                    maintenance::mark_replaced_keg(&rf.formula.name, previous);
+                }
+                poured.push((rf.formula.name.clone(), previous[index].clone()));
+            }
             mpr.footer_inc(1);
             // A bottle may have failed while this source build was already
             // running. Let that in-flight build finish, but do not start any
@@ -517,19 +579,7 @@ impl SystemPackageManager for BrewManager {
             .filter(|request| !repaired.contains(request))
             .cloned()
             .collect::<Vec<_>>();
-        let (tapped, core) = self.split_tapped(&remaining);
-        if !core.is_empty() {
-            let core = core
-                .into_iter()
-                .map(normalize_core_request)
-                .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts, tap_urls).await?;
-        }
-        if !tapped.is_empty() {
-            let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts, tap_urls).await?;
-        }
-        Ok(())
+        self.pour_all(&remaining, opts, tap_urls).await
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -551,19 +601,7 @@ impl SystemPackageManager for BrewManager {
             .filter(|request| request.version.is_none() || !repaired.contains(request))
             .cloned()
             .collect::<Vec<_>>();
-        let (tapped, core) = self.split_tapped(&remaining);
-        if !core.is_empty() {
-            let core = core
-                .into_iter()
-                .map(normalize_core_request)
-                .collect::<Vec<_>>();
-            self.install_via_pour(&core, opts, tap_urls).await?;
-        }
-        if !tapped.is_empty() {
-            let tapped = tapped.into_iter().cloned().collect::<Vec<_>>();
-            self.install_via_pour(&tapped, opts, tap_urls).await?;
-        }
-        Ok(())
+        self.pour_all(&remaining, opts, tap_urls).await
     }
 }
 

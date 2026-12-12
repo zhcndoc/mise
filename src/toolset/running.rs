@@ -391,21 +391,71 @@ mod tests {
         panic!("{cmd:?} stayed busy");
     }
 
-    fn system_sleep() -> PathBuf {
-        ["/usr/bin/sleep", "/bin/sleep"]
+    /// Puts a `sleep` program at `dest`. The file keeps the name `sleep`
+    /// because multi-call coreutils and busybox pick the program to run from it.
+    #[cfg(target_os = "linux")]
+    fn put_sleep(dest: &Path) {
+        let system = ["/usr/bin/sleep", "/bin/sleep"]
             .into_iter()
-            .map(PathBuf::from)
+            .map(Path::new)
             .find(|p| p.exists())
-            .expect("sleep binary")
+            .expect("sleep binary");
+        std::fs::copy(system, dest).unwrap();
     }
 
-    /// Copies sleep into `install`. The copy keeps its name because multi-call
-    /// coreutils and busybox pick the program to run from it.
+    /// Compiles a `sleep` program to `dest`.
+    ///
+    /// A copy of `/bin/sleep` will not do on macOS. It is a platform binary
+    /// with launch constraints, so the copy is killed when it starts, and
+    /// syspolicyd then examines the copy in the background. Once the test has
+    /// removed its temporary directory, that examination crashes syspolicyd,
+    /// and while launchd holds off restarting it, every newly written
+    /// executable on the machine waits. The CI Macs ended up with syspolicyd
+    /// in a crash loop and new scripts stalling for 30 seconds or more. A
+    /// program compiled here is an ordinary ad-hoc signed binary, which runs.
+    #[cfg(target_os = "macos")]
+    fn put_sleep(dest: &Path) {
+        use std::io::Write;
+        const SOURCE: &str = "#include <stdlib.h>\n#include <unistd.h>\n\
+            int main(int argc, char **argv) { sleep(argc > 1 ? atoi(argv[1]) : 30); return 0; }\n";
+        let mut cc = Command::new("cc")
+            .args(["-x", "c", "-o"])
+            .arg(dest)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("cc, from the Xcode Command Line Tools");
+        cc.stdin
+            .take()
+            .unwrap()
+            .write_all(SOURCE.as_bytes())
+            .unwrap();
+        assert!(cc.wait().unwrap().success(), "cc failed to build sleep");
+    }
+
+    /// A temporary directory for a test that runs a compiled program from it.
+    ///
+    /// On macOS it is left in place when the test ends. The first run of a
+    /// new executable makes syspolicyd examine the file in the background,
+    /// and an examination that finds the file gone crashes syspolicyd. While
+    /// launchd holds off restarting it, every newly written executable on the
+    /// machine waits, and on the CI Macs the crashes repeated until new
+    /// scripts stalled for 30 seconds or more. The directories stay in the
+    /// temporary directory, where the system (or the CI host) removes them
+    /// later.
+    fn binary_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .disable_cleanup(cfg!(target_os = "macos"))
+            .tempdir()
+            .unwrap()
+    }
+
+    /// Puts sleep into `install`'s `bin` directory.
     fn install_with_sleep(install: &Path) -> PathBuf {
         let bin = install.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let sleep = bin.join("sleep");
-        std::fs::copy(system_sleep(), &sleep).unwrap();
+        put_sleep(&sleep);
         sleep
     }
 
@@ -487,7 +537,7 @@ mod tests {
 
     #[test]
     fn finds_a_process_by_its_executable() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binary_tempdir();
         let install = tmp.path().join("installs/tool/1.0.0");
         let idle = tmp.path().join("installs/tool/2.0.0");
         std::fs::create_dir_all(&idle).unwrap();
@@ -517,7 +567,7 @@ mod tests {
 
     #[test]
     fn matches_whole_path_components() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binary_tempdir();
         let running = tmp.path().join("installs/tool/1.0.10");
         let sibling = tmp.path().join("installs/tool/1.0.1");
         std::fs::create_dir_all(&sibling).unwrap();
@@ -530,7 +580,7 @@ mod tests {
 
     #[test]
     fn finds_a_process_through_a_symlinked_install_path() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binary_tempdir();
         let real = tmp.path().join("real/1.0.0");
         let sleep = install_with_sleep(&real);
         let linked = tmp.path().join("linked");
@@ -584,7 +634,7 @@ mod tests {
 
     #[test]
     fn an_executable_started_through_a_retargeted_link_keeps_only_its_version() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binary_tempdir();
         let tool = tmp.path().join("installs/tool");
         let old = tool.join("1.0.0");
         let new = tool.join("2.0.0");
@@ -610,7 +660,7 @@ mod tests {
 
     #[test]
     fn an_executable_linked_inside_its_version_keeps_only_its_version() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binary_tempdir();
         let tool = tmp.path().join("installs/tool");
         let (old, new) = (tool.join("1.0.0"), tool.join("2.0.0"));
         // `bin/sleep` is a link to `../libexec/sleep`, so the executable the
@@ -618,7 +668,7 @@ mod tests {
         for version in [&old, &new] {
             let libexec = version.join("libexec");
             std::fs::create_dir_all(&libexec).unwrap();
-            std::fs::copy(system_sleep(), libexec.join("sleep")).unwrap();
+            put_sleep(&libexec.join("sleep"));
             std::fs::create_dir_all(version.join("bin")).unwrap();
             std::os::unix::fs::symlink("../libexec/sleep", version.join("bin/sleep")).unwrap();
         }
@@ -637,7 +687,7 @@ mod tests {
 
     #[test]
     fn an_identity_layout_executable_keeps_only_its_version() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = binary_tempdir();
         let installs = tmp.path().join("installs");
         let tool = installs.join("tool");
         std::fs::create_dir_all(&tool).unwrap();

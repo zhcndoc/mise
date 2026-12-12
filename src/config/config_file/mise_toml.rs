@@ -21,6 +21,7 @@ use toml_edit::{
 
 use crate::args::BackendArg;
 use crate::backend::unalias_backend;
+use crate::config::EnvResults;
 use crate::config::config_file::config_root;
 use crate::config::config_file::{
     ConfigFile, TaskConfig, ToolConfig, ToolOptionTemplate, config_trust_root,
@@ -53,7 +54,9 @@ use mise_config::task::TaskDecls;
 
 use super::diagnostic::toml_parse_error;
 use super::min_version::MinVersionSpec;
-use super::{ensure_tool_request_count, tool_key_requires_trust, version_requires_trust};
+use super::{
+    ensure_tool_request_count, is_path_version, tool_key_requires_trust, version_requires_trust,
+};
 
 const LEGACY_ENV_KEYS_DEPRECATED_WARN_AT: &str = "2026.4.17";
 const LEGACY_ENV_KEYS_DEPRECATED_REMOVE_AT: &str = "2027.4.0";
@@ -294,6 +297,332 @@ fn restore_option_templates(request: &mut ToolRequest, templates: &[ToolOptionTe
     }
 }
 
+/// Drop each option of `request` that still holds template syntax and is neither given on the
+/// command line (`explicit`) nor written as a template in `templates`. Safe mode keeps project
+/// config other than the file being written out of `templates`, but an option such a project
+/// declares can still be a template after loading: an expression that reads `version` is left
+/// unrendered until the version is known. Written into another file, a later run without safe
+/// mode would render it there. In a table option such as `platforms`, only the entries that
+/// hold such a template are dropped.
+///
+/// A dropped checksum would leave its `url` to download unchecked, so a `url` beside it goes
+/// too, unless another checksum is pinned there: see [`drops_unverified_url`]. What counts as a
+/// checksum is what the tool's backend checks a download against
+/// ([`crate::backend::options::checksum_sources`]): the s3 backend reads no `checksum_url`, so
+/// one left beside its url does not keep the url.
+fn drop_unlent_templates(
+    request: &mut ToolRequest,
+    templates: &[ToolOptionTemplate],
+    explicit: &ToolVersionOptions,
+) {
+    let tool = request.ba().short.clone();
+    let sources = crate::backend::options::checksum_sources(&request.ba().backend_type());
+    let options = request.options_mut();
+    let mut dropped = vec![];
+    let mut unverified = vec![];
+    options.opts.retain(|k, v| {
+        let written: Vec<_> = templates
+            .iter()
+            .filter_map(|t| t.written.opts.get(k))
+            .collect();
+        let keep = explicit.opts.contains_key(k)
+            || keep_lent_parts(
+                v,
+                &written,
+                std::slice::from_ref(k),
+                sources,
+                &mut unverified,
+            );
+        if !keep {
+            dropped.push(k.clone());
+        }
+        keep
+    });
+    let top_checksum_dropped = drops_unverified_url(&dropped, options.opts.iter(), sources);
+    if !explicit.opts.contains_key("url")
+        && top_checksum_dropped
+        && options.opts.shift_remove("url").is_some()
+    {
+        warn_unverified_url(&tool, "url");
+    }
+    // A platform with no checksum of its own is checked against the top-level one, as the
+    // http backend looks a platform's option up there when the platform does not set it. So a
+    // platform that lost its own checksum keeps its url while a top-level one is left.
+    if !crate::backend::options::has_top_level_checksum(options, sources) {
+        for at in drop_unverified_platform_urls(
+            &mut options.opts,
+            &explicit.opts,
+            &dropped,
+            unverified,
+            top_checksum_dropped,
+            sources,
+        ) {
+            warn_unverified_url(&tool, &at);
+        }
+    }
+    options.core.install_env.retain(|k, v| {
+        !matches!(v, EnvValue::String(s) if contains_template_syntax(s))
+            || explicit.core.install_env.contains_key(k)
+            || templates
+                .iter()
+                .any(|t| t.written.install_env.get(k) == Some(&*v))
+    });
+}
+
+/// Whether to keep option value `value`, after dropping from it the table entries that hold
+/// template syntax and are not written as they are in one of `written`, the same option's value
+/// in each config that lent its templates. A table none of whose entries is left is dropped.
+/// `at` is the path to `value` in the tool's options. A table that loses its last checksum, one
+/// of `sources`, this way (see [`drops_unverified_url`]) has its path added to `unverified`, also
+/// with no `url` of its own: a platform's url can be a flat key beside its table.
+fn keep_lent_parts(
+    value: &mut toml::Value,
+    written: &[&toml::Value],
+    at: &[String],
+    sources: &[&str],
+    unverified: &mut Vec<Vec<String>>,
+) -> bool {
+    if !toml_value_has_template(value) || written.contains(&&*value) {
+        return true;
+    }
+    let toml::Value::Table(table) = value else {
+        return false;
+    };
+    let mut dropped = vec![];
+    table.retain(|k, entry| {
+        let written: Vec<_> = written
+            .iter()
+            .filter_map(|w| w.as_table()?.get(k))
+            .collect();
+        let mut entry_at = at.to_vec();
+        entry_at.push(k.to_string());
+        let keep = keep_lent_parts(entry, &written, &entry_at, sources, unverified);
+        if !keep {
+            dropped.push(k.to_string());
+        }
+        keep
+    });
+    if drops_unverified_url(&dropped, table.iter(), sources) {
+        unverified.push(at.to_vec());
+    }
+    !table.is_empty()
+}
+
+/// The tables of per-platform options, and the prefixes of their flat spellings, that the http
+/// backend reads.
+const PLATFORM_TABLES: [&str; 2] = ["platforms", "platform"];
+
+/// Removes the per-platform urls in `opts`, once no top-level checksum is left, that safe mode
+/// leaves with no checksum, and returns where each was. A platform is written either as a table
+/// in `platforms` (or `platform`) or as flat keys such as `platforms_linux_x64_url` (see
+/// [`flat_platform_option`]); the http backend reads both. A platform keeps its url while the
+/// backend's own lookup still finds one of `sources` for it
+/// ([`crate::backend::options::download_is_checked`]), in either spelling and with a value it
+/// reads. Otherwise it loses the url when it lost its own checksum (a flat key of `sources` in
+/// `dropped`, or a table path in `unverified`), or when
+/// `top_checksum_dropped`, as the url would have been checked against the top-level one. The
+/// other paths in `unverified` lose their url as they are.
+///
+/// The http backend looks up a platform's url and its checksum each under every spelling of the
+/// platform (`macos-x64`, `darwin-amd64`, ...), so the spellings are one platform here too: a
+/// `darwin-arm64` url is checked against a `macos-arm64` checksum.
+///
+/// A url given on the command line, in `explicit`, is kept: it was not lent by another config.
+fn drop_unverified_platform_urls(
+    opts: &mut IndexMap<String, toml::Value>,
+    explicit: &IndexMap<String, toml::Value>,
+    dropped: &[String],
+    unverified: Vec<Vec<String>>,
+    top_checksum_dropped: bool,
+    sources: &[&str],
+) -> Vec<String> {
+    use crate::backend::static_helpers::preferred_platform_spelling as spelling;
+    let mut removed = vec![];
+    let mut lost: Vec<String> = dropped
+        .iter()
+        .filter_map(|k| flat_platform_option(k))
+        .filter(|(_, field)| sources.contains(field))
+        .map(|(platform, _)| spelling(&platform))
+        .collect();
+    for at in unverified {
+        match at.as_slice() {
+            [table, platform] if PLATFORM_TABLES.contains(&table.as_str()) => {
+                lost.push(spelling(platform));
+            }
+            _ => {
+                if remove_url_at(opts, &at) {
+                    removed.push(format!("{}.url", at.join(".")));
+                }
+            }
+        }
+    }
+    let with_url = platforms_with_url(opts);
+    // Whether a platform's download is still checked is the http backend's own lookup, so the
+    // spellings it reads and the values it ignores (a `checksum` array, say) count the same.
+    let left = ToolVersionOptions {
+        opts: opts.clone().into(),
+        ..Default::default()
+    };
+    let checked = |platform: &str| {
+        crate::platform::Platform::parse(platform).is_ok_and(|p| {
+            let target = crate::backend::platform_target::PlatformTarget::new(p);
+            crate::backend::options::download_is_checked(&left, &target, sources)
+        })
+    };
+    let unchecked: Vec<String> = with_url
+        .iter()
+        .filter(|platform| (top_checksum_dropped || lost.contains(platform)) && !checked(platform))
+        .cloned()
+        .collect();
+    for table in PLATFORM_TABLES {
+        let written: Vec<String> = opts
+            .get(table)
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|entries| entries.keys())
+            .filter(|platform| unchecked.contains(&spelling(platform)))
+            .cloned()
+            .collect();
+        for platform in written {
+            let given = explicit
+                .get(table)
+                .and_then(|entries| entries.get(&platform)?.get("url"))
+                .is_some();
+            if !given && remove_url_at(opts, &[table.to_string(), platform.clone()]) {
+                removed.push(format!("{table}.{platform}.url"));
+            }
+        }
+    }
+    opts.retain(|k, _| {
+        let unchecked_url = flat_platform_option(k).is_some_and(|(platform, field)| {
+            field == "url" && unchecked.contains(&spelling(&platform))
+        }) && !explicit.contains_key(k);
+        if unchecked_url {
+            removed.push(k.clone());
+        }
+        !unchecked_url
+    });
+    // A platform with no url of its own downloads from the top-level one, as the http backend
+    // falls back to it. When such a platform lost the checksum that checked it, the top-level url
+    // would download it unchecked, so that url goes, unless it was given on the command line.
+    // This is decided after the removals above: a platform whose own url just went falls back
+    // to the top-level one too. Whether a platform has a url of its own is the backend's lookup
+    // without that fallback, so a url it passes over (an array or a table, say) counts as none.
+    let after = ToolVersionOptions {
+        opts: opts.clone().into(),
+        ..Default::default()
+    };
+    let has_own_url = |platform: &str| {
+        crate::platform::Platform::parse(platform).is_ok_and(|p| {
+            let target = crate::backend::platform_target::PlatformTarget::new(p);
+            crate::backend::static_helpers::lookup_platform_key_for_target(&after, "url", &target)
+                .is_some()
+        })
+    };
+    let inherits_unchecked = lost
+        .iter()
+        .any(|platform| !has_own_url(platform) && !checked(platform));
+    if inherits_unchecked && !explicit.contains_key("url") && opts.shift_remove("url").is_some() {
+        removed.push("url".to_string());
+    }
+    removed
+}
+
+/// The platforms in `opts` that have a url of their own, in either spelling, each spelled as
+/// [`crate::backend::static_helpers::preferred_platform_spelling`] spells it.
+fn platforms_with_url(opts: &IndexMap<String, toml::Value>) -> Vec<String> {
+    use crate::backend::static_helpers::preferred_platform_spelling as spelling;
+    let tables = PLATFORM_TABLES
+        .into_iter()
+        .filter_map(|table| opts.get(table)?.as_table());
+    let mut with_url: Vec<String> = tables
+        .flatten()
+        .filter(|(_, entry)| entry.as_table().is_some_and(|e| e.contains_key("url")))
+        .map(|(platform, _)| spelling(platform))
+        .collect();
+    with_url.extend(
+        opts.keys()
+            .filter_map(|k| flat_platform_option(k))
+            .filter(|(_, field)| *field == "url")
+            .map(|(platform, _)| spelling(&platform)),
+    );
+    with_url
+}
+
+/// The platform and field of flat per-platform option `key`, which the http backend reads as
+/// `platforms_<os>_<arch>_<field>` (or `platform_...`) beside the `platforms` table:
+/// `("linux-x64", "url")` for `platforms_linux_x64_url`. The platform is spelled as a key of the
+/// `platforms` table is; only the fields that decide whether a download is checked are read.
+fn flat_platform_option(key: &str) -> Option<(String, &'static str)> {
+    let rest = PLATFORM_TABLES
+        .into_iter()
+        .find_map(|table| key.strip_prefix(table)?.strip_prefix('_'))?;
+    let (platform, field) = ["checksum_url", "checksum", "url"]
+        .into_iter()
+        .find_map(|field| Some((rest.strip_suffix(field)?.strip_suffix('_')?, field)))?;
+    let (os, arch) = platform.split_once('_')?;
+    (!os.is_empty() && !arch.is_empty()).then(|| (format!("{os}-{arch}"), field))
+}
+
+/// Removes the `url` of the table at path `at` in `opts`, and each table on the way that is
+/// left empty. Whether there was one.
+fn remove_url_at(opts: &mut indexmap::IndexMap<String, toml::Value>, at: &[String]) -> bool {
+    fn remove_below(value: &mut toml::Value, at: &[String]) -> bool {
+        let Some(table) = value.as_table_mut() else {
+            return false;
+        };
+        let Some((key, rest)) = at.split_first() else {
+            return table.remove("url").is_some();
+        };
+        let Some(entry) = table.get_mut(key) else {
+            return false;
+        };
+        let removed = remove_below(entry, rest);
+        if removed && entry.as_table().is_some_and(toml::Table::is_empty) {
+            table.remove(key);
+        }
+        removed
+    }
+    let Some((key, rest)) = at.split_first() else {
+        return false;
+    };
+    let Some(value) = opts.get_mut(key) else {
+        return false;
+    };
+    let removed = remove_below(value, rest);
+    if removed && value.as_table().is_some_and(toml::Table::is_empty) {
+        opts.shift_remove(key);
+    }
+    removed
+}
+
+/// Whether a `url` beside the `dropped` options would be left with no checksum: one of them is
+/// one of `sources`, the options the tool's backend checks a download against
+/// ([`crate::backend::options::checksum_sources`]), and none of the options left, `kept`, is.
+/// `checksum_expr` is not one: without a `checksum_url` it has no file to read, and the http
+/// backend only checks a download against its publisher's checksum when `checksum_url` is set.
+fn drops_unverified_url<'a>(
+    dropped: &[String],
+    mut kept: impl Iterator<Item = (&'a String, &'a toml::Value)>,
+    sources: &[&str],
+) -> bool {
+    let is_checksum_option = |k: &String| sources.contains(&k.as_str());
+    dropped.iter().any(is_checksum_option)
+        && !kept.any(|(k, v)| is_checksum_option(k) && is_read_as_checksum(v))
+}
+
+/// Whether the backend reads option value `value` as a checksum: it reads a string (or another
+/// scalar), and passes over an array or a table as if the option were not set.
+fn is_read_as_checksum(value: &toml::Value) -> bool {
+    crate::toolset::scalar_value_to_string(value).is_some()
+}
+
+fn warn_unverified_url(tool: &str, at: &str) {
+    warn!(
+        "not saving {tool}'s {at}: safe mode leaves out its checksum, which is a template, and without it the download would not be checked"
+    );
+}
+
 const TOOL_SELECTOR_KEYS: [&str; 4] = ["version", "prefix", "ref", "path"];
 
 fn tool_request_selector(request: &ToolRequest) -> (&'static str, String) {
@@ -479,6 +808,10 @@ pub struct MiseToml {
     custom: Option<toml::Value>,
     min_version: Option<MinVersionSpec>,
     context: TeraContext,
+    /// See [`ConfigFile::set_template_view`].
+    template_view: std::sync::OnceLock<(PathBuf, IndexMap<String, String>)>,
+    /// See [`ConfigFile::set_template_env`].
+    template_env: std::sync::OnceLock<EnvResults>,
     path: PathBuf,
     /// Hash of the text this config was parsed from, so a command can tell that the
     /// file changed after it was loaded.
@@ -511,6 +844,7 @@ pub struct MiseToml {
     tasks: Tasks,
     task_templates: TaskTemplates,
     watch_files: Vec<WatchFile>,
+    skills: IndexMap<String, mise_config::skills::SkillDecl>,
     deps: Option<crate::deps::DepsDecl>,
     oci: Option<OciConfig>,
     bootstrap: Option<BootstrapTomlConfig>,
@@ -1092,6 +1426,63 @@ impl MiseToml {
         Ok(())
     }
 
+    /// Set `[skills.<name>]` to `decl`, keeping what is written around an
+    /// entry that is already there.
+    pub fn set_skill(
+        &mut self,
+        name: &str,
+        decl: &mise_config::skills::SkillDecl,
+    ) -> eyre::Result<()> {
+        self.skills.insert(name.into(), decl.clone());
+        let name = name.to_string();
+        let decl = decl.clone();
+        self.edit_doc(move |doc| {
+            let skills = doc.entry("skills").or_insert_with(|| {
+                let mut skills = toml_edit::Table::new();
+                skills.set_implicit(true);
+                Item::Table(skills)
+            });
+            let inline = skills.is_inline_table();
+            let skills = skills
+                .as_table_like_mut()
+                .ok_or_else(|| eyre!("`skills` is not a table"))?;
+            let entry = skills.entry(&name).or_insert_with(|| {
+                if inline {
+                    value(InlineTable::new())
+                } else {
+                    table()
+                }
+            });
+            let entry = entry
+                .as_table_like_mut()
+                .ok_or_else(|| eyre!("`skills.{name}` is not a table"))?;
+            for (key, new) in [
+                ("source", Some(decl.source)),
+                ("path", decl.path),
+                ("ref", decl.git_ref),
+                ("version", decl.version),
+            ] {
+                match new {
+                    Some(new) => match entry.get_mut(key).and_then(Item::as_value_mut) {
+                        // the comment after the value stays with it
+                        Some(old) => {
+                            let decor = old.decor().clone();
+                            *old = new.into();
+                            *old.decor_mut() = decor;
+                        }
+                        None => {
+                            entry.insert(key, value(new));
+                        }
+                    },
+                    None => {
+                        entry.remove(key);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn remove_shell_alias(&mut self, name: &str) -> eyre::Result<()> {
         self.shell_alias.shift_remove(name);
         let mut doc = self.doc_mut()?;
@@ -1480,9 +1871,17 @@ impl MiseToml {
     /// The context a tool's version and options are rendered with.
     fn tool_template_context(&self) -> TeraContext {
         let mut context = self.context.clone();
-        if let Some(config) = Config::maybe_get()
-            && let Some(env_results) = config.env_results_cached()
-        {
+        // A file that sees another directory's config takes that directory's
+        // env, never the current one's.
+        let current = Config::maybe_get();
+        let env_results = if self.template_view.get().is_some() {
+            self.template_env.get()
+        } else {
+            current
+                .as_ref()
+                .and_then(|config| config.env_results_cached())
+        };
+        if let Some(env_results) = env_results {
             let mut env_vars: EnvMap =
                 if let Some(existing_env) = context.get("env").and_then(|v| v.as_map()) {
                     existing_env
@@ -1503,7 +1902,7 @@ impl MiseToml {
             );
             context.insert("env", &env_vars);
         }
-        Self::insert_resolved_vars(&mut context);
+        self.insert_resolved_vars(&mut context);
         context
     }
 
@@ -1556,14 +1955,19 @@ impl MiseToml {
     /// that declares it. An inherited template is kept only for the options it renders the same
     /// way here: one that depends on its own file, such as `{{ config_root }}/bin`, means another
     /// path in this file, so its value is written rendered, keeping what it pointed to.
+    ///
+    /// Safe mode loads project config without trust, so there only global and system config
+    /// lend their templates. Copied into another file, a project's template would render again
+    /// in a later run without safe mode, which trusts that file.
     fn templates_for_rewrite(&self, ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         let mut templates = self.tool_option_templates(ba);
         let Some(config) = Config::maybe_get() else {
             return templates;
         };
+        let safe_mode = Settings::safe_mode();
         let mut context = None;
         for cf in config.config_files.values() {
-            if cf.get_path() == self.path {
+            if cf.get_path() == self.path || (safe_mode && !is_global_config(cf.get_path())) {
                 continue;
             }
             for mut template in cf.tool_option_templates(ba) {
@@ -1684,11 +2088,16 @@ impl MiseToml {
 
     fn template_context(&self) -> TeraContext {
         let mut context = self.context.clone();
-        Self::insert_resolved_vars(&mut context);
+        self.insert_resolved_vars(&mut context);
         context
     }
 
-    fn insert_resolved_vars(context: &mut TeraContext) {
+    fn insert_resolved_vars(&self, context: &mut TeraContext) {
+        if let Some((cwd, vars)) = self.template_view.get() {
+            context.insert("cwd", &cwd.to_string_lossy());
+            context.insert("vars", vars);
+            return;
+        }
         if context.get("vars").is_some() {
             return;
         }
@@ -2166,6 +2575,7 @@ impl ConfigFile for MiseToml {
         // replace `{{ env.TOKEN }}` with the token, so a value that a template renders to is
         // written as that template.
         let templates = self.templates_for_rewrite(ba);
+        let safe_mode = Settings::safe_mode();
         // The registry's defaults for a tool are not the file's to record: they apply on their
         // own, and writing them would pin today's registry choices (such as packslip's
         // `workflow`) into the user's config. An option the file already spells out stays.
@@ -2190,6 +2600,9 @@ impl ConfigFile for MiseToml {
                     || defaults.opts.get(k) != Some(v)
             });
             restore_option_templates(tr, &templates);
+            if safe_mode {
+                drop_unlent_templates(tr, &templates, &explicit);
+            }
         }
         let mut tools = self.tools.lock().unwrap();
         let is_tools_sorted = is_tools_sorted(&tools); // was it previously sorted (if so we'll keep it sorted)
@@ -2370,13 +2783,18 @@ impl ConfigFile for MiseToml {
             .sum();
         ensure_tool_request_count(&self.path, count)?;
         let contents = self.dump()?;
+        super::symlink_check_before_write(&self.path)?;
         trust_check_before_write(&self.path)?;
-        if let Some(parent) = self.path.parent() {
+        // The trust prompt can wait on the user while the checkout changes, so where the file
+        // leads is checked again, and the write goes to the destination that passed.
+        let destination = super::checked_write_destination(&self.path)?;
+        if let Some(parent) = destination.parent() {
             create_dir_all(parent)?;
         }
-        file::write_atomic(&self.path, contents)?;
+        let trusted_before = super::trusted_before_write(&self.path, &destination);
+        file::write_atomic(&destination, &contents)?;
         super::note_saved(&self.path);
-        trust_after_write(&self.path)?;
+        trust_after_write(trusted_before, &contents)?;
         Ok(())
     }
 
@@ -2386,6 +2804,14 @@ impl ConfigFile for MiseToml {
 
     fn source(&self) -> ToolSource {
         ToolSource::MiseToml(self.path.clone())
+    }
+
+    fn set_template_view(&self, cwd: &Path, vars: &IndexMap<String, String>) {
+        let _ = self.template_view.set((cwd.to_path_buf(), vars.clone()));
+    }
+
+    fn set_template_env(&self, env: &EnvResults) {
+        let _ = self.template_env.set(env.clone());
     }
 
     fn loaded_hash(&self) -> Option<String> {
@@ -2462,6 +2888,18 @@ impl ConfigFile for MiseToml {
             .unwrap()
             .iter()
             .filter(|(_, tvp)| !tvp.0.is_empty())
+            .map(|(ba, _)| ba.short.to_string())
+            .collect()
+    }
+
+    fn safe_mode_project_tool_backends(&self) -> Vec<String> {
+        // Read as written, like `tool_backends`: a template could render to a `path:`
+        // version, and such a tool still counts as the project's, which withholds credentials.
+        self.tools
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, tvp)| tvp.0.iter().any(|tool| !is_path_version(&tool.request)))
             .map(|(ba, _)| ba.short.to_string())
             .collect()
     }
@@ -2729,6 +3167,22 @@ impl ConfigFile for MiseToml {
 
     fn secrets_config(&self) -> Option<toml::Value> {
         self.secrets.clone()
+    }
+
+    fn skills_config(&self) -> IndexMap<String, mise_config::skills::SkillDecl> {
+        if self.skills.is_empty() {
+            return Default::default();
+        }
+        // Stricter than `[bootstrap]`: a root that global config selected for
+        // bootstrapping is still a project as far as its skills go.
+        if Settings::safe_mode() && !is_global_config(&self.path) {
+            debug!(
+                "ignoring [skills] in {}: safe mode (MISE_SAFE=1)",
+                display_path(&self.path)
+            );
+            return Default::default();
+        }
+        self.skills.clone()
     }
 
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig> {
@@ -3131,6 +3585,8 @@ impl Debug for MiseToml {
 impl Clone for MiseToml {
     fn clone(&self) -> Self {
         Self {
+            template_view: self.template_view.clone(),
+            template_env: self.template_env.clone(),
             custom: self.custom.clone(),
             min_version: self.min_version.clone(),
             context: self.context.clone(),
@@ -3162,6 +3618,7 @@ impl Clone for MiseToml {
             tool_config: self.tool_config.clone(),
             settings: self.settings.clone(),
             watch_files: self.watch_files.clone(),
+            skills: self.skills.clone(),
             deps: self.deps.clone(),
             oci: self.oci.clone(),
             bootstrap: self.bootstrap.clone(),
@@ -3333,6 +3790,7 @@ impl MiseToml {
             tasks: decl.tasks.into(),
             task_templates: TaskTemplates(decl.task_templates.0),
             watch_files: decl.watch_files,
+            skills: decl.skills,
             deps: decl.deps,
             oci: decl.oci,
             bootstrap: decl.bootstrap,
@@ -3397,33 +3855,44 @@ fn is_safe_config_body(body: &str) -> bool {
     if contains_template_syntax(body) {
         return false;
     }
-    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(body) else {
+    use toml::de::DeValue;
+    // The document as the parser reads it, before any serde type sees it: `MiseToml` is
+    // deserialized from the same text, and `toml::Value` would hide entries it keeps (see
+    // `toml_document_has_template`).
+    let Ok(table) = toml::de::DeTable::parse(body) else {
         // let the normal trust + parse flow handle invalid TOML
         return false;
     };
+    let table = table.get_ref();
     // The raw-body check above misses escaped delimiters that TOML decodes,
     // e.g. `"{{ exec(...) }}"` becomes `{{ exec(...) }}`
     // after parsing and would still render via Tera. Re-check every decoded
     // string (keys and values, at any depth) so no exec()-capable template
     // can slip through into tool versions or task fields.
-    if toml_table_has_template(&table) {
+    if toml_document_has_template(table) {
         return false;
     }
-    table.iter().all(|(key, value)| match key.as_str() {
+    fn as_table<'a, 'i>(v: &'a DeValue<'i>) -> Option<&'a toml::de::DeTable<'i>> {
+        match v {
+            DeValue::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+    table.iter().all(|(key, value)| match key.get_ref().as_ref() {
         "min_version" => true,
         // a task that lists secrets is only inert once the file is trusted
-        "tasks" => !value.as_table().is_some_and(|tasks| {
-            tasks
-                .values()
-                .any(|t| t.as_table().is_some_and(|t| t.contains_key("secrets")))
+        "tasks" => !as_table(value.get_ref()).is_some_and(|tasks| {
+            tasks.values().any(|t| {
+                as_table(t.get_ref()).is_some_and(|t| t.keys().any(|k| k.get_ref() == "secrets"))
+            })
         }),
-        "tools" => value.as_table().is_some_and(|tools| {
+        "tools" => as_table(value.get_ref()).is_some_and(|tools| {
             tools.iter().all(|(tool, version)| {
-                !tool_key_requires_trust(tool)
-                    && match version {
-                        toml::Value::String(v) => !version_requires_trust(v),
-                        toml::Value::Array(versions) => versions.iter().all(
-                            |v| matches!(v, toml::Value::String(v) if !version_requires_trust(v)),
+                !tool_key_requires_trust(tool.get_ref())
+                    && match version.get_ref() {
+                        DeValue::String(v) => !version_requires_trust(v),
+                        DeValue::Array(versions) => versions.iter().all(
+                            |v| matches!(v.get_ref(), DeValue::String(v) if !version_requires_trust(v)),
                         ),
                         _ => false,
                     }
@@ -3431,6 +3900,28 @@ fn is_safe_config_body(body: &str) -> bool {
         }),
         _ => false,
     })
+}
+
+/// Whether any decoded string (table key or value, at any depth) of a TOML document contains
+/// Tera template syntax.
+///
+/// A trust gate reads the document this way, as the parser produced it, because the loaders
+/// deserialize the same text into their own types and keep every entry, while `toml::Value`
+/// does not: a table whose first key is `$__toml_private_datetime` becomes a date and its other
+/// entries are dropped, and an integer beyond `i64` fails the whole document.
+pub(crate) fn toml_document_has_template(table: &toml::de::DeTable<'_>) -> bool {
+    fn value_has_template(value: &toml::de::DeValue<'_>) -> bool {
+        use toml::de::DeValue;
+        match value {
+            DeValue::String(s) => contains_template_syntax(s),
+            DeValue::Array(arr) => arr.iter().any(|v| value_has_template(v.get_ref())),
+            DeValue::Table(t) => toml_document_has_template(t),
+            _ => false,
+        }
+    }
+    table
+        .iter()
+        .any(|(k, v)| contains_template_syntax(k.get_ref()) || value_has_template(v.get_ref()))
 }
 
 /// Whether any decoded string (table key or value, at any depth) contains
@@ -3484,6 +3975,459 @@ mod schema_conformance;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    /// The options the http backend checks a download against.
+    const HTTP: &[&str] = &crate::backend::http::CHECKSUM_SOURCES;
+
+    #[test]
+    fn flat_platform_options_are_read_as_the_http_backend_reads_them() {
+        use super::flat_platform_option as parse;
+        let some = |p: &str, f| Some((p.to_string(), f));
+        assert_eq!(parse("platforms_linux_x64_url"), some("linux-x64", "url"));
+        assert_eq!(
+            parse("platform_linux_arm64_checksum"),
+            some("linux-arm64", "checksum")
+        );
+        assert_eq!(
+            parse("platforms_macos_x86_64_checksum_url"),
+            some("macos-x86_64", "checksum_url")
+        );
+        assert_eq!(parse("platforms_url"), None);
+        assert_eq!(parse("platforms_linux_url"), None);
+        assert_eq!(parse("platforms_linux_x64_bin"), None);
+        assert_eq!(parse("checksum_url"), None);
+    }
+
+    #[test]
+    fn an_s3_url_is_not_kept_by_a_checksum_url_its_backend_does_not_read() {
+        // Safe mode drops the templated checksum, and leaves a checksum_url beside the url. The
+        // http backend checks the download against it; the s3 backend reads no checksum_url, so
+        // there it would download the file unchecked, and the url goes.
+        let saved = |backend: &str, options: &str| -> Vec<String> {
+            let opts: IndexMap<String, toml::Value> = toml::from_str::<toml::Table>(options)
+                .unwrap()
+                .into_iter()
+                .collect();
+            let options = ToolVersionOptions {
+                opts: opts.into(),
+                ..Default::default()
+            };
+            let mut request = ToolRequest::new_with_options(
+                Arc::new(backend.into()),
+                "1.0.0",
+                options,
+                crate::toolset::ToolSource::Unknown,
+            )
+            .unwrap();
+            super::drop_unlent_templates(&mut request, &[], &Default::default());
+            let options = request.options();
+            let mut saved: Vec<String> = options.opts.keys().cloned().collect();
+            for table in super::PLATFORM_TABLES {
+                if let Some(platforms) = options.opts.get(table).and_then(|t| t.as_table()) {
+                    for (platform, entry) in platforms {
+                        for key in entry.as_table().into_iter().flat_map(|e| e.keys()) {
+                            saved.push(format!("{table}.{platform}.{key}"));
+                        }
+                    }
+                }
+            }
+            saved
+        };
+        let top = indoc! {r#"
+            url = "s3://bucket/tool.tar.gz"
+            checksum = "{{ vars.sum }}"
+            checksum_url = "https://example.com/SHA256SUMS"
+        "#};
+        assert_eq!(saved("http:tool", top), ["url", "checksum_url"]);
+        assert_eq!(saved("s3:tool", top), ["checksum_url"]);
+
+        let platform = indoc! {r#"
+            platforms = { linux-x64 = { url = "s3://bucket/linux.tar.gz", checksum = "{{ vars.sum }}", checksum_url = "https://example.com/SHA256SUMS" } }
+        "#};
+        assert_eq!(
+            saved("http:tool", platform),
+            [
+                "platforms",
+                "platforms.linux-x64.url",
+                "platforms.linux-x64.checksum_url"
+            ]
+        );
+        assert_eq!(
+            saved("s3:tool", platform),
+            ["platforms", "platforms.linux-x64.checksum_url"]
+        );
+
+        // A pinned checksum is one the s3 backend reads, so it keeps the url.
+        let pinned = indoc! {r#"
+            url = "s3://bucket/tool.tar.gz"
+            checksum = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            platforms = { linux-x64 = { checksum = "{{ vars.sum }}" } }
+        "#};
+        assert_eq!(saved("s3:tool", pinned), ["url", "checksum"]);
+    }
+
+    #[test]
+    fn a_checksum_expr_is_no_checksum_without_its_checksum_url() {
+        let keys = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let kept = |keys: &[&str]| -> toml::Table {
+            keys.iter()
+                .map(|k| (k.to_string(), toml::Value::from("x")))
+                .collect()
+        };
+        // The expression reads the file at `checksum_url`: with that dropped, the url is unchecked.
+        let left = kept(&["url", "checksum_expr"]);
+        assert!(super::drops_unverified_url(
+            &keys(&["checksum_url"]),
+            left.iter(),
+            HTTP
+        ));
+        // Dropping only the expression leaves the checksum file to check the download against.
+        let left = kept(&["url", "checksum_url"]);
+        assert!(!super::drops_unverified_url(
+            &keys(&["checksum_expr"]),
+            left.iter(),
+            HTTP
+        ));
+
+        // A platform whose only checksum option left is an expression loses its url.
+        let mut o: indexmap::IndexMap<String, toml::Value> = toml::from_str::<toml::Table>(
+            r#"platforms = { linux-x64 = { url = "l", checksum_expr = "e" }, macos-arm64 = { url = "m", checksum_url = "c" } }"#,
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms.linux-x64.url"]);
+        assert!(o["platforms"]["macos-arm64"].get("url").is_some());
+    }
+
+    #[test]
+    fn a_platform_url_left_without_a_checksum_is_dropped_in_every_spelling() {
+        let opts = |toml: &str| -> indexmap::IndexMap<String, toml::Value> {
+            toml::from_str::<toml::Table>(toml)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        // The top-level checksum is gone: each platform with no checksum of its own loses its
+        // url, nested or flat, and one with its own checksum keeps it.
+        let mut o = opts(indoc! {r#"
+            platforms_linux_x64_url = "l"
+            platform_linux_arm64_url = "la"
+            platforms_macos_arm64_url = "m"
+            platforms_macos_arm64_checksum = "sha256:1"
+            platforms = { windows-x64 = { url = "w" }, freebsd-x64 = { url = "f", checksum = "sha256:2" } }
+        "#});
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert_eq!(
+            removed,
+            [
+                "platforms.windows-x64.url",
+                "platforms_linux_x64_url",
+                "platform_linux_arm64_url"
+            ]
+        );
+        assert_eq!(
+            o.keys().collect::<Vec<_>>(),
+            [
+                "platforms_macos_arm64_url",
+                "platforms_macos_arm64_checksum",
+                "platforms"
+            ]
+        );
+        assert!(o["platforms"].get("freebsd-x64").is_some());
+        assert!(o["platforms"].get("windows-x64").is_none());
+
+        // A platform that lost its own flat checksum loses its url; the others keep theirs.
+        let mut o = opts(indoc! {r#"
+            platforms_linux_x64_url = "l"
+            platforms_macos_arm64_url = "m"
+            platforms = { windows-x64 = { url = "w" } }
+        "#});
+        let dropped = ["platforms_linux_x64_checksum_url".to_string()];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &dropped,
+            vec![],
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms_linux_x64_url"]);
+        assert!(o.contains_key("platforms_macos_arm64_url"));
+        assert!(o["platforms"]["windows-x64"].get("url").is_some());
+
+        // A table that lost its checksum keeps its url while a flat checksum covers it.
+        let mut o = opts(indoc! {r#"
+            platforms_linux_x64_checksum = "sha256:3"
+            platforms = { linux-x64 = { url = "l" }, macos-arm64 = { url = "m" } }
+        "#});
+        let unverified = vec![
+            vec!["platforms".to_string(), "linux-x64".to_string()],
+            vec!["platforms".to_string(), "macos-arm64".to_string()],
+        ];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms.macos-arm64.url"]);
+        assert!(o["platforms"]["linux-x64"].get("url").is_some());
+    }
+
+    #[test]
+    fn a_platform_is_one_platform_under_each_of_its_spellings() {
+        let opts = |toml: &str| -> indexmap::IndexMap<String, toml::Value> {
+            toml::from_str::<toml::Table>(toml)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        // The http backend checks a `darwin-arm64` url against the `macos-arm64` checksum, so
+        // when that checksum is dropped the url goes too, in each spelling it is written in.
+        let mut o = opts(indoc! {r#"
+            platforms_darwin_aarch64_url = "f"
+            platforms = { darwin-arm64 = { url = "m" }, linux-amd64 = { url = "l" } }
+        "#});
+        let unverified = vec![vec!["platforms".to_string(), "macos-arm64".to_string()]];
+        let dropped = ["platforms_linux_x64_checksum".to_string()];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &dropped,
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(
+            removed,
+            [
+                "platforms.darwin-arm64.url",
+                "platforms.linux-amd64.url",
+                "platforms_darwin_aarch64_url"
+            ]
+        );
+
+        // A checksum kept under another spelling still checks the url.
+        let mut o = opts(indoc! {r#"
+            platforms_macos_x86_64_checksum = "sha256:1"
+            platforms = { darwin-x64 = { url = "m" } }
+        "#});
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(o["platforms"]["darwin-x64"].get("url").is_some());
+    }
+
+    #[test]
+    fn a_checksum_the_http_backend_does_not_read_checks_no_url() {
+        let opts = |toml: &str| -> indexmap::IndexMap<String, toml::Value> {
+            toml::from_str::<toml::Table>(toml)
+                .unwrap()
+                .into_iter()
+                .collect()
+        };
+        // The backend passes over a `checksum` or `checksum_url` that is an array or a table, so
+        // one under another spelling of the platform leaves the url unchecked.
+        let mut o = opts(indoc! {r#"
+            platforms_macos_aarch64_checksum_url = { a = "c" }
+            platforms = { darwin-arm64 = { url = "m" }, linux-amd64 = { url = "l" }, linux-x64 = { checksum = ["sha256:1"] } }
+        "#});
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            vec![],
+            true,
+            HTTP,
+        );
+        assert_eq!(
+            removed,
+            ["platforms.darwin-arm64.url", "platforms.linux-amd64.url"]
+        );
+
+        // A table whose checksum was dropped is not checked by one left that is an array.
+        let left: toml::Table = toml::from_str(
+            r#"url = "u"
+checksum_url = ["c"]"#,
+        )
+        .unwrap();
+        assert!(super::drops_unverified_url(
+            &["checksum".to_string()],
+            left.iter(),
+            HTTP
+        ));
+        let mut o = opts(indoc! {r#"
+            platforms = { darwin-arm64 = { url = "m", checksum_url = ["c"] } }
+        "#});
+        let unverified = vec![vec!["platforms".to_string(), "darwin-arm64".to_string()]];
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms.darwin-arm64.url"]);
+    }
+
+    #[test]
+    fn a_platform_table_that_loses_its_checksum_takes_the_flat_url_with_it() {
+        // The table holds only the checksum; its url is a flat key beside it.
+        let mut platforms: toml::Value =
+            toml::from_str::<toml::Table>(r#"linux-x64 = { checksum_url = "{{ vars.sums }}" }"#)
+                .unwrap()
+                .into();
+        let mut unverified = vec![];
+        let keep = super::keep_lent_parts(
+            &mut platforms,
+            &[],
+            &["platforms".to_string()],
+            HTTP,
+            &mut unverified,
+        );
+        assert!(!keep);
+        assert_eq!(unverified, [vec!["platforms", "linux-x64"]]);
+        let mut o: indexmap::IndexMap<String, toml::Value> =
+            [("platforms_linux_x64_url".to_string(), "l".into())]
+                .into_iter()
+                .collect();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            unverified,
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["platforms_linux_x64_url"]);
+    }
+
+    #[test]
+    fn a_platform_that_lost_its_checksum_takes_the_top_level_url_it_downloads_from() {
+        // linux-x64 has no url of its own, so it downloads from the top-level one, which its
+        // dropped checksum checked.
+        let lost = || vec![vec!["platforms".to_string(), "linux-x64".to_string()]];
+        let top: indexmap::IndexMap<String, toml::Value> =
+            [("url".to_string(), "u".into())].into_iter().collect();
+        let mut o = top.clone();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost(),
+            false,
+            HTTP,
+        );
+        assert_eq!(removed, ["url"]);
+        assert!(!o.contains_key("url"));
+
+        // A url given on the command line is kept.
+        let mut o = top.clone();
+        let removed = super::drop_unverified_platform_urls(&mut o, &top, &[], lost(), false, HTTP);
+        assert!(removed.is_empty(), "{removed:?}");
+
+        // So is one the platform is still checked against.
+        let mut o = top.clone();
+        o.insert(
+            "platforms_linux_x64_checksum".to_string(),
+            "sha256:x".into(),
+        );
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost(),
+            false,
+            HTTP,
+        );
+        assert!(removed.is_empty(), "{removed:?}");
+        assert!(o.contains_key("url"));
+    }
+
+    #[test]
+    fn a_platform_url_the_http_backend_does_not_read_leaves_the_top_level_url_in_use() {
+        // linux-x64's own url, given on the command line, is an array, which the backend passes
+        // over for the top-level url. Its checksum went, so the top-level url goes too.
+        let given: indexmap::IndexMap<String, toml::Value> =
+            toml::from_str::<toml::Table>(r#"platforms = { linux-x64 = { url = ["l"] } }"#)
+                .unwrap()
+                .into_iter()
+                .collect();
+        let mut o = given.clone();
+        o.insert("url".to_string(), "u".into());
+        let lost = vec![vec!["platforms".to_string(), "linux-x64".to_string()]];
+        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], lost, false, HTTP);
+        assert_eq!(removed, ["url"]);
+        assert!(!o.contains_key("url"));
+    }
+
+    #[test]
+    fn a_platform_whose_own_url_goes_takes_the_top_level_url_it_falls_back_to() {
+        // linux-x64 lost its checksum, so its own url goes. Without that url it would download
+        // from the top-level one, which nothing checks either.
+        let lost = vec![vec!["platforms".to_string(), "linux-x64".to_string()]];
+        let mut o: indexmap::IndexMap<String, toml::Value> = [
+            ("url".to_string(), "u".into()),
+            ("platforms_linux_x64_url".to_string(), "l".into()),
+        ]
+        .into_iter()
+        .collect();
+        let removed = super::drop_unverified_platform_urls(
+            &mut o,
+            &Default::default(),
+            &[],
+            lost,
+            false,
+            HTTP,
+        );
+        assert!(removed.contains(&"platforms_linux_x64_url".to_string()));
+        assert!(removed.contains(&"url".to_string()), "{removed:?}");
+        assert!(o.is_empty(), "{o:?}");
+    }
+
+    #[test]
+    fn a_platform_url_given_on_the_command_line_is_kept() {
+        let given: indexmap::IndexMap<String, toml::Value> = toml::from_str::<toml::Table>(
+            r#"
+            platforms_linux_x64_url = "l"
+            platforms = { macos-arm64 = { url = "m" } }
+            "#,
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        let mut o = given.clone();
+        o.insert("platforms_linux_arm64_url".to_string(), "a".into());
+        let removed = super::drop_unverified_platform_urls(&mut o, &given, &[], vec![], true, HTTP);
+        assert_eq!(removed, ["platforms_linux_arm64_url"]);
+        assert!(o.contains_key("platforms_linux_x64_url"));
+        assert!(o["platforms"]["macos-arm64"].get("url").is_some());
+    }
+
     #[test]
     fn history_preflight_rejects_an_unreadable_macos_settings_section() {
         let path = std::path::Path::new("/tmp/mise.toml");
@@ -4272,6 +5216,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bootstrap_macos_launchd_daemons() {
+        let _config = Config::get().await.unwrap();
+        let p = CWD.as_ref().unwrap().join(".test-daemons.mise.toml");
+        file::write(
+            &p,
+            r#"
+        [bootstrap.macos.launchd.daemons."ci.actions-runner"]
+        user = "mise-ci"
+        group = "mise-ci"
+        program = "/opt/mise-ci/actions-runner/run.sh"
+        working_directory = "/opt/mise-ci/actions-runner"
+        environment = { HOME = "/opt/mise-ci/home" }
+        run_at_load = true
+        keep_alive = true
+        process_type = "Standard"
+        stdout_path = "/opt/mise-ci/log/actions-runner.log"
+        requires_paths = ["/opt/mise-ci/actions-runner/.runner"]
+        "#,
+        )
+        .unwrap();
+        let cf = MiseToml::from_file(&p).unwrap();
+        let system = cf.bootstrap_config().unwrap();
+        let daemon = system
+            .macos
+            .launchd
+            .daemons
+            .get("ci.actions-runner")
+            .unwrap();
+        assert_eq!(daemon.user.as_deref(), Some("mise-ci"));
+        assert_eq!(daemon.group.as_deref(), Some("mise-ci"));
+        assert_eq!(
+            daemon.requires_paths,
+            ["/opt/mise-ci/actions-runner/.runner"]
+        );
+        assert_eq!(
+            daemon.job.program.as_deref(),
+            Some("/opt/mise-ci/actions-runner/run.sh")
+        );
+        assert!(daemon.job.run_at_load);
+        assert!(daemon.job.keep_alive);
+        assert_eq!(daemon.job.process_type.as_deref(), Some("Standard"));
+        assert!(system.macos.launchd.agents.is_empty());
+        file::remove_file(&p).unwrap();
+    }
+
+    #[tokio::test]
     async fn test_update_bootstrap_package() {
         let _config = Config::get().await.unwrap();
         let p = CWD.as_ref().unwrap().join(".test.mise.toml");
@@ -4566,6 +5556,31 @@ mod tests {
             Some(&EnvValue::String("{{version}}".to_string()))
         );
         file::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn a_tool_only_safe_mode_ignores_is_not_asked_for_in_safe_mode() {
+        // In safe mode a project's `path:` versions are ignored, so a tool with only those is
+        // not the project's, and a global tool of that name keeps its credentials.
+        let cf = MiseToml::from_str(
+            r#"
+            [tools]
+            "http:only-path" = "path:/opt/only-path"
+            "http:mixed" = ["path:/opt/mixed", "1.0.0"]
+            "http:plain" = "1.0.0"
+            "http:empty" = []
+            "#,
+            std::path::Path::new("mise.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            cf.safe_mode_project_tool_backends(),
+            ["http:mixed", "http:plain"]
+        );
+        assert_eq!(
+            cf.tool_backends(),
+            ["http:only-path", "http:mixed", "http:plain"]
+        );
     }
 
     #[tokio::test]
@@ -6233,6 +7248,22 @@ run = "cargo build"
         }
         // invalid toml falls back to the normal trust + parse flow
         assert!(!is_safe_config_body("[tools"));
+        // `MiseToml` keeps entries that `toml::Value` turns into a date or fails on
+        let template = "description = \"\\u007b\\u007b exec(command='x') \\u007d\\u007d\"\n";
+        for hidden in [
+            "[tasks]\n\"$__toml_private_datetime\" = \"1979-05-27\"\n",
+            "[tasks]\n\"$__toml_private_datetime\" = \"none\"\n",
+            "[tasks]\nhi.run = [{ task = \"build\", x = 9223372036854775808 }]\n",
+        ] {
+            let body = format!("{hidden}[tasks.build]\nrun = \"cargo build\"\n{template}");
+            assert!(!is_safe_config_body(&body), "should require trust: {body}");
+            let body = format!("{hidden}[tasks.build]\nrun = \"cargo build\"\nsecrets = [\"A\"]\n");
+            assert!(!is_safe_config_body(&body), "should require trust: {body}");
+        }
+        let body = format!(
+            "[tasks.build]\n\"$__toml_private_datetime\" = \"1979-05-27\"\nrun = \"cargo build\"\n{template}"
+        );
+        assert!(!is_safe_config_body(&body), "should require trust: {body}");
     }
 
     #[tokio::test]

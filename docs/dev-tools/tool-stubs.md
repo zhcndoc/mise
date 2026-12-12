@@ -193,7 +193,7 @@ lockfile. No config declares those tools, so the list is how `mise lock` knows
 to keep their entries and refresh them with the rest of the lockfile. When a
 listed stub is deleted，或引用现在通过符号链接目录指向项目之外时，`mise lock` 会从列表中移除该 stub 并清理其条目。
 
-A stub 会设置工具选项，因此只有项目配置[受信任](/security.html#configuration-trust)时，`mise lock` 才会读取列表中的 stub。在[安全模式](/security.html#safe-mode)下，如果列表中的 stub 设置了工具选项（例如 `url` 或 `install_env`），mise 会跳过它，并保留对应条目。引用路径必须位于包含锁文件的 Git 检出目录中。
+桩文件会设置工具选项，因此只有项目配置[受信任](/security.html#configuration-trust)时，`mise lock` 才会读取列出的桩文件。[安全模式](/security.html#safe-mode)会跳过设置了 `url` 或 `install_env` 等工具选项的已列出桩文件，并保留对应的条目。`mise generate tool-stub --lock` 在读取桩文件前需要同样的信任，并会在安全模式下拒绝设置了工具选项的桩文件。引用不得超出锁文件所在的 Git 检出目录。
 
 A stub finds its lockfile from where the stub file lives, not from the
 directory it runs in, and a symlinked stub or one in a symlinked directory is followed to its actual location.
@@ -223,6 +223,12 @@ mise generate tool-stub ./bin/node --lock --version 26
 
 ```sh
 mise tool-stub ./bin/rg --version
+```
+
+相对的桩文件路径从你启动时所在的目录解析，因为 shebang 传递的桩文件路径相对于运行位置。`MISE_CD` 不改变该目录；命令行上的 `-C`/`--cd` 可以改变它：
+
+```sh
+mise -C ../other tool-stub ./bin/rg --version  # runs ../other/bin/rg
 ```
 
 ### Windows 上的行为 {#on-windows}

@@ -1,6 +1,6 @@
 use crate::path::{Path, PathBuf, PathExt};
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs;
 use std::fs::File;
@@ -9,7 +9,6 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::symlink;
 #[cfg(unix)]
 use std::os::unix::prelude::*;
-use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -546,7 +545,7 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false)
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
@@ -556,23 +555,36 @@ fn copy_dir_all_preserve_symlinks_skipping(
     to: &Path,
     skip_top_level: &[&str],
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
+    progress: Option<(&dyn SingleReport, &str)>,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
     create_dir_all(to)?;
     let mut directory_permissions = vec![(to.to_path_buf(), permissions)];
-    let entries = WalkDir::new(from)
-        .follow_links(false)
-        .min_depth(1)
-        .into_iter()
-        .filter_entry(|entry| {
-            entry.depth() != 1
-                || !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| skip_top_level.contains(&name))
-        });
-    for entry in entries {
+    let entries = || {
+        WalkDir::new(from)
+            .follow_links(false)
+            .min_depth(1)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() != 1
+                    || !entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| skip_top_level.contains(&name))
+            })
+    };
+    if let Some((pr, label)) = progress {
+        let total = regular_file_bytes(entries());
+        // The row counts the bytes copied so far, so the label carries the total.
+        let size = bytesize::ByteSize::b(total).display().iec();
+        pr.set_message(format!("copy {size} {label}"));
+        // Position first: a reporter may refuse a total below the position the
+        // previous step ended at.
+        pr.set_position(0);
+        pr.set_length(total);
+    }
+    for entry in entries() {
         let entry = entry?;
         let relative = entry.path().strip_prefix(from)?;
         let dest = to.join(relative);
@@ -594,6 +606,9 @@ fn copy_dir_all_preserve_symlinks_skipping(
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
             copy(entry.path(), &dest)?;
+            if let Some((pr, _)) = progress {
+                pr.inc(entry.metadata()?.len());
+            }
         }
     }
     // Apply directory permissions after copying children so read-only source
@@ -602,6 +617,17 @@ fn copy_dir_all_preserve_symlinks_skipping(
         fs::set_permissions(path, permissions)?;
     }
     Ok(())
+}
+
+/// The total size of the regular files in `entries`. Only sizes a progress bar, so
+/// an entry that cannot be read counts as empty and is left for the copy to report.
+fn regular_file_bytes(entries: impl Iterator<Item = walkdir::Result<walkdir::DirEntry>>) -> u64 {
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
 }
 
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<()> {
@@ -1080,14 +1106,18 @@ pub fn display_rel_path<P: AsRef<Path>>(path: P) -> String {
     }
 }
 
-/// replaces $HOME in a string with "~" and $PATH with "$PATH", generally used to clean up output
-/// after it is rendered
+/// replaces the `~` directory ([`env::TILDE_HOME`]) in a string with "~", generally used to clean
+/// up output after it is rendered
 pub fn replace_paths_in_string<S: Display>(input: S) -> String {
-    let home = env::HOME.to_string_lossy().to_string();
+    let home = env::TILDE_HOME.to_string_lossy().to_string();
+    // `/` as `~` would turn every separator into a `~`
+    if Path::new(&home).parent().is_none() {
+        return input.to_string();
+    }
     input.to_string().replace(&home, "~")
 }
 
-/// replaces "~" with $HOME
+/// replaces "~" with the `~` directory: `$HOME`, or `MISE_TILDE_HOME` ([`env::TILDE_HOME`])
 ///
 /// The remainder is re-joined one component at a time rather than pushed as a
 /// single slice. `Path::strip_prefix` returns a raw subslice of the input — it
@@ -1110,7 +1140,7 @@ pub fn replace_path<P: AsRef<Path>>(path: P) -> PathBuf {
     let path = path.as_ref();
     match path.strip_prefix("~/") {
         Ok(rest) => {
-            let mut expanded = dirs::HOME.to_path_buf();
+            let mut expanded = dirs::TILDE_HOME.to_path_buf();
             for component in rest.components() {
                 expanded.push(component.as_os_str());
             }
@@ -1739,6 +1769,43 @@ fn nearest_existing_directory(path: &Path) -> Option<(PathBuf, usize)> {
     }
 }
 
+/// The volume serial number and file index of `path`, a file or a directory: the identity a
+/// unix inode gives. With `follow_links` it is the identity of what a symlink or other reparse
+/// point leads to, as `fs::metadata` reports, and otherwise of the reparse point itself. NTFS
+/// puts a sequence number in the index that changes when the entry is reused, and unlike the
+/// creation time, which NTFS hands a name deleted and made again within seconds ("tunneling"),
+/// it differs for a file moved into place.
+#[cfg(windows)]
+pub fn windows_file_id(path: &Path, follow_links: bool) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        GetFileInformationByHandle,
+    };
+    let flags = if follow_links {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    let handle = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the handle is open for as long as `handle` lives, and `info` is written in full when
+    // the call succeeds
+    if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
 #[cfg(windows)]
 fn directory_is_case_sensitive(path: &Path) -> Option<bool> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -2076,7 +2143,12 @@ pub fn make_executable<P: AsRef<Path>>(path: P) -> Result<()> {
     trace!("chmod +x {}", display_path(&path));
     let path = path.as_ref();
     let mut perms = path.metadata()?.permissions();
-    perms.set_mode(executable_mode(perms.mode()));
+    let mode = executable_mode(perms.mode());
+    // A chmod fails on a read-only filesystem even when it would change nothing.
+    if mode == perms.mode() {
+        return Ok(());
+    }
+    perms.set_mode(mode);
     fs::set_permissions(path, perms)
         .wrap_err_with(|| format!("failed to chmod +x: {}", display_path(path)))?;
     Ok(())
@@ -2269,17 +2341,22 @@ pub fn which_non_pristine<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
 /// Use this for repeated comparisons against stable roots or PATH entries. Failed
 /// canonicalizations are not cached because many callers handle paths that may be
 /// created later in the same process.
+///
+/// A directory resolved earlier answers for the names below it too: see
+/// [`resolve_below_cached_ancestor`].
 pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
-    static CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> = Lazy::new(Default::default);
-
     if !path.is_absolute() {
         return path.canonicalize().ok();
     }
-    if let Some(path) = CACHE.lock().unwrap().get(path).cloned() {
+    if let Some(path) = CANONICALIZE_CACHE.lock().unwrap().get(path).cloned() {
         return Some(path);
     }
-    let canonicalized = path.canonicalize().ok()?;
-    let mut cache = CACHE.lock().unwrap();
+    let steps = resolve_below_cached_ancestor(path);
+    let canonicalized = match steps.last() {
+        Some((_, resolved)) => resolved.clone(),
+        None => path.canonicalize().ok()?,
+    };
+    let mut cache = CANONICALIZE_CACHE.lock().unwrap();
     // No component of a resolved path is a symlink, so each of its ancestors is
     // its own canonical form. Remembering them means a walk up from the cwd
     // (config discovery asks about every ancestor) resolves one path, not one
@@ -2290,8 +2367,69 @@ pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
         }
         cache.insert(ancestor.to_path_buf(), ancestor.to_path_buf());
     }
+    cache.extend(steps);
     cache.insert(path.to_path_buf(), canonicalized.clone());
     Some(canonicalized)
+}
+
+static CANONICALIZE_CACHE: Lazy<Mutex<HashMap<PathBuf, PathBuf>>> = Lazy::new(Default::default);
+
+/// Resolves `path` from the nearest directory above it that [`canonicalize_cached`] has
+/// resolved already, looking only at the names below that directory. Returns each of
+/// those names as written with its resolution, `path` itself last, or nothing when the
+/// system has to resolve the whole path.
+///
+/// The system resolves a path by reading every component as a link, the ones it has
+/// resolved before included. The PATH entries of thirty installed tools share the eight
+/// or so directories above the installs directory, and each entry read all of them
+/// again.
+///
+/// Only names that are not links are resolved here, where the resolution is the
+/// resolved parent with the name added. That holds on Linux alone: macOS and Windows
+/// also correct the case of each name. A link, a name that is missing, a `..` (it can
+/// step out of a link's target) and a spelling with `.`, a doubled or a trailing
+/// separator (the last name then has to be a directory) are all left to the system.
+#[cfg(target_os = "linux")]
+fn resolve_below_cached_ancestor(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    use std::path::Component;
+
+    let plain = path
+        .components()
+        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str();
+    if !plain {
+        return vec![];
+    }
+    let cached = {
+        let cache = CANONICALIZE_CACHE.lock().unwrap();
+        path.ancestors()
+            .skip(1)
+            .find_map(|ancestor| Some((ancestor, cache.get(ancestor)?.clone())))
+    };
+    let Some((ancestor, mut resolved)) = cached else {
+        return vec![];
+    };
+    let Ok(below) = path.strip_prefix(ancestor) else {
+        return vec![];
+    };
+    let mut written = ancestor.to_path_buf();
+    let mut steps = vec![];
+    for name in below {
+        written.push(name);
+        resolved.push(name);
+        match resolved.symlink_metadata() {
+            Ok(metadata) if !metadata.file_type().is_symlink() => {
+                steps.push((written.clone(), resolved.clone()));
+            }
+            _ => return vec![],
+        }
+    }
+    steps
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_below_cached_ancestor(_path: &Path) -> Vec<(PathBuf, PathBuf)> {
+    vec![]
 }
 
 /// Canonicalize a PATH entry for comparison against mise-managed directories.
@@ -2358,27 +2496,51 @@ pub fn canonicalize_or_self(path: &Path) -> PathBuf {
 /// so symlinked roots (e.g. `/usr/local/share` → `/private/usr/local/share` on
 /// macOS) still match — the cached helper keeps this off the filesystem hot path.
 pub fn is_mise_shims_dir(path: &Path) -> bool {
-    let resolved = replace_path(path);
-    let user_shims = dirs::shims();
-    let sys_shims = dirs::system_shims();
-    if paths_eq(&resolved, &user_shims) || paths_eq(&resolved, &sys_shims) {
-        return true;
+    ShimsDirs::current().contains(path)
+}
+
+/// mise's shim directories, looked up once to compare many paths against.
+///
+/// [`is_mise_shims_dir`] asks the settings where they are, and the filesystem whether each
+/// exists, for every path it is given. Code that walks a whole `PATH` asks once here instead:
+/// an exec builds several, and each entry of each cost two `lstat` calls.
+pub struct ShimsDirs {
+    literal: [PathBuf; 2],
+    canonical: std::cell::OnceCell<Vec<PathBuf>>,
+}
+
+impl ShimsDirs {
+    /// The directories as the settings name them now. Hold it for one pass over a list, not
+    /// longer: a reshim can create a shims directory that did not exist.
+    pub fn current() -> Self {
+        Self {
+            literal: [dirs::shims(), dirs::system_shims()],
+            canonical: Default::default(),
+        }
     }
-    // A shims directory that does not exist has no other spelling, and the
-    // comparison above already covered its own. Asking for its canonical form
-    // would walk every parent only to fail, once for each `PATH` entry.
-    let canon_shims = [user_shims, sys_shims]
-        .into_iter()
-        .filter(|shims| shims.symlink_metadata().is_ok())
-        .map(|shims| canonicalize_or_self(&shims))
-        .collect::<Vec<_>>();
-    if canon_shims.is_empty() {
-        return false;
+
+    /// Whether `path` is one of the shim directories. See [`is_mise_shims_dir`].
+    pub fn contains(&self, path: &Path) -> bool {
+        let resolved = replace_path(path);
+        if self.literal.iter().any(|shims| paths_eq(&resolved, shims)) {
+            return true;
+        }
+        let canonical = self.canonical.get_or_init(|| {
+            // A shims directory that does not exist has no other spelling, and the
+            // comparison above already covered its own. Asking for its canonical form
+            // would walk every parent only to fail, once for each `PATH` entry.
+            self.literal
+                .iter()
+                .filter(|shims| shims.symlink_metadata().is_ok())
+                .map(|shims| canonicalize_or_self(shims))
+                .collect()
+        });
+        if canonical.is_empty() {
+            return false;
+        }
+        let canon_input = canonicalize_path_entry_or_self(&resolved);
+        canonical.iter().any(|shims| paths_eq(&canon_input, shims))
     }
-    let canon_input = canonicalize_path_entry_or_self(&resolved);
-    canon_shims
-        .iter()
-        .any(|shims| paths_eq(&canon_input, shims))
 }
 
 /// Returns true if `path` resolves to the shim that delegated to this mise
@@ -2432,9 +2594,7 @@ pub fn strip_dispatch_dirs_from_path(path_val: &str) -> String {
         .into_owned()
 }
 
-/// Strip only the shims directory from PATH, keeping the command wrapper directory. A command
-/// wrapper's children use this so a wrapper they run still applies; the wrapper that started
-/// them is skipped by name instead (`__MISE_ACTIVE_WRAPPERS`).
+/// Strip mise's tool shim directories from PATH while keeping the command wrapper directory.
 pub fn strip_shims_dir_from_path(path_val: &str) -> String {
     let filtered = env::split_paths(path_val).filter(|p| !is_mise_shims_dir(p));
     std::env::join_paths(filtered)
@@ -2460,12 +2620,13 @@ pub fn is_mise_dispatch_dir(path: &Path) -> bool {
 /// use this for internal tool lookups to avoid recursive shim invocations
 /// (shims call `mise exec`, which would re-enter the same code path)
 pub fn which_no_shims<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
-    let paths: Vec<PathBuf> = env::PATH_NON_PRISTINE
-        .iter()
-        .filter(|p| !is_mise_dispatch_dir(p))
-        .cloned()
-        .collect();
-    _which(name, &paths)
+    let name = name.as_ref();
+    // Telling whether a directory is one of mise's resolves it, so that is asked only of a
+    // directory that holds the command, not of every `PATH` entry.
+    env::PATH_NON_PRISTINE.iter().find_map(|path| {
+        let bin = path.join(name);
+        (is_executable(&bin) && !is_mise_dispatch_dir(path)).then_some(bin)
+    })
 }
 
 fn _which<P: AsRef<Path>>(name: P, paths: &[PathBuf]) -> Option<PathBuf> {
@@ -2721,6 +2882,9 @@ pub enum ExtractionFormat {
     Sz,
     #[strum(serialize = "rar")]
     Rar,
+    /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
+    #[strum(serialize = "msi")]
+    Msi,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -2790,7 +2954,10 @@ impl ExtractionFormat {
         self.is_tar_archive()
             || matches!(
                 self,
-                ExtractionFormat::Zip | ExtractionFormat::SevenZip | ExtractionFormat::Rar
+                ExtractionFormat::Zip
+                    | ExtractionFormat::SevenZip
+                    | ExtractionFormat::Rar
+                    | ExtractionFormat::Msi
             )
     }
 
@@ -2861,6 +3028,7 @@ pub fn extract_archive(
         | ExtractionFormat::Raw => untar(archive, dest, format, opts),
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
+        ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -2901,27 +3069,16 @@ pub fn untar(
     run_blocking(|| {
         let tar = open_tar(format, archive)?;
         create_dir_all(dest).wrap_err_with(err)?;
-        let mut unpack_opts = UnpackOptions::default();
-        unpack_opts.preserve_mtime = opts.preserve_mtime;
-        let saw_appledouble = Rc::new(Cell::new(false));
-        unpack_opts.on_entry = Some(Box::new({
-            let saw_appledouble = saw_appledouble.clone();
-            move |entry| {
-                trace!("extracting {}", entry.path.display());
-                if is_appledouble_name(&entry.path) {
-                    saw_appledouble.set(true);
-                }
-            }
-        }));
-        let summary = Archive::new(tar)
-            .unpack(dest, &mut unpack_opts)
-            .wrap_err_with(err)?;
-        debug!("tar extraction summary: {summary:?}");
+        let copy_limit = extract_limit(archive)?;
+        let saw_appledouble =
+            unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
         // Before stripping, which unwraps a top-level directory away from its `._<dir>` sidecar.
         #[cfg(target_os = "macos")]
-        if saw_appledouble.get() {
+        if saw_appledouble {
             merge_appledouble_files(dest).wrap_err_with(err)?;
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = saw_appledouble;
         strip_archive_path_components(dest, opts.strip_components).wrap_err_with(|| {
             format!(
                 "failed to strip path components from tar archive: {}",
@@ -2929,6 +3086,209 @@ pub fn untar(
             )
         })
     })
+}
+
+/// Unpacks the tar stream `tar` into `dest` one entry at a time, so that a failure names the
+/// entry, and so that a hard link the filesystem refuses can be written as a copy of its
+/// target, as Android requires of unprivileged apps such as Termux. Returns whether the
+/// archive holds an AppleDouble sidecar.
+///
+/// Without `try_hard_links`, every hard link is written as a copy, which lets tests run that
+/// fallback on a filesystem that allows links.
+///
+/// `copy_limit` bounds the bytes written by such copies, which the archive stream does not
+/// carry and its own limit therefore does not count.
+fn unpack_tar<R: Read>(
+    tar: R,
+    dest: &Path,
+    preserve_mtime: bool,
+    try_hard_links: bool,
+    copy_limit: u64,
+) -> Result<bool> {
+    let mut unpack_opts = UnpackOptions::default();
+    unpack_opts.preserve_mtime = preserve_mtime;
+    let mut archive = Archive::new(tar);
+    let mut unpacker = jdx_tar::EntryUnpacker::new(dest, &mut unpack_opts)?;
+    let root = fs::canonicalize(dest)?;
+    let mut saw_appledouble = false;
+    let mut copied = 0u64;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        trace!("extracting {}", path.display());
+        if is_appledouble_name(&path) {
+            saw_appledouble = true;
+        }
+        if entry.entry_type() != EntryType::Hardlink {
+            unpacker
+                .unpack(&mut entry)
+                .wrap_err_with(|| format!("extract {}", path.display()))?;
+            continue;
+        }
+        let target = entry
+            .header()
+            .link_name()
+            .map(|t| t.into_owned())
+            .unwrap_or_default();
+        let link_err = if try_hard_links {
+            match unpacker.unpack(&mut entry) {
+                Ok(_) => continue,
+                Err(e) if hard_link_refused(&e) => e,
+                Err(e) => {
+                    return Err(e).wrap_err_with(|| {
+                        format!("hard link {} -> {}", path.display(), target.display())
+                    });
+                }
+            }
+        } else {
+            std::io::Error::from(std::io::ErrorKind::Unsupported)
+        };
+        debug!(
+            "hard link {} -> {} failed ({link_err}), copying it instead",
+            path.display(),
+            target.display()
+        );
+        copied = copied.saturating_add(
+            copy_hard_link_target(&root, &path, &target, copy_limit.saturating_sub(copied))
+                .wrap_err_with(|| {
+                    format!(
+                        "hard link {} -> {}: {link_err}, and copying the target instead failed",
+                        path.display(),
+                        target.display()
+                    )
+                })?,
+        );
+    }
+    unpacker.finish()?;
+    Ok(saw_appledouble)
+}
+
+/// Whether `err`, from making a hard link, says the filesystem or the platform does not allow
+/// one here, so that a copy of the target can stand in for it.
+fn hard_link_refused(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        // EPERM and EACCES: Android denies link(2) to unprivileged apps.
+        ErrorKind::PermissionDenied
+            // EXDEV, EMLINK, ENOTSUP/EOPNOTSUPP: filesystems without (enough) hard links.
+            | ErrorKind::CrossesDevices
+            | ErrorKind::TooManyLinks
+            | ErrorKind::Unsupported
+    )
+}
+
+/// The components of the archive path `path`, refusing an absolute path or `..`, which could
+/// name a file outside the extraction root.
+fn archive_relative_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => relative.push(part),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("archive path escapes the destination: {}", path.display()),
+                ));
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "archive path is empty",
+        ));
+    }
+    Ok(relative)
+}
+
+/// Checks that every directory from `root` down to the parent of `relative` exists and is not
+/// a symlink, so that `root.join(relative)` stays inside `root`. With `create`, makes the
+/// missing ones.
+fn check_archive_parents(root: &Path, relative: &Path, create: bool) -> std::io::Result<()> {
+    let mut current = root.to_path_buf();
+    let Some(parent) = relative.parent() else {
+        return Ok(());
+    };
+    for part in parent.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} is not a directory", current.display()),
+                ));
+            }
+            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Writes a copy of the archive member `target`, already extracted under `root`, to the archive
+/// path `path`, in place of a hard link between them. The copy keeps the target's permissions
+/// and modification time, which the link would have shared. Fails rather than write more than
+/// `limit` bytes. Returns the number of bytes copied.
+fn copy_hard_link_target(
+    root: &Path,
+    path: &Path,
+    target: &Path,
+    limit: u64,
+) -> std::io::Result<u64> {
+    let source_relative = archive_relative_path(target)?;
+    let output_relative = archive_relative_path(path)?;
+    check_archive_parents(root, &source_relative, false)?;
+    let source = root.join(&source_relative);
+    let source_meta = fs::symlink_metadata(&source)?;
+    if !source_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hard link target is not a regular file earlier in the archive",
+        ));
+    }
+    if source_meta.len() > limit {
+        return Err(extract_limit_error(limit));
+    }
+    check_archive_parents(root, &output_relative, true)?;
+    let output = root.join(&output_relative);
+    match fs::symlink_metadata(&output) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a directory is in the way",
+            ));
+        }
+        Ok(meta) => {
+            // A symlink in the way is replaced, not followed, whatever it points at. Any
+            // other file must not be the target itself under another spelling.
+            if !meta.file_type().is_symlink()
+                && fs::canonicalize(&output)? == fs::canonicalize(&source)?
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "hard link names itself",
+                ));
+            }
+            fs::remove_file(&output)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut source_file = File::open(&source)?;
+    let mut output_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output)?;
+    let copied = std::io::copy(&mut (&mut source_file).take(limit), &mut output_file)?;
+    let meta = source_file.metadata()?;
+    output_file.set_permissions(meta.permissions())?;
+    output_file.set_modified(meta.modified()?)?;
+    Ok(copied)
 }
 
 /// Whether `path` names an AppleDouble sidecar (`._<name>`), which bsdtar on macOS writes to
@@ -3024,6 +3384,7 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::Zip => bail!("zip format not supported"),
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
+        ExtractionFormat::Msi => bail!("msi format not supported"),
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -3075,6 +3436,168 @@ fn strip_archive_path_components(dir: &Path, strip_depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Extracts `zip` into `dest`, giving directories the archive has no mode for
+/// the permissions of any new directory.
+///
+/// `ZipArchive::extract` creates a missing parent directory as 0700 and only
+/// widens the ones that have an entry of their own, so without this other users
+/// cannot reach what such a directory holds.
+///
+/// `vfox` has the same code in `unzip.rs`: it does not depend on this crate.
+fn extract_zip<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    dest: &Path,
+) -> zip::result::ZipResult<()> {
+    #[cfg(unix)]
+    let dirs = new_dirs_without_mode(zip, dest)?;
+    // Asked before extracting, while the archive has not yet made any existing
+    // directory read-only.
+    #[cfg(unix)]
+    let mut defaults = std::collections::HashMap::new();
+    #[cfg(unix)]
+    sample_default_modes(dest, &dirs, &mut defaults)?;
+    zip.extract(dest)?;
+    // And after, for `dest` if it was not there and for directories that
+    // extracting made writable.
+    #[cfg(unix)]
+    {
+        sample_default_modes(dest, &dirs, &mut defaults)?;
+        set_default_dir_modes(dest, &dirs, &defaults)?;
+    }
+    Ok(())
+}
+
+/// The directories, relative to `dest`, that extracting `zip` will create
+/// without a mode stored in the archive, each with its nearest ancestor that is
+/// already there (empty for `dest` itself).
+#[cfg(unix)]
+fn new_dirs_without_mode<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    dest: &Path,
+) -> zip::result::ZipResult<std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>> {
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut with_mode = std::collections::HashSet::new();
+    for i in 0..zip.len() {
+        let entry = zip.by_index_raw(i)?;
+        // Where `extract` writes the entry. It reads names with Windows rules
+        // on every host, so `\` separates directories too.
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        let parents = path.ancestors().skip(1);
+        dirs.extend(
+            parents
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf),
+        );
+        if entry.is_dir() && !entry.is_symlink() && !path.as_os_str().is_empty() {
+            if entry.unix_mode().is_some() {
+                with_mode.insert(path);
+            } else {
+                dirs.insert(path);
+            }
+        }
+    }
+    let missing = |dir: &Path| {
+        matches!(
+            dest.join(dir).symlink_metadata(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    };
+    // A directory that is already there keeps its permissions.
+    Ok(dirs
+        .into_iter()
+        .filter(|dir| !with_mode.contains(dir) && missing(dir))
+        .map(|dir| {
+            let existing = dir
+                .ancestors()
+                .skip(1)
+                .find(|a| a.as_os_str().is_empty() || !missing(a))
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            (dir, existing)
+        })
+        .collect())
+}
+
+/// Adds the permissions of a new directory under each of the existing
+/// directories in `dirs` that `defaults` lacks: 0777 masked by the umask, or by
+/// the default ACL, which differs from directory to directory and is inherited
+/// by everything created below. One that cannot be written to is left out.
+#[cfg(unix)]
+fn sample_default_modes(
+    dest: &Path,
+    dirs: &std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>,
+    defaults: &mut std::collections::HashMap<std::path::PathBuf, u32>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for existing in dirs.values() {
+        // Not there yet, or behind a link that could lead out of `dest`.
+        let below_dest = existing
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .all(|a| dest.join(a).symlink_metadata().is_ok_and(|m| m.is_dir()));
+        if defaults.contains_key(existing) || !dest.is_dir() || !below_dest {
+            continue;
+        }
+        // Read from a probe directory, because the umask cannot be read without
+        // changing it for every thread.
+        let probe = tempfile::Builder::new()
+            .prefix(".zip-mode-")
+            .permissions(std::fs::Permissions::from_mode(0o777))
+            .tempdir_in(dest.join(existing));
+        match probe {
+            Ok(probe) => {
+                let mode = probe.path().symlink_metadata()?.permissions().mode();
+                defaults.insert(existing.clone(), mode & 0o777);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Gives each of `dirs` that `extract` left owner-only the mode `defaults` has
+/// for the existing directory above it.
+#[cfg(unix)]
+fn set_default_dir_modes(
+    dest: &Path,
+    dirs: &std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>,
+    defaults: &std::collections::HashMap<std::path::PathBuf, u32>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Children before parents.
+    for (dir, existing) in dirs.iter().rev() {
+        let Some(default) = defaults.get(existing) else {
+            continue;
+        };
+        let path = dest.join(dir);
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            // Not created, or below a directory whose stored mode bars the way.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let mode = metadata.permissions().mode() & 0o7777;
+        if metadata.is_dir() && mode & 0o777 == 0o700 {
+            // Keeps setgid inherited from the parent.
+            let mode = (mode & 0o7000) | default | 0o700;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn unzip(archive: &Path, dest: &Path, opts: &ExtractOptions<'_>) -> Result<()> {
     // TODO: show progress
     debug!("unzip {} -d {}", archive.display(), dest.display());
@@ -3099,7 +3622,7 @@ pub fn unzip(archive: &Path, dest: &Path, opts: &ExtractOptions<'_>) -> Result<(
                 return Err(eyre::Report::new(extract_limit_error(limit)).wrap_err(err()));
             }
         }
-        zip.extract(dest).wrap_err_with(err)?;
+        extract_zip(&mut zip, dest).wrap_err_with(err)?;
 
         if !opts.preserve_mtime {
             reset_dir_mtime_to_now(dest)?;
@@ -3133,9 +3656,10 @@ const DMG_VOLUME_METADATA: &[&str] = &[
     ".HFS+ Private Data\r",
 ];
 
-fn copy_dmg_volume(volume: &Path, dest: &Path) -> Result<()> {
+fn copy_dmg_volume(volume: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
     // App bundles are directories and cask preflight can rely on their xattrs.
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true)
+    let progress = pr.map(|pr| (pr, "from disk image"));
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true, progress)
 }
 
 #[cfg(target_os = "macos")]
@@ -3181,7 +3705,53 @@ fn dmg_attached_devices(info: &str, archive: &Path) -> Vec<String> {
     devices
 }
 
-fn detach_stale_dmg(archive: &Path) {
+/// Whether DMGs are detached with `diskutil eject`, which macOS 27 asks for: every
+/// `hdiutil detach` there prints a deprecation warning. Older releases keep `hdiutil`.
+fn diskutil_replaces_hdiutil_detach() -> bool {
+    static REPLACES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(target_os = "macos")
+            && cmd!("/usr/bin/sw_vers", "-productVersion")
+                .read()
+                .is_ok_and(|version| macos_major_version(&version).is_some_and(|v| v >= 27))
+    });
+    *REPLACES
+}
+
+fn macos_major_version(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// Detaches the disk image behind `target`, a mount point or a whole-disk device.
+/// Falls back to `hdiutil` if `diskutil` fails.
+fn detach_dmg(target: &OsStr, force: bool, use_diskutil: bool) -> std::io::Result<()> {
+    let force_arg = |arg: &'static str| force.then(|| OsString::from(arg));
+    if use_diskutil {
+        let mut args = vec![OsString::from("eject")];
+        args.extend(force_arg("force"));
+        args.push(target.to_owned());
+        match duct::cmd("diskutil", args)
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked()
+            .run()
+        {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => debug!(
+                "diskutil eject failed: {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim()
+            ),
+            Err(err) => debug!("failed to run diskutil eject: {err}"),
+        }
+    }
+    let mut args = vec![OsString::from("detach")];
+    args.extend(force_arg("-force"));
+    args.push(target.to_owned());
+    duct::cmd("hdiutil", args).run()?;
+    Ok(())
+}
+
+fn detach_stale_dmg(archive: &Path, use_diskutil: bool) {
     let output = match std::process::Command::new("hdiutil").arg("info").output() {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
@@ -3195,14 +3765,23 @@ fn detach_stale_dmg(archive: &Path) {
     };
     let info = String::from_utf8_lossy(&output.stdout);
     for dev in dmg_attached_devices(&info, archive) {
-        debug!("hdiutil detach {dev} (left attached by an interrupted run)");
-        if let Err(err) = cmd!("hdiutil", "detach", "-force", dev.as_str()).run() {
+        debug!("detaching {dev} (left attached by an interrupted run)");
+        if let Err(err) = detach_dmg(OsStr::new(&dev), true, use_diskutil) {
             debug!("failed to detach stale DMG {dev}: {err}");
         }
     }
 }
 
-pub fn un_dmg(archive: &Path, dest: &Path) -> Result<()> {
+pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach())
+}
+
+fn un_dmg_detaching_with(
+    archive: &Path,
+    dest: &Path,
+    pr: Option<&dyn SingleReport>,
+    use_diskutil: bool,
+) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
         dest.display(),
@@ -3217,7 +3796,11 @@ pub fn un_dmg(archive: &Path, dest: &Path) -> Result<()> {
         let mut lock_path = canonicalize_or_self(archive).into_os_string();
         lock_path.push(".lock");
         let _lock = crate::lock_file::LockFile::at(Path::new(&lock_path)).lock()?;
-        detach_stale_dmg(archive);
+        detach_stale_dmg(archive, use_diskutil);
+        if let Some(pr) = pr {
+            // macOS verifies the image while attaching it, which takes a while for a big one.
+            pr.set_message("open disk image".to_string());
+        }
         let tmp = tempfile::TempDir::new()?;
         cmd!(
             "hdiutil",
@@ -3234,14 +3817,14 @@ pub fn un_dmg(archive: &Path, dest: &Path) -> Result<()> {
         // answer directly so unattended installs do not wait for terminal input.
         .stdin_bytes("Y\n")
         .run()?;
-        let copy_result = copy_dmg_volume(tmp.path(), dest);
-        let detach_result = cmd!("hdiutil", "detach", tmp.path()).run();
+        let copy_result = copy_dmg_volume(tmp.path(), dest, pr);
+        let detach_result = detach_dmg(tmp.path().as_os_str(), false, use_diskutil);
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)
                 .wrap_err_with(|| format!("additionally failed to detach DMG: {detach_err}")),
             (Err(copy_err), _) => Err(copy_err),
             (Ok(()), Err(detach_err)) => Err(detach_err.into()),
-            (Ok(()), Ok(_)) => Ok(()),
+            (Ok(()), Ok(())) => Ok(()),
         }
     })
 }
@@ -4214,6 +4797,7 @@ pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Resu
     let top_level_entries = match format {
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
+        ExtractionFormat::Msi => msi_package::inspect_msi_contents(archive)?,
         _ => inspect_tar_contents(archive, format)?,
     };
 
@@ -4276,6 +4860,9 @@ pub fn archive_content_files(
         ExtractionFormat::Zip => archive_content_files_zip(archive_path, strip_components, budget),
         ExtractionFormat::SevenZip => {
             bail!("content-level SLSA verification does not support 7z archives")
+        }
+        ExtractionFormat::Msi => {
+            bail!("content-level SLSA verification does not support msi packages")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
@@ -4438,6 +5025,9 @@ fn normalize_archive_content_path(path: &Path, strip_components: usize) -> Resul
     }
     Ok(parts.join("/"))
 }
+
+mod cab;
+mod msi_package;
 
 #[cfg(test)]
 mod tests;

@@ -52,7 +52,7 @@ private_tmp = true
 
 服务可以随着图形会话启动和停止，并在启动前执行检查：
 
-~~~toml
+```toml
 [bootstrap.linux.systemd.units.panel]
 description = "desktop panel"
 part_of = ["graphical-session.target"]
@@ -60,13 +60,14 @@ after = ["graphical-session.target"]
 exec_start_pre = ["~/.local/bin/panel --check-config"]
 exec_start = "~/.local/bin/panel"
 wanted_by = ["graphical-session.target"]
-~~~
+```
 
 `wanted_by` 只会让服务随会话启动；`part_of` 还会让服务随 `graphical-session.target` 停止和重启。如果 `exec_start_pre` 命令失败，systemd 不会运行 `exec_start`，并且 `systemctl --user status` 会显示失败的检查命令。
 
 ## 按计划运行
 
 设置任意定时器键后，该条目会生成 `.timer` 单元。请为要执行的工作配置一个服务条目，并使用 `unit` 让定时器指向该服务：
+
 ```toml
 [bootstrap.linux.systemd.units.backup]
 type = "oneshot"
@@ -119,13 +120,13 @@ standard_error = "journal"
 
 字符串值都是 [Tera 模板](/templates.html)，并使用声明该单元的配置上下文渲染。这样，单元就可以随定义它的项目一起迁移：
 
-~~~toml
+```toml
 [bootstrap.linux.systemd.units.my-service]
 description = "my service"
 exec_start = "{{ config_root }}/bin/serve"
 working_directory = "{{ config_root }}"
 environment_file = ["{{ config_root }}/.env"]
-~~~
+```
 
 模板会根据声明它的配置渲染，而不是根据当前目录，因此无论从哪里运行 `mise bootstrap`，<code v-pre>{{ config_root }}</code> 的值都不会变化。它代表该配置的根目录：项目配置（包括 `.mise/config.toml`）对应项目目录；全局配置对应 `MISE_GLOBAL_CONFIG_ROOT`（默认值为 `$HOME`）。如果上述配置位于 `~/src/my-project/mise.toml`，则生成的单元会包含 `WorkingDirectory=/home/you/src/my-project` 和 `EnvironmentFile=/home/you/src/my-project/.env`。这对 `environment_file` 尤其重要，因为 `%h` 是在此处指定 home 目录路径的另一种方式。
 
@@ -240,16 +241,19 @@ BusName=com.example.MyService
 `[Install]` 和 mise 键：
 
 | 键          | 作用                                                                                                                               |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `wanted_by` | `WantedBy`；服务默认为 `["default.target"]`，定时器默认为 `["timers.target"]`。设为 `[]` 时会写入单元但不启用 |
 | `start`     | 默认为 `true`，apply 后会重启单元；`false` 会停止单元                                                              |
+| `restart_when` | mise 重启或停止活动单元前必须通过的检查；仅适用于服务。见[仅在安全时重启](/bootstrap/services.html#restart-when) |
 | `state`     | `"present"`（默认）或 `"absent"`（移除单元）；参见[移除单元](#remove-a-unit)                                    |
 
 Unit names may contain letters, numbers, `.`, `_`, `-`, and `@`.
 
 ## macOS 和 Windows 上的行为
 
-此配置段会在其他平台上忽略，因此同一份配置可以供多台机器使用。`status` 会将各单元列为已跳过，`apply` 不会执行任何操作，而完整的 `mise bootstrap` 会在后续摘要中说明跳过的单元。
+其他平台会忽略此配置段，因此多台机器可共用一份配置。`status` 将各单元列为已跳过，`apply` 和完整的 `mise bootstrap` 均不会应用它们。
+
+在 Linux 上，如果无法使用 systemd（没有 `systemctl`、没有用户管理器或通过 `sudo` 运行），`mise bootstrap` 会在后续操作摘要中注明跳过的单元。
 
 ## 故障排查
 

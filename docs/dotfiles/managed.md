@@ -570,6 +570,8 @@ files get: links already in place stay links, and `mise dot unapply` of a
 `symlink-each` entry that holds links needs `--force` unless the setting is
 on.
 
+在 Windows 上，`~` 指向用户配置文件目录（`C:\Users\<user>`），即使在主目录另有位置的 MSYS2 或 Cygwin Shell 中也是如此。若需部署并跟踪该 Shell 主目录中的 dotfiles，请将 [`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home) 指向该目录，例如在 `~/.bashrc` 中设置 `export MISE_TILDE_HOME="$(cygpath -w "$HOME")"`。请为每个运行 `mise dot` 的 Shell 设置它，例如使用 `setx MISE_TILDE_HOME C:\msys64\home\<user>`：未设置的 Shell 会将 `~` 解释为用户配置文件目录，因此在其中运行 `mise dot apply` 会部署到该目录。
+
 ## 另请参阅 {#see-also}
 
 - [组](/dotfiles/groups.html)可部署目录树并按机器选择其内容。

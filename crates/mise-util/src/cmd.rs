@@ -1,11 +1,17 @@
 mod bounded;
 #[cfg(windows)]
 pub mod ctrl_c_group;
-use std::collections::{HashSet, VecDeque};
+mod resource_usage;
+
+pub use resource_usage::{ResourceUsage, UsageRecorder};
+#[cfg(unix)]
+use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Display, Formatter};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 #[cfg(panic = "abort")]
 use std::sync::TryLockError;
@@ -316,6 +322,58 @@ fn chain_observers<'a, F: Fn(&str) + Send + 'a>(
     }
 }
 
+/// A spawned child, split into its pipes and the future of its exit.
+struct WaitableChild {
+    id: u32,
+    stdin: Option<tokio::process::ChildStdin>,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    wait: Pin<Box<dyn Future<Output = std::io::Result<ExitStatus>> + Send>>,
+}
+
+impl From<tokio::process::Child> for WaitableChild {
+    fn from(mut child: tokio::process::Child) -> Self {
+        Self {
+            id: child.id().unwrap_or_default(),
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            wait: Box::pin(async move { child.wait().await }),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WaitableChild {
+    /// Wait on a thread of its own, which also reaps the process if the
+    /// future is dropped first.
+    fn measured(
+        mut child: std::process::Child,
+        recorder: Arc<UsageRecorder>,
+    ) -> std::io::Result<Self> {
+        use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+        let id = child.id();
+        let stdin = child.stdin.take().map(ChildStdin::from_std).transpose()?;
+        let stdout = child.stdout.take().map(ChildStdout::from_std).transpose()?;
+        let stderr = child.stderr.take().map(ChildStderr::from_std).transpose()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        thread::spawn(move || {
+            let result = resource_usage::wait4(&child).map(|(status, usage)| {
+                recorder.record(usage);
+                status
+            });
+            let _ = tx.send(result);
+        });
+        Ok(Self {
+            id,
+            stdin,
+            stdout,
+            stderr,
+            wait: Box::pin(async move { rx.await.map_err(std::io::Error::other)? }),
+        })
+    }
+}
+
 pub struct CmdLineRunner<'a> {
     cmd: Command,
     pr: Option<&'a dyn SingleReport>,
@@ -338,6 +396,13 @@ pub struct CmdLineRunner<'a> {
     inherit_env: bool,
     stdio: PendingStdio,
     kill_on_drop: bool,
+    /// Receives what the process used, see [`Self::record_usage`].
+    #[cfg(unix)]
+    usage: Option<Arc<UsageRecorder>>,
+    /// Left running by [`Self::kill_unspared`], see [`Self::spare_from_failure_kill`].
+    spared: bool,
+    /// The arguments to show in place of the real ones, see [`Self::display_args`].
+    display_args: Option<Vec<String>>,
     /// Indices of the arguments added with `raw_arg`, which a Ctrl+C group
     /// leader has to add the same way.
     #[cfg(windows)]
@@ -596,6 +661,41 @@ fn kill_job(pid: u32) -> bool {
     }
 }
 
+/// Replaces std's "batch file arguments are invalid" with the reason, when that is a line
+/// break in an argument to a `.cmd`/`.bat` file. std refuses to spawn those because
+/// `cmd.exe` would cut the command line off at the line break, so no quoting can pass it.
+pub fn explain_spawn_error(cmd: &std::process::Command, err: std::io::Error) -> std::io::Error {
+    if !cfg!(windows) || err.kind() != std::io::ErrorKind::InvalidInput {
+        return err;
+    }
+    match batch_newline_message(Path::new(cmd.get_program()), cmd.get_args()) {
+        Some(msg) => std::io::Error::new(err.kind(), msg),
+        None => err,
+    }
+}
+
+/// The argument is named by position only: its value may be a secret.
+fn batch_newline_message<'a>(
+    program: &Path,
+    mut args: impl Iterator<Item = &'a OsStr>,
+) -> Option<String> {
+    let extension = program.extension()?;
+    if !extension.eq_ignore_ascii_case("cmd") && !extension.eq_ignore_ascii_case("bat") {
+        return None;
+    }
+    let position = args.position(|arg| {
+        arg.as_encoded_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b'\r' | b'\n'))
+    })?;
+    Some(format!(
+        "cannot run {}: argument {} contains a line break, which cannot be passed to a batch file \
+         (.cmd/.bat). Pass the value on one line, or from a file if the program can read it from one",
+        program.display(),
+        position + 1,
+    ))
+}
+
 #[cfg(windows)]
 fn kill_process_tree(pid: u32) {
     if kill_job(pid) {
@@ -734,14 +834,17 @@ impl Drop for TimeoutGuard {
 static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 static RAW_LOCK: Lazy<tokio::sync::RwLock<()>> = Lazy::new(|| tokio::sync::RwLock::new(()));
 
-static RUNNING_PIDS: Lazy<Mutex<HashSet<u32>>> = Lazy::new(Default::default);
+/// Every running command, and whether [`CmdLineRunner::kill_unspared`] leaves it
+/// alone (see [`CmdLineRunner::spare_from_failure_kill`]). The two are kept in one
+/// entry so a kill never sees a command without knowing whether it is spared.
+static RUNNING_PIDS: Lazy<Mutex<HashMap<u32, bool>>> = Lazy::new(Default::default);
 /// Set by [`CmdLineRunner::terminate_all`]; nothing started afterwards may keep running.
 static TERMINATING: AtomicBool = AtomicBool::new(false);
 
 /// Track a started command for `kill_all`. One that started after
 /// `terminate_all` began missed its signals, so it is killed here instead.
-fn register_running_pid(pid: u32) {
-    RUNNING_PIDS.lock().unwrap().insert(pid);
+fn register_running_pid(pid: u32, spared: bool) {
+    RUNNING_PIDS.lock().unwrap().insert(pid, spared);
     if TERMINATING.load(Ordering::SeqCst) {
         #[cfg(unix)]
         signal_process_tree(pid, nix::sys::signal::SIGKILL);
@@ -751,9 +854,9 @@ fn register_running_pid(pid: u32) {
 }
 
 #[cfg(all(panic = "abort", unix))]
-fn kill_pids_immediately(pids: &HashSet<u32>) {
+fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
     let use_pgroup = should_use_pgroup();
-    for pid in pids {
+    for pid in pids.keys() {
         let pid = nix::unistd::Pid::from_raw(*pid as i32);
         if use_pgroup {
             if nix::sys::signal::killpg(pid, nix::sys::signal::SIGKILL).is_err() {
@@ -766,8 +869,8 @@ fn kill_pids_immediately(pids: &HashSet<u32>) {
 }
 
 #[cfg(all(panic = "abort", windows))]
-fn kill_pids_immediately(pids: &HashSet<u32>) {
-    for pid in pids {
+fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
+    for pid in pids.keys() {
         // Not blocking on the registry, for the reason `kill_all_on_panic` gives.
         if let Ok(jobs) = RUNNING_JOBS.try_lock()
             && let Some(job) = jobs.get(pid)
@@ -810,8 +913,14 @@ pub struct RunningPidGuard(Option<u32>);
 
 impl RunningPidGuard {
     pub fn new(pid: Option<u32>) -> Self {
+        Self::with_spared(pid, false)
+    }
+
+    /// Track a command that [`CmdLineRunner::kill_unspared`] leaves alone when
+    /// `spared` is true.
+    fn with_spared(pid: Option<u32>, spared: bool) -> Self {
         if let Some(pid) = pid {
-            register_running_pid(pid);
+            register_running_pid(pid, spared);
         }
         Self(pid)
     }
@@ -1106,6 +1215,10 @@ impl<'a> CmdLineRunner<'a> {
             inherit_env: true,
             stdio: PendingStdio::defaults(),
             kill_on_drop: false,
+            #[cfg(unix)]
+            usage: None,
+            spared: false,
+            display_args: None,
             #[cfg(windows)]
             raw_args: Vec::new(),
             #[cfg(windows)]
@@ -1120,13 +1233,33 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
+    /// Keep this command running when [`Self::kill_unspared`] stops the others:
+    /// a task's `depends_post` cleanup, which a failure elsewhere in the run must
+    /// not cut short. Ctrl-C and [`Self::kill_all`] still stop it.
+    pub fn spare_from_failure_kill(mut self, spared: bool) -> Self {
+        self.spared = spared;
+        self
+    }
+
     #[cfg(unix)]
     pub fn kill_all(signal: nix::sys::signal::Signal) {
+        Self::kill_where(signal, true);
+    }
+
+    /// Like [`Self::kill_all`], but leaves the commands started with
+    /// [`Self::spare_from_failure_kill`] running.
+    #[cfg(unix)]
+    pub fn kill_unspared(signal: nix::sys::signal::Signal) {
+        Self::kill_where(signal, false);
+    }
+
+    #[cfg(unix)]
+    fn kill_where(signal: nix::sys::signal::Signal, kill_spared: bool) {
         let use_pgroup = should_use_pgroup();
         let already_delivered = signal == nix::sys::signal::SIGINT && sigint_reached_own_pgrp();
         let own_pgid = nix::unistd::getpgrp();
         let pids = RUNNING_PIDS.lock().unwrap();
-        for pid in pids.iter() {
+        for (pid, _) in pids.iter().filter(|(_, spared)| kill_spared || !**spared) {
             let pid = *pid as i32;
             let nix_pid = nix::unistd::Pid::from_raw(pid);
             // A terminal Ctrl-C, or an outer mise's `killpg`, already reached
@@ -1160,9 +1293,23 @@ impl<'a> CmdLineRunner<'a> {
 
     #[cfg(windows)]
     pub fn kill_all() {
+        Self::kill_where(true);
+    }
+
+    /// Like [`Self::kill_all`], but leaves the commands started with
+    /// [`Self::spare_from_failure_kill`] running.
+    #[cfg(windows)]
+    pub fn kill_unspared() {
+        Self::kill_where(false);
+    }
+
+    #[cfg(windows)]
+    fn kill_where(kill_spared: bool) {
         let killers: Vec<_> = {
             let pids = RUNNING_PIDS.lock().unwrap();
             pids.iter()
+                .filter(|(_, spared)| kill_spared || !**spared)
+                .map(|(pid, _)| pid)
                 .filter(|pid| !kill_job(**pid))
                 .filter_map(|pid| {
                     std::process::Command::new("taskkill")
@@ -1197,7 +1344,7 @@ impl<'a> CmdLineRunner<'a> {
         {
             // Kept past the leaders' exit: a shell that dies on SIGTERM leaves
             // RUNNING_PIDS while a child ignoring it keeps the group alive.
-            let mut pids = RUNNING_PIDS.lock().unwrap().clone();
+            let mut pids: HashSet<u32> = RUNNING_PIDS.lock().unwrap().keys().copied().collect();
             for &pid in &pids {
                 signal_process_tree(pid, nix::sys::signal::SIGTERM);
             }
@@ -1231,6 +1378,15 @@ impl<'a> CmdLineRunner<'a> {
 
     pub fn stderr<T: Into<Stdio>>(mut self, cfg: T) -> Self {
         self.stdio.stderr = Some(cfg.into());
+        self
+    }
+
+    /// Show `args` instead of the real arguments wherever this command is displayed (its debug
+    /// line and errors). For arguments that were escaped after their values were known, such as
+    /// a cmd.exe command line: escaping can change a secret's text so the redactor no longer
+    /// finds it, so the caller builds the same arguments from redacted values.
+    pub fn display_args(mut self, args: Vec<String>) -> Self {
+        self.display_args = Some(args);
         self
     }
 
@@ -1325,6 +1481,7 @@ impl<'a> CmdLineRunner<'a> {
             self.cmd = command.into();
             self.stdio = PendingStdio::defaults();
             self.inherit_env = false;
+            self.display_args = None;
             #[cfg(windows)]
             self.raw_args.clear();
         }
@@ -1499,6 +1656,22 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
+    /// Report the process's CPU time and peak memory to `recorder` once it
+    /// exits, successfully or not. Only the `execute_async` methods do this,
+    /// and only on Unix.
+    pub fn record_usage(self, recorder: Arc<UsageRecorder>) -> Self {
+        #[cfg(unix)]
+        return Self {
+            usage: Some(recorder),
+            ..self
+        };
+        #[cfg(not(unix))]
+        {
+            drop(recorder);
+            self
+        }
+    }
+
     pub fn execute(mut self) -> Result<()> {
         let read_lock = raw_read_lock_blocking();
         debug!("$ {self}");
@@ -1515,7 +1688,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
-        register_running_pid(id);
+        register_running_pid(id, self.spared);
         trace!("Started process: {id} for {}", self.get_program());
         let (tx, rx) = channel();
         if let Some(stdout) = cp.stdout.take() {
@@ -1712,12 +1885,12 @@ impl<'a> CmdLineRunner<'a> {
         prepare_execute_child(self.cmd.as_std_mut());
         self.interrupt_on_timeout();
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry()
+            .spawn_waitable()
             .await
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
-        let id = cp.id().unwrap_or_default();
-        register_running_pid(id);
+        let id = cp.id;
+        register_running_pid(id, self.spared);
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
@@ -1774,6 +1947,8 @@ impl<'a> CmdLineRunner<'a> {
                 let _ = stdin.write_all(text.as_bytes()).await;
             });
         }
+        // Close a pipe nothing writes to, so a command reading it sees the end.
+        drop(cp.stdin.take());
         #[cfg(not(target_os = "windows"))]
         let mut sighandle = None;
         #[cfg(not(target_os = "windows"))]
@@ -1799,7 +1974,7 @@ impl<'a> CmdLineRunner<'a> {
         // `--quiet` it was never printed at all.
         let mut last_stderr: Option<String> = None;
         let mut status = None;
-        let mut wait = Box::pin(cp.wait());
+        let mut wait = cp.wait;
         loop {
             tokio::select! {
                 result = &mut wait, if status.is_none() => {
@@ -1982,7 +2157,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
-        let _running_pid = RunningPidGuard::new(cp.id());
+        let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
         trace!("Started process: {id} for {}", self.get_program());
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -2168,7 +2343,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
-        let _running_pid = RunningPidGuard::new(id);
+        let _running_pid = RunningPidGuard::with_spared(id, self.spared);
         trace!(
             "Started process: {} for {}",
             id.unwrap_or_default(),
@@ -2226,7 +2401,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
-        let _running_pid = RunningPidGuard::new(cp.id());
+        let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
         if let Some(text) = self.stdin.take()
             && let Some(mut stdin) = cp.stdin.take()
         {
@@ -2315,10 +2490,12 @@ impl<'a> CmdLineRunner<'a> {
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
         let mut cp = self
-            .spawn_async_with_etxtbsy_retry()
+            .spawn_waitable()
             .await
             .map_err(|err| self.name_missing_program(err))?;
-        let id = cp.id().unwrap_or_default();
+        // Nothing writes to a piped stdin here; close it as above.
+        drop(cp.stdin.take());
+        let id = cp.id;
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
@@ -2328,7 +2505,7 @@ impl<'a> CmdLineRunner<'a> {
         let timeout_guard = self
             .timeout
             .map(|t| TimeoutGuard::new(t, id, self.interruptible()));
-        let status = cp.wait().await?;
+        let status = cp.wait.await?;
         #[cfg(windows)]
         forget_job(id);
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
@@ -2422,15 +2599,50 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) if Self::is_etxtbsy(&err) && attempt < 3 => {
-                    attempt += 1;
-                    trace!("retrying spawn after ETXTBSY (attempt {}/3)", attempt);
-                    // Exponential backoff: 50ms, 100ms, 200ms
-                    std::thread::sleep(std::time::Duration::from_millis(50 * (1 << (attempt - 1))));
-                }
-                Err(err) => return Err(err),
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => std::thread::sleep(delay),
+                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
+                },
             }
         }
+    }
+
+    /// Spawns the command for the `execute_async` methods. With a usage
+    /// recorder on Unix, mise reaps the process itself: tokio's reaper discards
+    /// what `wait4` reports.
+    async fn spawn_waitable(&mut self) -> std::io::Result<WaitableChild> {
+        #[cfg(unix)]
+        if let Some(recorder) = self.usage.clone()
+            && !self.kill_on_drop
+        {
+            let child = self.spawn_std_child_with_async_etxtbsy_retry().await?;
+            return WaitableChild::measured(child, recorder);
+        }
+        let child = self.spawn_async_with_etxtbsy_retry().await?;
+        Ok(WaitableChild::from(child))
+    }
+
+    /// [`Self::spawn_with_etxtbsy_retry`] for async callers: it yields to the
+    /// runtime between attempts.
+    #[cfg(unix)]
+    async fn spawn_std_child_with_async_etxtbsy_retry(
+        &mut self,
+    ) -> std::io::Result<std::process::Child> {
+        self.prepare_spawn();
+        let mut attempt = 0;
+        let child = loop {
+            match self.cmd.as_std_mut().spawn() {
+                Ok(child) => break child,
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => return Err(explain_spawn_error(self.cmd.as_std(), err)),
+                },
+            }
+        };
+        if let Some(on_spawn) = self.on_spawn.take() {
+            on_spawn();
+        }
+        Ok(child)
     }
 
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
@@ -2469,13 +2681,10 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) if Self::is_etxtbsy(&err) && attempt < 3 => {
-                    attempt += 1;
-                    trace!("retrying spawn after ETXTBSY (attempt {}/3)", attempt);
-                    tokio::time::sleep(std::time::Duration::from_millis(50 * (1 << (attempt - 1))))
-                        .await;
-                }
-                Err(err) => return Err(err),
+                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
+                },
             }
         }
     }
@@ -2610,6 +2819,17 @@ impl<'a> CmdLineRunner<'a> {
             );
         }
         Ok(())
+    }
+
+    /// How long to wait before spawning again after `err`, or `None` to give
+    /// up: three retries of a busy executable, at 50ms, 100ms and 200ms.
+    fn etxtbsy_backoff(err: &std::io::Error, attempt: &mut u32) -> Option<Duration> {
+        if !Self::is_etxtbsy(err) || *attempt >= 3 {
+            return None;
+        }
+        *attempt += 1;
+        trace!("retrying spawn after ETXTBSY (attempt {attempt}/3)");
+        Some(Duration::from_millis(50 * (1 << (*attempt - 1))))
     }
 
     #[cfg(unix)]
@@ -2874,7 +3094,10 @@ pub fn raw_write_lock_blocking() -> tokio::sync::RwLockWriteGuard<'static, ()> {
 /// as basic-auth userinfo on the URL), so redacting where the string is built
 /// covers every consumer instead of asking each one to remember.
 fn display_command(runner: &CmdLineRunner<'_>) -> String {
-    let args = runner.get_args().join(" ");
+    let args = match &runner.display_args {
+        Some(args) => args.join(" "),
+        None => runner.get_args().join(" "),
+    };
     crate::redactions::redact_global(&format!("{} {args}", runner.get_program()))
 }
 
@@ -3041,6 +3264,36 @@ pub async fn cmd_read_async_command(
     let stdout = String::from_utf8(output.stdout)
         .wrap_err_with(|| format!("{program} produced invalid UTF-8 output"))?;
     Ok(stdout.trim_end().to_string())
+}
+
+#[cfg(test)]
+mod batch_args_tests {
+    use super::batch_newline_message;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    fn message(program: &str, args: &[&str]) -> Option<String> {
+        batch_newline_message(Path::new(program), args.iter().map(OsStr::new))
+    }
+
+    #[test]
+    fn names_the_argument_without_showing_it() {
+        for program in ["az.cmd", "tool.BAT"] {
+            for value in ["secret\nvalue", "secret\rvalue"] {
+                let msg = message(program, &["--description", value]).unwrap();
+                assert!(msg.contains("argument 2 contains a line break"), "{msg}");
+                assert!(msg.contains(program), "{msg}");
+                assert!(!msg.contains("secret"), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_other_failures_alone() {
+        assert_eq!(message("az.cmd", &["one line"]), None);
+        assert_eq!(message("az.exe", &["two\nlines"]), None);
+        assert_eq!(message("az", &["two\nlines"]), None);
+    }
 }
 
 #[cfg(all(test, unix))]

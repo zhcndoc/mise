@@ -39,7 +39,7 @@ outputs = ["target/debug/mycli"]
 - 最新来源文件的时间早于最新输出文件。
 - 来源文件列表，以及每个文件的大小和修改时间，都与 mise 在任务上次成功后记录的值一致。因此，删除来源、添加来源或恢复旧副本都会使任务过期。
 - 来源文件的修改时间都不是零（1970-01-01）；部分归档工具会将修改时间设为零。
-- 同一次 `mise run` 中，没有运行或从缓存恢复任何自身配置了 `sources` 的依赖项。
+- 同一次 `mise run` 中，没有任何声明了自身 `sources` 的依赖任务运行或恢复输出，除非本任务将该依赖的输出用作源文件（见[依赖项](#dependencies)）。
 
 mise 会将定义任务的配置文件以及 `file` 指定的脚本加入来源。编辑配置文件（即使只是修改另一个任务）也会使此任务过期。
 
@@ -50,6 +50,8 @@ mise 会将定义任务的配置文件以及 `file` 指定的脚本加入来源�
 - `outputs = ["dist"]` 这样的显式路径或 glob 会按照[新鲜度规则](#what-makes-a-task-stale)进行比较。
 - 任务配置了 `sources` 但未配置 `outputs` 时，mise 会使用 `outputs = { auto = true }`。每次成功运行后，它会在状态目录中更新一个标记文件；此后只要来源发生变化，任务就会重新运行。
 - `outputs = []` 表示任务不会写入文件，因此新鲜度检查永远不会跳过它。启用[制品缓存](#enable-artifact-caching)后，mise 会改为缓存任务结果和日志。
+
+<a id="dependencies"></a>
 
 ### 依赖项
 
@@ -70,6 +72,39 @@ depends = ["core:build"]
 
 更改 `packages/core/src/` 会运行这两个任务。没有更改时，两个任务都会被跳过。未配置 `sources` 的依赖项每次都会运行，因此不会使依赖它的任务失效。
 
+依赖任务不必在同一次 `mise run` 中运行。mise 会记录任务上次完成时每个带 `sources` 的依赖任务的状态，因此改动后单独运行 `mise run core:build`，仍会让下一次 `mise run frontend:build` 执行 `frontend:build`。从未记录这些状态的 mise 版本升级后，首次运行时这类任务会执行一次。
+
+#### 读取依赖任务的输出 {#reading-a-dependency-s-outputs}
+
+启用 [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 后，任务可将依赖任务的输出列入自己的 `sources`。如果覆盖了该依赖的 `outputs` 所选中的全部文件，就会改按这些文件的内容判断：依赖运行后若写入相同的字节（例如只编辑了注释），任务仍是最新的；如果内容变化，任务就会过期。无论依赖是在同一次 `mise run` 中还是之前运行的，该规则都成立。mise 会在任务启动时记录输出的内容，因此任务运行期间若被另一个 `mise run` 改动了输出，下次仍会重新运行。
+
+```mise-toml
+[settings.task]
+source_freshness_hash_contents = true
+
+[tasks.lib]
+dir = "lib"
+run = "zig build"
+sources = ["src/**/*.zig", "build.zig"]
+outputs = ["zig-out/lib/libfoo.a"]
+
+[tasks.app]
+dir = "app"
+depends = ["lib"]
+run = "pytest"
+sources = ["src/**/*.py", "../lib/zig-out/lib/libfoo.a"]
+outputs = { auto = true }
+```
+
+在以下情况下，依赖仍会按上文所述触发任务：
+
+- 任务的 `sources` 漏掉了任一依赖输出文件；
+- 输出包含空目录，或既不是文件也不是目录的对象（例如 FIFO），这些内容无法纳入源文件哈希；
+- 输出是 uv 工作区的 `uv.lock` 或根 `pyproject.toml`，而任务只对其部分内容计算哈希（参见 [uv 工作区](#uv-workspaces)）；
+- 依赖未设置 `outputs`，或使用了 `outputs = []`、`outputs = { auto = true }`，后者的标记文件没有可比较的内容；
+- 任务使用[产物缓存](#enable-artifact-caching)，其键仍随依赖变化；
+- `source_freshness_hash_contents` 未启用。此时重写输出会更新其修改时间，无论如何都会让任务过期。
+
 ### 所有任务共用的输入
 
 [`task_config.global_inputs`](/tasks/task-configuration.html#task_config.global_inputs)
@@ -77,7 +112,7 @@ depends = ["core:build"]
 
 ### 新鲜度设置
 
-- [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 会将来源内容的 BLAKE3 哈希与任务上次成功后记录的值比较，并忽略修改时间。如果输出自上次运行后发生变化，任务也会过期。启用该设置后的第一次运行始终会执行任务。
+- [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 将源内容的 BLAKE3 哈希与上次成功运行后记录的哈希进行比较，忽略修改时间。若输出在上次运行后发生变化，任务也会过期。启用后第一次总会执行任务。产物缓存对[运行时发生变更的源](#sources-changed-during-a-run)也会做内容比较。
 - [`task.source_freshness_equal_mtime_is_fresh`](/configuration/settings.html#task.source_freshness_equal_mtime_is_fresh) 会将修改时间相同的来源和输出视为最新。时间戳精度较低的文件系统可启用此设置。
 
 ## 启用制品缓存 <Badge type="warning" text="实验性" /> {#enable-artifact-caching}
@@ -197,6 +232,12 @@ mise 会先计算缓存键，因此即使之后跳过任务，`cache.command_inp
 - `cache reads are disabled`
 - `dependency completed without a cache key`
 
+### 运行期间源文件发生变化 {#sources-changed-during-a-run}
+
+如果源文件在任务运行时变化，即使成功也不会缓存结果，因为缓存键描述的是运行前的内容。mise 会发出 `input.txt changed while the task ran; not caching` 警告，依赖此结果的任务也不会缓存命中。新匹配 `sources` 的文件或被移除的源文件都算作变化。
+
+默认情况下，即使源文件的字节相同或已恢复，仅时间戳发生变化也算作变更。启用 [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 后，mise 改为比较文件内容与缓存键中的内容，因此代码生成器用相同字节重写源文件时仍可缓存。在运行中发生过变化又恢复的源文件也可缓存。
+
 ## 缓存键包含哪些内容
 
 - 来源文件的路径和内容，以及定义该任务的配置文件。路径相对于最外层配置根目录，因此位于不同位置的检出目录也能共用缓存条目。
@@ -211,6 +252,22 @@ mise 会先计算缓存键，因此即使之后跳过任务，`cache.command_inp
 - 对于在[派生的沙箱](#cache-sandbox)中运行的任务，键还包含表示这一状态的标记，以及任务通过 `allow_read` 和 `allow_write` 添加的路径。
 
 从 shell 继承或在 `[env]` 中设置的其他环境变量，只有列入 `cache.env` 后才会成为缓存键的一部分。位于最外层配置根目录之外的来源（例如 `../../shared/file`）会使用绝对路径作为键的一部分，因此只有路径相同的检出目录才能共用该条目。
+
+### 来自其他项目的输入 {#inputs-from-other-projects}
+
+任务键只能通过依赖任务的键反映其他项目的变化。[工作区图](/tasks/workspace-graph.html)中的边不会把指向的项目的文件加入任务键，它决定 [`--affected`](/tasks/workspace-graph.html#affected-tasks) 选中哪些项目，以及[上游 `^task` 依赖](/tasks/workspace-graph.html#upstream-task-dependencies)运行哪些任务，但本身不会在任务键中添加内容。
+
+任务读取另一个项目的文件时，请将这些文件列入其 `sources`。这在该项目使用另一种语言且没有可供当前任务依赖的任务时尤其重要。例如，一个 TypeScript 客户端的测试要读取 `apps/api` 中某个 Rust API 的路由契约，就在 `apps/client/mise.toml` 中列出该文件：
+
+```mise-toml
+[tasks.test]
+run = "pnpm vitest run"
+sources = ["src/**", "package.json", "../api/routes.json"]
+outputs = []
+cache = { enabled = true }
+```
+
+当声明了从客户端指向 API 的边，`routes.json` 更改时，`--affected` 会选中客户端，源文件变化会使已缓存的测试结果过期。缺少源文件条目时，mise 会恢复之前的通过结果。
 
 ## 外部依赖与锁文件
 
@@ -234,6 +291,22 @@ cache = { enabled = true }
 ```
 
 锁文件描述了已解析的依赖关系图，因此不要将 `node_modules` 之类的已安装依赖目录列入来源。已解析的 mise 工具已包含在缓存键中。
+
+### uv 工作区 {#uv-workspaces}
+
+启用 [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 后，若任务在 uv 工作区成员中运行，并在 `sources` 中列出了工作区的 `uv.lock` 或根 `pyproject.toml`，不会因为无法影响该任务环境的更改而过期：
+
+- 对于 `uv.lock`，只考虑成员自身的条目以及它直接或经其他成员锁定的软件包，加上根项目依赖组指定的软件包、没有任何成员引用的软件包，以及软件包列表之外的所有内容，例如 `requires-python`。为其他成员添加依赖不会让该任务过期。
+- 对于根 `pyproject.toml`，除 `[tool.uv.workspace]` 的 `members` 和 `exclude` 外，所有内容均计入。
+
+```mise-toml
+[tasks.test]
+dir = "packages/api"
+run = "uv run pytest"
+sources = ["src/**", "tests/**", "../../uv.lock", "../../pyproject.toml"]
+```
+
+对于在工作区根运行的任务，或者项目未列入锁文件或当前未被工作区的 `members` 与 `exclude` 选中时，都会对两个文件计算完整的哈希。文件无法解析时也会对它计算完整哈希。未开启 `source_freshness_hash_contents` 时，任一文件的任何变更都会让任务过期。任务缓存键的行为相同，仍会对两个文件计算完整哈希。
 
 ### 命令输入
 
@@ -438,12 +511,7 @@ stderr. mise applies [redactions](/environments/secrets/#redaction) to the log
 before storing it, but it does not scan output files or catch a credential it
 does not know about. Do not cache a task that prints or writes secrets.
 
-Set [`task.cache_max_size`](/configuration/settings.html#task.cache_max_size) to
-bound the total size of the cache, or
-[`task.cache_max_age`](/configuration/settings.html#task.cache_max_age) to drop
-entries not used within a period. mise enforces both after storing a new entry,
-removing the least recently used entries first, and treats an entry older than
-the age limit as a miss.
+设置 [`task.cache_max_size`](/configuration/settings.html#task.cache_max_size) 可限制缓存的总大小，设置 [`task.cache_max_age`](/configuration/settings.html#task.cache_max_age) 可移除超过指定时间未使用的条目。mise 在存储新条目后执行两项限制，先移除最近使用时间最早的条目，超过时限的条目视为未命中。[`mise cache prune`](/cli/cache/prune.html) 和不定期的自动清理，都会按相同的上次使用时间移除完整条目，以 `task.cache_max_age` 或未设置时的 [`cache_prune_age`](/configuration/settings.html#cache_prune_age) 为上限。仅恢复和保存缓存的作业也可用此方式清理，而无需存入条目。
 
 mise verifies each entry's checksum before restoring it, and concurrent `mise`
 processes can share the cache safely. 损坏、不完整、不可读的缓存条目，或包含任务 `outputs` 未选择路径的条目，都会被视为未命中并重新运行任务。读取或写入缓存时出错，不会导致成功的任务变成失败。

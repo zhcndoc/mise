@@ -8,6 +8,7 @@ use crate::file::{can_execute_directly, display_path, replace_path, strip_utf8_b
 use crate::sandbox::SandboxConfig;
 use crate::task::RunEntryExt;
 use crate::task::TaskArtifactCache;
+use crate::task::TaskRunPhase;
 use crate::task::task_cache::{
     CommandInput, TaskCacheContext, TaskCacheMissReason, TaskCacheRestore,
 };
@@ -22,34 +23,36 @@ use crate::task::task_run_log::TaskRunLog;
 use crate::task::task_scheduler::{Cover, SchedMsg};
 use crate::task::task_script_parser::subcommand_name_from_parse;
 use crate::task::task_source_checker::{
-    remove_auto_output, save_checksum, sources_are_fresh, task_cwd,
+    dependencies_covered_by_sources, dependency_snapshot, remove_auto_output, save_checksum,
+    sources_are_fresh, task_cwd, unkeyed_dependency_inputs,
 };
 use crate::task::task_sources::TaskOutputsExt;
+use crate::task::workspace::git::WorkspaceGitRevisions;
 use crate::task::{
     Deps, FailedTasks, GetMatchingExt, Task, TaskCacheAudit, TaskCacheMode, TaskCacheOutput,
 };
-use crate::task::{TaskCompletionState, TaskDependencyState};
+use crate::task::{TaskCompletionState, TaskDependencyState, TaskTemplateExtras};
 use crate::tera::{contains_template_syntax, render_str};
 use crate::toolset::Toolset;
 use crate::toolset::env_cache::CachedEnv;
 use crate::ui::prompt::Confirmation;
 use crate::ui::{style, time};
 use duct::IntoExecutablePath;
-use eyre::{Context, Report, Result, ensure, eyre};
+use eyre::{Context, Report, Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 #[cfg(windows)]
 use indoc::formatdoc;
 use itertools::Itertools;
 #[cfg(unix)]
 use nix::errno::Errno;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::iter::once;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
@@ -77,6 +80,8 @@ pub struct TaskRunContext<'a> {
     pub allow_during_interruption: bool,
     /// Context of this task's live OpenTelemetry span, when trace export is on.
     pub otel_span_cx: Option<opentelemetry::trace::SpanContext>,
+    /// Collects what the task's commands used, for its span.
+    pub usage: Option<Arc<crate::cmd::UsageRecorder>>,
     /// A task another task's run entry started. It never receives a command-line grant.
     pub injected: bool,
     /// Started by a run entry of a task that holds task locks: it runs under that task's
@@ -99,6 +104,8 @@ struct TaskExecContext<'a> {
     /// Context of this task's live OpenTelemetry span, used to correlate
     /// exported log records with the task that produced them.
     otel_span_cx: Option<&'a opentelemetry::trace::SpanContext>,
+    /// Collects what the task's run entries used, for its span.
+    usage: Option<&'a Arc<crate::cmd::UsageRecorder>>,
     /// The values this task was granted. Added to the child's env only inside `exec_program`,
     /// after every render and after `__MISE_DIFF` was computed.
     secrets: Option<&'a SpawnSecrets>,
@@ -106,7 +113,7 @@ struct TaskExecContext<'a> {
     covered: Cover,
     /// The private temp directory of a task that runs under `cache.sandbox`,
     /// shared by all of its run entries.
-    sandbox_tmp: Option<&'a Path>,
+    sandbox_tmp: Option<&'a Arc<tempfile::TempDir>>,
 }
 
 struct TaskRunEntriesContext<'a> {
@@ -121,6 +128,10 @@ struct TaskRunEntriesContext<'a> {
     /// The task holds task locks, so it keeps its permit and terminal while tasks its run
     /// entries start run under them.
     holds_locks: bool,
+    /// The `tools` map of the toolset the task runs with, for its templated run entries.
+    template_extras: &'a TaskTemplateExtras,
+    /// What the command line granted the task, which its parallel scripts also receive.
+    cli_grant: Option<crate::secrets::SecretGrant>,
 }
 
 struct PreparedTaskContext {
@@ -128,7 +139,9 @@ struct PreparedTaskContext {
     env: BTreeMap<String, String>,
     env_remove: BTreeSet<String>,
     task_env: Vec<(String, String)>,
-    extra_vars: Option<IndexMap<String, String>>,
+    /// Vars from the task's config hierarchy and the task toolset's `tools`, for rendering
+    /// its usage spec and `run` scripts.
+    template_extras: TaskTemplateExtras,
     /// Inherited secret keys that mise's own config set for this task. M2's strip removes
     /// them from `env`, so G11 needs them recorded first.
     mise_set_inherited: BTreeSet<String>,
@@ -414,7 +427,7 @@ fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> 
             .join(" "),
         InlineArgsStyle::CmdCommandText => args
             .iter()
-            .map(|arg| crate::path::quote_arg_for_cmd_body(arg))
+            .map(|arg| crate::path::escape_arg_for_cmd_line(arg))
             .join(" "),
         InlineArgsStyle::SeparateArgv => return Some(script.to_string()),
         InlineArgsStyle::Unknown => {
@@ -444,6 +457,21 @@ fn unknown_inline_shell_error(task: &Task, shell: &[String]) -> eyre::Report {
         task.name,
         shell.join(" "),
     )
+}
+
+/// Refuse an argument whose `"` or `%` cmd might read as syntax because it lands on a side of a
+/// pipe. See [`crate::path::cmd_arg_unsafe_in_pipe`].
+fn check_cmd_pipe_args(task: &Task, script: &str, args: &[String]) -> Result<()> {
+    if crate::path::cmd_arg_unsafe_in_pipe(script, args).is_some() {
+        bail!(
+            "task {}: an argument contains `\"` or `%` and would land on a side of a pipe in \
+             cmd.exe, which cmd may parse a second time, so mise cannot escape it safely. Move \
+             the pipe into a script file, or use another shell, for example \
+             `shell = \"pwsh -c\"`.",
+            task.name,
+        );
+    }
+    Ok(())
 }
 
 /// Push a failure onto `failed`, returning whether an earlier one was already
@@ -495,6 +523,8 @@ pub struct TaskExecutorConfig {
     pub secrets_denied: Option<SecretsDenied>,
     /// `mise run --secrets` and `--secrets-all`: what the tasks named on the command line get.
     pub cli_secrets: Option<crate::secrets::CliSecretGrant>,
+    /// The revisions `mise run --affected` compares, passed on to every task of the run.
+    pub affected: Option<WorkspaceGitRevisions>,
 }
 
 /// Executes tasks with proper context, environment, and output handling
@@ -524,6 +554,7 @@ pub struct TaskExecutor {
     secrets_file_dir: PathBuf,
     secrets_denied: Option<SecretsDenied>,
     cli_secrets: Option<crate::secrets::CliSecretGrant>,
+    affected: Option<WorkspaceGitRevisions>,
     /// Forwards task stdout/stderr to the OTEL log pipeline (when enabled).
     pub output_forwarder: Option<crate::otel::TaskOutputForwarder>,
     /// What `mise run --report-file` writes; tasks a `run` entry injects are listed in it.
@@ -588,6 +619,7 @@ impl TaskExecutor {
             secrets_file_dir: config.secrets_file_dir,
             secrets_denied: Self::secrets_denied_from(config.secrets_denied),
             cli_secrets: config.cli_secrets,
+            affected: config.affected,
             output_forwarder: None,
             run_report: None,
         }
@@ -841,6 +873,7 @@ impl TaskExecutor {
             permit,
             allow_during_interruption,
             otel_span_cx,
+            usage,
             injected,
             covered,
             env_resolved,
@@ -859,14 +892,12 @@ impl TaskExecutor {
         let prefix = task.estyled_prefix();
         let total_start = std::time::Instant::now();
         Self::check_interruption(allow_during_interruption)?;
-        if Settings::get().task.skip.contains(&task.name) {
+        if task.skipped_by_setting() {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "skipping task");
             }
             return Ok(TaskRunOutcome::default());
         }
-        // If any dependency executed or restored, skip the source freshness check
-        // so that downstream tasks are invalidated by upstream changes.
         // The task's own grant plus what the command line gave it. Every decision below uses
         // this one grant, so a task that only the command line granted behaves like one that
         // listed the keys itself.
@@ -879,13 +910,49 @@ impl TaskExecutor {
         }
         // A task that receives secrets is never cached as an artifact, so the plain
         // fresh-sources skip below still applies, and no value is resolved for a skipped task.
+        // A `{ parallel = [...] }` script is part of its task's run: the task's own sources
+        // check and cache entry cover it, so it has none of its own.
+        let parallel_script = task.run_phase == TaskRunPhase::Script;
+        // The dependency state this run builds on, taken before anything runs so a dependency
+        // that finishes in another invocation meanwhile is not recorded as consumed.
+        // Only a task with `sources` is judged by freshness or the artifact cache, so only it
+        // reads its dependencies' state.
+        //
+        // A dependency whose outputs are all among this task's sources is judged through them:
+        // the task's own source hash changes exactly when those outputs do, so that dependency
+        // running does not make the task stale, and the snapshot records its outputs rather than
+        // the state it recorded.
+        let read_dependencies = if task.sources.is_empty() {
+            HashMap::new()
+        } else {
+            dependencies_covered_by_sources(task, config, &dependency_state.source_dependencies)
+                .await
+        };
+        let dependency_snapshot = if task.sources.is_empty() {
+            None
+        } else {
+            dependency_snapshot(
+                &dependency_state.source_dependencies,
+                &read_dependencies,
+                config,
+            )
+            .await?
+        };
+        // If a dependency executed or restored, skip the source freshness check so that
+        // downstream tasks are invalidated by upstream changes.
+        let dependency_did_work = dependency_state
+            .worked_dependencies
+            .iter()
+            .any(|dep| !read_dependencies.contains_key(dep));
         let artifact_cache_enabled = self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
-            && grant.is_empty();
+            && grant.is_empty()
+            && !parallel_script;
         if !artifact_cache_enabled
+            && !parallel_script
             && !self.force
-            && !dependency_state.any_did_work
-            && sources_are_fresh(task, config).await?
+            && !dependency_did_work
+            && sources_are_fresh(task, config, dependency_snapshot.as_deref()).await?
         {
             if !self.quiet(Some(task)) {
                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -898,7 +965,7 @@ impl TaskExecutor {
             mut env,
             env_remove,
             task_env,
-            extra_vars,
+            template_extras,
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
@@ -913,7 +980,7 @@ impl TaskExecutor {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let task_file = self
-            .parse_task_usage(config, task, &mut env, extra_vars.clone())
+            .parse_task_usage(config, task, &mut env, template_extras.clone())
             .await?;
 
         // Checked before confirmation so nobody is asked about a task that then does nothing,
@@ -931,7 +998,9 @@ impl TaskExecutor {
                     );
                 }
             } else {
-                let met = self.skip_if_met(config, task, &env).await;
+                let met = self
+                    .skip_if_met(config, task, &env, allow_during_interruption)
+                    .await;
                 // A Ctrl-C can end the check with an ordinary exit status (a shell reports
                 // 130, Windows reports STATUS_CONTROL_C_EXIT), which would read as "run the
                 // task". Stop here instead, before confirmation or a cache restore.
@@ -966,9 +1035,35 @@ impl TaskExecutor {
         // Set for a raw or interactive task that runs with a cache key, so the key can be
         // marked current once the run succeeds.
         let mut raw_cache_state = None;
-        let artifact_cache = if !grant.is_empty()
+        // A dry run builds no key unless it was asked to explain one, so it hashes nothing.
+        let unkeyed_inputs = if artifact_cache_enabled
+            && (!self.dry_run || self.task_cache_explain || self.task_cache_explain_json)
+        {
+            unkeyed_dependency_inputs(
+                config,
+                &dependency_state.unkeyed_source_dependencies,
+                !self.dry_run,
+            )
+            .await
+        } else {
+            Some(Vec::new())
+        };
+        let artifact_cache = if artifact_cache_enabled && unkeyed_inputs.is_none() {
+            // No key can describe this run, so nothing is looked up, stored or published.
+            // An earlier key must not keep approving the outputs this run may leave partial.
+            if !self.dry_run
+                && let Err(err) = TaskArtifactCache::forget_current(task, config).await
+            {
+                return Err(err.wrap_err(format!(
+                    "task {} artifact cache state update failed",
+                    task.name
+                )));
+            }
+            None
+        } else if !grant.is_empty()
             && self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
+            && !parallel_script
         {
             warn!(
                 "task {}: artifact caching disabled because the task receives secrets",
@@ -977,6 +1072,7 @@ impl TaskExecutor {
             None
         } else if self.task_cache.enabled()
             && task.cache.as_ref().is_some_and(|cache| cache.enabled)
+            && !parallel_script
         {
             match TaskArtifactCache::prepare(task, config, self.dry_run).await? {
                 Some(_)
@@ -988,10 +1084,14 @@ impl TaskExecutor {
                 }
                 Some(prepared) => {
                     let command_inputs = self
-                        .resolve_cache_command_inputs(task, config, &env)
+                        .resolve_cache_command_inputs(task, config, &env, allow_during_interruption)
                         .await?;
                     let sandbox =
                         Box::pin(task_cache_sandbox::key(task, config, &self.sandbox)).await?;
+                    // A dependency that publishes no key can only reach this task's key through
+                    // its recorded source state.
+                    let mut dependency_keys = dependency_state.cache_keys.clone();
+                    dependency_keys.extend(unkeyed_inputs.iter().flatten().cloned());
                     let cache = prepared
                         .finish(TaskCacheContext {
                             task,
@@ -999,7 +1099,7 @@ impl TaskExecutor {
                             toolset: &ts,
                             resolved_env: &env,
                             declared_env: &task_env,
-                            dependency_keys: &dependency_state.cache_keys,
+                            dependency_keys: &dependency_keys,
                             command_inputs,
                             sandbox,
                             explain: self.task_cache_explain || self.task_cache_explain_json,
@@ -1029,7 +1129,8 @@ impl TaskExecutor {
                             && !dependency_state.any_unkeyed_did_work
                             && cache.is_current()
                             && (task.outputs.is_no_files()
-                                || sources_are_fresh(task, config).await?)
+                                || sources_are_fresh(task, config, dependency_snapshot.as_deref())
+                                    .await?)
                         {
                             if !self.quiet(Some(task)) {
                                 self.eprint(task, &prefix, "sources up-to-date, skipping");
@@ -1057,7 +1158,9 @@ impl TaskExecutor {
                         && self.task_cache.reads()
                         && !self.force
                         && !dependency_state.any_unkeyed_did_work
-                        && (task.outputs.is_no_files() || sources_are_fresh(task, config).await?)
+                        && (task.outputs.is_no_files()
+                            || sources_are_fresh(task, config, dependency_snapshot.as_deref())
+                                .await?)
                     {
                         cache.current_output().await
                     } else {
@@ -1115,7 +1218,10 @@ impl TaskExecutor {
                                         &prefix,
                                         &hit.output,
                                     );
-                                    if let Err(err) = save_checksum(task, config).await {
+                                    if let Err(err) =
+                                        save_checksum(task, config, dependency_snapshot.as_deref())
+                                            .await
+                                    {
                                         warn!(
                                             "task {} artifact cache checksum update failed: {err}",
                                             task.name
@@ -1150,10 +1256,18 @@ impl TaskExecutor {
         } else {
             None
         };
-        let output_capture = artifact_cache
-            .as_ref()
-            .filter(|_| self.task_cache.writes())
-            .map(|_| Arc::new(StdMutex::new(Vec::new())));
+        // A `{ parallel = [...] }` script collects its output for its task's entry.
+        let output_capture = if parallel_script {
+            task.parallel_parent
+                .output_sink
+                .as_ref()
+                .map(|_| Arc::new(StdMutex::new(Vec::new())))
+        } else {
+            artifact_cache
+                .as_ref()
+                .filter(|_| self.task_cache.writes())
+                .map(|_| Arc::new(StdMutex::new(Vec::new())))
+        };
         let run_log = Arc::new(TaskRunLog::default());
         // Resolved here, after the skip, confirmation and cache checks: a task that does not
         // run never asks fnox. Held until every run entry ends, then dropped, which deletes
@@ -1333,9 +1447,26 @@ impl TaskExecutor {
         // Under `cache.sandbox` the shared temp directory is closed, so the task
         // gets one of its own. It lasts for the whole task, so that a later run
         // entry finds what an earlier one left there, and is removed after it.
-        let sandbox_tmp = task_cache_sandbox::enforced(task)
-            .then(tempfile::tempdir)
-            .transpose()?;
+        // A `{ parallel = [...] }` script uses its task's, and holds on to it and the
+        // task's output directories while it runs, in case the task stops waiting for it.
+        let sandbox_tmp = if !task_cache_sandbox::enforced(task) {
+            None
+        } else if parallel_script {
+            match task.parallel_parent.sandbox_tmp.as_ref().map(Weak::upgrade) {
+                Some(Some(dir)) => Some(dir),
+                // The task has already stopped waiting for its scripts.
+                _ => return Err(crate::errors::Error::TaskSequenceAborted.into()),
+            }
+        } else {
+            Some(Arc::new(tempfile::tempdir()?))
+        };
+        let _parallel_output_dirs = match &task.parallel_parent.created_output_dirs {
+            Some(dirs) => Some(
+                dirs.upgrade()
+                    .ok_or(crate::errors::Error::TaskSequenceAborted)?,
+            ),
+            None => None,
+        };
         let exec_ctx = TaskExecContext {
             task,
             env: &env,
@@ -1345,9 +1476,10 @@ impl TaskExecutor {
             run_log: &run_log,
             allow_during_interruption,
             otel_span_cx: otel_span_cx.as_ref(),
+            usage: usage.as_ref(),
             secrets: spawn_secrets.as_ref(),
             covered,
-            sandbox_tmp: sandbox_tmp.as_ref().map(tempfile::TempDir::path),
+            sandbox_tmp: sandbox_tmp.as_ref(),
         };
 
         let timer = std::time::Instant::now();
@@ -1358,7 +1490,9 @@ impl TaskExecutor {
             if let Some(file) = task_file {
                 let exec_start = std::time::Instant::now();
                 Self::check_interruption(allow_during_interruption)?;
-                remove_auto_output(task, config).await?;
+                if !parallel_script {
+                    remove_auto_output(task, config).await?;
+                }
                 self.exec_file(config, &file, confirm_guard, exec_ctx)
                     .await?;
                 trace!(
@@ -1374,14 +1508,16 @@ impl TaskExecutor {
                         self.cd.clone(),
                         &task.args,
                         &env,
-                        extra_vars.clone(),
+                        template_extras.clone(),
                         self.shell.clone(),
                     )
                     .await?;
 
                 let exec_start = std::time::Instant::now();
                 Self::check_interruption(allow_during_interruption)?;
-                remove_auto_output(task, config).await?;
+                if !parallel_script {
+                    remove_auto_output(task, config).await?;
+                }
                 self.exec_task_run_entries(
                     rendered_run_scripts,
                     TaskRunEntriesContext {
@@ -1394,6 +1530,11 @@ impl TaskExecutor {
                         semaphore,
                         permit,
                         holds_locks: task_locks.as_ref().is_some_and(|held| !held.is_empty()),
+                        template_extras: &template_extras,
+                        cli_grant: self
+                            .cli_secrets
+                            .as_ref()
+                            .and_then(|cli| cli.for_task(task, injected)),
                     },
                 )
                 .await?;
@@ -1411,6 +1552,9 @@ impl TaskExecutor {
             self.finish_run_log(config, task, &prefix, &run_log, exec_result.is_err());
         }
         exec_result?;
+        if let (Some(sink), Some(output)) = (&task.parallel_parent.output_sink, &output_capture) {
+            (sink.0)(std::mem::take(&mut *output.lock().unwrap()));
+        }
 
         let execution_duration = timer.elapsed();
         // A task that only has dependencies ran nothing, and gets no line; a
@@ -1436,7 +1580,11 @@ impl TaskExecutor {
             );
         }
 
-        save_checksum(task, config).await?;
+        // A dry run ran nothing, so it must not record that the task caught up with its
+        // dependencies.
+        if !parallel_script && !self.dry_run {
+            save_checksum(task, config, dependency_snapshot.as_deref()).await?;
+        }
         // A raw or interactive run stores no artifact, but its key still identifies the
         // outputs it produced, so dependents include it in their own keys.
         let raw_cache_key = match raw_cache_state {
@@ -1463,13 +1611,7 @@ impl TaskExecutor {
             }
             None => None,
         };
-        let cache_key = if self.task_cache.writes()
-            && let Some(cache) = artifact_cache
-        {
-            let output = output_capture
-                .as_ref()
-                .map(|output| output.lock().unwrap().clone())
-                .unwrap_or_default();
+        let cache_key = if let Some(cache) = artifact_cache {
             if let Some(source) = cache.source_changed_since_key(task, config).await {
                 warn!(
                     "task {}: {} changed while the task ran; not caching",
@@ -1477,7 +1619,15 @@ impl TaskExecutor {
                     display_path(&source)
                 );
                 None
+            } else if !self.task_cache.writes() {
+                // A read-only run stores nothing, but like a raw run its key still
+                // identifies the outputs it produced, so dependents can still hit.
+                Some(cache.key().to_string())
             } else {
+                let output = output_capture
+                    .as_ref()
+                    .map(|output| output.lock().unwrap().clone())
+                    .unwrap_or_default();
                 match cache.store(task, &output, execution_duration).await {
                     Ok(()) => {
                         if let Err(err) = cache.mark_current() {
@@ -1543,6 +1693,8 @@ impl TaskExecutor {
             semaphore,
             permit,
             holds_locks,
+            template_extras,
+            cli_grant,
         } = ctx;
         let task = exec.task;
         // A task that holds locks, or runs under a parent that does, keeps its permit and
@@ -1562,16 +1714,20 @@ impl TaskExecutor {
 
         let needs_tera = task.run().iter().any(RunEntry::has_tera_template);
         let mut tera_state = if needs_tera {
-            let usage_values = if task.should_bypass_usage_parser() {
-                // A bypassed task never uses its usage values, so a broken spec must not
-                // stop its templated entries from running.
-                crate::task::parse_usage_values_from_bypassed_task(config, task).await?
-            } else {
-                crate::task::parse_usage_values_from_task(config, task).await?
-            };
+            // The same extras as the scripts, so a usage default that reads `tools` gives
+            // the entries the value the scripts got.
+            let usage_values = crate::task::parse_usage_values_for_run_entries(
+                config,
+                task,
+                template_extras.clone(),
+            )
+            .await?;
             let config_root = task.config_root.clone().unwrap_or_default();
             let tera = crate::tera::get_tera(Some(&config_root));
             let mut tera_ctx = task.tera_ctx_for_usage(config).await?;
+            if let Some(tools) = &template_extras.tools {
+                tera_ctx.insert("tools", tools);
+            }
             if !usage_values.is_empty() {
                 tera_ctx.insert("usage", &usage_values);
             }
@@ -1589,6 +1745,8 @@ impl TaskExecutor {
             None if exec.covered.is_covered() => None,
             None => Some(acquire_runtime_lock(task.interactive).await),
         };
+        // numbers the scripts of `parallel` entries across the whole `run` list
+        let mut parallel_scripts = 0;
         for raw_entry in task.run() {
             let rendered;
             let entry = if let Some((ref mut tera, ref tera_ctx)) = tera_state
@@ -1657,6 +1815,111 @@ impl TaskExecutor {
                         *permit = Some(semaphore.clone().acquire_owned().await?);
                     }
                 }
+                RunEntry::Parallel { parallel } => {
+                    // The scripts have no dependencies, so their sandbox gets the outputs
+                    // of the task's cached dependencies from the task.
+                    let dependency_outputs = if task_cache_sandbox::requested(task) {
+                        task_cache_sandbox::dependency_outputs(task, config).await?
+                    } else {
+                        vec![]
+                    };
+                    // The scripts' sandboxes allow the task's output directories, which have
+                    // to exist first. The task creates them, and the ones left empty are removed
+                    // once every script has finished, so one script's cleanup does not remove
+                    // a directory another is still writing to.
+                    let created_output_dirs = if task_cache_sandbox::enforced(task) {
+                        let (_, output_dirs) = Box::pin(self.build_sandbox_and_output_dirs(
+                            task,
+                            config,
+                            SandboxUse::Run,
+                        ))
+                        .await?;
+                        Some(Arc::new(task_cache_sandbox::CreatedDirs::create(
+                            &output_dirs,
+                        )?))
+                    } else {
+                        None
+                    };
+                    // Without a baseline `only_changed` reports every source, the safe
+                    // direction, as it does for the task itself.
+                    let source_baseline = if task.sources.is_empty() {
+                        None
+                    } else {
+                        crate::task::task_source_checker::source_baseline_path(task, config)
+                            .await
+                            .ok()
+                    };
+                    let parallel_parent = crate::task::ParallelParent {
+                        dependency_outputs,
+                        sandbox_tmp: exec.sandbox_tmp.map(Arc::downgrade),
+                        created_output_dirs: created_output_dirs.as_ref().map(Arc::downgrade),
+                        cli_grant: cli_grant.clone(),
+                        output_sink: exec.output_capture.map(|capture| {
+                            let capture = Arc::downgrade(capture);
+                            crate::task::ParallelOutputSink(Arc::new(move |output| {
+                                if let Some(capture) = capture.upgrade() {
+                                    capture.lock().unwrap().extend(output);
+                                }
+                            }))
+                        }),
+                        source_baseline,
+                    };
+                    let scripts: Vec<Task> = parallel
+                        .iter()
+                        .map(|script| {
+                            parallel_scripts += 1;
+                            let mut t = parallel_script_task(task, script, parallel_scripts);
+                            t.parallel_parent = parallel_parent.clone();
+                            t
+                        })
+                        .collect();
+                    let had_permit = !covers_children.is_covered() && permit.take().is_some();
+                    if !covers_children.is_covered() {
+                        guard = None; // drop lock before waiting on the scripts
+                    }
+                    trace!("inject start: {} parallel scripts", scripts.len());
+                    let script_keys: HashSet<_> =
+                        scripts.iter().map(crate::task::deps::task_key).collect();
+                    // Each script resolves the task's env directives itself, so it does not
+                    // inherit the values the task resolved from them: those would be applied
+                    // twice. It inherits only the locks the task holds.
+                    let locks_env: Vec<(String, String)> = task_env
+                        .iter()
+                        .filter(|(k, _)| k == task_lock::LOCKS_ENV)
+                        .cloned()
+                        .collect();
+                    let completed = self
+                        .inject_tasks_and_wait(
+                            scripts,
+                            None,
+                            TaskInjectionContext {
+                                config,
+                                parent: task,
+                                task_env: &locks_env,
+                                sched_tx: &sched_tx,
+                                completion_state: &completion_state,
+                                allow_during_interruption: exec.allow_during_interruption,
+                                covered: covers_children,
+                            },
+                        )
+                        .await?;
+                    // The scripts are part of the task, so one that failed fails it even
+                    // under `--continue-on-error`, which lets the rest of the run go on but
+                    // must not let the task run its later entries or be cached.
+                    if self
+                        .failed_tasks
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(t, _)| script_keys.contains(&crate::task::deps::task_key(t)))
+                    {
+                        return Err(crate::errors::Error::TaskSequenceAborted.into());
+                    }
+                    completion_state.merge(completed);
+                    if had_permit {
+                        *permit = Some(semaphore.clone().acquire_owned().await?);
+                    }
+                }
                 RunEntry::TaskGroup { tasks } => {
                     let resolved_tasks: Vec<String> = tasks
                         .iter()
@@ -1699,6 +1962,20 @@ impl TaskExecutor {
         override_env: Option<&[(String, String)]>,
         ctx: TaskInjectionContext<'_>,
     ) -> Result<TaskCompletionState> {
+        trace!("inject start: {}", specs.join(", "));
+        let tasks =
+            resolve_injected_tasks(ctx.config, specs, override_args, self.skip_deps).await?;
+        self.inject_tasks_and_wait(tasks, override_env, ctx).await
+    }
+
+    /// Schedule `tasks` as children of `ctx.parent` and wait for them, and for what they
+    /// depend on, to finish.
+    async fn inject_tasks_and_wait(
+        &self,
+        tasks: Vec<Task>,
+        override_env: Option<&[(String, String)]>,
+        ctx: TaskInjectionContext<'_>,
+    ) -> Result<TaskCompletionState> {
         let TaskInjectionContext {
             config,
             parent,
@@ -1708,9 +1985,8 @@ impl TaskExecutor {
             allow_during_interruption,
             covered,
         } = ctx;
-        trace!("inject start: {}", specs.join(", "));
         let mut to_run: Vec<Task> = vec![];
-        for mut t in resolve_injected_tasks(config, specs, override_args, self.skip_deps).await? {
+        for mut t in tasks {
             // Apply entry-level env via with_dependency_env (high priority,
             // consistent with depends/depends_post) so it overrides the
             // sub-task's own declared env. The parent rendered the entry's templates, so the
@@ -1875,43 +2151,43 @@ impl TaskExecutor {
         }
 
         // Wait for completion with a check for early stopping
+        let mut stop_cleanup_done = false;
         loop {
             // Check if we should stop early due to failure
             if self.is_stopping() && !self.continue_on_error && !allow_during_interruption {
-                trace!("inject_and_wait: stopping early due to failure");
-                // Clean up the dependency graph to ensure completion
                 let mut deps = sub_deps.lock().await;
-                let tasks_to_remove: Vec<Task> = deps.all().cloned().collect();
-                // These tasks are abandoned here, without ever reaching the
-                // scheduler, so nothing else retires the keep-order slots they
-                // were given -- and a slot left behind is an anchor holding the
-                // front of the buffer map.
-                //
-                // Only the ones that never started. A task that did start either
-                // retires its own slot when it ends or is still producing
-                // output, and this path returns after waiting just 100ms for the
-                // subgraph to drain, so one may well still be alive. Retiring a
-                // live task's slot would strand every line it prints afterwards
-                // at the tail of the map.
-                let never_started: Vec<Task> = tasks_to_remove
-                    .iter()
-                    .filter(|t| !deps.has_executed(t))
-                    .cloned()
-                    .collect();
-                for task in tasks_to_remove {
-                    deps.remove(&task);
+                if !stop_cleanup_done {
+                    stop_cleanup_done = true;
+                    trace!("inject_and_wait: stopping early due to failure");
+                    // Drop what never started, except the cleanup this sub-graph
+                    // still owes: the `depends_post` chains of its tasks that
+                    // started, as the run's own graph keeps them when it stops.
+                    // A task already running removes itself when it ends.
+                    //
+                    // The dropped tasks never reach the scheduler, so nothing else
+                    // retires the keep-order slots they were given -- and a slot
+                    // left behind is an anchor holding the front of the buffer map.
+                    let never_started: Vec<Task> = deps
+                        .all()
+                        .filter(|t| !deps.has_executed(t) && !deps.is_owed_as_cleanup(t))
+                        .cloned()
+                        .collect();
+                    deps.remove_batch(&never_started);
+                    for task in &never_started {
+                        self.output_handler
+                            .keep_order_state
+                            .lock()
+                            .unwrap()
+                            .retire_unused_slot(task);
+                    }
                 }
-                drop(deps);
-                for task in &never_started {
-                    self.output_handler
-                        .keep_order_state
-                        .lock()
-                        .unwrap()
-                        .retire_unused_slot(task);
+                if deps.is_empty() {
+                    drop(deps);
+                    // Give a short time for the spawned task to finish cleanly
+                    let _ = tokio::time::timeout(Duration::from_millis(100), done_rx).await;
+                    return Err(crate::errors::Error::TaskSequenceAborted.into());
                 }
-                // Give a short time for the spawned task to finish cleanly
-                let _ = tokio::time::timeout(Duration::from_millis(100), done_rx).await;
-                return Err(crate::errors::Error::TaskSequenceAborted.into());
+                // Owed cleanup is still pending or running: wait for it below.
             }
 
             // Try to receive the done signal with a short timeout
@@ -1947,7 +2223,7 @@ impl TaskExecutor {
     ) -> Result<()> {
         let config = Config::get().await?;
         let script = script.trim_start();
-        let display_script = self.display_script_with_args(script, args, ctx.task)?;
+        let display_script = self.display_script_with_args(script, args, ctx.task, &config)?;
         // For display, skip leading shebang/blank/`set ...` boilerplate and join
         // backslash-continued lines so the header shows the first real command as a
         // single logical line (see display_first_command). When show_full_cmd is set,
@@ -2012,14 +2288,26 @@ impl TaskExecutor {
         script: &str,
         args: &[String],
         task: &Task,
+        config: &Config,
     ) -> Result<String> {
         if script.starts_with("#!") || args.is_empty() {
             return Ok(script.to_string());
         }
         let shell = task.shell()?.unwrap_or(self.clone_default_inline_shell()?);
         let (program, shell_args) = task_shell_parts(&shell, "inline shell")?;
-        append_inline_args(script, args, inline_args_style(program, shell_args))
-            .ok_or_else(|| unknown_inline_shell_error(task, &shell))
+        let style = inline_args_style(program, shell_args);
+        // Whether the arguments can go in at all is decided on what the task receives.
+        append_inline_args(script, args, style)
+            .ok_or_else(|| unknown_inline_shell_error(task, &shell))?;
+        if style == InlineArgsStyle::CmdCommandText {
+            check_cmd_pipe_args(task, script, args)?;
+        }
+        // Each argument is redacted before it is quoted for the shell: quoting can change a
+        // secret's text (cmd escapes `%` as `^%`), and the redactor matches the text as given.
+        // A redacted argument may itself need quoting the style refuses; it is only shown.
+        let redacted = args.iter().map(|arg| config.redact(arg)).collect_vec();
+        Ok(append_inline_args(script, &redacted, style)
+            .unwrap_or_else(|| format!("{script} {}", redacted.join(" "))))
     }
 
     /// Assemble `(program, args)` for running `file` under an already-resolved `shell`.
@@ -2085,6 +2373,7 @@ impl TaskExecutor {
             // See discussion #9355.
             match style {
                 InlineArgsStyle::CmdCommandText => {
+                    check_cmd_pipe_args(task, script, args)?;
                     let cmd_args = crate::path::cmd_verbatim_args(shell_args, script, args);
                     return Ok((program.to_string(), cmd_args, true));
                 }
@@ -2128,6 +2417,8 @@ impl TaskExecutor {
         task: &Task,
         config: &Arc<Config>,
         resolved_env: &BTreeMap<String, String>,
+        // A cleanup task's probes are part of it: the failure kill spares them too.
+        allow_during_interruption: bool,
     ) -> Result<Vec<CommandInput>> {
         let cache = task.cache.as_ref().expect("cache must be configured");
         if cache.command_inputs.is_empty() {
@@ -2200,6 +2491,7 @@ impl TaskExecutor {
                 .envs(&filtered_env)
                 .with_timeout(timeout)
                 .with_sandbox(sandbox.clone())
+                .spare_from_failure_kill(allow_during_interruption)
                 .optimize_inline(command, &[], self.implicit_inline_shell(task));
             runner.apply_sandbox().await?;
             let (stdout_hash, stderr_hash) = runner
@@ -2313,10 +2605,12 @@ impl TaskExecutor {
             run_log,
             allow_during_interruption,
             otel_span_cx,
+            usage,
             secrets,
             covered: _,
             sandbox_tmp,
         } = ctx;
+        let sandbox_tmp = sandbox_tmp.map(|dir| dir.path());
         #[cfg(not(windows))]
         let _ = cmd_verbatim;
         // `program` is shadowed several times below — `to_executable`, POSIX-shell resolution,
@@ -2458,7 +2752,18 @@ impl TaskExecutor {
         // See `get_cmd_program_and_args` and discussion #9355.
         #[cfg(windows)]
         let runner = if cmd_verbatim {
-            args.iter().fold(runner, |r, a| r.raw_arg(a))
+            let runner = args.iter().fold(runner, |r, a| r.raw_arg(a));
+            // The command line holds each forwarded arg escaped for cmd, which the redactor
+            // cannot match, so it is shown as built from the redacted args.
+            match inline {
+                Some((script, forwarded)) if audit.is_none() && !forwarded.is_empty() => {
+                    let redacted = forwarded.iter().map(|a| config.redact(a)).collect_vec();
+                    runner.display_args(crate::path::cmd_verbatim_display_args(
+                        &args, script, &redacted,
+                    ))
+                }
+                _ => runner,
+            }
         } else {
             runner.args(&args)
         };
@@ -2806,12 +3111,17 @@ impl TaskExecutor {
         if let Some(timeout) = effective_timeout {
             cmd = cmd.with_timeout(timeout);
         }
+        if let Some(usage) = usage {
+            cmd = cmd.record_usage(usage.clone());
+        }
         // Apply sandbox async (DNS resolution for macOS) before spawning.
         cmd.apply_sandbox().await?;
         // The run replaces the task's log only once its process started: a run cancelled
         // first, or whose program is missing or not executable, keeps the last log.
         let spawned_log = run_log.clone();
         let result = cmd
+            // Cleanup the run owes keeps running when another task fails.
+            .spare_from_failure_kill(allow_during_interruption)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
@@ -2885,6 +3195,8 @@ impl TaskExecutor {
         config: &Arc<Config>,
         task: &Task,
         env: &BTreeMap<String, String>,
+        // A cleanup task's check is part of it: the failure kill spares it too.
+        allow_during_interruption: bool,
     ) -> Result<bool> {
         let Some(command) = &task.skip_if else {
             return Ok(false);
@@ -2939,6 +3251,7 @@ impl TaskExecutor {
             .env_clear()
             .envs(&filtered_env)
             .with_sandbox(sandbox)
+            .spare_from_failure_kill(allow_during_interruption)
             .optimize_inline(&command, &[], self.implicit_inline_shell(task))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3105,7 +3418,9 @@ impl TaskExecutor {
     /// Runtime execution repeats this work so configuration changes made while
     /// dependencies run are still detected.
     pub async fn preflight_task_usage(&self, config: &Arc<Config>, task: &Task) -> Result<()> {
-        if task.should_bypass_usage_parser() {
+        // A task `task.skip` names does not run, so nothing about it can stop the run, nor is its
+        // script read.
+        if task.skipped_by_setting() || task.should_bypass_usage_parser() {
             return Ok(());
         }
 
@@ -3142,6 +3457,17 @@ impl TaskExecutor {
             // runtime context, so only its syntax is safe to validate here.
             debug!(
                 "deferring dynamic usage argument validation for task {} until execution",
+                task.name
+            );
+            return Ok(());
+        }
+        if task.file_is_template() {
+            // Rendering `file` takes the task's full context, its vars and env directives, and
+            // runs an `exec` in the template, none of which may run here. Execution renders the
+            // path and refuses a linked script before it reads it. The raw path is not a file to
+            // read in its place.
+            debug!(
+                "deferring usage validation for task {} with a templated file until execution",
                 task.name
             );
             return Ok(());
@@ -3387,6 +3713,22 @@ impl TaskExecutor {
             // The name `mise tasks ls` shows, so a file task `build.sh` sees `build`.
             task.shown_name().to_string(),
         );
+        // Outside `--affected` these are left as inherited, so a `mise run` that an affected
+        // task starts passes them on. Its own `--affected` reads the base and head.
+        if let Some(revisions) = &self.affected {
+            for (key, value) in [
+                ("MISE_AFFECTED", "1"),
+                ("MISE_AFFECTED_BASE", revisions.base.as_str()),
+                ("MISE_AFFECTED_HEAD", revisions.head.as_str()),
+            ] {
+                Self::insert_env_excluded_from_nested_mise_diff(
+                    &mut env,
+                    &mut nested_mise_diff_exclude_keys,
+                    key,
+                    value.to_string(),
+                );
+            }
+        }
         let task_color = self.output_handler.task_prefix_color(task);
         Self::insert_env_excluded_from_nested_mise_diff(
             &mut env,
@@ -3473,12 +3815,19 @@ impl TaskExecutor {
             .collect();
         mise_util::env::strip_inherited_secrets_for_child(&mut env, &mut env_remove);
 
+        // The task's `run` scripts see the tools it runs with, its own `tools` included, as
+        // its env templates do.
+        let template_extras = TaskTemplateExtras {
+            vars: extra_vars,
+            tools: Some(Arc::new(toolset.build_tools_tera_map(config))),
+        };
+
         Ok(PreparedTaskContext {
             toolset,
             env,
             env_remove,
             task_env,
-            extra_vars,
+            template_extras,
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
@@ -3490,9 +3839,12 @@ impl TaskExecutor {
         config: &Arc<Config>,
         task: &Task,
         env: &mut BTreeMap<String, String>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> Result<Option<PathBuf>> {
         let task_file = task.file_path(config).await?;
+        if let Some(file) = &task_file {
+            task.ensure_linked_script_can_run(file)?;
+        }
         let usage_args = || {
             if let Some(file) = &task_file {
                 once(file.to_string_lossy().to_string())
@@ -3504,18 +3856,23 @@ impl TaskExecutor {
                     .collect()
             }
         };
-        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extra_vars)
+        let script = task_file.clone().map(crate::task::TaskScript::read);
+        self.parse_usage_spec_and_init_env(config, task, env, usage_args, extras, script)
             .await?;
         Ok(task_file)
     }
 
+    /// Parse `task`'s usage spec into `env`. `script` is the script [`Task::file_path`]
+    /// resolved and the caller checked, the one the task then runs, so the spec is not read
+    /// from whatever the `file` template renders a second time.
     async fn parse_usage_spec_and_init_env(
         &self,
         config: &Arc<Config>,
         task: &Task,
         env: &mut BTreeMap<String, String>,
         get_args: impl Fn() -> Vec<String>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
+        script: Option<crate::task::TaskScript>,
     ) -> Result<()> {
         let bypass_usage_parser = task.should_bypass_usage_parser();
         if !task.raw_args {
@@ -3524,7 +3881,7 @@ impl TaskExecutor {
             crate::task::clear_usage_env(env);
         }
         let parsed = task
-            .parse_usage_spec_with_vars(config, self.cd.clone(), env, extra_vars)
+            .parse_usage_spec_with_file(config, self.cd.clone(), env, extras, script)
             .await;
         if bypass_usage_parser {
             // The spec is not used, so a broken one must not stop the task. Parsing still
@@ -3744,6 +4101,41 @@ fn shell_from_shebang(path: &Path) -> Option<Vec<String>> {
     };
     let args: Vec<String> = parts.map(|s| s.to_string()).collect();
     Some(once(shell.to_string()).chain(args).collect())
+}
+
+/// The task that runs `script`, the `n`th script of `parent`'s `parallel` run entries.
+///
+/// It is `parent` reduced to that one script: the same directory, env, tools, shell, usage,
+/// arguments and secrets, so the script runs as a script entry of `parent` would, but without
+/// anything `parent` has already done before its run entries start (dependencies,
+/// confirmation, skip check, locks, daemons). It keeps `parent`'s `cache`, `sources` and
+/// `outputs` so that a cache sandbox restricts it as it restricts `parent`; its
+/// [`TaskRunPhase::Script`] phase keeps it out of the cache and the sources check, and keeps
+/// it apart from a configured task with the same name, and from the arguments a task without
+/// a `usage` spec appends to its last script.
+fn parallel_script_task(parent: &Task, script: &str, n: usize) -> Task {
+    let mut t = parent.clone();
+    t.name = format!("{}#{n}", parent.name);
+    t.display_name = format!("{}#{n}", parent.display_name);
+    t.run_phase = TaskRunPhase::Script;
+    t.aliases.clear();
+    t.hide = true;
+    t.run = vec![crate::task::RunEntry::Script(script.to_string())];
+    t.run_windows.clear();
+    t.run_windows_declared = false;
+    t.file = None;
+    t.depends.clear();
+    t.depends_post.clear();
+    t.wait_for.clear();
+    t.depends_raw = None;
+    t.depends_post_raw = None;
+    t.wait_for_raw = None;
+    t.confirm = None;
+    t.skip_if = None;
+    t.daemons = None;
+    t.lock = None;
+    t.watch = None;
+    t
 }
 
 /// The tasks a `run` entry's `specs` start, as the executor injects them: looked up among the
@@ -4245,6 +4637,12 @@ mod tests {
         assert_eq!(
             append_inline_args("echo", &args, InlineArgsStyle::CmdCommandText).unwrap(),
             r#"echo "a with space" "a&b""#
+        );
+        // An inner quote must not end cmd's quoting and expose the `&` after it.
+        let args = [r#"x" & echo INJECTED"#.to_string(), "%PATH%".to_string()];
+        assert_eq!(
+            append_inline_args("echo said", &args, InlineArgsStyle::CmdCommandText).unwrap(),
+            r#"echo said ^"x\^" ^& echo INJECTED^" ^%PATH^%"#
         );
     }
 

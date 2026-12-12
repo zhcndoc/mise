@@ -738,6 +738,15 @@ pub(crate) enum ToolsFilter {
     ToolsOnlyVals,
 }
 
+/// Set on an uninstall hook whose `tools = true` env directives could not be evaluated, so a
+/// `mise` it starts, such as the `mise run` of a task hook, leaves them out too instead of
+/// failing before the cleanup.
+pub(crate) const SKIP_TOOLS_ENV_ENV: &str = "__MISE_SKIP_TOOLS_ENV";
+
+static SKIP_TOOLS_ENV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os(SKIP_TOOLS_ENV_ENV).is_some_and(|v| !v.is_empty())
+});
+
 static OCI_ENV_SATISFIES_REQUIRED: AtomicBool = AtomicBool::new(false);
 
 /// Let `[oci.env]` satisfy `required` env vars for the rest of this process.
@@ -834,7 +843,7 @@ impl EnvResults {
         let normalize_path = |config_root: &Path, p: PathBuf| {
             let p = p.strip_prefix("./").unwrap_or(&p);
             match p.strip_prefix("~/") {
-                Ok(p) => dirs::HOME.join(p),
+                Ok(p) => dirs::TILDE_HOME.join(p),
                 _ if p.is_relative() => config_root.join(p),
                 _ => p.to_path_buf(),
             }
@@ -876,7 +885,7 @@ impl EnvResults {
                     }
                 };
 
-                if !should_include {
+                if !should_include || (*SKIP_TOOLS_ENV && directive.options().tools) {
                     return acc;
                 }
 
@@ -910,6 +919,9 @@ impl EnvResults {
             }
         }
 
+        // One plugin session for every value a hardware identity decrypts.
+        crate::agecrypt::prefetch_age_directives(filtered_input.iter().map(|(d, _)| d)).await;
+
         for (directive, source) in filtered_input {
             let mut tera = None;
             // trace!(
@@ -918,7 +930,7 @@ impl EnvResults {
             //     &source
             // );
             let config_root = crate::config::config_file::config_root::config_root(&source);
-            ctx.insert("cwd", &dirs::CWD.as_ref().map(|p| p.to_string_lossy()));
+            ctx.insert("cwd", &config.cwd().map(|p| p.to_string_lossy()));
             ctx.insert("config_root", &config_root.to_string_lossy());
             ctx.insert(
                 "config_source",

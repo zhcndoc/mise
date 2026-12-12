@@ -107,6 +107,11 @@ pub(crate) struct S3Backend {
     client: OnceCell<S3Client>,
 }
 
+/// The options a download is checked against: only a pinned `checksum`, read at the top level and
+/// per platform (`S3Options::checksum`, `S3Options::checksum_for_target`). Unlike the http
+/// backend, this one reads no `checksum_url`. See [`crate::backend::options::checksum_sources`].
+pub(crate) const CHECKSUM_SOURCES: [&str; 1] = ["checksum"];
+
 /// The options of an S3 tool. `url` and `bin_path` are rendered for each version, so they are
 /// read as stored, with what config load substituted escaped. Every other option is used as
 /// written, so it is read from [`ToolVersionOptions::literal`].
@@ -1099,9 +1104,23 @@ checksum = "sha256:abc123"
     }
 
     /// A client for a local S3-compatible endpoint, with fixed credentials so no
-    /// credential provider runs.
+    /// credential provider runs. Its trust store is empty because the endpoint is
+    /// plain HTTP: the SDK's default client loads the system's root certificates
+    /// and, in a debug build, panics where there are none, as in the Nix sandbox.
     fn s3_test_client(endpoint: &str) -> S3Client {
+        use aws_smithy_http_client::tls::{self, TlsContext, TrustStore};
+        let tls_context = TlsContext::builder()
+            .with_trust_store(TrustStore::empty())
+            .build()
+            .unwrap();
+        let http_client = aws_smithy_http_client::Builder::new()
+            .tls_provider(tls::Provider::Rustls(
+                tls::rustls_provider::CryptoMode::AwsLc,
+            ))
+            .tls_context(tls_context)
+            .build_https();
         let config = aws_sdk_s3::Config::builder()
+            .http_client(http_client)
             .behavior_version(BehaviorVersion::latest())
             .region(aws_sdk_s3::config::Region::new("us-east-1"))
             .credentials_provider(aws_sdk_s3::config::Credentials::new(

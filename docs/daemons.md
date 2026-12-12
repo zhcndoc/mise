@@ -50,7 +50,7 @@ run = "npm run dev"
 ## 要求 {#requirements}
 
 - 在 `[settings]` 下设置 `experimental = true`，或设置 `MISE_EXPERIMENTAL=1`。
-- pitchfork 2.25.0 或更高版本。若尚未安装，`mise daemons start`、`restart`、`register` 以及对带有 `daemons` 的任务运行 `mise run` 时，都会安装 pitchfork。优先采用 `[tools]` 请求的版本，否则安装最新版。
+- pitchfork 2.25.0 或更高版本。如果 `[tools]` 指定了版本，`mise daemons start`、`restart`、`register`，以及对带 `daemons` 的任务执行的 `mise run`，都会在缺少此版本时安装它。否则会使用 `PATH` 上的 pitchfork，或 mise 已安装工具的 bin 目录中的 pitchfork，例如通过 `cargo install pitchfork-cli`（使用系统或 mise 管理的 Rust）或 Homebrew 安装的版本。只有未找到任何版本时才会安装最新发行版。
 - 项目配置文件。`mise daemons` 命令必须在项目目录中运行。
 - 关闭[安全模式](/security.html#safe-mode)。安全模式会忽略项目 daemon 声明，并阻止运行 `mise daemons` 命令。
 
@@ -78,7 +78,7 @@ run = "npm run dev"
 | `preset = "postgres"` and `version = "18"` | A named instance of a preset, with optional overrides                                           |
 | `run = "exec npm run dev"`                 | A shell command                                                                                 |
 | `task = "dev:core"`                        | A [mise task](#daemons-that-run-a-task), with optional `args`                                   |
-| `image = "postgres:18"`                    | 通过 Docker 或 Podman 运行的[容器](/daemons/containers.html) |
+| `image = "postgres:18"` | 由 Docker、Podman 或 wslc 运行的[容器](/daemons/containers.html) |
 | `project = "../services"`                  | A daemon declared in [another project](/daemons/sharing.html#use-a-daemon-from-another-project) |
 | `provider = "local-postgres"`              | A database on a [shared server](/daemons/sharing.html#shared-server-providers)                  |
 
@@ -97,7 +97,7 @@ port = 5433
 
 `run` 命令会在项目工具环境中运行，因此请在 `[tools]` 中声明它所需的工具；预设会自行安装其工具。请用 `exec` 启动长时间运行的命令，使其能直接接收停止信号。
 
-请设置就绪检查（例如 `ready_port` 或 `ready_cmd`），并在服务可以接收请求时通过检查；上例会等待 3000 端口就绪。任务和依赖该服务的 daemon 都会等待检查通过。将 `port` 设为数字可使用固定端口。若要[为每个 worktree 分配独立端口](/daemons/worktrees.html#automatic-ports)，自定义 daemon 请设置 `port = { auto = true, base = 3000 }`；单独设置 `port = "auto"` 只适用于会提供基准端口的预设。
+请设置在服务可以接受工作时通过的就绪检查，例如 `ready_port` 或 `ready_cmd`；上例会等待 3000 端口。任务和依赖此服务的守护进程会等待检查通过。自定义守护进程的检查默认无期限，可用 `ready_cmd = { run = "curl -fsS localhost:3000", timeout = "2m" }` 一类配置指定期限；[预设会设置自己的期限](/daemons/presets.html#declare-a-preset)。如需固定端口，请将 `port` 设为数字。要[为每个工作树分配自己的端口](/daemons/worktrees.html#automatic-ports)，请为自定义守护进程设置 `port = { auto = true, base = 3000 }`；单独使用 `port = "auto"` 仅适用于会提供基准端口的预设。
 
 Daemon 名称可以包含 ASCII 字母、数字、`.`、`_` 和 `-`，但不能以 `-` 开头或结尾，也不能包含 `..` 或 `--`。
 
@@ -128,7 +128,7 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 | ---------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `run`                  | custom, preset                  | Shell command for the long-running process. On a preset, it replaces the preset's command.                                                                                                                         |
 | `task`, `args`         | task                            | A mise task to run as the process, and the arguments passed to it. See [Run a task as a daemon](#daemons-that-run-a-task).                                                                                         |
-| `image`                | container                       | 要通过 Docker 或 Podman 运行的容器镜像。详见[容器守护进程](/daemons/containers.html)，其中还介绍了 `command`、`container_port`、`ports`、`volumes`、`data_mount`、`runtime` 和 `runtime_args`。 |
+| `image` | 容器 | 使用 Docker、Podman 或 wslc 运行的容器镜像。参见[容器守护进程](/daemons/containers.html)，其中还介绍了 `command`、`container_port`、`ports`、`volumes`、`data_mount`、`runtime` 和 `runtime_args`。 |
 | `preset`, `version`    | preset                          | A [service preset](/daemons/presets.html) and the version request for its tool.                                                                                                                                    |
 | `tool`                 | preset                          | Installs the server from a different tool than the preset's default.                                                                                                                                               |
 | `options`              | preset                          | [Preset options](/daemons/presets.html#preset-options), such as `options.database`.                                                                                                                                |
@@ -191,7 +191,7 @@ ready_port = 8080
 
 使用 `mise daemons start core` 启动。`args` 用于向任务传递参数；此处 Cargo 会将 `--verbose` 转发给 `core` 程序。请在 `[daemons.core]` 中配置就绪检查，而不是写在任务上。
 
-`task` 不能与 `run` 或 `preset` 同时使用，且只有设置 `task` 时才能使用 `args`。注册 daemon 时，该任务必须已经存在。
+`task` 不能与 `run` 或 `preset` 组合，`args` 需要 `task`。注册守护进程时，任务必须已存在。在单体仓库中，任务名按守护进程所在项目的 `mise run` 写法指定：`dev:core` 或 `:dev:core` 表示当前项目的任务，`//other/project:dev:core` 表示其他项目的任务。
 
 Daemon 会通过 `mise run` 运行任务，因此任务可以使用工具环境，并像从命令行运行时一样先执行其 `depends`。mise 不通过 shell 启动任务，因此所有平台都会将 `args` 原样传递给任务。如果 daemon 还设置了 [`init`](#setup-before-the-process-starts)，初始化命令和任务会共用一个 shell。
 
@@ -319,7 +319,7 @@ mise 会将组及其完整 daemon ID 写入生成的 pitchfork 配置，因此 `
 
 在 Windows 上，pitchfork 使用 `cmd /C` 运行 `run` 和 `init` 命令。请按 cmd 语法编写：省略 cmd 不支持的 `exec`，并注意 `quote` 过滤器会按 cmd 而非 POSIX shell 的规则处理引号。没有 `init` 的[任务型 daemon](#daemons-that-run-a-task)无需 shell，因此其 `args` 无需改动；使用 `init` 时，请将初始化步骤写成 cmd 命令。
 
-[服务预设](/daemons/presets.html#windows)在 Windows 上有各自的限制。[容器守护进程](/daemons/containers.html#limitations)和[共享服务器提供商](/daemons/sharing.html#shared-server-providers)不支持 Windows。随 shell 启停需要 Bash、Zsh 或 Fish。
+[服务预设](/daemons/presets.html#windows)在 Windows 上有各自的限制，[容器守护进程](/daemons/containers.html#windows)通过 `mise daemons __container` 运行，[共享服务器提供程序](/daemons/sharing.html#shared-server-providers)不支持 Windows。通过 Shell 启停需要 Bash、Zsh 或 Fish。
 
 ## 后续步骤 {#next-steps}
 

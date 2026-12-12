@@ -130,6 +130,8 @@ PS1='${PROMPT_PROJECT:+[$PROMPT_PROJECT${PROMPT_MISE_ENV:+:$PROMPT_MISE_ENV}] }\
 
 在名为 `web` 且使用 `staging` 环境的项目中，提示符会以 `[web:staging]` 开头。支持显示环境变量的提示符主题也可采用同样方式配置。对于 [powerline-go](https://github.com/justjanne/powerline-go)，请将 `shell-var` 加入 `-modules`，并传入 `-shell-var PROMPT_MISE_ENV -shell-var-no-warn-empty`。
 
+请勿直接在 `[env]` 中设置 `PS1` 或 `PROMPT`。除非启动文件将其导出，否则 Shell 不会导出这些变量，所以 mise 通常无法读取当前提示符。与 [`env_shell_expand`](/configuration/settings.html#env_shell_expand) 一起使用时，`${PS1:-}` 为空，项目提示符会覆盖你原来的提示符。离开项目后，mise 会移除它设置的变量，导致 Bash 完全没有提示符。请按上文所示定义自己的变量，再从提示符中读取。
+
 请读取 `PROMPT_MISE_ENV`，不要读取 `MISE_ENV`。`.miserc.toml` 中选择的环境不会设置 Shell 的 `MISE_ENV`；如果自行导出 `MISE_ENV`，则会覆盖所有项目中的 `.miserc.toml` 选择。
 
 ### 查看 mise 设置的变量 {#see-which-variables-mise-set}

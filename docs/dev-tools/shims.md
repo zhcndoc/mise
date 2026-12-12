@@ -229,7 +229,7 @@ for i in {1..500}; do
 done
 ```
 
-使用 `mise exec -- bash benchmark.sh` 运行脚本，可只解析一次环境。之后，子进程会在 shim 目录之前找到真实工具目录。通过 shim 启动的程序也会以相同方式将已解析的环境传给子进程。激活开销的排查方法参见[缓慢的 shell 提示符](/troubleshooting.html#slow-shell-prompts)。
+用 `mise exec -- bash benchmark.sh` 运行它，以便一次解析环境。这样，子进程会先在工具自身的目录中查找，再查找 shim 目录。通过 shim 启动的程序也会将解析后的环境传给其子进程。在已激活的 Shell 中，命令包装器只承担一次解析开销，见[已激活 Shell 中的包装器](#wrappers-in-an-activated-shell)。要排查激活开销，请参见 [Shell 提示符缓慢](/troubleshooting.html#slow-shell-prompts)。
 
 ### 脚本与 shell 启动文件 {#using-mise-in-rc-files}
 
@@ -289,6 +289,19 @@ mise settings shims.fallback_to_installed=true
 ```
 
 此设置默认关闭，因为运行的版本并非用户明确选择。它不会替代配置文件明确选择的工具：缺少固定版本时仍会失败，命令名称与已配置工具相同时也仍会失败。此设置适用于 Unix shim；Windows `.exe` shim 仍会显示单行错误。
+
+## 不受信任项目中的 shim {#untrusted-config}
+
+shim 不会自行信任配置。项目配置[需要信任](/security.html#configuration-trust)但尚未获信任时，shim 会在能询问时提示，否则会失败，即使工具仅在全局配置中声明也是如此。在没有终端的情况下启动工具的程序会遇到此错误，例如在刚克隆的仓库或工作树中运行 MCP 服务器的编辑器或编码代理。
+
+如果希望 shim 跳过不受信任的配置，请在全局配置中设置 [`shims.untrusted_config`](/configuration/settings.html#shims.untrusted_config)：
+
+```toml
+[settings.shims]
+untrusted_config = "skip"
+```
+
+这样，shim 会向标准错误流发出警告，并使用其余配置运行。跳过的文件中所有内容均不生效，包括工具版本和 `[env]`，因此工具的实际版本可能不同于项目所要求的版本。若要使用项目配置，请在该处运行 `mise trust`。
 
 ## 在 mise activate 中排除 shims {#activate-shims}
 
@@ -397,3 +410,24 @@ args = ["ps", "--format", "{% raw %}{{.Names}}{% endraw %}"]
 Windows 上的 `exe` 或 `file` shim 除外。它使用 `mise exec` 运行命令，而后者优先查找 mise 工具。
 
 其他 wrapper 仍会生效。如果 `pnpm` 和 `node` 都配置了 wrapper，`pnpm` 运行的脚本会使用 `node` wrapper 及其 `args` 和 `env`；而 `pnpm` 自身查找 `pnpm` 时会直接使用真正的工具。mise 会在 `__MISE_ACTIVE_WRAPPERS` 环境变量中记录正在运行的 wrapper。
+
+`PATH` 上的工具 shim 对包装的命令仍然可用。例如，Cargo 由 mbx 包装时，若 `cargo-mutants` 配置为按需安装的工具，运行 `cargo mutants` 时便可在首次使用时安装它。
+
+### 已激活 Shell 中的包装器 {#wrappers-in-an-activated-shell}
+
+包装器属于 shim，因此每次调用都会先加载配置并解析所有工具，然后执行命令。在启用了 `mise activate` 的 Shell 中，提示符已经完成了这些工作。第一次调用包装器时会记住运行的命令，后续调用就以相同的参数和环境直接执行。以下任一项发生变化时，调用会重新加载配置：
+
+- 配置文件、锁文件、`[[watch_files]]` 中的文件或已安装的工具，即使还没出现下一个提示符
+- `MISE_*` 环境变量
+- 目录：只记住从提示符所在目录发起的调用
+- `PATH` 或由配置设置的变量，例如 `FOO=bar cargo build`
+
+以下部分包装器不会被记住，每次调用都加载配置：
+
+- `command`、`args` 或 `env` 使用模板的包装器
+- 配置将变量设为 Shell 中当前未保存的值时，其中的包装器会重新加载，例如每次渲染结果不同的 `[env]` 模板
+- 调用时某个配置的工具版本尚未安装（[按需安装的工具](#lazy-tools)除外）、工具启用了 `auto_update`，或使用了[沙箱](/sandboxing.html)设置的包装器
+
+已记住的调用会将提示符构建的环境传给命令。因此，手动更改 `[env]` 模板读取的另一个变量，不会再次渲染该模板，与已激活 Shell 中的其他命令一样。它也会运行原来的文件，因此添加到 `PATH` 更靠前目录中的同名程序，要等上面某个条件发生变化后才会被找到。
+
+将 [`shims.wrapper_cache`](/configuration/settings.html#shims.wrapper_cache) 设为 `false` 可在每次调用时加载配置。`mise cache clear` 会清空记住的调用。此功能不适用于 Windows 或 `mise activate --shims`。

@@ -28,6 +28,24 @@ socialDescription: "查阅非设置项的 MISE_* 环境变量：目录、日志�
 | `MISE_SYSTEM_DATA_DIR`   | [System installs and shims](/directories.html#system-installs-and-shims)             |
 | `MISE_SYSTEM_PLUGINS_DIRS` | [系统插件目录](/directories.html#system-plugins)，使用与 `PATH` 相同的分隔符 |
 
+### `MISE_TILDE_HOME` {#mise-tilde-home}
+
+`~` 代表的目录。mise 会将读取的路径中的 `~/`（例如 `[env]` 路径、`[dotfiles]` 目标以及 `MISE_DATA_DIR=~/mise` 等目录变量）展开为此目录，并用 `~` 显示该目录下的路径，也会将其作为 [`mise dot`](/dotfiles.html) 及其跟踪操作的主目录。该值必须为绝对路径；其他值会被忽略并触发警告。
+
+默认情况下，`~` 表示你的主目录：在 Linux 和 macOS 上是 `$HOME`，在 Windows 上则是用户配置文件目录（`C:\Users\<user>`），无论 `HOME` 的值是什么。MSYS2 或 Cygwin 的 Shell 主目录通常设在别处，例如 `C:\msys64\home\<user>`；可将 `MISE_TILDE_HOME` 指向该位置，使 `~` 在 mise 和 Shell 中含义相同：
+
+```sh
+export MISE_TILDE_HOME="$(cygpath -w "$HOME")"
+```
+
+它也能避免 `HOME` 在某些 Shell 中变化时改变 `~`，例如项目的 `[env]` 将 `HOME` 设为项目自己的目录时。在登录配置中设置一次 `MISE_TILDE_HOME`，例如在 `~/.profile` 中使用 `export MISE_TILDE_HOME="$HOME"`，这样 `mise dot` 就会从各个 Shell 部署到同一个目录。
+
+对一份配置而言，`~` 始终指向同一个目录。如果配置要将文件部署到不同 Shell 的不同主目录，例如 MSYS2 的 `~/.bashrc` 和 PowerShell 的 `~/Documents/PowerShell`，一个值就无法兼顾两者：请将另一个主目录的目标写成绝对路径，或者将两个主目录统一，例如在 MSYS2 或 Cygwin 的 `/etc/nsswitch.conf` 中设置 `db_home: windows`。
+
+mise 直接从主目录推导的位置会保留原址，包括默认的配置、数据、缓存和状态目录、`.netrc`，以及其他工具的配置文件。
+
+如果 dotfiles 历史中已保存 `~` 下的文件，`~` 移动后会停止保存，直到你将这些文件复制到新主目录并运行 `mise dot save --rehome`。参见[主目录移动后](/dotfiles/history.html#rehome)。
+
 ## 配置文件 {#config-files}
 
 ### `MISE_<TOOL>_VERSION` {#mise-tool-version}

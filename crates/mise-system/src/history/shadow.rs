@@ -314,12 +314,27 @@ impl HistoryRepo {
     /// Opens the repository, creating it on first use. `Ok(None)` means no
     /// git binary mise is willing to run is available.
     pub(crate) fn open_or_init_in(state_dir: &Path) -> Result<Option<Self>> {
+        Self::open_with(state_dir, true)
+    }
+
+    /// Opens the repository only if it exists; `Ok(None)` when it does not,
+    /// or when git is unavailable.
+    pub(crate) fn open_existing_in(state_dir: &Path) -> Result<Option<Self>> {
+        Self::open_with(state_dir, false)
+    }
+
+    fn open_with(state_dir: &Path, create: bool) -> Result<Option<Self>> {
         if mise_util::git::plumbing_binary().is_none() {
             return Ok(None);
         }
         let git = GitPlumbing::new(Self::path_in(state_dir));
-        git.init_bare()
-            .wrap_err_with(|| format!("initializing {}", display_path(git.git_dir())))?;
+        let created = create && !git.exists();
+        if create {
+            git.init_bare()
+                .wrap_err_with(|| format!("initializing {}", display_path(git.git_dir())))?;
+        } else if !git.exists() {
+            return Ok(None);
+        }
         // the binary may exist and still be unusable (a stub, a broken
         // install): probe it once so callers can say capture is unavailable
         git.run(PlumbingCall::new(["rev-parse", "--is-bare-repository"]))
@@ -328,6 +343,11 @@ impl HistoryRepo {
             git,
             transient: Default::default(),
         };
+        if created {
+            // whatever reaches `home/` from now on, by a capture or a pull,
+            // is in this `~`: see `super::home_root`
+            super::home_root::record(&repo, &Default::default())?;
+        }
         if !repo.list_refs("refs/checkpoints/")?.is_empty() {
             bail!(
                 "this store uses the old unreleased checkpoint format; use a separate MISE_STATE_DIR for the new history format; existing data has not been changed"
@@ -338,6 +358,31 @@ impl HistoryRepo {
 
     pub fn dir(&self) -> &Path {
         self.git.git_dir()
+    }
+
+    /// `sha1` or `sha256`.
+    pub(crate) fn object_format(&self) -> Result<String> {
+        self.git.object_format()
+    }
+
+    /// Rewrites this history in `format`, moving the original to `backup`,
+    /// and returns each object's new id. Callers hold the store lock and
+    /// move the bookkeeping that names objects ([`super::convert`]).
+    pub(crate) fn convert(
+        &self,
+        format: &str,
+        backup: &Path,
+        before_swap: impl FnOnce(&mise_util::git::ObjectMap) -> Result<()>,
+    ) -> Result<mise_util::git::ObjectMap> {
+        let map =
+            self.git
+                .convert_bare(format, backup, super::convert::rewrite_message, before_swap)?;
+        // remembered ids name objects of the old format
+        *self
+            .transient
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Default::default();
+        Ok(map)
     }
 
     /// The tracked set as a tree to commit: a local-only path keeps what
@@ -661,7 +706,14 @@ impl HistoryRepo {
                         self.hash_blob(path_bytes(&std::fs::read_link(&live)?).as_ref())?,
                     )
                 } else if meta.is_dir() {
-                    ("160000", mise_util::git::Git::new(&live).current_sha()?)
+                    // a nested repository may use the other object format
+                    (
+                        "160000",
+                        mise_util::git::gitlink_id(
+                            &mise_util::git::Git::new(&live).current_sha()?,
+                            self.gix()?.object_hash().to_string().as_str(),
+                        ),
+                    )
                 } else if meta.is_file() {
                     #[cfg(unix)]
                     let executable = {
@@ -1200,7 +1252,7 @@ impl HistoryRepo {
         }
         for root in &mut record.tree.roots {
             root.path = match root.label.split('@').next().unwrap_or_default() {
-                "home" => mise_util::dirs::HOME.to_path_buf(),
+                "home" => mise_util::dirs::TILDE_HOME.to_path_buf(),
                 "config" => super::tracked::global_config_dir(),
                 "fs" => PathBuf::from(std::path::MAIN_SEPARATOR.to_string()),
                 other => bail!("unknown history path root: {other}"),
@@ -1694,10 +1746,10 @@ impl HistoryRepo {
 
     /// The tree of a commit.
     pub(crate) fn output_tree_of(&self, commit: &str) -> Result<String> {
-        self.output_str(PlumbingCall::new([
-            "rev-parse",
-            &format!("{commit}^{{tree}}"),
-        ]))
+        // `<commit>:` (an empty path) names the commit's root tree. The
+        // `^{tree}` spelling would not survive MSYS2's git, whose runtime
+        // brace-expands it to `^tree` before git sees it.
+        self.output_str(PlumbingCall::new(["rev-parse", &format!("{commit}:")]))
     }
 
     /// The object at `path` inside `tree_ish`: its mode and oid.
@@ -2305,6 +2357,31 @@ impl HistoryRepo {
         }
     }
 
+    /// Copies every ref (and the objects behind them) into the repository at
+    /// `destination`, as a `+refs/*:refs/*` fetch would. The refspec's globs
+    /// would reach MSYS2's git expanded against the working directory, so this
+    /// is a mirror push instead, run as plumbing: the user's push settings
+    /// (`push.gpgSign`, `push.pushOption`) would fail a push to a local
+    /// repository.
+    pub(crate) fn mirror_into(&self, destination: &Path) -> Result<()> {
+        // a mirror push of no refs fails, where the fetch did nothing
+        if self.list_refs("refs/")?.is_empty() {
+            return Ok(());
+        }
+        let url = url::Url::from_file_path(destination)
+            .map_err(|_| eyre::eyre!("cannot address {}", display_path(destination)))?;
+        self.git.run(PlumbingCall::new([
+            // the user's configuration is not read, so `GIT_PROTOCOL_FROM_USER=0`
+            // would otherwise refuse the file transport of this private copy
+            "-c",
+            "protocol.file.allow=always",
+            "push",
+            "--quiet",
+            "--mirror",
+            url.as_str(),
+        ]))
+    }
+
     /// Runs a network command with the user's git configuration.
     pub(crate) fn network<'a>(
         &self,
@@ -2560,6 +2637,26 @@ mod tests {
             });
             assert_eq!(Some(message.as_str()), expected);
         }
+    }
+
+    #[test]
+    fn mirror_into_copies_every_ref_and_skips_an_empty_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = repo(&temp.path().join("source"));
+        let destination = repo(&temp.path().join("destination"));
+        source.mirror_into(destination.dir()).unwrap();
+        assert!(destination.list_refs("refs/").unwrap().is_empty());
+
+        let tree = source.empty_object("tree").unwrap();
+        let commit = source.commit_tree(&tree, vec![], "saved files").unwrap();
+        source.update_history_head(&commit, None).unwrap();
+        source.update_ref("refs/mise/other", &commit, None).unwrap();
+        source.mirror_into(destination.dir()).unwrap();
+        assert_eq!(
+            destination.list_refs("refs/").unwrap(),
+            source.list_refs("refs/").unwrap()
+        );
+        assert_eq!(destination.output_tree_of(&commit).unwrap(), tree);
     }
 
     #[test]
@@ -3352,7 +3449,7 @@ mod tests {
         let plaintext = b"never-store-this-plaintext-in-git";
         std::fs::write(&path, plaintext).unwrap();
         let repo = repo(tmp.path());
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let recipients = vec![identity.to_public().to_string()];
         let mut walk = super::super::tracked::Walk {
             roots: vec![root("home", &home, &["secret"])],

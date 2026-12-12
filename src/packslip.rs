@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, eyre};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
 use itertools::Itertools;
 use packslip::model::{Artifact, Resource, ResourceSource, Statement, resource_fits};
 use reqwest::header::HeaderMap;
@@ -25,7 +25,8 @@ use crate::config::{Config, Settings};
 use crate::file;
 use crate::github;
 use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
-use crate::toolset::{ConfigScope, ToolSource, ToolVersion, Toolset, ToolsetBuilder};
+use crate::skills::{DeclaredSkills, MissingSkill, SYNC_STATE, Skill};
+use crate::toolset::{ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 
 /// Resources fetched from outside the artifact live here in the install.
@@ -464,7 +465,9 @@ pub(crate) async fn fetch_files(
                 // half-fetched skill never passes for a finished one.
                 let fetched = match staging_dir(&dest) {
                     Ok(staging) => {
-                        let built = fetch_repo_dir(&repo, commit, rel, &staging, pr).await;
+                        let built =
+                            fetch_repo_dir(RepoCommit::github(&repo, commit), rel, &staging, pr)
+                                .await;
                         into_place(&staging, &dest, built)
                     }
                     Err(err) => Err(err),
@@ -668,7 +671,7 @@ fn unpack_skill(archive: &Path, dir: &Path, pr: &dyn SingleReport) -> Result<()>
 /// A fresh sibling directory to build a skill in, so `dir` only ever
 /// exists once it is complete and an interrupted attempt cannot pass for
 /// a finished one on the next install.
-fn staging_dir(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn staging_dir(dir: &Path) -> Result<PathBuf> {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let staging = dir.with_file_name(format!(".{name}.partial"));
     if staging.exists() {
@@ -680,7 +683,7 @@ fn staging_dir(dir: &Path) -> Result<PathBuf> {
 
 /// Move a finished staging directory to where it belongs, or clean it up
 /// when building it failed.
-fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
+pub(crate) fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
     if let Err(err) = built {
         let _ = file::remove_all(staging);
         return Err(err);
@@ -697,9 +700,31 @@ fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
     })
 }
 
-/// Fetch a directory of the source repository at `commit` into `dest`.
-/// Entries that are not plain files or directories (symlinks, submodules)
-/// are left out.
+/// A repository at a commit, and the REST API that serves it.
+#[derive(Clone, Copy)]
+pub(crate) struct RepoCommit<'a> {
+    pub api_url: &'a str,
+    /// `owner/repo`.
+    pub repo: &'a str,
+    pub commit: &'a str,
+}
+
+impl<'a> RepoCommit<'a> {
+    /// A commit of a repository on github.com.
+    fn github(repo: &'a str, commit: &'a str) -> Self {
+        Self {
+            api_url: github::API_URL,
+            repo,
+            commit,
+        }
+    }
+}
+
+/// Fetch the skill directory `rel` of the source repository at `commit` into
+/// `dest`; an empty `rel` is the repository's root. Entries that are not
+/// plain files or directories (symlinks, submodules) are left out. A
+/// directory whose listing holds no SKILL.md is refused before anything in it
+/// is fetched, so naming a large one, such as a root, costs one listing.
 ///
 /// The listing comes from mise-versions and the files from
 /// raw.githubusercontent.com, neither of which spends the GitHub API's rate
@@ -711,19 +736,45 @@ fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
 /// futures would all be polled on one stack. They do not decide how long
 /// the walk runs: it fails once they name more than
 /// [`MAX_REPO_DIR_ENTRIES`] entries.
-async fn fetch_repo_dir(
-    repo: &str,
-    commit: &str,
+pub(crate) async fn fetch_repo_dir(
+    source: RepoCommit<'_>,
     rel: &str,
     dest: &Path,
     pr: &dyn SingleReport,
 ) -> Result<()> {
+    let RepoCommit {
+        api_url,
+        repo,
+        commit,
+    } = source;
     let mut dirs = vec![(rel.to_string(), dest.to_path_buf())];
     let mut listed = 0;
+    let mut skill_dir = true;
     while let Some((rel, dest)) = dirs.pop() {
-        fetch_repo_dir_entries(repo, commit, &rel, &dest, pr, &mut dirs, &mut listed).await?;
+        let listing = list_repo_dir(api_url, repo, commit, &rel, &mut listed).await?;
+        if skill_dir {
+            ensure!(
+                listing
+                    .entries
+                    .iter()
+                    .any(|entry| entry.name == "SKILL.md" && entry.kind == "file"),
+                "{} at {commit} holds no SKILL.md",
+                shown_dir(repo, &rel)
+            );
+            skill_dir = false;
+        }
+        fetch_repo_dir_entries(source, &rel, &dest, listing, pr, &mut dirs).await?;
     }
     Ok(())
+}
+
+/// The directory `rel` of `repo`, as a message names it.
+fn shown_dir(repo: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        format!("the root of {repo}")
+    } else {
+        format!("{rel} in {repo}")
+    }
 }
 
 /// Most entries, files and directories together, the listings of one
@@ -733,32 +784,63 @@ async fn fetch_repo_dir(
 /// keeps answering. A genuine skill is a handful of files.
 const MAX_REPO_DIR_ENTRIES: usize = 1024;
 
-/// One directory of [`fetch_repo_dir`]: its files are downloaded into
-/// `dest`, and its subdirectories added to `dirs`. `listed` counts the
-/// entries of every directory listed so far.
-async fn fetch_repo_dir_entries(
+/// The most entries GitHub's contents API lists for one directory. It leaves
+/// out the rest without saying so.
+const CONTENTS_API_LIMIT: usize = 1000;
+
+/// One directory of [`fetch_repo_dir`]. `listed` counts the entries of every
+/// directory listed so far.
+async fn list_repo_dir(
+    api_url: &str,
     repo: &str,
     commit: &str,
     rel: &str,
-    dest: &Path,
-    pr: &dyn SingleReport,
-    dirs: &mut Vec<(String, PathBuf)>,
     listed: &mut usize,
-) -> Result<()> {
-    let listing = github::list_repo_dir(repo, commit, rel).await?;
+) -> Result<github::RepoDir> {
+    let listing = github::list_repo_dir(api_url, repo, commit, rel).await?;
+    if listing.entries.len() >= CONTENTS_API_LIMIT {
+        bail!(
+            "{} lists {} entries, as many as GitHub returns for a directory, so some may be missing",
+            shown_dir(repo, rel),
+            listing.entries.len()
+        );
+    }
     *listed += listing.entries.len();
     if *listed > MAX_REPO_DIR_ENTRIES {
         bail!("the listings of {repo} name more than {MAX_REPO_DIR_ENTRIES} files and directories");
     }
+    Ok(listing)
+}
+
+/// The files `listing` names in one directory of [`fetch_repo_dir`] are
+/// downloaded into `dest`, and its subdirectories added to `dirs`.
+async fn fetch_repo_dir_entries(
+    source: RepoCommit<'_>,
+    rel: &str,
+    dest: &Path,
+    listing: github::RepoDir,
+    pr: &dyn SingleReport,
+    dirs: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let RepoCommit {
+        api_url,
+        repo,
+        commit,
+    } = source;
     file::create_dir_all(dest)?;
     for entry in listing.entries {
         let name = entry.name;
-        let path = format!("{rel}/{name}");
+        // the root of the repository is ``
+        let path = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
         match repo_entry_action(&name, &entry.kind) {
             RepoEntryAction::Recurse => dirs.push((path, dest.join(&name))),
             RepoEntryAction::Download => {
                 let contents_url = format!(
-                    "https://api.github.com/repos/{repo}/contents/{}?ref={commit}",
+                    "{api_url}/repos/{repo}/contents/{}?ref={commit}",
                     url_path(&path)
                 );
                 // The contents API for a private repository, or for a file a
@@ -778,7 +860,7 @@ async fn fetch_repo_dir_entries(
                 HTTP.download_file_with_headers(
                     &file_url,
                     &dest.join(&name),
-                    &github::get_headers(&file_url, github::API_URL)?,
+                    &github::get_headers(&file_url, api_url)?,
                     Some(pr),
                 )
                 .await?;
@@ -810,89 +892,6 @@ fn repo_entry_action(name: &str, kind: &str) -> RepoEntryAction {
         "file" => RepoEntryAction::Download,
         _ => RepoEntryAction::Skip,
     }
-}
-
-/// A skill one of the active tools declares: a directory holding
-/// `SKILL.md`, for the exact version that is active here.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Skill {
-    pub name: String,
-    pub tool: String,
-    pub version: String,
-    pub path: PathBuf,
-}
-
-/// A skill a packslip declares that the install does not hold. Without
-/// this, a skill that never arrived is indistinguishable from a tool that
-/// declares none, and both look like an empty `mise skills ls`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct MissingSkill {
-    pub name: String,
-    pub tool: String,
-    pub version: String,
-    /// Why it is not there.
-    pub why: String,
-}
-
-impl std::fmt::Display for MissingSkill {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}@{} declares a skill {} that is not installed: {}",
-            self.tool, self.version, self.name, self.why
-        )
-    }
-}
-
-/// What a packslip declares: the skills the install holds, and the ones it
-/// declares that are not there.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct DeclaredSkills {
-    pub found: Vec<Skill>,
-    pub missing: Vec<MissingSkill>,
-}
-
-/// Where `sync_skills` records which links in a directory it made, so
-/// only those are ever replaced or pruned. A link's target alone would not
-/// tell a link mise made from one a person pointed into mise's installs.
-pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
-
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct SyncState {
-    /// Each link mise made, by name, with the target it was made with. A
-    /// link at that name pointing anywhere else is somebody else's, even
-    /// if it points into mise's installs.
-    #[serde(default)]
-    links: BTreeMap<String, String>,
-}
-
-/// A missing state file means nothing was linked yet. A malformed one is
-/// an error, not an empty set: forgetting which links are mise's would
-/// leave them as foreign, unreplaced and unpruned, for good.
-fn read_sync_state(dir: &Path) -> Result<SyncState> {
-    let path = dir.join(SYNC_STATE);
-    if !path.is_file() {
-        return Ok(SyncState::default());
-    }
-    let text = file::read_to_string(&path)?;
-    serde_json::from_str(&text).wrap_err_with(|| {
-        format!(
-            "{} is not valid; it records which links in {} mise made. Fix or remove it, then run sync again",
-            path.display(),
-            dir.display()
-        )
-    })
-}
-
-fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
-    let path = dir.join(SYNC_STATE);
-    if state.links.is_empty() {
-        if path.exists() {
-            file::remove_file(&path)?;
-        }
-        return Ok(());
-    }
-    file::write_atomic(&path, serde_json::to_string_pretty(state)?)
 }
 
 /// Why a skill a packslip declares is not in the install, for a person who
@@ -1101,6 +1100,7 @@ pub(crate) fn skills_of(
                     tool: tool.to_string(),
                     version: version.to_string(),
                     path,
+                    local: false,
                 },
             )),
             // Declared, and nothing on disk behind it. Silently dropping it
@@ -1111,6 +1111,7 @@ pub(crate) fn skills_of(
                 tool: tool.to_string(),
                 version: version.to_string(),
                 why: why_missing(&group),
+                from_config: false,
             }),
         }
     }
@@ -1121,42 +1122,7 @@ pub(crate) fn skills_of(
     }
 }
 
-/// The skills of every tool active in the current directory.
-pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let ts = config.get_toolset().await?;
-    skills_of_toolset(config, ts, |_| true)
-}
-
-/// The skills of the active tools, leaving out the tools only the global
-/// config asks for. Those belong in the home directory, so a project's skills
-/// directory does not list them a second time. A tool a project file also
-/// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
-/// selects.
-pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let local = ToolsetBuilder::new()
-        .with_scope(ConfigScope::LocalOnly)
-        .without_runtime_env()
-        .build_unresolved(config)?;
-    let ts = config.get_toolset().await?;
-    skills_of_toolset(config, ts, |tv| {
-        matches!(tv.request.source(), ToolSource::Environment(..))
-            || local.versions.keys().any(|ba| ba.short == tv.ba().short)
-    })
-}
-
-/// The skills of the tools the global and system config select, wherever
-/// the command runs and whatever a project or `MISE_*_VERSION` asks for. It
-/// is what belongs in the home directory's skills.
-pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let ts = ToolsetBuilder::new()
-        .with_scope(ConfigScope::GlobalOnly)
-        .without_runtime_env()
-        .build(config)
-        .await?;
-    skills_of_toolset(config, &ts, |_| true)
-}
-
-fn skills_of_toolset(
+pub(crate) fn skills_of_toolset(
     config: &Arc<Config>,
     ts: &Toolset,
     keep: impl Fn(&ToolVersion) -> bool,
@@ -1191,393 +1157,6 @@ fn skills_of_toolset(
         skills.missing.extend(declared.missing);
     }
     Ok(skills)
-}
-
-/// Where skills are linked under `root`, a project root or the home
-/// directory, and the symlink to create beside them once there is something
-/// to link.
-pub struct SkillsTarget {
-    pub dir: PathBuf,
-    /// The `.claude/skills` beside a default `.agents/skills`: where mise
-    /// makes its link, and whether it may make one now.
-    alias: Option<PathBuf>,
-    create_alias: bool,
-}
-
-impl SkillsTarget {
-    /// An explicit directory, with nothing to link beside it.
-    pub fn at(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            alias: None,
-            create_alias: false,
-        }
-    }
-
-    /// Make `.claude/skills` a symlink to the directory, for a target mise
-    /// chose because neither default existed. A path that is already there,
-    /// even a dangling link, is somebody's and is left alone.
-    pub fn link_alias(&self) -> Result<()> {
-        let Some(alias) = &self.alias else {
-            return Ok(());
-        };
-        let Some(parent) = alias.parent() else {
-            return Ok(());
-        };
-        // A `.claude` that is itself a link may be shared with other
-        // projects: nothing here is ours to make, change or un-hide in it.
-        if file::is_symlink_or_junction(parent) {
-            if self.create_alias && self.dir.is_dir() {
-                warn!(
-                    "{} is a link, so mise did not make {}; link it to {} to have Claude Code read these skills",
-                    file::display_path(parent),
-                    file::display_path(alias),
-                    file::display_path(&self.dir)
-                );
-            }
-            return Ok(());
-        }
-        if alias.symlink_metadata().is_ok() {
-            // Somebody replaced the link with a real directory of their own
-            // (or it never was ours): stop hiding it from git.
-            if !file::is_symlink_or_junction(alias) {
-                crate::packslip_exclude::exclude_links(parent, [], SYNC_STATE)?;
-            }
-            return Ok(());
-        }
-        if !self.create_alias || !self.dir.is_dir() {
-            return Ok(());
-        }
-        file::create_dir_all(parent)?;
-        // Relative, so a project that moves keeps its link. A Windows
-        // junction needs the absolute path.
-        let target = if cfg!(windows) {
-            self.dir.clone()
-        } else {
-            PathBuf::from("../.agents/skills")
-        };
-        file::make_symlink(&target, alias)?;
-        crate::packslip_exclude::exclude_links(parent, ["skills"], SYNC_STATE)
-    }
-}
-
-/// The directory under `root` to link skills into: the `skills.dir`
-/// setting, or that setting itself when it is absolute. Unset, an existing
-/// `.agents/skills` wins, then an existing `.claude/skills`; with neither,
-/// `.agents/skills` is used and `.claude/skills` is linked to it.
-pub fn skills_target(root: &Path) -> SkillsTarget {
-    if let Some(dir) = &Settings::get().skills.dir {
-        return SkillsTarget::at(root.join(file::replace_path(dir)));
-    }
-    let agents = root.join(".agents/skills");
-    let claude = root.join(".claude/skills");
-    if agents.is_dir() {
-        return SkillsTarget {
-            dir: agents,
-            alias: Some(claude),
-            create_alias: false,
-        };
-    }
-    if claude.is_dir() {
-        return SkillsTarget::at(claude);
-    }
-    SkillsTarget {
-        dir: agents,
-        alias: Some(claude),
-        create_alias: true,
-    }
-}
-
-/// With `skills.auto_sync` on, link the active tools' skills into the
-/// project after an install or a version change, and the global tools' skills
-/// into the home directory. Nothing fails an install here: a problem is
-/// reported and the tools stay installed. Outside a project root only the
-/// global links are kept up to date.
-pub async fn auto_sync_skills(config: &Arc<Config>) {
-    // Installing or upgrading a global tool moves its skills too. Where the
-    // project and the home directory share one skills directory (a project
-    // rooted at home, or an absolute `skills.dir`), one pass writes there with
-    // the tools of both, and a second would undo or prune it.
-    let shared = project_shares_home_dir(config);
-    if let Some(root) = &config.project_root {
-        let scope = if shared {
-            SkillsScope::Active
-        } else {
-            SkillsScope::Project
-        };
-        auto_sync_skills_into(config, root, scope).await;
-    }
-    if !shared {
-        auto_sync_global_skills(config).await;
-    }
-}
-
-/// Which tools a sync links the skills of.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SkillsScope {
-    /// Every tool active in the directory, global ones included.
-    Active,
-    /// Only the tools a project config file selects.
-    Project,
-    /// Only the tools the global config selects.
-    Global,
-}
-
-/// [`auto_sync_skills`] for a global change such as `mise use -g`: the links
-/// go under the home directory, as `mise skills sync --global` writes them.
-pub async fn auto_sync_global_skills(config: &Arc<Config>) {
-    // A project whose directory is the home one has links for its own tools
-    // there too, which a global-only pass would replace or prune.
-    let scope = if project_shares_home_dir(config) {
-        SkillsScope::Active
-    } else {
-        SkillsScope::Global
-    };
-    auto_sync_skills_into(config, &crate::dirs::HOME, scope).await;
-}
-
-fn project_shares_home_dir(config: &Config) -> bool {
-    config.project_root.as_ref().is_some_and(|root| {
-        same_dir(
-            &skills_target(root).dir,
-            &skills_target(&crate::dirs::HOME).dir,
-        )
-    })
-}
-
-/// Whether two skills directories are the same one, through symlinks such as
-/// a home directory reached by its physical path.
-pub fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b
-        || match (a.canonicalize(), b.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-}
-
-async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsScope) {
-    let settings = Settings::get();
-    if !settings.skills.auto_sync {
-        if scope != SkillsScope::Global {
-            hint_skills(config, scope).await;
-        }
-        return;
-    }
-    let target = skills_target(root);
-    let dir = target.dir.clone();
-    let result = async {
-        let skills = match scope {
-            SkillsScope::Global => global_skills(config).await?,
-            SkillsScope::Project => project_skills(config).await?,
-            SkillsScope::Active => active_skills(config).await?,
-        };
-        // Reported, not warned: this runs after every install, and a skill
-        // that is missing on purpose must not nag on each one. `mise skills
-        // ls` is where someone asks the question, and it warns.
-        for missing in &skills.missing {
-            debug!("{missing}");
-        }
-        if skills.found.is_empty() && !settings.skills.prune {
-            return Ok(SyncReport::default());
-        }
-        sync_skills(
-            &dir,
-            &skills.found,
-            &[*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE],
-            settings.skills.prune,
-        )
-    }
-    .await;
-    match result {
-        Ok(report) => {
-            if let Err(err) = target.link_alias() {
-                warn!("could not link .claude/skills: {err}");
-            }
-            for name in &report.linked {
-                info!("linked skill {name} into {}", file::display_path(&dir));
-            }
-            for name in &report.pruned {
-                info!(
-                    "removed skill link {name} from {}",
-                    file::display_path(&dir)
-                );
-            }
-            for (name, why) in &report.skipped {
-                warn!("skipped skill {name}: {why}");
-            }
-        }
-        Err(err) => warn!(
-            "could not sync skills into {}: {err}",
-            file::display_path(&dir)
-        ),
-    }
-}
-
-/// A tool may ship an agent skill that nothing links anywhere until
-/// `mise skills sync` runs, and with `skills.auto_sync` off nothing ever
-/// says so. Mention it once, and only when there is a skill to link.
-async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
-    if !crate::hint::hint_would_display("skills") {
-        return;
-    }
-    let skills = match scope {
-        SkillsScope::Active => active_skills(config).await,
-        _ => project_skills(config).await,
-    };
-    let Ok(skills) = skills else {
-        return;
-    };
-    if skills.found.is_empty() {
-        return;
-    }
-    hint!(
-        "skills",
-        "the active tools ship agent skills; link them into this project with",
-        "mise skills sync"
-    );
-}
-
-/// What [`sync_skills`] did.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SyncReport {
-    pub linked: Vec<String>,
-    pub unchanged: Vec<String>,
-    pub pruned: Vec<String>,
-    /// Skills not linked, with why.
-    pub skipped: Vec<(String, String)>,
-}
-
-/// Link each skill into `dir` under its name. Only links mise made, which
-/// it records in [`SYNC_STATE`] beside them and which point into one of
-/// `installs` (the installs directory and the install store), are ever
-/// replaced or, with `prune`, removed; anything else at a skill's name is
-/// left alone.
-pub fn sync_skills(
-    dir: &Path,
-    skills: &[Skill],
-    installs: &[&Path],
-    prune: bool,
-) -> Result<SyncReport> {
-    let mut report = SyncReport::default();
-    let before = read_sync_state(dir)?.links;
-    let mut wanted: BTreeMap<&str, &Skill> = BTreeMap::new();
-    for skill in skills {
-        match wanted.get(skill.name.as_str()) {
-            Some(first) => report.skipped.push((
-                skill.name.clone(),
-                format!(
-                    "{} also provides a skill called {}; keeping that one",
-                    first.tool, skill.name
-                ),
-            )),
-            None => {
-                wanted.insert(&skill.name, skill);
-            }
-        }
-    }
-    // Mise's own link: recorded under this name, still a link, still
-    // pointing exactly where mise pointed it, and that is inside installs.
-    // Where a link points, as recorded. Windows reports a junction's target
-    // with a verbatim prefix, so both sides are simplified; a target that
-    // still exists is also matched by identity.
-    let points_at = |link: &Path, target: &str| {
-        std::fs::read_link(link).is_ok_and(|t| {
-            dunce::simplified(&t) == dunce::simplified(Path::new(target))
-                || same_file::is_same_file(link, target).unwrap_or(false)
-        })
-    };
-    let ours = |name: &str, link: &Path| {
-        before.get(name).is_some_and(|target| {
-            file::is_symlink_or_junction(link)
-                && points_at(link, target)
-                && installs
-                    .iter()
-                    .any(|dir| file::is_symlink_target_within(link, dir).unwrap_or(false))
-        })
-    };
-    // The record is written before a link is made and after one is
-    // removed, so a sync cut short never leaves a link mise made that it
-    // would not recognise as its own next time.
-    let mut current = before.clone();
-    let persist = |links: &BTreeMap<String, String>| {
-        write_sync_state(
-            dir,
-            &SyncState {
-                links: links.clone(),
-            },
-        )
-    };
-    if !wanted.is_empty() {
-        file::create_dir_all(dir)?;
-    }
-    for (name, skill) in &wanted {
-        let link = dir.join(name);
-        // Already right, and mise's: a link a person made to the same place
-        // is still theirs and is not adopted.
-        if ours(name, &link) && file::is_symlink_to(&link, &skill.path) {
-            report.unchanged.push(name.to_string());
-            continue;
-        }
-        if link.exists() || file::is_symlink_or_junction(&link) {
-            if !ours(name, &link) {
-                report.skipped.push((
-                    name.to_string(),
-                    format!("{} exists and is not a link mise made", link.display()),
-                ));
-                continue;
-            }
-            file::remove_all(&link)?;
-        }
-        current.insert(name.to_string(), skill.path.display().to_string());
-        persist(&current)?;
-        file::make_symlink(&skill.path, &link)?;
-        report.linked.push(name.to_string());
-    }
-    let mut made: BTreeMap<String, String> = report
-        .linked
-        .iter()
-        .chain(&report.unchanged)
-        .filter_map(|name| {
-            wanted
-                .get(name.as_str())
-                .map(|skill| (name.clone(), skill.path.display().to_string()))
-        })
-        .collect();
-    if prune && dir.is_dir() {
-        for entry in file::ls(dir)? {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !wanted.contains_key(name) && ours(name, &entry) {
-                file::remove_all(&entry)?;
-                current.remove(name);
-                persist(&current)?;
-                report.pruned.push(name.to_string());
-            }
-        }
-    } else {
-        // Without pruning, links made earlier stay mise's as long as they
-        // still are what mise made.
-        made.extend(
-            before
-                .iter()
-                .filter(|(name, target)| {
-                    let link = dir.join(name);
-                    file::is_symlink_or_junction(&link) && points_at(&link, target)
-                })
-                .map(|(name, target)| (name.clone(), target.clone())),
-        );
-    }
-    if made != current {
-        persist(&made)?;
-    }
-    if dir.is_dir()
-        && let Err(err) =
-            crate::packslip_exclude::exclude_links(dir, made.keys().map(String::as_str), SYNC_STATE)
-    {
-        warn!("could not keep the skill links out of git: {err:#}");
-    }
-    Ok(report)
 }
 
 /// Where a completion for one shell can come from, most verifiable first.
@@ -2364,8 +1943,18 @@ mod tests {
             "https://api.github.com".to_string() => server.url(),
         });
         Settings::reset(Some(settings));
-        let mut rel = "skill".to_string();
-        for _ in 0..DEPTH {
+        server
+            .mock("GET", "/repos/o/r/contents/skill?ref=c")
+            .with_body(r#"[{"name":"SKILL.md","type":"file"},{"name":"a","type":"dir"}]"#)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/repos/o/r/contents/skill/SKILL.md?ref=c")
+            .with_body("skill")
+            .create_async()
+            .await;
+        let mut rel = "skill/a".to_string();
+        for _ in 1..DEPTH {
             server
                 .mock("GET", format!("/repos/o/r/contents/{rel}?ref=c").as_str())
                 .with_body(r#"[{"name":"a","type":"dir"}]"#)
@@ -2388,11 +1977,98 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let pr = crate::ui::progress_report::QuietReport::new();
-        fetch_repo_dir("o/r", "c", "skill", &dir.path().join("skill"), &pr)
-            .await
-            .unwrap();
+        fetch_repo_dir(
+            RepoCommit::github("o/r", "c"),
+            "skill",
+            &dir.path().join("skill"),
+            &pr,
+        )
+        .await
+        .unwrap();
         let notes = dir.path().join(rel).join("notes.md");
         assert_eq!(file::read_to_string(notes).unwrap(), "notes");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_repo_dir_fetches_the_root() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        for (path, body) in [
+            (
+                "/repos/o/r/contents/?ref=c",
+                r#"[{"name":"SKILL.md","type":"file"},{"name":"refs","type":"dir"}]"#,
+            ),
+            ("/repos/o/r/contents/SKILL.md?ref=c", "skill"),
+            (
+                "/repos/o/r/contents/refs?ref=c",
+                r#"[{"name":"notes.md","type":"file"}]"#,
+            ),
+            ("/repos/o/r/contents/refs/notes.md?ref=c", "notes"),
+        ] {
+            server
+                .mock("GET", path)
+                .with_body(body)
+                .create_async()
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        fetch_repo_dir(RepoCommit::github("o/r", "c"), "", dir.path(), &pr)
+            .await
+            .unwrap();
+        let read = |rel: &str| file::read_to_string(dir.path().join(rel)).unwrap();
+        assert_eq!(read("SKILL.md"), "skill");
+        assert_eq!(read("refs/notes.md"), "notes");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_repo_dir_refuses_a_directory_without_skill_md() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        server
+            .mock("GET", "/repos/o/r/contents/?ref=c")
+            .with_body(r#"[{"name":"README.md","type":"file"},{"name":"src","type":"dir"}]"#)
+            .create_async()
+            .await;
+        // nothing in it is fetched
+        let rest = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex("^/repos/o/r/contents/[^?]".into()),
+            )
+            .expect(0)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        let err = fetch_repo_dir(
+            RepoCommit::github("o/r", "c"),
+            "",
+            &dir.path().join("skill"),
+            &pr,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "the root of o/r at c holds no SKILL.md");
+        rest.assert_async().await;
     }
 
     #[tokio::test]
@@ -2414,20 +2090,36 @@ mod tests {
         let body = (0..WIDTH)
             .map(|i| format!(r#"{{"name":"d{i}","type":"dir"}}"#))
             .join(",");
+        server
+            .mock("GET", "/repos/o/r/contents/skill?ref=c")
+            .with_body(format!(r#"[{{"name":"SKILL.md","type":"file"}},{body}]"#))
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/repos/o/r/contents/skill/SKILL.md?ref=c")
+            .with_body("skill")
+            .create_async()
+            .await;
+        // the skill's own listing names one entry more than the others
         let listings = server
             .mock(
                 "GET",
-                mockito::Matcher::Regex("^/repos/o/r/contents/skill".into()),
+                mockito::Matcher::Regex("^/repos/o/r/contents/skill/d".into()),
             )
             .with_body(format!("[{body}]"))
-            .expect(MAX_REPO_DIR_ENTRIES / WIDTH + 1)
+            .expect((MAX_REPO_DIR_ENTRIES - WIDTH - 1) / WIDTH + 1)
             .create_async()
             .await;
         let dir = tempfile::tempdir().unwrap();
         let pr = crate::ui::progress_report::QuietReport::new();
-        let err = fetch_repo_dir("o/r", "c", "skill", &dir.path().join("skill"), &pr)
-            .await
-            .unwrap_err();
+        let err = fetch_repo_dir(
+            RepoCommit::github("o/r", "c"),
+            "skill",
+            &dir.path().join("skill"),
+            &pr,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("files and directories"),
             "expected the entry limit, got {err:#}"
@@ -3531,174 +3223,6 @@ mod tests {
         clear_skills_incomplete(dir.path()).unwrap();
         assert!(!skills_incomplete_path(dir.path()).exists());
         assert!(skill.join("SKILL.md").is_file());
-    }
-
-    #[test]
-    fn sync_links_only_what_mise_made() {
-        let dir = tempfile::tempdir().unwrap();
-        let installs = dir.path().join("installs");
-        let v1 = installs.join("tool/1/skills/t");
-        let v2 = installs.join("tool/2/skills/t");
-        let other = installs.join("other/1/skills/o");
-        for p in [&v1, &v2, &other] {
-            std::fs::create_dir_all(p).unwrap();
-        }
-        let skill = |name: &str, tool: &str, version: &str, path: &Path| Skill {
-            name: name.into(),
-            tool: tool.into(),
-            version: version.into(),
-            path: path.to_path_buf(),
-        };
-        let target = dir.path().join("project/.claude/skills");
-
-        let report = sync_skills(
-            &target,
-            &[skill("t", "tool", "1", &v1)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["t"]);
-        assert!(file::is_symlink_to(&target.join("t"), &v1));
-
-        // Same again: nothing to do. A version switch: the link follows.
-        let report = sync_skills(
-            &target,
-            &[skill("t", "tool", "1", &v1)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.unchanged, ["t"]);
-        let report = sync_skills(
-            &target,
-            &[skill("t", "tool", "2", &v2)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["t"]);
-        assert!(file::is_symlink_to(&target.join("t"), &v2));
-
-        // A real directory, or a link mise did not make, is left alone.
-        std::fs::create_dir_all(target.join("mine")).unwrap();
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        file::make_symlink(&elsewhere, &target.join("theirs")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[
-                skill("mine", "tool", "2", &v2),
-                skill("theirs", "tool", "2", &v2),
-                skill("o", "other", "1", &other),
-                skill("o", "tool", "2", &v2),
-            ],
-            &[installs.as_path()],
-            true,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["o"]);
-        assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
-        assert!(target.join("mine").is_dir());
-        assert!(file::is_symlink_to(&target.join("theirs"), &elsewhere));
-        assert_eq!(
-            report.pruned,
-            ["t"],
-            "no longer active, and a link mise made"
-        );
-        assert!(!target.join("t").is_symlink());
-        let state: serde_json::Value =
-            serde_json::from_str(&file::read_to_string(target.join(SYNC_STATE)).unwrap()).unwrap();
-        assert_eq!(
-            state["links"],
-            serde_json::json!({ "o": other.display().to_string() })
-        );
-
-        // A person who removes mise's link and makes their own at the same
-        // name, even into the installs directory, keeps it: the target is
-        // not the one mise recorded.
-        file::remove_all(target.join("o")).unwrap();
-        file::make_symlink(&v1, &target.join("o")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
-            true,
-        )
-        .unwrap();
-        assert!(file::is_symlink_to(&target.join("o"), &v1), "left alone");
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        assert_eq!(report.pruned, Vec::<String>::new());
-        let state: serde_json::Value = serde_json::from_str(
-            &file::read_to_string(target.join(SYNC_STATE)).unwrap_or("{}".into()),
-        )
-        .unwrap();
-        assert!(
-            state["links"].get("o").is_none(),
-            "no longer mise's: {state}"
-        );
-        file::remove_all(target.join("o")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["o"]);
-
-        // A link a person pointed into mise's installs is not mise's to touch,
-        // even though its target says otherwise.
-        file::make_symlink(&v1, &target.join("handmade")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[
-                skill("handmade", "tool", "2", &v2),
-                skill("o", "other", "1", &other),
-            ],
-            &[installs.as_path()],
-            true,
-        )
-        .unwrap();
-        assert!(
-            file::is_symlink_to(&target.join("handmade"), &v1),
-            "left alone"
-        );
-        assert_eq!(report.pruned, Vec::<String>::new());
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-
-        // Even a person's link that already points at the wanted skill is
-        // not adopted: it is skipped, not recorded as mise's.
-        file::make_symlink(&other, &target.join("same")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[skill("same", "other", "1", &other)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.unchanged, Vec::<String>::new());
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        let state: serde_json::Value =
-            serde_json::from_str(&file::read_to_string(target.join(SYNC_STATE)).unwrap()).unwrap();
-        assert!(state["links"].get("same").is_none(), "{state}");
-
-        // A malformed state file is an error, never an empty set.
-        file::write(target.join(SYNC_STATE), "{not json").unwrap();
-        let err = sync_skills(
-            &target,
-            &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("is not valid"), "{err}");
-
-        // Nothing to link creates nothing.
-        let empty = dir.path().join("empty");
-        let report = sync_skills(&empty, &[], &[installs.as_path()], false).unwrap();
-        assert_eq!(report, SyncReport::default());
-        assert!(!empty.exists());
     }
 
     #[test]

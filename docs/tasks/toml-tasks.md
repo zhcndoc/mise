@@ -366,6 +366,8 @@ file = "scripts/release.sh"
 
 `file` 也可以从 URL 获取脚本。mise 会下载并运行该脚本，因此只能使用可信来源。
 
+Shell 补全不会下载尚未[信任](/cli/trust.html)的项目的远程文件，只会从这些任务的 TOML 中获取补全内容。
+
 #### HTTP
 
 ```toml

@@ -86,7 +86,16 @@ preset = "postgres"
 version = "18"
 ```
 
-Provider 接受 `preset`、`version`、`port`、`ports`、`options`、`data_dir` 和 `tool`（用于从不同于预设默认工具的工具安装服务器）。Provider 名称只能使用小写字母、数字和连字符。通过 `mise daemons providers` 或选择该 provider 的 daemon 使用配置时，mise 会拒绝来自其他配置文件的 `[daemon_providers]` 条目。
+提供程序接受 `preset`、`version`、`port`、`ports`、`options`、`data_dir`、`tool`（从不同于预设默认值的工具安装服务器）和 `ready_timeout`。提供程序名称使用小写字母、数字和连字符。从其他配置文件读取的 `[daemon_providers]` 条目会在使用时被拒绝，无论是通过 `mise daemons providers` 使用，还是由守护进程选中。
+
+启动时最多等待 5 分钟让服务器通过就绪检查，包括首次启动的初始化过程。随后会停止服务器并报错。需要更久的服务器（例如需要恢复大型数据库）可以设置 `ready_timeout`：
+
+```toml
+[daemon_providers.local-postgres]
+preset = "postgres"
+version = "18"
+ready_timeout = "15m"
+```
 
 Provider 的 `port` 默认值为 `"auto"`。对于 provider，它总是根据 provider 状态目录所对应的槽位偏移预设的默认端口，因此服务器不会与项目自己的预设默认端口冲突。设置整数 `port` 可指定固定端口。`mise daemons providers ls --json` 会显示解析后的端口。
 
@@ -103,7 +112,7 @@ mise daemons providers restart local-postgres
 
 Provider 不会加入项目 daemon 组或 shell 会话，也不会在空闲时停止。若要更改 provider 设置，请编辑全局配置并运行 `mise daemons providers restart`；mise 不允许通过再次启动来更改运行中 provider 的配置。
 
-默认情况下，provider 数据位于 `$MISE_STATE_DIR/daemon-providers/<name>/data`。设置 `data_dir` 可选择其他位置；相对路径会在 provider 的状态目录下解析。删除项目或清理已删除的 worktree 不会删除 provider 数据，重命名 provider 也不会迁移其数据。
+默认情况下，提供程序的数据保存在 `$MISE_STATE_DIR/daemon-providers/<name>/data`。使用 `data_dir` 选择其他位置；相对路径以提供程序的状态目录为基准。移除项目会保留提供程序的数据，重命名提供程序也不会移动数据。有关已删除项目的数据库，参见[清理已删除的检出](#clean-up-after-deleted-checkouts)。
 
 Provider 的服务器及就绪检查使用 provider 自己的工具和精简环境运行，不会继承调用项目的环境、工具或配置档案。服务器监听回环地址，并使用预设的本地开发认证方式。
 
@@ -118,7 +127,7 @@ provider = "local-postgres"
 
 Provider 定义在你自己的全局配置中，因此应从 `mise.local.toml` 或 `mise.dev.toml` 之类的配置档案中选择它，而不是写入共享的 `mise.toml`。该声明会[替换](/daemons.html#override-a-daemon)项目自己的 `db`，没有此 provider 的队友仍会使用自己的服务器。mise 不会替你选择 provider；指定不存在的 provider 会报错。Provider 引用只接受 `provider` 和 `resource`；服务器版本、选项和存储位置应在全局配置中设置。
 
-mise 会根据检出目录的规范路径和 daemon 名称生成数据库名称，因此每个 worktree 或无关项目都会在同一服务器上获得独立数据库。指向同一检出目录的符号链接路径会使用相同数据库。移动检出目录会改变数据库名称，旧数据库仍保留在 provider 上。
+mise 根据检出的规范路径和守护进程名称生成数据库名称，因此同一服务器上的各个工作树或无关项目都有自己的数据库。指向同一检出的符号链接使用同一个数据库。移动检出会改变数据库名称。若移动前是由此版本的 mise 准备该检出的守护进程，旧数据库会保留在提供程序上，直到 [`mise daemons prune`](#clean-up-after-deleted-checkouts) 删除它。
 
 若还要共用数据库，请在每个使用方中设置相同的 `resource` 名称：
 
@@ -128,15 +137,34 @@ provider = "local-postgres"
 resource = "shared_app"
 ```
 
-Resource 名称必须以小写字母开头，且最多包含 63 个小写字母、数字或下划线。这可以在开发时区分可信的本地项目，但并非安全边界：SQL 客户端使用预设的本地超级用户认证。
+资源名称以小写字母开头，最多包含 63 个小写字母、数字或下划线。以 `mise_` 开头的名称保留给 mise 按检出命名的数据库，清理时会随相应检出一起移除，所以不能通过显式 `resource` 选择。若要共享此类数据库，请用对应服务器的客户端重命名，再使用新名称。这让受信任的本地项目在开发时使用各自的数据库。SQL 客户端仍使用预设的本地超级用户身份验证，因此这种划分不提供安全隔离。
 
 PostgreSQL 和 CockroachDB resource 会导出预设通常提供的连接变量，并指向所选数据库。显式设置的 `[env]` 值仍优先。Provider 的工具版本不会成为使用方的工具版本要求。
 
 启动 `db`、运行包含 `daemons = ["db"]` 的任务，或启动设置了 `depends = ["db"]` 的 daemon 时，都会等待服务器就绪并等待数据库创建完成。`mise daemons register` 会准备好这条依赖链，但不会启动服务器或创建数据库，因此之后访问应用程序主机名时即可将其启动。
 
-每个使用方都有一个由 pitchfork 管理的轻量就绪进程。停止或清理使用方时，会停止该进程，而共享服务器及其数据会保留。即使 provider 已有数据，启动另一个使用方仍会创建其数据库。并发创建会串行执行，已有数据库则会保留。mise 不会运行应用程序迁移，也不会删除数据库。
+每个使用方都有由 pitchfork 管理的小型就绪进程。停止使用方会停止该进程，保留共享服务器及其数据。启动另一个使用方时，即使提供程序已有数据，也会创建它自己的数据库。并发创建会串行处理，已有数据库将保留。mise 不执行应用迁移。
 
 更改使用方的 `resource` 后，请重启其 daemon。`mise daemons ls --json` 会显示每个 daemon 的 `provider`、`resource` 和 `ownership`；`mise daemons providers ls --json` 会显示服务器端口和存储位置。
+
+### 清理已删除的检出 {#clean-up-after-deleted-checkouts}
+
+用 `git worktree remove` 等方式删除检出后，[`mise daemons prune`](/daemons/data.html#clean-up-deleted-projects) 会删除 mise 按该检出命名的 PostgreSQL 或 CockroachDB 数据库和该检出的守护进程状态。预览会将每个数据库与它所属的检出并排列出：
+
+```sh
+mise daemons prune --dry-run
+```
+
+清理只删除 mise 按已删除检出命名的数据库。以下项目会保留：
+
+- 具有显式 `resource` 的数据库，其他检出可能共享它们
+- 仍然存在的检出的数据库
+- NATS 账户
+- 较旧版本的 mise 为某个检出创建的数据库，而该检出在当前版本记录该数据库前已删除
+
+只有提供程序处于运行状态，清理才能删除数据库。如果它已停止，或 mise 无法查询其进程管理器，清理会保留已删除检出的状态，提示要启动的提供程序，并在之后的运行中删除数据库。PostgreSQL 拒绝删除仍有客户端连接的数据库，此时清理也会保留状态：请关闭连接后再次清理。CockroachDB 即使仍有客户端连接也会删除数据库。
+
+如果提供程序的状态目录 `$MISE_STATE_DIR/daemon-providers/<name>` 已不存在，清理会直接移除检出的状态，无需联系服务器。使用默认 `data_dir` 时，提供程序的数据已随该目录删除。如果提供程序的 `data_dir` 在目录之外，数据会留在那里，清理不再跟踪其中的数据库，请使用服务器自己的客户端删除数据库。如果只是从全局配置中移除了提供程序，它的状态和数据仍会保留。可以恢复其 `[daemon_providers]` 条目并启动它以完成清理，或在不再需要其中任何数据库后删除其状态目录。
 
 ### 共享 NATS 服务器但隔离消息 {#share-nats-without-sharing-messages}
 

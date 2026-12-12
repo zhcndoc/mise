@@ -2,13 +2,14 @@
 //! settings, or filesystem access. So far this covers `[bootstrap]`, the `[daemons]` sections,
 //! `[doctor]`, `[dotfiles]`, `[env]`, `[dotfile_groups]`, `[history]`, `[hooks]`, `[oci]`,
 //! `[tool_config]`, `[vars]`, `[watch_files]`, `[wrappers]`, `[deps]`, `[task_config]`,
-//! `[tool_alias]`, `[monorepo]`, `min_version`, `[tools]`, and the `[tasks]` and
+//! `[tool_alias]`, `[monorepo]`, `min_version`, `[tools]`, `[skills]`, and the `[tasks]` and
 //! `[task_templates]` declarations. [`mise_toml::MiseTomlDecl`] names every top-level key, and
 //! [`schema`] generates mise's JSON schemas from these types.
 //!
 //! mise's config layer stores these as parsed, and the system modules interpret them. Keeping
 //! the plain data here, below both, is what lets those two layers be separate crates.
 
+pub mod account_tools;
 pub mod accounts;
 pub mod alias;
 pub mod bootstrap;
@@ -35,10 +36,14 @@ pub mod monorepo;
 pub mod oci;
 pub mod packages;
 pub mod remote;
+pub mod repeat;
 pub mod repos;
+pub mod restart_when;
 pub mod schema;
 pub mod secrets;
 pub mod services_common;
+pub mod skills;
+pub mod ssh;
 pub mod systemd;
 pub mod task;
 pub mod templating;

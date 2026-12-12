@@ -331,7 +331,7 @@ end
 cmd.exec("make install", { cwd = src_dir, env = { PREFIX = install_path } })
 ```
 
-命令采用 shell 代码形式。mise 会在[钩子环境](#hook-environment)下运行它，Unix 上使用 `sh -c`，Windows 上使用 `cmd /C`，不受 [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args) 和 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args) 设置影响。请按所用 shell 的规则为插入的值加引号，因为直接拼进命令的工具选项可能使命令执行非预期操作。
+命令采用 Shell 代码形式。无论 [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args) 和 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args) 如何设置，mise 都会在[钩子环境](#hook-environment)中通过 `sh -c`（Unix）或 `cmd /C`（Windows）运行它。可用 [`shell`](#choosing-the-shell) 选项指定其他 Shell。请按所用 Shell 的规则引用插入的值：直接将工具选项拼入命令可能导致执行意料之外的命令。
 
 ### 选项 {#available-options}
 
@@ -342,6 +342,25 @@ cmd.exec("make install", { cwd = src_dir, env = { PREFIX = install_path } })
 | `cwd`     | string | 命令的工作目录                                                                                          |
 | `env`     | table  | 与[钩子环境](#hook-environment)合并的变量                                                                |
 | `timeout` | number | 命令可运行的秒数，必须大于 0（允许小数）；超时后 mise 会终止命令并抛出错误                               |
+| `shell` | 列表 | 用于运行命令的程序和参数，代替 `sh -c` 或 `cmd /C` |
+
+### 选择 Shell {#choosing-the-shell}
+
+传入 `shell` 可在其他 Shell 中运行命令。mise 以第一项为程序，其余各项用作参数，并将命令放在参数的最后一项，无须先启动 `sh` 或 `cmd`：
+
+```lua
+local cmd = require("cmd")
+
+local powershell = { "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" }
+
+local arch = cmd.exec("$env:PROCESSOR_ARCHITECTURE", { shell = powershell })
+```
+
+值必须是字符串列表，否则会抛出错误。程序在 `PATH` 中查找，引用规则取决于你选择的 Shell。`os.execute` 和 `io.popen` 不接受选项，始终使用 `sh -c` 或 `cmd /C`。
+
+mise 2026.12.1 及更早版本会忽略 `shell`，并通过 `sh -c` 或 `cmd /C` 运行命令，因此依赖此选项的插件需要更新的 mise。
+
+PowerShell 的 `-Command` 在其中的最后一条命令失败时以 `1` 退出，无论程序返回哪个退出码。如果需要原退出码，可在命令末尾加上 `; exit $LASTEXITCODE`。
 
 ### 输出、stdin 与终端
 
@@ -365,14 +384,14 @@ mise 会并行安装工具，因此运行命令的三种方式在终端共享方
 
 如果钩子必须与用户交互，例如输入凭据或接受许可证，请使用 `cmd.stream`：
 
-~~~lua
+```lua
 local cmd = require("cmd")
 
 local code = cmd.stream("some-tool login")
 if code ~= 0 then
     error("login failed with status " .. tostring(code))
 end
-~~~
+```
 
 子进程运行期间，其他安装会继续进行，但不能启动自己的命令，因此耗时较长的 `cmd.stream` 调用会阻塞它们。如果工具提供非交互方式，请优先使用。
 

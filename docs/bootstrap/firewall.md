@@ -1,11 +1,13 @@
 ---
-description: "通过 mise.toml 使用 nftables、firewalld 或 UFW 管理 Linux 主机防火墙，并兼顾其他工具添加的规则。"
-socialDescription: "通过 mise.toml 使用 nftables、firewalld 或 UFW 管理 Linux 主机防火墙。"
+description: "在 mise.toml 中通过 nftables、firewalld 或 UFW 管理 Linux 主机防火墙，也可管理 macOS 应用程序防火墙。"
+socialDescription: "在 mise.toml 中管理 Linux 主机防火墙或 macOS 应用程序防火墙。"
 ---
 
-# Linux 防火墙
+# 主机防火墙
 
 在 `[bootstrap.linux.firewall]` 中声明 Linux 主机防火墙，mise 会使用 nftables、firewalld 或 UFW 应用配置。mise 会将自己的规则与其他工具或用户添加的规则分开管理，因此也可以在已有防火墙的主机上启用。
+
+在 macOS 上，请在 [`[bootstrap.macos.firewall]`](#macos) 中声明内置的应用程序防火墙。它按应用程序筛选流量，无需使用端口或地址，因此有一套独立且更少的键。
 
 ## 示例
 
@@ -144,25 +146,89 @@ plan 描述 mise 将执行的变更，不会检查服务是否可访问。mise �
 
 ### 权限
 
-管理防火墙需要 root 权限，即使只是读取当前状态也不例外。你不是 root 时，mise 会通过 `sudo` 运行防火墙辅助程序来执行 `status`、`plan` 和 `apply`，并通过标准输入而非 shell 传递计划。设置 [`system_packages.sudo = false`](/configuration/settings.html#system_packages.sudo) 可禁止提权。mise 会将已应用的配置记录在 `/var/lib/mise/bootstrap/firewall.json` 中。
+在 Linux 上，管理防火墙需要 root 权限，读取当前状态也是如此。当前用户不是 root 时，mise 会针对 `status`、`plan` 和 `apply`，通过 `sudo` 运行防火墙辅助程序，并从标准输入传入计划，全程不经过 Shell。设置 [`system_packages.sudo = false`](/configuration/settings.html#system_packages.sudo) 可禁止提权。mise 会在 `/var/lib/mise/bootstrap/firewall.json` 记录已应用的配置。
 
-## macOS 和 Windows 上的行为
+## macOS 应用程序防火墙 {#macos}
 
-防火墙管理仅支持 Linux。在 macOS 和 Windows 上，`mise bootstrap` 与 `mise bootstrap plan` 会跳过此配置段，并发出警告 `ignoring [bootstrap.linux.firewall] on non-Linux host`。`mise bootstrap firewall apply` 会失败，而 `mise bootstrap firewall status` 会报告平台不受支持。
+`[bootstrap.macos.firewall]` 可以开关 macOS 应用程序防火墙、配置其选项，以及允许或阻止各个应用程序的传入连接。mise 通过 `/usr/libexec/ApplicationFirewall/socketfilterfw` 应用配置。
 
-mise 仍会在所有平台解析此配置段。无效值（例如 `backend = "iptables"`）会导致加载该配置的 Mac 报错，而不只是应用配置的 Linux 机器报错。
+```toml
+[bootstrap.macos.firewall]
+state = "enabled"
+stealth_mode = true
+allow_signed_downloaded = false
 
-要避免此警告，请将配置段放在只有 Linux 机器会加载的配置中，例如只有 Linux 机器会选择的[机器模块](/bootstrap/modules.html)，或启用了[平台环境](/configuration/environments.html#platform-environments)的 `mise.linux.toml` 文件。
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"/Applications/Example.app" = "block"
+"/Applications/Old.app" = "absent"
+```
+
+同样可使用 `mise bootstrap firewall status` 和 `mise bootstrap firewall apply` 管理该防火墙。若运行完整的 `mise bootstrap`，它会在与 Linux 防火墙相同的步骤应用。
+
+| 键 | 取值 | 默认值 | `socketfilterfw` 选项 |
+| ------------------------- | --------------------------------------- | ------------- | ------------------------------------------------- |
+| `state`                   | `"enabled"`, `"disabled"`               | `"enabled"`   | `--setglobalstate`                                |
+| `block_all` | `true`、`false` | 保持原值 | `--setblockall` |
+| `stealth_mode` | `true`、`false` | 保持原值 | `--setstealthmode` |
+| `allow_signed` | `true`、`false` | 保持原值 | `--setallowsigned` |
+| `allow_signed_downloaded` | `true`、`false` | 保持原值 | `--setallowsignedapp` |
+| `allow_lockout` | `true` 跳过 SSH 检查 | `false` | |
+| `apps` | 路径 → `"allow"`、`"block"`、`"absent"` | `{}` | `--add`、`--unblockapp`、`--blockapp`、`--remove` |
+
+- `allow_signed` 允许内置的已签名软件接收入站连接，例如 macOS 自带的服务。`allow_signed_downloaded` 对已下载且签名有效的软件执行同样的操作。较旧的 macOS 只会报告一项已签名软件设置；由于 mise 无法读取 `allow_signed_downloaded`，它会保留该项的原值。
+- `stealth_mode` 让 Mac 忽略 ping 和发往关闭端口的连接请求。
+- `apps` 中的每个键都是应用程序包或可执行文件的绝对路径；`~/` 代表你的主目录。如果应用尚未列出，`"allow"` 和 `"block"` 会将其添加到防火墙列表；`"absent"` 会移除它。
+
+mise 会从 `socketfilterfw` 读取所有已应用的设置，因此不另行记录。与 Linux 一样，声明该配置段会开启防火墙，除非设置了 `state = "disabled"`。合并后的配置如果省略其他选项或未列出某个应用，相关设置会保持原值。`state` 是例外：合并后的配置省略它时默认为 `"enabled"`，所以删除唯一的 `state = "disabled"` 会在下次应用时打开防火墙。删除本地的配置行也可能使继承的配置值重新生效。多个配置文件声明 `[bootstrap.macos.firewall]` 时，各个键采用最接近项目的值，而 `apps` 按路径合并。
+
+变更顺序可以避免防火墙阻止你已允许的应用程序：mise 先添加和解除阻止应用程序，再设置选项，最后开启防火墙。若要关闭防火墙，则先执行关闭操作。
+
+### 远程登录（SSH） {#macos-ssh}
+
+防火墙开启时，允许内置已签名软件即可继续使用远程登录，这是 macOS 的默认设置。开启远程登录后，macOS 也会将 `/usr/libexec/sshd-keygen-wrapper` 列为允许项。以下三项设置仍可能中断 SSH：
+
+- `block_all = true` 会阻止传入连接，DHCP 和 Bonjour 等基本互联网服务除外。无论 `apps` 允许哪些应用，这也会阻止远程登录。
+- `allow_signed = false` 会取消对 sshd 的自动放行。
+- 在 `apps` 中阻止或移除 `/usr/sbin/sshd`、`/usr/libexec/sshd-keygen-wrapper` 或 `/usr/libexec/sshd-session`。
+
+mise 通过 SSH 运行或无法判断是否通过 SSH 运行时，会拒绝上述各项设置，除非配置了 `state = "disabled"` 或 `allow_lockout = true`。若设置了 `state = "disabled"`，但应用配置需要新启用「阻止所有传入连接」，mise 仍会拒绝 `block_all = true`，因为旧版 macOS 会因此重新开启防火墙；如果 Mac 已开启这一选项，则这项检查会通过。旧版 macOS 将「阻止所有传入连接」作为关闭防火墙时会清除的状态，因此 `block_all = true` 和 `state = "disabled"` 无法同时生效，应用时会报告。设置 `state = "disabled"` 时，应用操作会先关闭防火墙并确认已关闭，再执行其他变更。如果变更重新打开了防火墙，mise 会再次关闭它。如果防火墙处于关闭状态，mise 也会检查开启时会沿用的 Mac 设置，所以仅配置 `state = "enabled"` 也可能被拒绝，例如 Mac 已设为阻止所有传入连接。无论采用 `/usr/libexec/./sshd-keygen-wrapper` 一类的路径写法还是指向它的符号链接，mise 都能识别为 sshd 路径。如果防火墙按符号链接的目标文件列出应用，例如 Cellar 中的 Homebrew 可执行文件，则 `apps` 中的符号链接路径也会与之匹配。应用路径不能包含 `..`。mise 会通过 `SSH_CONNECTION` 或进程的祖先中存在 `sshd` 判断是否通过 SSH 运行。如果 `apps` 同时允许 `/usr/libexec/sshd-keygen-wrapper`，就可以使用 `allow_signed = false`：
+
+```toml
+[bootstrap.macos.firewall]
+allow_signed = false
+
+[bootstrap.macos.firewall.apps]
+"/usr/libexec/sshd-keygen-wrapper" = "allow"
+```
+
+`apply` 会先变更应用程序规则，并回读验证。如果有一项未生效，它会在更改 `allow_signed` 或 `block_all` 之前停止，避免在未能成功放行 sshd 时关闭原本允许 SSH 访问的设置。
+
+与 [Linux](#ssh-lockout-protection) 一样，只读命令会将防火墙报告为 `unknown` 并说明原因，试运行则会给出警告。请仅在能使用 Mac 自带的键盘或不依赖网络的管理工具访问它时，为 `block_all` 配置 `allow_lockout = true`。
+
+### macOS 上的权限 {#privileges-on-macos}
+
+`status` 和 `apply --dry-run` 无需 `sudo` 即可读取防火墙设置，因为任何用户都能通过 `socketfilterfw` 查看设置。`apply` 通过 `sudo` 以 root 身份执行变更，再读回防火墙设置；若设置无法更改，例如防火墙由配置描述文件管理，就会报错。标记为 `"allow"` 或 `"block"` 的应用在运行 `apply` 时必须已存在，因此请在同一次 `mise bootstrap` 中提前安装。规则标记为 `"absent"` 时无需应用程序存在，因此也能移除已卸载应用的规则。
+
+## 其他平台 {#other-platforms}
+
+Linux 防火墙仅在 Linux 上运行，应用程序防火墙仅在 macOS 上运行。在其他平台上，`mise bootstrap` 和 `mise bootstrap plan` 会跳过相应配置段，并警告 `ignoring [bootstrap.linux.firewall] on non-Linux host` 或 `ignoring [bootstrap.macos.firewall] on non-macOS host`。在只声明了 `[bootstrap.linux.firewall]` 的 Mac 上，或声明了任一防火墙配置段的 Windows 上，`mise bootstrap firewall apply` 会失败。如果没有防火墙配置段，则会报告未配置初始化防火墙，并成功退出。
+
+mise 在所有平台上都会解析这两个配置段。例如，`backend = "iptables"` 这样的无效值在加载该配置的 Mac 上也会报错，与应用该配置的 Linux 机器一样。
+
+要避免警告，请将各配置段放在只有对应平台才会加载的配置中，例如仅由这些机器选用的[机器模块](/bootstrap/modules.html)，或启用[平台环境](/configuration/environments.html#platform-environments)后的 `mise.linux.toml` 或 `mise.macos.toml` 文件。
 
 ## 故障排查
 
 | 问题                                                        | 处理方法                                                                                                                                        |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | "refusing firewall default incoming deny over SSH"          | 添加一条覆盖客户端地址和 SSH 端口的入站 TCP 规则，或参阅[锁定保护](#ssh-lockout-protection)                                              |
 | "firewall backend 'ufw' requires command 'ufw'"             | 安装该后端，或使用 `backend = "auto"`                                                                                                         |
 | 规则报错 "select backend"                                   | 该规则使用了后端不支持的 `limit`、`interface` 或协议；请修改规则或更换后端                                                                    |
 | 策略拒绝流量，但容器端口仍可访问                            | Docker 会绕过这些规则转发已发布端口；请在 Compose 文件中将端口发布到 `127.0.0.1`，或通过 Docker 限制访问                                    |
-| Mac 上出现 "only supported on Linux"                       | `mise bootstrap firewall apply` 仅在 Linux 上运行；`mise bootstrap` 会在 Mac 上跳过此配置段。参阅 [macOS 和 Windows](#on-macos-and-windows) |
+| Mac 上提示「only supported on Linux」 | `[bootstrap.linux.firewall]` 只适用于 Linux；在 Mac 上请使用 [`[bootstrap.macos.firewall]`](#macos)。参见[其他平台](#other-platforms) |
+| 「refusing [bootstrap.macos.firewall] over SSH」 | 这些设置会阻止远程登录；参见[远程登录](#macos-ssh) |
+| 「the Application Firewall did not take these changes」 | 防火墙可能由配置描述文件管理；请通过该描述文件修改 |
 
 ## 另请参阅
 

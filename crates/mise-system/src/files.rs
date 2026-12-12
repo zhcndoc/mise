@@ -430,6 +430,21 @@ fn template_literal(target: &str) -> String {
 /// file gets (`env`, `xdg_config_home`, `config_root`, ...), without `exec()`
 /// so a preview cannot run commands, then check the result is a destination.
 fn render_variant_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
+    render_target("variant target", target, origin)
+}
+
+/// Render a `[dotfile_groups]` table's `target` the way a variant's target
+/// is rendered. A target without template syntax is returned as written.
+pub(crate) fn render_group_target(target: &str, origin: &ResourceOrigin) -> Result<String> {
+    if !mise_util::tera::contains_template_syntax(target) {
+        return Ok(target.to_string());
+    }
+    render_target("target", target, origin)
+}
+
+/// Render a destination template named `what` in messages, and check the
+/// result is absolute or starts with `~/`.
+fn render_target(what: &str, target: &str, origin: &ResourceOrigin) -> Result<String> {
     let rendered = if mise_util::tera::contains_template_syntax(target) {
         let mut ctx = mise_util::tera::BASE_CONTEXT.clone();
         ctx.insert("config_root", &origin.config_root.to_string_lossy());
@@ -438,16 +453,13 @@ fn render_variant_target(target: &str, origin: &ResourceOrigin) -> Result<String
         ctx.insert("config_source", &config_source.to_string_lossy());
         let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
         crate::host::render_config_str(&mut tera, target, &ctx, &origin.config).map_err(|err| {
-            eyre::eyre!(
-                "variant target {target:?}: {}",
-                mise_util::tera::error_chain(&err)
-            )
+            eyre::eyre!("{what} {target:?}: {}", mise_util::tera::error_chain(&err))
         })?
     } else {
         target.to_string()
     };
     if !variant_target_is_absolute(&rendered) {
-        bail!("variant target must be absolute or start with ~/ (rendered {rendered:?})");
+        bail!("{what} must be absolute or start with ~/ (rendered {rendered:?})");
     }
     Ok(rendered)
 }
@@ -2484,10 +2496,11 @@ pub(crate) fn dotfiles_root() -> PathBuf {
 }
 
 pub fn implied_source(target: &Path) -> Result<PathBuf> {
-    let home: &Path = &dirs::HOME;
-    let rel = target.strip_prefix(home).map_err(|_| {
+    let home: &Path = &dirs::TILDE_HOME;
+    let rel = mise_util::path::strip_prefix_fs(target, home).ok_or_else(|| {
         eyre::eyre!(
-            "source is required for targets outside $HOME: {}",
+            "source is required for targets outside the home directory {}: {}",
+            home.display(),
             target.display_user()
         )
     })?;
@@ -2529,15 +2542,15 @@ pub fn target_arg_from_cwd(target: &str) -> Result<String> {
     let absolute = resolve_source_arg(Path::new(target))?;
     // the current directory is the resolved one, so a symlinked home is
     // matched by its destination too
-    let home: &Path = &dirs::HOME;
+    let home: &Path = &dirs::TILDE_HOME;
     let resolved_home = dunce::canonicalize(home).ok();
-    let under_home = absolute.strip_prefix(home).or_else(|err| {
+    let under_home = mise_util::path::strip_prefix_fs(&absolute, home).or_else(|| {
         resolved_home
             .as_deref()
-            .map_or(Err(err), |resolved| absolute.strip_prefix(resolved))
+            .and_then(|resolved| mise_util::path::strip_prefix_fs(&absolute, resolved))
     });
     Ok(match under_home {
-        Ok(rest) if !rest.as_os_str().is_empty() => {
+        Some(rest) if !rest.as_os_str().is_empty() => {
             let rest = rest
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -3848,7 +3861,7 @@ fn reconcile_symlink_each_states(
         for link in &state.links {
             if desired_links
                 .get(&link.target)
-                .is_none_or(|source| **source != link.source)
+                .is_none_or(|source| !same_source_location(source, &link.source))
                 && link_points_to(&link.source, &link.target)
                 && !beneath_dir_link(&link.target, &state.target)
             {
@@ -4167,11 +4180,12 @@ fn records_created_dirs(req: &FileRequest) -> bool {
 /// over it. Only directories strictly inside `home` qualify: `home` itself,
 /// everything above it, and everything outside it (such as `/opt/app` for a
 /// target `/opt/app/file`) may be shared with other software, so they stay
-/// even when mise created them.
+/// even when mise created them. The user's own home directory stays too when
+/// `MISE_TILDE_HOME` puts it inside `home`.
 fn created_dirs_to_prune(target: &Path, created: &[PathBuf], home: &Path) -> Vec<PathBuf> {
     let mut chain = vec![];
     for dir in target.ancestors().skip(1) {
-        if dir == home || !dir.starts_with(home) {
+        if dir == home || dir == *dirs::HOME || !dir.starts_with(home) {
             break;
         }
         if created.iter().any(|c| c == dir) {
@@ -4294,7 +4308,7 @@ fn removal_created_dirs(req: &FileRequest) -> Vec<PathBuf> {
 /// Whether the record for `req`'s already-removed target still lists a
 /// directory mise created that is there to prune.
 fn has_leftover_created_dirs(req: &FileRequest) -> bool {
-    created_dirs_to_prune(&req.target, &removal_created_dirs(req), &dirs::HOME)
+    created_dirs_to_prune(&req.target, &removal_created_dirs(req), &dirs::TILDE_HOME)
         .iter()
         .any(|dir| dir.is_dir())
 }
@@ -4315,7 +4329,7 @@ fn prune_after_apply<'a>(removed: impl IntoIterator<Item = &'a FileRequest>, pla
             (req, removal_created_dirs(req))
         })
         .collect::<Vec<_>>();
-    prune_created_dirs(&removals, &plan.claimed_dirs, &dirs::HOME, true);
+    prune_created_dirs(&removals, &plan.claimed_dirs, &dirs::TILDE_HOME, true);
 }
 
 /// Whether this apply of `req` removes its target.
@@ -4399,7 +4413,7 @@ fn prune_created_dirs(
 /// The recorded directories a removal of `req`'s target may take with it,
 /// deepest first, for dry runs.
 fn prunable_created_dirs(req: &FileRequest) -> Vec<PathBuf> {
-    created_dirs_to_prune(&req.target, &recorded_created_dirs(req), &dirs::HOME)
+    created_dirs_to_prune(&req.target, &recorded_created_dirs(req), &dirs::TILDE_HOME)
 }
 
 /// Directories other entries need to stay: their targets, and for entries
@@ -4607,8 +4621,9 @@ pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
             || points_at_same_file(target, source)
             || if dest.is_absolute() {
                 // a record found under another casing of the source is read in the current
-                // one (see `respell_symlink_each_state`), while the link keeps the old one
-                same_path_any_case(&dest, source)
+                // one (see `respell_symlink_each_state`), while the link keeps the old one.
+                // The link may also name a source that is gone by another path to it
+                same_source_location(&dest, source)
             } else {
                 // the kernel resolves a relative link from the directory the
                 // link physically sits in, so its text is read from there too:
@@ -4618,6 +4633,13 @@ pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
                     .is_some_and(|resolved| same_path_any_case(&resolved, &physical_path(source)))
             }
     })
+}
+
+/// Whether two source paths name the same place, such as a checkout and a
+/// directory link to it: which one a config is loaded through depends on
+/// where mise runs.
+fn same_source_location(a: &Path, b: &Path) -> bool {
+    a == b || same_path_any_case(&physical_path(a), &physical_path(b))
 }
 
 /// Where a link at `target` holding the relative `dest` physically leads,
@@ -6657,7 +6679,7 @@ pub fn execute_unapply(
         journal::commit_changes(pending);
     }
     // once every target is gone, so siblings no longer hold their parents
-    prune_created_dirs(&removals, &claimed, &dirs::HOME, false);
+    prune_created_dirs(&removals, &claimed, &dirs::TILDE_HOME, false);
     info!(
         "files: unapplied {}",
         todo.iter()
@@ -7197,6 +7219,9 @@ fn print_diff(config: &Config, req: &FileRequest, rendered: Option<&str>) -> Res
                 req.target.display_user(),
                 req.source.display_user()
             );
+            if !req.target.is_symlink() && req.target.is_file() {
+                print_link_conflict(config, &req.source, &req.target)?;
+            }
         }
         FileMode::SymlinkEach => {
             miseprintln!(
@@ -7204,6 +7229,7 @@ fn print_diff(config: &Config, req: &FileRequest, rendered: Option<&str>) -> Res
                 walk_source_files(req)?.len(),
                 req.source.display_user()
             );
+            print_symlink_each_diffs(config, req)?;
             for path in stale_links(req)? {
                 miseprintln!("  stale link to remove: {}", path.display_user());
             }
@@ -7401,6 +7427,146 @@ fn print_dir_entry_diffs(config: &Config, req: &FileRequest) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Per-file changes of a `symlink-each` entry, in the terms `find_conflicts`
+/// uses: a link that is missing or points elsewhere is named, and a file that
+/// apply would replace only with `--force` is shown against its source.
+fn print_symlink_each_diffs(config: &Config, req: &FileRequest) -> Result<()> {
+    // files seen through a folded link are the sources themselves, and files
+    // below a directory apply has to replace first are not what gets linked
+    let mut skipped = vec![];
+    for (link, _) in folded_source_links(req)? {
+        miseprintln!(
+            "  folded link: {} links to its source directory; apply replaces it with a directory of links",
+            link.display_user()
+        );
+        skipped.push(link);
+    }
+    // outermost first, as apply creates them, so a blocker hides the
+    // directories below it rather than being reported alongside them
+    let mut dirs = needed_dirs(req)?;
+    dirs.sort_by_key(|dir| dir.components().count());
+    for dir in dirs {
+        if skipped.iter().any(|skip| dir.starts_with(skip)) {
+            continue;
+        }
+        if dir.exists() && !dir.is_dir() {
+            let what = if dir.is_symlink() {
+                "a link to a file"
+            } else {
+                "a file"
+            };
+            miseprintln!(
+                "  conflict: {} is {what} where a directory belongs; apply replaces it only with --force",
+                dir.display_user()
+            );
+            skipped.push(dir);
+        } else if blocking_dir_link(req, &dir) {
+            miseprintln!(
+                "  conflict: {} is a link to a directory; apply replaces it with a directory of links only with --force",
+                dir.display_user()
+            );
+            skipped.push(dir);
+        }
+    }
+    for (source, target) in walk_source_files(req)? {
+        if skipped.iter().any(|skip| target.starts_with(skip)) {
+            continue;
+        }
+        // classified by what is on disk, as `find_conflicts` does: a regular
+        // file is a conflict even where Windows would accept it as the copy
+        // it makes in place of a link
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let FileState::Differs(reason) = check_symlink(&source, &target, req.relative)? {
+                    miseprintln!("  link differs: {}: {reason}", target.display_user())
+                }
+            }
+            Ok(meta) if meta.is_dir() => miseprintln!(
+                "  conflict: {} is a directory; apply replaces it only with --force",
+                target.display_user()
+            ),
+            Ok(meta) if meta.is_file() => print_link_conflict(config, &source, &target)?,
+            // a FIFO, socket or device is never opened: reading one can block
+            Ok(_) => miseprintln!(
+                "  conflict: {} is not a regular file; apply replaces it only with --force",
+                target.display_user()
+            ),
+            Err(err) => match err.kind() {
+                std::io::ErrorKind::NotFound => {
+                    miseprintln!("  missing: {}", target.display_user())
+                }
+                std::io::ErrorKind::NotADirectory => miseprintln!(
+                    "  file type differs: a parent of {} is a file",
+                    target.display_user()
+                ),
+                std::io::ErrorKind::PermissionDenied => {
+                    miseprintln!("  current: {} is not accessible", target.display_user())
+                }
+                _ => return Err(err.into()),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// A regular file where a link belongs is a conflict: apply replaces it only
+/// with `--force`. Show how it differs from the source the link would reach.
+fn print_link_conflict(config: &Config, source: &Path, target: &Path) -> Result<()> {
+    let current = match file::read(target) {
+        Ok(current) => current,
+        Err(err) if is_permission_denied(&err) => {
+            miseprintln!(
+                "  conflict: {} is not a link and is not readable; apply replaces it only with --force",
+                target.display_user()
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if !source.is_file() {
+        // `is_file` follows links, and a source may itself be one
+        let what = if source.is_symlink() {
+            "a link to something other than a file"
+        } else if source.is_dir() {
+            "a directory"
+        } else {
+            "not a regular file"
+        };
+        miseprintln!(
+            "  conflict: {} is a file, but {} is {what}; apply replaces it only with --force",
+            target.display_user(),
+            source.display_user()
+        );
+        return Ok(());
+    }
+    // a source the user cannot read can still be linked to
+    let desired = match file::read(source) {
+        Ok(desired) => desired,
+        Err(err) if is_permission_denied(&err) => {
+            miseprintln!(
+                "  conflict: {} is not a link, and {} is not readable to compare; apply replaces it only with --force",
+                target.display_user(),
+                source.display_user()
+            );
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if current == desired {
+        miseprintln!(
+            "  conflict: {} has the same content as {}; apply replaces it only with --force",
+            target.display_user(),
+            source.display_user()
+        );
+        return Ok(());
+    }
+    miseprintln!(
+        "  conflict: {} is not a link; apply replaces it only with --force",
+        target.display_user()
+    );
+    print_file_diff(config, target, Some(source), &current, &desired)
 }
 
 /// Print the changes required to converge whole-file dotfile entries.

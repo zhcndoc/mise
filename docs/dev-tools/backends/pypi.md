@@ -76,10 +76,10 @@ PyPI 软件包使用 `pypi:black`；其 GitHub 仓库使用 `pypi:psf/black`。�
 若软件包位于 Git 仓库的子目录中，可添加与 pip 和 uv 相同的 `#subdirectory=` 片段。`.git`
 后缀可省略，GitHub 简写形式也支持此片段：
 
-~~~sh
+```sh
 mise use 'pypi:git+https://github.com/runpantheon/ltui#subdirectory=ltui@main'
 mise use 'pypi:runpantheon/ltui#subdirectory=jtui@main'
-~~~
+```
 
 请为参数加引号，避免 Shell 对 `#` 作特殊处理。该片段是工具名称的一部分，因此每个子目录都算作
 独立工具，版本仍写在 `@` 后。其他片段键会原样传递，但 mise 会将工具名中的 `[...]` 解析为工具
@@ -104,7 +104,7 @@ mise install --locked
 `uv.lock`。详见[依赖关系图](/dev-tools/mise-lock.html#dependency-graphs)。已有锁文件会继续使用
 仅锁定版本的安装方式，直到你将其升级。
 
-<a id="dependency-locking"></a>
+`mise lock` 不安装 uv。需要生成依赖图但找不到 uv 时，行为取决于配置。若已将 uv 配置为工具但尚未安装，`mise lock` 会失败并保留锁文件原状，请先运行 `mise install uv`。如果没有将 uv 配置为工具，在 `PATH` 中也找不到它，`mise lock` 会发出警告，只记录版本。其他工具的 `depends = ["uv"]` 条目不视为配置了 uv：它只指定安装顺序。已经记录且仍然有效的依赖图无需 uv 即可复用。
 
 ### 更新依赖
 

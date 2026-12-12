@@ -51,7 +51,7 @@ mise exec -- gitlab-runner --version
 
 ### 链接名称
 
-由于 mise 根据显示名称匹配发行版链接，`asset_pattern` 和 `matching` 应使用 Releases 页面上显示的名称。下载文件也会使用链接名称，因此链接名没有文件扩展名时，单个二进制文件请设置 [`bin`](/dev-tools/backends/github.html#bin)，归档文件请设置 [`format`](/dev-tools/backends/github.html#format)。
+mise 按显示名称匹配发布链接，因此 `asset_pattern` 和 `matching` 应按 Releases 页面所显示的名称编写。mise 通常也会以链接名称为下载文件命名；若链接名称没有归档或可执行文件的扩展名，而 URL 中的文件名有，则会使用后者。名为 `for Linux x86_64` 且指向 `tool-linux.tar.gz` 的链接会下载为 `tool-linux.tar.gz` 并解压。两种名称都没有扩展名时，请像上例一样为单个二进制文件设置 [`bin`](/dev-tools/backends/github.html#bin)，或为归档设置 [`format`](/dev-tools/backends/github.html#format)。
 
 ### 版本列表
 

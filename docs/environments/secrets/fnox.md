@@ -44,7 +44,7 @@ mise 每次加载配置时都会读取所有 `[env]` 值，并解密 [SOPS](/env
 mise use fnox
 ```
 
-mise 需要 fnox 1.39.0 或更高版本。要从 fnox 守护进程读取，还需 fnox 1.50.0 或更高版本。它会先在项目工具中查找 fnox CLI，再搜索 `PATH`。
+mise 需要 fnox 1.39.0 或更新版本，要从 fnox 守护进程读取还需要 1.51.0 或更新版本。它会先从项目工具中查找 fnox CLI，再查找 `PATH`。
 
 ### 2. 将 fnox 设为密钥来源并授权密钥
 
@@ -262,7 +262,7 @@ jobs:
 
 ### 使用 fnox 守护进程缓存 {#caching-with-the-fnox-daemon}
 
-当 fnox 守护进程正在运行且已缓存所需值时，mise 会直接从其套接字读取。此功能需要 fnox 1.50.0 或更高版本，其中守护进程使用协议 8：
+fnox 守护进程正在运行且已缓存你的值时，mise 会直接从守护进程的套接字读取。这需要使用协议 9 的 fnox 1.51.0 或更新版本：
 
 ```toml [fnox.toml]
 root = true
@@ -275,11 +275,12 @@ enabled = true
   trip: no provider calls and no prompt. `MISE_DEBUG=1` shows
   `secrets: fnox daemon hit`. mise still runs `fnox env --json --describe` once
   per run to check the grants.
+- 这也适用于 fnox 以 `[daemon] socket_scope = "user"` 在配置档案和选项之间共享的守护进程：`fnox env --json --describe` 会报告地址，mise 从此地址读取。
 - On a miss, when a key is not cached or needs a lease, mise runs
   `fnox env --json` on your terminal. fnox resolves the values, prompts if it
   must, and stores them in the daemon, so the next run hits for every key that
   does not need a lease.
-- 如果 fnox 配置设置 `[daemon] enabled = false` 或环境中设置了 `FNOX_DAEMON=0`，mise 会使用 fnox CLI。没有守护进程运行、守护进程使用不同协议、套接字不属于当前用户，以及 CI、无终端或没有 fnox 守护进程的 Windows 上，mise 也会使用 CLI。早于 fnox 1.50.0 的守护进程监听的套接字不在 mise 的查找范围内，因此视为未运行。mise 通过 `fnox env --json --describe` 读取 fnox 自身的决定。旧版本如果无法报告这个决定，也只使用 CLI。
+- 当 fnox 配置了 `[daemon] enabled = false`，设置了 `FNOX_DAEMON=0`，未运行守护进程（早于 fnox 1.51.0 的版本监听的套接字不在 mise 的查找范围内，因此也视为未运行），守护进程使用不同协议或其套接字不归你所有，以及在 CI 中或没有终端时，mise 会运行 fnox CLI。mise 通过 `fnox env --json --describe` 读取 fnox 自己的决定，因此无法报告该决定的旧版 fnox 也只会使用 CLI。
 - A daemon that accepts the connection but does not answer in time is skipped
   for the rest of the run; the fnox CLI then runs with `--no-daemon`, still
   interactively.
@@ -396,7 +397,7 @@ MISE_DEBUG=1 mise run deploy          # 查看 mise 如何调用 fnox 以及守�
 [`mise secrets ls`](/cli/secrets/ls.html) 会显示现有密钥以及列出它们的任务，但不会显示密钥值。
 
 ```text
-fnox · profile dev · ~/src/app (mise.toml) · fnox 1.50.0 · daemon: running (protocol 8)
+fnox · profile dev · ~/src/app (mise.toml) · fnox 1.51.0 · daemon: running (protocol 9)
 KEY                ENV    FILE  SCOPES     TASKS   DESCRIPTION
 AWS_ACCESS_KEY_ID  -      no    run, exec          (lease aws)
 DATABASE_URL       true   no    run, exec  deploy  app database
@@ -428,8 +429,8 @@ SIGNING_KEY        false  no    -                  release signing key
     "declared_in": ["/home/me/src/app/mise.toml"],
     "profile": "dev",
     "tool": {
-      "path": "/home/me/.local/share/mise/installs/fnox/1.50.0/fnox",
-      "version": "1.50.0"
+      "path": "/home/me/.local/share/mise/installs/fnox/1.51.0/fnox",
+      "version": "1.51.0"
     }
   },
   "keys": [

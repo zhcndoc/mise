@@ -69,23 +69,43 @@ fn ensure_foreign_root_trusted(config: &Config, root: &Path, paths: &[PathBuf]) 
 /// caller inside a spawned task would not compile if this future contained it.
 pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
     let pitchfork: ToolArg = "pitchfork".parse()?;
-    let args = if !config
+    let configured = config
         .get_tool_request_set()
         .await?
         .tools
         .keys()
-        .any(|ba| crate::install_context::backend_args_match(&pitchfork.ba, ba))
+        .any(|ba| crate::install_context::backend_args_match(&pitchfork.ba, ba));
+    // A pitchfork the user installed themself (with cargo, brew, ...) is used
+    // as it is. Only when `[tools]` asks for none and there is none to be found
+    // does mise bring in the latest release. This runs before anything is
+    // installed, so the search does not build the toolset's environment: its
+    // `tools = true` scripts may need a daemon's tool, and the uv venv it sets
+    // up is kept for the rest of the process.
+    if configured
+        || which_pitchfork(std::env::split_paths(
+            &crate::toolset::path_without_tools(config).await?,
+        ))
+        .is_some()
     {
-        vec![pitchfork]
-    } else {
-        vec![]
-    };
-    // Resolve from what is on disk. `install_missing_versions` re-resolves the
-    // specific requests it has to fetch, so an already-satisfied project costs
-    // no network round trip -- which matters when this runs on every `mise run`
-    // of a task that requires daemons.
+        return build_offline(config, &[]).await;
+    }
+    // The bin directories of tools mise already installed are searched too:
+    // `cargo install` with a mise-managed rust puts pitchfork in that rust's
+    // cargo bin directory, which only reaches PATH as one of its tool paths.
+    let ts = build_offline(config, &[]).await?;
+    if which_pitchfork(ts.list_paths(config).await).is_some() {
+        return Ok(ts);
+    }
+    build_offline(config, &[pitchfork]).await
+}
+
+/// Resolve from what is on disk. `install_missing_versions` re-resolves the
+/// specific requests it has to fetch, so an already-satisfied project costs
+/// no network round trip -- which matters when this runs on every `mise run`
+/// of a task that requires daemons.
+async fn build_offline(config: &Arc<Config>, args: &[ToolArg]) -> Result<Toolset> {
     ToolsetBuilder::new()
-        .with_args(&args)
+        .with_args(args)
         .with_default_to_latest(true)
         .with_resolve_options(crate::toolset::ResolveOptions {
             offline: true,
@@ -93,6 +113,18 @@ pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
         })
         .build(config)
         .await
+}
+
+/// The pitchfork in `dirs`, searched in order. Shim directories do not count: a
+/// shim re-enters mise rather than being a pitchfork of its own.
+///
+/// The result is absolute even for a relative PATH entry, because the runtime
+/// starts it from a project root and records it for later commands.
+fn which_pitchfork(dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let bin = crate::backend::which_in_dirs_no_shims_spawnable("pitchfork", dirs)?;
+    // Against the process's directory now, which is what the lookup read:
+    // `dirs::CWD` keeps whichever directory was current when first asked.
+    Some(std::path::absolute(&bin).unwrap_or(bin))
 }
 
 /// The tools of `ts` that installing for `set` needs: pitchfork, each daemon's
@@ -164,11 +196,30 @@ pub async fn toolset(
                 .filter(|ba| !wanted.iter().any(|w| Arc::ptr_eq(w, ba)))
                 .map(|ba| ba.short.clone()),
         );
+        // The daemons are about to run pitchfork, and the runtime lookup passes
+        // over a bootstrap shim. So a missing pitchfork is installed even when
+        // declared `lazy = true`, as is any lazy tool its install needs. They
+        // share the pass with the daemons' tools, so install hooks run once.
+        let own = crate::args::BackendArg::from("pitchfork");
+        let missing_pitchfork = ts
+            .list_missing_versions(&config)
+            .await
+            .iter()
+            .any(|tv| crate::install_context::backend_args_match(&own, tv.ba()));
+        let include_lazy_tools = if missing_pitchfork {
+            install_scope(&ts, &DaemonSet::default())
+                .iter()
+                .map(|ba| ba.short.clone())
+                .collect()
+        } else {
+            vec![]
+        };
         let (_, missing) = ts
             .install_missing_versions(
                 &mut config,
                 &crate::toolset::InstallOptions {
                     missing_args_only: false,
+                    include_lazy_tools,
                     auto_install_disable_tools: Some(skip),
                     ..Default::default()
                 },
@@ -232,16 +283,15 @@ pub async fn runtime_from_toolset(
     fallback: Option<&Path>,
 ) -> Result<Runtime> {
     let env = ts.env_with_path(config).await?;
-    let bin = which::which_in(
-        "pitchfork",
-        env.get(&*crate::env::PATH_KEY),
-        crate::dirs::CWD.as_deref().unwrap_or(Path::new(".")),
-    )
-    .ok()
-    .or_else(|| fallback.filter(|p| p.is_file()).map(Path::to_path_buf))
-    .ok_or_else(|| {
-        eyre::eyre!("daemons require pitchfork; run `mise use pitchfork` or `mise daemons start`")
-    })?;
+    let bin = env
+        .get(&*crate::env::PATH_KEY)
+        .and_then(|path| which_pitchfork(std::env::split_paths(path)))
+        .or_else(|| fallback.filter(|p| p.is_file()).map(Path::to_path_buf))
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "daemons require pitchfork; run `mise use pitchfork` or `mise daemons start`"
+            )
+        })?;
     Ok(Runtime { bin, env })
 }
 
@@ -324,12 +374,14 @@ pub async fn install_provider_tools(name: &str, source: &Path, daemon: &Daemon) 
     Ok(())
 }
 
-/// The bin paths of a provider's tool, after checking the installed version matches.
-pub async fn provider_tool_paths(
+/// A provider's tool resolved against the configuration that installs and runs it, and
+/// that configuration. Resolution is offline, so a version that is not installed stays
+/// unresolved.
+pub async fn resolve_provider_tool(
     name: &str,
     source: &Path,
     daemon: &Daemon,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Arc<Config>, Toolset)> {
     let config = provider_tool_config(name, source, daemon).await?;
     let mut ts = Toolset::default();
     for cf in config.config_files.values() {
@@ -343,6 +395,16 @@ pub async fn provider_tool_paths(
         },
     )
     .await?;
+    Ok((config, ts))
+}
+
+/// The bin paths of a provider's tool, after checking the installed version matches.
+pub async fn provider_tool_paths(
+    name: &str,
+    source: &Path,
+    daemon: &Daemon,
+) -> Result<Vec<PathBuf>> {
+    let (config, ts) = resolve_provider_tool(name, source, daemon).await?;
     validate_tools(
         &DaemonSet {
             daemons: IndexMap::from([("server".into(), daemon.clone())]),
@@ -426,19 +488,47 @@ impl DaemonSetExt for DaemonSet {
         if self.daemons.values().all(|d| d.task.is_none()) {
             return Ok(());
         }
-        let all_tasks = config.tasks().await?;
-        let tasks = crate::task::build_task_ref_map(all_tasks.iter());
         for daemon in self.daemons.values() {
             let Some(task) = &daemon.task else {
                 continue;
             };
-            // Resolve like `mise run`, so a file task matches without its extension.
-            if tasks.get_matching(task)?.is_empty() {
+            let dir = match daemon.table.get("dir").and_then(toml::Value::as_str) {
+                Some(dir) => daemon.root.join(dir),
+                None => daemon.root.clone(),
+            };
+            if !task_exists(config, &dir, task).await? {
                 bail!("daemon {} runs unknown task {task:?}", daemon.name);
             }
         }
         Ok(())
     }
+}
+
+/// Whether `mise run <task>` started in `dir`, which is how a task daemon runs, finds a task.
+async fn task_exists(config: &Arc<Config>, dir: &Path, task: &str) -> Result<bool> {
+    // In a monorepo, a bare or `:task` name belongs to the project it is run from.
+    let name = crate::task::expand_colon_task_syntax_in(task, config, Some(dir))?;
+    // A `//path:task` name can be in a project outside the current directory, whose
+    // tasks are only loaded when asked for.
+    let ctx = name
+        .starts_with("//")
+        .then(|| crate::task::TaskLoadContext::from_pattern(&name));
+    let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
+    let tasks = crate::task::build_task_ref_map(all_tasks.iter());
+    // Match like `mise run`, so a file task matches without its extension.
+    if !tasks.get_matching(&name)?.is_empty() {
+        return Ok(true);
+    }
+    if name == task || task.starts_with(':') {
+        return Ok(false);
+    }
+    // A bare name with no match in the project can still be a global task. Leave other
+    // projects' tasks out, or `a:b` would be found as task `b` of project `//a`, which
+    // is loaded here only if the current directory happens to be in it.
+    let unscoped = crate::task::build_task_ref_map(
+        all_tasks.iter().filter(|(name, _)| !name.starts_with("//")),
+    );
+    Ok(!unscoped.get_matching(task)?.is_empty())
 }
 
 /// A loaded config file, seen through the narrow interface the daemon modules use.
@@ -485,6 +575,14 @@ pub fn view_map(files: &crate::config::ConfigMap) -> super::host::ConfigMap {
 /// [`super::load`] over mise's config files.
 pub fn load(files: &crate::config::ConfigMap) -> Result<DaemonSet> {
     super::load(&view_map(files))
+}
+
+/// [`super::load_among`] over mise's config files.
+pub fn load_among(
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+) -> Result<DaemonSet> {
+    super::load_among(&view_map(files), &view_map(available))
 }
 
 pub fn register() {

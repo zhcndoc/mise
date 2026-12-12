@@ -416,7 +416,12 @@ The name of an
 [alternate registry](https://doc.rust-lang.org/cargo/reference/registries.html#using-an-alternate-registry)
 defined in your Cargo configuration (`[registries.<name>]`), such as a private
 mirror. mise passes it to `cargo install` as `--registry`, and does not use its
-own prebuilt-binary installer while it is set.
+own prebuilt-binary installer while it is set. A tool's
+[`registry`](/dev-tools/backends/cargo.html#registry) option overrides it.
+
+mise lists versions from the registry's index when it is a sparse index. For
+other indexes, and for a registry that requires authentication when mise finds
+no token, it lists them from crates.io, which suits a crates.io mirror.
 """
 env = "MISE_CARGO_REGISTRY_NAME"
 optional = true
@@ -1202,6 +1207,9 @@ gets no token. List the hosts that should get one:
 [settings.github]
 enterprise_hosts = ["github.mycompany.com"]
 ```
+
+A [skill](/dev-tools/packslip-resources.html#enterprise-skills) in `[skills]` can
+only come from a listed host.
 
 The token is sent over `https` only, to any port of a listed host, and only on
 paths under `/api/v3`. mise ignores this setting in project config, since a
@@ -2457,6 +2465,10 @@ machine artifactory.example.com
   login myuser
   password mytoken
 ```
+
+A `machine` can also name a port, such as `machine mirror.example.com:8443`.
+mise uses that entry for requests to that port, ahead of an entry for the bare
+host.
 """
 env = "MISE_NETRC"
 type = "Bool"
@@ -2768,8 +2780,9 @@ docs = """
 On by default. `mise install` fetches the attestations the public npm registry holds
 for the tool's package and requires the SLSA provenance among them to verify
 against the integrity hash the install locks. A package that publishes no
-provenance, or a private registry that serves none, installs as it does with
-this off. Provenance must come from GitHub Actions or from CI on gitlab.com;
+provenance, or one from another registry, installs as it does with this off;
+list a mirror of the public registry in
+[`npm.provenance_mirrors`](#npm.provenance_mirrors) to verify packages from it. Provenance must come from GitHub Actions or from CI on gitlab.com;
 provenance built anywhere else, such as on a self-hosted GitLab, is not accepted
 yet, so such a package fails to install while this is on.
 
@@ -2790,6 +2803,38 @@ network that blocks Sigstore's trust roots.
 """
 env = "MISE_NPM_PROVENANCE"
 type = "Bool"
+
+[npm.provenance_mirrors]
+default = []
+description = "npm registries that mirror registry.npmjs.org, attestations included, so mise verifies provenance through them."
+docs = """
+[`npm.provenance`](#npm.provenance) asks only the public registry for a package's
+attestations, so a package that `.npmrc` routes to another registry installs
+unverified. List a registry here when it is a pull-through mirror of
+`https://registry.npmjs.org/` that also serves npm's attestations endpoint
+(`/-/npm/v1/attestations/<name>@<version>`), such as an Artifactory or Nexus npm
+remote:
+
+```toml
+[settings.npm]
+provenance_mirrors = ["https://artifactory.example.com/artifactory/api/npm/npm-remote/"]
+```
+
+A package from a listed registry is verified as one from npmjs.org is: the same
+Sigstore checks, against the same integrity, with
+[`provenance_api_failures_fatal`](/configuration/settings.html#provenance_api_failures_fatal)
+deciding what a failed lookup does. mise sends the attestation request with the
+TLS, proxy and credential settings `.npmrc` gives that registry. Each entry must
+equal the `registry` URL `.npmrc` routes the package to; a trailing `/` is
+ignored.
+
+A registry that is not listed is still asked when `mise.lock` pins the package's
+provenance repository, since that install fails without its attestations.
+"""
+env = "MISE_NPM_PROVENANCE_MIRRORS"
+parse_env = "list_by_comma"
+rust_type = "Vec<String>"
+type = "ListString"
 
 [npm.shell_out]
 default = false
@@ -3086,9 +3131,9 @@ docs = """
 Unlike [`offline`](#offline), network requests stay possible: when nothing
 cached answers a request, mise fetches once, with a short timeout and no
 retries. The [versions host](#use_versions_host) is skipped. mise turns this on
-by itself for shims and for `mise activate`, `mise hook-env`, `mise env`,
-`mise exec`, `mise direnv`, `mise ls`, `mise current`, `mise where` and
-`mise which`.
+by itself for shims, for the command-not-found handler and for `mise activate`,
+`mise hook-env`, `mise env`, `mise exec`, `mise direnv`, `mise ls`,
+`mise current`, `mise where` and `mise which`.
 """
 env = "MISE_PREFER_OFFLINE"
 type = "Bool"
@@ -3632,7 +3677,7 @@ Safe mode refuses template `exec()`, `read_file()` and `get_env()`, tasks, the
 plugin scripts, S3 requests, plugin installs, mise secrets and `mise daemons`,
 with an error. It skips hooks, as `--no-hooks` does, and ignores project
 `[env]`, `[shell_alias]`, `[settings]`, `[deps]`, lazy tools, `path:` versions,
-remote includes, `[bootstrap]` and `[dotfiles]`, so a repository cannot turn off
+remote includes, `[skills]`, `[bootstrap]` and `[dotfiles]`, so a repository cannot turn off
 verification, redirect a backend, run its dependency providers or write files
 into your home directory. Project templates see an empty `env`, the hosts a
 project `api_url` or download URL names get none of your forge tokens or netrc
@@ -3853,6 +3898,57 @@ from the one a project expects, which is why this is off by default.
 env = "MISE_SHIMS_FALLBACK_TO_INSTALLED"
 type = "Bool"
 
+[shims.untrusted_config]
+default = "error"
+description = "What a shim does when it cannot load a config because it is not trusted: `error` or `skip`."
+docs = """
+By default, a shim fails in a directory with an untrusted config when it cannot
+ask you to trust it, such as when an editor or a coding agent starts the tool.
+With `skip`, the shim warns on stderr, leaves the untrusted config out and runs
+with the rest of your config, such as global config:
+
+```toml
+[settings.shims]
+untrusted_config = "skip"
+```
+
+Nothing in a skipped file applies, including its tool versions and `[env]`, so
+the shim may run a different version than the project asks for. A tool that only
+a skipped file selects is not found. When the shim can prompt, it still asks
+first. The setting never trusts anything, and it is read only from global and
+system config and the environment. See
+[Shims in untrusted projects](/dev-tools/shims.html#untrusted-config).
+"""
+enum = [
+  { value = "error", description = "fail with the untrusted-config error" },
+  { value = "skip", description = "warn, leave the config out and run the tool" },
+]
+env = "MISE_SHIMS_UNTRUSTED_CONFIG"
+global_only = true
+type = "String"
+
+[shims.wrapper_cache]
+default = true
+description = "Let a command wrapper in an activated shell run again without loading the config."
+docs = """
+A [command wrapper](/dev-tools/shims.html#command-wrappers) such as `cargo`
+running `mbx` loads the config and resolves every tool each time it is called.
+In a shell with `mise activate` the prompt has already done that work, so mise
+remembers what the wrapper ran and runs it again directly while the shell's
+environment still matches the config. Set this to `false` to have every call
+load the config:
+
+```toml
+[settings.shims]
+wrapper_cache = false
+```
+
+See [Wrappers in an activated shell](/dev-tools/shims.html#wrappers-in-an-activated-shell)
+for when a call is remembered. Not used on Windows.
+"""
+env = "MISE_SHIMS_WRAPPER_CACHE"
+type = "Bool"
+
 [shims_dir]
 default_docs = "`$MISE_DATA_DIR/shims`"
 description = "Directory where mise writes user shims."
@@ -3866,25 +3962,6 @@ declared in user config put their bootstrap shims here. See
 """
 env = "MISE_SHIMS_DIR"
 global_only = true
-optional = true
-type = "Path"
-
-[shorthands_file]
-deprecated = "Use [plugins] in mise.toml or ~/.config/mise/config.toml instead (same shortname = \"backend-or-url\" rows; see https://mise.jdx.dev/configuration.html#plugins)."
-deprecated_remove_at = "2026.12.0"
-deprecated_warn_at = "2026.6.0"
-description = "[deprecated] File of custom tool shorthands; use `[plugins]` instead."
-docs = """
-Each line maps a short name to a plugin repository, in the same format as
-`[plugins]` in `mise.toml`:
-
-```toml
-elixir = "https://github.com/my-org/mise-elixir.git"
-node = "https://github.com/my-org/mise-node.git"
-```
-"""
-env = "MISE_SHORTHANDS_FILE"
-hide = true
 optional = true
 type = "Path"
 
@@ -3918,7 +3995,9 @@ Set it to the directory the agents you use read, such as `.claude/skills`. An
 absolute path is used as written, a leading `~` means the home directory, and
 `--dir` overrides it for one run.
 
-Left unset, mise uses `.agents/skills` if it exists, then `.claude/skills` if it
+To link into more than one directory, use [`skills.dirs`](#skills.dirs).
+
+With both unset, mise uses `.agents/skills` if it exists, then `.claude/skills` if it
 exists. When neither exists it creates `.agents/skills` and a `.claude/skills`
 symlink to it, so agents that read either path find the skills. See
 [Choose a skill directory](/dev-tools/packslip-resources.html#choose-a-skill-directory).
@@ -3927,16 +4006,66 @@ env = "MISE_SKILLS_DIR"
 optional = true
 type = "Path"
 
+[skills.dirs]
+description = "Several directories for `mise skills sync` to link skills into, in place of `skills.dir`."
+docs = """
+Use it when your team's agents read different directories. Each is a path under
+the project root, or under the home directory with `--global` unless
+[`skills.global_dirs`](#skills.global_dirs) is set. An absolute path is used as
+written, a leading `~` means the home directory, and `--dir` overrides the list
+for one run.
+
+```toml
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills", ".github/skills"]
+```
+
+Each directory gets the same links, with its own record of them, and
+[`skills.prune`](#skills.prune) applies to each. A directory you take off the
+list keeps the links it has. When set, `skills.dirs` is used instead of
+[`skills.dir`](#skills.dir). The environment variable is a path list, separated
+like `PATH`.
+"""
+env = "MISE_SKILLS_DIRS"
+optional = true
+parse_env = "list_by_os_path_separator"
+rust_type = "Vec<PathBuf>"
+type = "ListPath"
+
 [skills.fetch]
 default = true
-description = "Fetch the agent skills a tool's packslip declares when installing it."
+description = "Fetch the agent skills a tool's packslip or `[skills]` declares."
 docs = """
-mise fetches them at install time, so each installed version carries its own
-copy. Turning this off skips fetching from then on; it does not delete skills
-already fetched or existing links. See [Skills](/dev-tools/packslip-resources.html#skills).
+mise fetches a tool's skills at install time, so each installed version carries
+its own copy, and `mise install` fetches the ones
+[`[skills]`](/dev-tools/packslip-resources.html#declared-skills) declares.
+Turning this off skips fetching from then on; it does not delete skills already
+fetched or existing links. See [Skills](/dev-tools/packslip-resources.html#skills).
 """
 env = "MISE_SKILLS_FETCH"
 type = "Bool"
+
+[skills.global_dirs]
+description = "The directories under your home directory for global skills, where they differ from a project's."
+docs = """
+Used by `mise skills sync --global` and by the automatic sync of global skills,
+in place of [`skills.dirs`](#skills.dirs) and [`skills.dir`](#skills.dir). Some
+agents read a different directory under home than under a project:
+
+```toml
+[settings.skills]
+dirs = [".agents/skills", ".claude/skills", ".github/skills"]
+global_dirs = [".agents/skills", ".claude/skills", ".copilot/skills"]
+```
+
+A relative path is under the home directory, and an absolute one is used as
+written. The environment variable is a path list, separated like `PATH`.
+"""
+env = "MISE_SKILLS_GLOBAL_DIRS"
+optional = true
+parse_env = "list_by_os_path_separator"
+rust_type = "Vec<PathBuf>"
+type = "ListPath"
 
 [skills.prune]
 default = false
@@ -3945,7 +4074,7 @@ docs = """
 Without it, `mise skills sync` keeps those links unless you pass `--prune`. With
 it, every sync prunes, including the automatic syncs from
 [`skills.auto_sync`](#skills.auto_sync). mise removes only links it made, which
-point into its installs directory.
+point into its installs or skills directory.
 """
 env = "MISE_SKILLS_PRUNE"
 type = "Bool"
@@ -4428,9 +4557,10 @@ type = "Path"
 [task.cache_max_age]
 description = "[experimental] Remove task artifact cache entries that have not been used for this long."
 docs = """
-mise enforces it after storing a new entry, and treats an older entry as a
-miss. Unset or `0s` keeps entries regardless of age. It is separate from
-[`cache_prune_age`](/configuration/settings.html#cache_prune_age).
+mise enforces it after storing a new entry, treats an older entry as a miss,
+and `mise cache prune` applies it to the task cache. Unset or `0s` leaves the
+task cache to [`cache_prune_age`](/configuration/settings.html#cache_prune_age),
+which prunes it by the same last use.
 """
 env = "MISE_TASK_CACHE_MAX_AGE"
 optional = true
@@ -4603,6 +4733,22 @@ Output that goes straight to the terminal (`raw`, `interactive`, or
 [Read the output of the last run](/tasks/running-tasks.html#read-the-output-of-the-last-run).
 """
 env = "MISE_TASK_LOGS"
+type = "Bool"
+
+[task.ls_global]
+default = true
+description = "List global tasks in `mise tasks ls` alongside the project's tasks."
+docs = """
+Set to `false` to leave global tasks (from `~/.config/mise/config.toml`,
+`~/.config/mise/tasks/`, and the system config) out of `mise tasks ls` and bare
+`mise tasks`, as if `--no-global` were passed. `--include-global` lists them
+for one invocation, and `--global` still lists only global tasks. When no
+project tasks exist, such as outside a project, global tasks are listed anyway.
+
+This affects listing only: global tasks still run with `mise run`, and they
+stay in shell completions and the `mise run` picker.
+"""
+env = "MISE_TASK_LS_GLOBAL"
 type = "Bool"
 
 [task.monorepo_depth]
@@ -5127,10 +5273,12 @@ index cannot answer exactly reads that tool's list as before.
 
 When the host does not list a registry tool's versions, mise lists them from
 the tool's own source. GitHub release data, tags, repository contents and
-attestations for public repositories come from the host first. When the host
-errors (a timeout, a lost connection, or a `429` or `5xx` response), mise asks
-`api.github.com` for the same data instead, with your GitHub token if one is
-set. If GitHub fails too, release data and tag lists fall back to a copy mise
+attestations for public repositories come from the host first. A request to the
+host that times out, loses the connection or gets a `5xx` response is retried
+once, or not at all with [`http_retries`](#http_retries) set to `0`. When the
+host still errors (a timeout, a lost connection, or a `429` or `5xx` response),
+mise asks `api.github.com` for the same data instead, with your GitHub token if
+one is set. If GitHub fails too, release data and tag lists fall back to a copy mise
 cached earlier when it has one; otherwise the error names both failures.
 Anything the host answers is trusted, including a `404` for a missing release,
 tag or repository and an empty list, so those never reach GitHub's anonymous

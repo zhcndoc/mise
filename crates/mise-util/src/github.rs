@@ -8,9 +8,10 @@ use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock as Lazy, Mutex};
 use tokio::sync::RwLock;
 use tokio::sync::RwLockReadGuard;
@@ -144,6 +145,9 @@ static DATED_TAGS_CACHE: Lazy<RwLock<CacheGroup<Vec<GithubTagWithDate>>>> =
     Lazy::new(Default::default);
 
 static RELEASE_VERSIONS_CACHE: Lazy<RwLock<CacheGroup<Vec<ReleaseVersion>>>> =
+    Lazy::new(Default::default);
+
+static COMPLETE_RELEASES_CACHE: Lazy<RwLock<CacheGroup<CompleteReleases>>> =
     Lazy::new(Default::default);
 
 static REPOSITORY_CACHE: Lazy<RwLock<CacheGroup<RepositoryIdentity>>> = Lazy::new(Default::default);
@@ -650,20 +654,97 @@ pub async fn list_release_versions(
     .await
 }
 
-/// Every release `repo` has within the release mirror's page budget, from the
-/// paged mirror first and GitHub only when the mirror cannot answer. Unlike
-/// [`list_releases_`] it does not stop at the first stable release, which in a
-/// monorepo may belong to an unrelated component.
-async fn list_releases_page_budget(repo: &str) -> Result<Vec<GithubRelease>> {
-    if mirrors_github_metadata(API_URL, repo) {
-        let mirrored = paginate_mirrored_releases(false, true, |page| {
-            crate::versions_host::github_releases(repo, page)
+/// A repository's releases as far as [`list_complete_release_versions`] lists
+/// them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteReleases {
+    /// Newest first, in GitHub's order, without drafts.
+    pub releases: Vec<ReleaseVersion>,
+    /// The listing stopped at its page budget, leaving older releases out.
+    pub cut_short: bool,
+}
+
+/// [`list_release_versions`] for a lookup that may name any release, older ones
+/// included: mise-versions' whole list when it applies, and otherwise every
+/// release within the release mirror's page budget, rather than stopping at the
+/// first page that holds a stable one. Cached the same way.
+pub async fn list_complete_release_versions(api_url: &str, repo: &str) -> Result<CompleteReleases> {
+    let key = format!(
+        "{}-releases-complete-{}",
+        repo.to_kebab_case(),
+        crate::hash::hash_to_str(&(
+            api_url,
+            repo,
+            RELEASE_LIST_CACHE_VERSION,
+            mirror_source(repo)
+        ))
+    );
+    COMPLETE_RELEASES_CACHE
+        .write()
+        .await
+        .entry(key.clone())
+        .or_insert_with(|| {
+            CacheManagerBuilder::new(cache_dir().join(format!("{key}.msgpack.z")))
+                .with_fresh_duration(crate::network::fetch_remote_versions_cache(&Settings::get()))
+                .build()
+        });
+    let caches = COMPLETE_RELEASES_CACHE.read().await;
+    let cache = caches.get(&key).unwrap();
+    cached_or_stale(cache, async || {
+        if mirrors_github_metadata(api_url, repo)
+            && let Some(list) = whole_list(repo, crate::versions_host::GithubList::Releases)
+                .await
+                .filter(all_releases_dated)
+        {
+            return Ok(CompleteReleases {
+                releases: list.releases.into_iter().map(Into::into).collect(),
+                cut_short: false,
+            });
+        }
+        let (releases, cut_short) = list_releases_page_budget(api_url, repo).await?;
+        Ok(CompleteReleases {
+            releases: releases
+                .into_iter()
+                .filter(|r| !r.draft)
+                .map(Into::into)
+                .collect(),
+            cut_short,
         })
-        .await;
+    })
+    .await
+}
+
+/// Every release `repo` has within the release mirror's page budget, from the
+/// paged mirror first and GitHub only when the mirror cannot answer, and
+/// whether the budget left some out. Unlike [`list_releases_`] it does not stop
+/// at the first stable release, which in a monorepo may belong to an unrelated
+/// component.
+async fn list_releases_page_budget(
+    api_url: &str,
+    repo: &str,
+) -> Result<(Vec<GithubRelease>, bool)> {
+    if mirrors_github_metadata(api_url, repo) {
+        // whether the last page read says there are more
+        let more = AtomicBool::new(false);
+        let mirrored = paginate_mirrored_releases(false, true, |page| {
+            let more = &more;
+            async move {
+                let list = crate::versions_host::github_releases(repo, page).await?;
+                if let Some(list) = &list {
+                    more.store(
+                        list.next_page.is_some() || list.truncated,
+                        Ordering::Relaxed,
+                    );
+                }
+                Ok(list)
+            }
+        })
+        .await
+        .map(|listed| listed.map(|releases| (releases, more.load(Ordering::Relaxed))));
         let listed = mirror_or_github(
             &format!("GitHub releases of {repo}"),
             mirrored,
-            async || list_release_pages_from_api(repo).await.map(Some),
+            async || list_release_pages_from_api(api_url, repo).await.map(Some),
         )
         .await?;
         match listed {
@@ -671,21 +752,24 @@ async fn list_releases_page_budget(repo: &str) -> Result<Vec<GithubRelease>> {
             None => ensure_private_repo_lookup(repo, &format!("GitHub repository {repo}"))?,
         }
     }
-    list_release_pages_from_api(repo).await
+    list_release_pages_from_api(api_url, repo).await
 }
 
 /// [`list_releases_page_budget`] from the GitHub API itself. GitHub's
 /// anonymous API rejects results beyond the first 1000 even when it supplies a
 /// next-page link, so the page count is always bounded, as the mirror's is.
-async fn list_release_pages_from_api(repo: &str) -> Result<Vec<GithubRelease>> {
-    let (mut url, mut releases, mut headers) = fetch_first_release_page(API_URL, repo).await?;
+async fn list_release_pages_from_api(
+    api_url: &str,
+    repo: &str,
+) -> Result<(Vec<GithubRelease>, bool)> {
+    let (mut url, mut releases, mut headers) = fetch_first_release_page(api_url, repo).await?;
     let mut pages_fetched = 1;
     while let Some(next) = next_page(&headers) {
         if pages_fetched >= crate::versions_host::GITHUB_RELEASES_MAX_PAGES {
-            break;
+            return Ok((releases, true));
         }
         url = crate::http::resolve_pagination_url(&url, &next)?;
-        let request_headers = get_headers(&url, API_URL)?;
+        let request_headers = get_headers(&url, api_url)?;
         let (more, h) = crate::http::HTTP_FETCH
             .json_headers_with_headers::<Vec<GithubRelease>, _>(&url, &request_headers)
             .await?;
@@ -693,7 +777,7 @@ async fn list_release_pages_from_api(repo: &str) -> Result<Vec<GithubRelease>> {
         headers = h;
         pages_fetched += 1;
     }
-    Ok(releases)
+    Ok((releases, false))
 }
 
 /// [`list_release_versions`] limited to the releases carrying an asset named
@@ -772,7 +856,7 @@ async fn fetch_release_versions_with_asset(repo: &str, asset: &str) -> Result<Ve
     // listing's bounded search for any stable release. Kept separate from
     // that listing and its cache, which may hold only the first page of a
     // busy monorepo.
-    let releases = list_releases_page_budget(repo).await?;
+    let (releases, _) = list_releases_page_budget(API_URL, repo).await?;
     Ok(releases
         .into_iter()
         .filter(|r| !r.draft && r.assets.iter().any(|a| a.name == asset))
@@ -1188,21 +1272,280 @@ fn undated_tags(tags: Vec<String>) -> Vec<GithubTagWithDate> {
         .collect()
 }
 
-/// A tag's name goes in the path as GitHub resolves a ref: each segment is
-/// encoded, the `/` between them is not.
-fn tag_commit_url(api_url: &str, repo: &str, tag: &str) -> String {
-    let tag = tag
+/// A ref goes in the path as GitHub resolves it: each segment is encoded, the
+/// `/` between them is not.
+fn commit_url(api_url: &str, repo: &str, git_ref: &str) -> String {
+    let git_ref = git_ref
         .split('/')
         .map(|segment| urlencoding::encode(segment).into_owned())
         .collect::<Vec<_>>()
         .join("/");
-    format!("{api_url}/repos/{repo}/commits/{tag}")
+    format!("{api_url}/repos/{repo}/commits/{git_ref}")
+}
+
+/// Whether `git_ref` is a full commit SHA, which names one commit for good.
+pub fn is_full_commit_sha(git_ref: &str) -> bool {
+    matches!(git_ref.len(), 40 | 64) && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The commit `git_ref`, a branch, tag, SHA or `HEAD` for the default branch,
+/// names in `repo` now. A full SHA is answered without a request.
+pub async fn resolve_commit(repo: &str, git_ref: &str) -> Result<String> {
+    resolve_commit_from(API_URL, repo, git_ref).await
+}
+
+pub async fn resolve_commit_from(api_url: &str, repo: &str, git_ref: &str) -> Result<String> {
+    if is_full_commit_sha(git_ref) {
+        return Ok(git_ref.to_ascii_lowercase());
+    }
+    let url = commit_url(api_url, repo, git_ref);
+    let mut headers = get_headers(&url, api_url)?;
+    headers.insert(
+        reqwest::header::ACCEPT,
+        HeaderValue::from_static("application/vnd.github.sha"),
+    );
+    let body = crate::http::HTTP_FETCH
+        .get_bytes_with_headers(&url, headers)
+        .await
+        .wrap_err_with(|| format!("failed to resolve {git_ref} of {repo}"))?;
+    let sha = String::from_utf8_lossy(body.as_ref()).trim().to_string();
+    if !is_full_commit_sha(&sha) {
+        bail!("unexpected response resolving {git_ref} of {repo}");
+    }
+    Ok(sha.to_ascii_lowercase())
+}
+
+/// How many pages of a branch's history [`resolve_commit_before`] reads.
+const HISTORY_PAGES: usize = 10;
+const HISTORY_PAGE: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct ListedCommit {
+    sha: String,
+    commit: GithubCommitInfo,
+    #[serde(default)]
+    parents: Vec<CommitParent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitParent {
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MatchingRef {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+impl ListedCommit {
+    fn is_at_or_before(&self, cutoff: jiff::Timestamp) -> Result<bool> {
+        let date: jiff::Timestamp = self
+            .commit
+            .committer
+            .date
+            .parse()
+            .wrap_err_with(|| format!("commit {} has an unreadable date", self.sha))?;
+        Ok(date <= cutoff)
+    }
+}
+
+/// Whether `ancestor` is a parent of `commit`, a parent of one of those, and so
+/// on, as far as the commits read tell.
+fn descends(commits: &HashMap<String, ListedCommit>, commit: &str, ancestor: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![commit];
+    while let Some(sha) = pending.pop() {
+        let Some(commit) = commits.get(sha) else {
+            continue;
+        };
+        for parent in &commit.parents {
+            if parent.sha == ancestor {
+                return true;
+            }
+            if seen.insert(parent.sha.as_str()) {
+                pending.push(&parent.sha);
+            }
+        }
+    }
+    false
+}
+
+/// [`resolve_commit`] under a release-age cutoff. A tag or a SHA names its
+/// commit, which is answered however new it is. A branch, `HEAD` for the default
+/// one, or any other ref is followed back along its first parents to the newest
+/// commit made by `cutoff`. While the ref still holds `keep`, the commit already
+/// in use, a cutoff only moves anyone from it to a commit that descends from it,
+/// and leaves them on it where no commit is old enough.
+/// That is as far as [`HISTORY_PAGES`] of history tell: a `keep` not among them
+/// holds nothing back, since holding on to it would pin an active ref's skill
+/// for good once it fell that far behind, or was rewritten away.
+pub async fn resolve_commit_before(
+    repo: &str,
+    git_ref: &str,
+    cutoff: jiff::Timestamp,
+    keep: Option<&str>,
+) -> Result<String> {
+    resolve_commit_before_from(API_URL, repo, git_ref, cutoff, keep).await
+}
+
+pub async fn resolve_commit_before_from(
+    api_url: &str,
+    repo: &str,
+    git_ref: &str,
+    cutoff: jiff::Timestamp,
+    keep: Option<&str>,
+) -> Result<String> {
+    if is_full_commit_sha(git_ref) {
+        return Ok(git_ref.to_ascii_lowercase());
+    }
+    let wanted = |commit: &ListedCommit| -> Result<bool> {
+        let kept = keep.is_some_and(|keep| keep.eq_ignore_ascii_case(&commit.sha));
+        Ok(kept || commit.is_at_or_before(cutoff)?)
+    };
+    let mut history = list_history(api_url, repo, git_ref, 1).await?;
+    let Some(tip) = history.first() else {
+        bail!("{git_ref} of {repo} has no commits");
+    };
+    let tip = tip.sha.clone();
+    if wanted(&history[0])? {
+        return Ok(tip.to_ascii_lowercase());
+    }
+    if let Some(fixed) = fixed_commit(api_url, repo, git_ref, &tip).await? {
+        return Ok(fixed.to_ascii_lowercase());
+    }
+    let keep = keep.map(str::to_ascii_lowercase);
+    let mut current = tip.clone();
+    let mut page = 1;
+    let mut more = history.len() == HISTORY_PAGE;
+    let mut commits: HashMap<String, ListedCommit> = HashMap::new();
+    loop {
+        commits.extend(history.drain(..).map(|c| (c.sha.clone(), c)));
+        let mut found = false;
+        // the walk reached the first commit, so no older page continues it
+        let mut rooted = false;
+        while let Some(commit) = commits.get(&current) {
+            if wanted(commit)? {
+                found = true;
+                break;
+            }
+            match commit.parents.first() {
+                Some(parent) => current = parent.sha.clone(),
+                None => {
+                    rooted = true;
+                    break;
+                }
+            }
+        }
+        let readable = more && page < HISTORY_PAGES;
+        if found {
+            // `keep` may have come in through a merge, off the first parents. It
+            // is only left for a commit that holds it, which dates, set by
+            // whoever commits, cannot tell.
+            let Some(keep) = keep
+                .as_deref()
+                .filter(|keep| current != *keep && !descends(&commits, &current, keep))
+            else {
+                return Ok(current.to_ascii_lowercase());
+            };
+            // until the history read runs out, an older page may still show
+            // that it does, or that the ref holds `keep` at all
+            if !readable {
+                let held = commits.contains_key(keep);
+                return Ok(if held { keep } else { &current }.to_ascii_lowercase());
+            }
+        } else if rooted || !readable {
+            // Nothing on the first parents is old enough. A ref that holds
+            // `keep` off them stays on it, and an older page may yet show that
+            // it does.
+            match keep.as_deref() {
+                Some(keep) if commits.contains_key(keep) => return Ok(keep.to_string()),
+                Some(_) if readable => {}
+                _ if rooted => bail!(
+                    "{git_ref} of {repo} has no commit older than the minimum_release_age cutoff {cutoff}"
+                ),
+                _ => bail!(
+                    "found no commit of {git_ref} of {repo} older than the minimum_release_age cutoff {cutoff} in its recent history"
+                ),
+            }
+        }
+        page += 1;
+        // from the tip already seen, so that a ref moving meanwhile does not
+        // shift the pages
+        history = list_history(api_url, repo, &tip, page).await?;
+        more = history.len() == HISTORY_PAGE;
+    }
+}
+
+async fn list_history(
+    api_url: &str,
+    repo: &str,
+    git_ref: &str,
+    page: usize,
+) -> Result<Vec<ListedCommit>> {
+    let mut url = format!("{api_url}/repos/{repo}/commits?per_page={HISTORY_PAGE}&page={page}");
+    if git_ref != "HEAD" {
+        url.push_str(&format!("&sha={}", urlencoding::encode(git_ref)));
+    }
+    let headers = get_headers(&url, api_url)?;
+    crate::http::HTTP_FETCH
+        .json_with_headers(&url, &headers)
+        .await
+        .wrap_err_with(|| format!("failed to list the commits of {git_ref} of {repo}"))
+}
+
+/// The commit `git_ref`, whose history starts at `tip`, names for good if it is
+/// a tag or an abbreviated SHA. What is neither, a branch that has just been
+/// deleted included, is not taken to be.
+async fn fixed_commit(
+    api_url: &str,
+    repo: &str,
+    git_ref: &str,
+    tip: &str,
+) -> Result<Option<String>> {
+    if git_ref == "HEAD" || git_ref.starts_with("refs/heads/") {
+        return Ok(None);
+    }
+    if git_ref.starts_with("refs/tags/") {
+        return Ok(Some(tip.to_string()));
+    }
+    if has_ref(api_url, repo, "heads", git_ref).await? {
+        return Ok(None);
+    }
+    if has_ref(api_url, repo, "tags", git_ref).await? {
+        // asked of the tag itself: `tip` may be that of a branch of the same
+        // name which the tag has replaced since the history was read
+        let tag = format!("refs/tags/{git_ref}");
+        return resolve_commit_from(api_url, repo, &tag).await.map(Some);
+    }
+    let abbreviates = tip
+        .to_ascii_lowercase()
+        .starts_with(&git_ref.to_ascii_lowercase());
+    Ok(abbreviates.then(|| tip.to_string()))
+}
+
+/// Whether `repo` has the ref `refs/<namespace>/<name>`.
+async fn has_ref(api_url: &str, repo: &str, namespace: &str, name: &str) -> Result<bool> {
+    let encoded = name
+        .split('/')
+        .map(|segment| urlencoding::encode(segment).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    // every ref that starts with the name, so a missing one is an empty list
+    let url = format!("{api_url}/repos/{repo}/git/matching-refs/{namespace}/{encoded}");
+    let headers = get_headers(&url, api_url)?;
+    let refs: Vec<MatchingRef> = crate::http::HTTP_FETCH
+        .json_with_headers(&url, &headers)
+        .await
+        .wrap_err_with(|| format!("failed to look up {name} in the {namespace} of {repo}"))?;
+    let full = format!("refs/{namespace}/{name}");
+    Ok(refs.iter().any(|r| r.name == full))
 }
 
 /// The committer date of the commit `tag` points at: one request, for a single
 /// tag whose date a release-age cutoff needs.
 pub async fn tag_commit_date(repo: &str, tag: &str) -> Result<Option<String>> {
-    let url = tag_commit_url(API_URL, repo, tag);
+    let url = commit_url(API_URL, repo, tag);
     let headers = get_headers(&url, API_URL)?;
     let commit = crate::http::HTTP_FETCH
         .json_with_headers::<GithubCommit, _>(&url, &headers)
@@ -1419,19 +1762,23 @@ pub struct RepoDir {
     pub private: bool,
 }
 
-/// List `path` in `repo` at `commit`, a full commit SHA. From mise-versions
+/// List `path` in `repo` at `commit`, a full commit SHA; an empty `path` is
+/// the repository's root. From mise-versions
 /// whenever it applies; the files themselves are on raw.githubusercontent.com.
-pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
+pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
     let url = format!(
-        "{API_URL}/repos/{repo}/contents/{}?ref={commit}",
+        "{api_url}/repos/{repo}/contents/{}?ref={commit}",
         url_path(path)
     );
     // A `url_replacements` rule for this listing makes it the source, with
     // the files fetched as for a private repository.
-    if mirrors_github_metadata(API_URL, repo)
+    if mirrors_github_metadata(api_url, repo)
         && !crate::versions_host::github_api_url_is_replaced(&url)
     {
-        let what = format!("{path} in {repo} at {commit}");
+        let what = match path {
+            "" => format!("the root of {repo} at {commit}"),
+            _ => format!("{path} in {repo} at {commit}"),
+        };
         let mirrored = crate::versions_host::github_contents(repo, commit, path)
             .await
             .map(|entries| {
@@ -1445,7 +1792,7 @@ pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoD
         // credentials the listing used, as for a repository mise-versions
         // doesn't know.
         let listed = mirror_or_github(&what, mirrored, async || {
-            repo_dir_from_api(&url, repo, path).await.map(Some)
+            repo_dir_from_api(&url, api_url, repo, path).await.map(Some)
         })
         .await?;
         match listed {
@@ -1453,15 +1800,32 @@ pub async fn list_repo_dir(repo: &str, commit: &str, path: &str) -> Result<RepoD
             None => after_mirror_404(repo, &what).await?,
         }
     }
-    repo_dir_from_api(&url, repo, path).await
+    repo_dir_from_api(&url, api_url, repo, path).await
+}
+
+/// What was listed as a directory is a file.
+#[derive(Debug, thiserror::Error)]
+#[error("{path} is not a directory of {repo}")]
+pub struct NotADirectory {
+    path: String,
+    repo: String,
+}
+
+/// Whether `err` is [`NotADirectory`], including from api.github.com after
+/// mise-versions failed.
+pub fn is_not_a_directory(err: &eyre::Report) -> bool {
+    err.downcast_ref::<NotADirectory>().is_some()
+        || err
+            .downcast_ref::<crate::versions_host::GithubRetryFailed>()
+            .is_some_and(|failed| failed.not_a_directory())
 }
 
 /// [`list_repo_dir`] from the contents API `url`. The files are fetched
 /// through that API too ([`RepoDir::private`]).
-async fn repo_dir_from_api(url: &str, repo: &str, path: &str) -> Result<RepoDir> {
+async fn repo_dir_from_api(url: &str, api_url: &str, repo: &str, path: &str) -> Result<RepoDir> {
     // `get_headers` asks for the raw media type on contents URLs, which is
     // right for a file body and wrong for a directory listing.
-    let mut headers = get_headers(url, API_URL)?;
+    let mut headers = get_headers(url, api_url)?;
     headers.insert(
         reqwest::header::ACCEPT,
         HeaderValue::from_static("application/vnd.github+json"),
@@ -1470,7 +1834,11 @@ async fn repo_dir_from_api(url: &str, repo: &str, path: &str) -> Result<RepoDir>
         .json_with_headers(url, &headers)
         .await?;
     let Some(entries) = listing.as_array() else {
-        bail!("{path} is not a directory of {repo}");
+        return Err(NotADirectory {
+            path: path.to_string(),
+            repo: repo.to_string(),
+        }
+        .into());
     };
     Ok(RepoDir {
         entries: entries
@@ -1670,7 +2038,7 @@ async fn find_unlisted_build_revision(
             .inspect_err(|err| debug!("failed to fetch release {tag} of {repo}: {err:#}"))
             .ok();
     }
-    let releases = list_releases_page_budget(repo)
+    let (releases, _) = list_releases_page_budget(API_URL, repo)
         .await
         .inspect_err(|err| debug!("failed to list the releases of {repo}: {err:#}"))
         .ok()?;

@@ -95,7 +95,7 @@ mise 已移除 `ubi:` 后端。请使用 `github:`（其他主机使用 `gitlab:
 mise tool ripgrep --backend
 # aqua:BurntSushi/ripgrep
 mise registry ripgrep
-# aqua:BurntSushi/ripgrep asdf:https://gitlab.com/wt0f/asdf-ripgrep cargo:ripgrep
+# aqua:BurntSushi/ripgrep cargo:ripgrep
 ```
 
 注册表将工具切换到另一个后端时，锁文件会让工具继续使用其中记录的后端，同时 mise 会提示注册表已有更新的后端。运行 [`mise backends switch`](/cli/backends/switch.html) 可将这些锁定条目切换到注册表当前使用的后端，并重新安装受影响的版本。

@@ -177,6 +177,7 @@ pub(crate) fn installed_check(key: InstalledCheck, check: impl FnOnce() -> bool)
 /// marks a version calls this, so the next check reads the disk again.
 pub(crate) fn forget_installed_checks() {
     INSTALLED_CHECKS.forget();
+    crate::install_layout::resolver::forget_legacy_installs();
 }
 
 static INSTALL_STATE_TOOL_MEMO: Mutex<Option<HashMap<String, Option<InstallStateTool>>>> =
@@ -444,12 +445,13 @@ fn scan_versions(dir: &Path, tool_dir_name: &str) -> Result<Vec<String>> {
         if name.starts_with('.') {
             continue;
         }
+        // On Windows this is a junction too: the listing carries the reparse tag,
+        // and the standard library counts a junction, a name surrogate, as a link.
+        // Looking at each path again would cost two opens per version directory.
         let file_type = entry.file_type()?;
-        if file_type.is_symlink()
-            || (cfg!(windows) && crate::install_layout::resolver::is_dir_link(&entry.path()))
-        {
+        if file_type.is_symlink() {
             let path = entry.path();
-            if runtime_symlinks::is_runtime_symlink(&path) {
+            if runtime_symlinks::is_runtime_link_entry(&path) {
                 continue;
             }
             // A compatibility link names an installation elsewhere in the installs
@@ -960,9 +962,12 @@ fn merge_plugin_tools(tools: &mut InstallStateTools, plugins: &InstallStatePlugi
                 opts: BTreeMap::new(),
                 installs_path: None,
             });
-        // Installed metadata describes the versions already on disk. Plugin
-        // discovery should only supply an identity when no metadata exists.
-        tool.full.get_or_insert(full);
+        // A configured plugin can be registered as asdf before its first
+        // clone reveals a different type. Refresh that placeholder, but keep
+        // the recorded identity of versions already on disk.
+        if tool.versions.is_empty() || tool.full.is_none() {
+            tool.full = Some(full);
+        }
     }
 }
 
@@ -1977,6 +1982,19 @@ mod tests {
     }
 
     #[test]
+    fn plugin_discovery_refreshes_the_preclone_backend() {
+        let mut tools = BTreeMap::new();
+        let mut plugins = BTreeMap::from([("example".to_string(), PluginType::Asdf)]);
+
+        merge_plugin_tools(&mut tools, &plugins);
+        assert_eq!(tools["example"].full.as_deref(), Some("asdf:example"));
+
+        plugins.insert("example".to_string(), PluginType::VfoxBackend);
+        merge_plugin_tools(&mut tools, &plugins);
+        assert_eq!(tools["example"].full.as_deref(), Some("example"));
+    }
+
+    #[test]
     fn plugin_discovery_adds_missing_tool_metadata() {
         let installs_path = std::path::PathBuf::from("installs/babashka");
         let mut tools = BTreeMap::from([(
@@ -2398,6 +2416,10 @@ explicit_backend = true
         crate::file::make_symlink(&temp.path().join("nowhere"), &dir.join("broken")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("./1.0.0", dir.join("1")).unwrap();
+        // A runtime alias on Windows is a junction holding the sibling's absolute
+        // path, as `latest` is.
+        #[cfg(windows)]
+        crate::file::make_symlink(&dir.join("1.0.0"), &dir.join("1")).unwrap();
 
         let tool_dir_name = format!(
             "scan-links{}",

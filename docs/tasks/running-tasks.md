@@ -56,6 +56,13 @@ mise run --multi
 mise run --no-global
 ```
 
+`mise tasks ls` 也接受 `--no-global` 和 `--global` 选项。若要让 `mise tasks ls` 默认不列出全局任务，请将 [`task.ls_global`](/configuration/settings.html#task.ls_global) 设为 `false`；`mise tasks ls --include-global` 可在单次运行重新列出它们。该设置仅影响命令的列表结果，任务选择和补全仍照常工作。
+
+```toml
+[settings]
+task.ls_global = false
+```
+
 ## 按名称选择任务
 
 可使用冒号分隔的组名为相关任务命名，例如 `test:unit` 和 `test:e2e`，这样就能用同一个模式选择它们。
@@ -178,10 +185,7 @@ its commands when you pass `--timeout`.
 
 ### When a task fails
 
-By default, a failing task stops the run. mise stops the tasks that are still
-running (with SIGTERM on Unix) and starts no new tasks, except the
-[`depends_post`](/tasks/architecture.html#depends-post) tasks of tasks that
-already started. The run exits with the failed task's status.
+默认情况下，任务失败会停止运行。mise 会停止仍在运行的任务（在 Unix 上发送 SIGTERM），也不再启动新任务，除非是必须执行的 [`depends_post`](/tasks/architecture.html#depends-post) 任务：依赖链上任何深度已启动任务的清理工作。这类清理会照常启动并运行至结束，即使其间有其他任务失败。清理任务自身的 [`depends`](/tasks/task-configuration.html#depends-post) 仍须成功；只要有一项失败，就会跳过该清理。运行以失败任务的状态退出。
 
 With `--continue-on-error`, running tasks finish and the remaining tasks still
 start, including tasks that depend on the failed one. At the end, mise lists the
@@ -368,7 +372,7 @@ mise run --affected --affected-explain --dry-run 'test:*'
 
 如果变更的是定义任务的配置文件或其 `file` 指定的脚本，该任务也会受到影响。没有 `sources` 的任务可能读取任何文件，因此只要有变更，mise 就会运行它。没有变更时，`--affected` 不会运行任何任务。选中任务的依赖仍会运行，各任务也仍会进行常规的[是否为最新检查](#skip-tasks-that-are-up-to-date)。若要强制运行它们，请传入 `--force`。
 
-mise 会像单体仓库中一样计算变更：比较 `--affected-base`（默认为 `HEAD~1`）与 `--affected-head`（默认为 `HEAD`）之间的提交，并在 head 已检出的情况下纳入未提交和未跟踪文件。`--affected-committed`、`--affected-uncommitted` 和 `--affected-untracked` 可缩小比较范围；`--affected-json` 会输出所选任务及原因（`changed-source`、`task-config`、`task-file`、`no-sources`，或适用于使用 <span v-pre>`{{ usage.* }}`</span> 的 source 的 `argument-sources`）。CI 中修订版的选择方式详见[运行受影响任务](/tasks/workspace-graph.html#affected-tasks)。
+mise 计算变更的方式与在单体仓库中相同：统计 `--affected-base`（默认 `HEAD~1`）和 `--affected-head`（默认 `HEAD`）之间的提交，如果选定的 head 是当前检出，还会计入未提交和未跟踪的文件。`--affected-committed`、`--affected-uncommitted` 和 `--affected-untracked` 可缩小范围，`--affected-json` 会列出选中的任务、选中原因（`changed-source`、`task-config`、`task-file`、`no-sources`，或针对使用 <span v-pre>`{{ usage.* }}`</span> 的源的 `argument-sources`），以及各任务同时运行的 `dependencies`。关于 mise 如何在 CI 中选取修订版，参见[运行受影响的任务](/tasks/workspace-graph.html#affected-tasks)。
 
 在单体仓库根目录（`monorepo_root = true`）下，`--affected` 会改为选择[项目](/tasks/workspace-graph.html#affected-tasks)，并在每个受影响项目中运行匹配的任务。
 
@@ -488,6 +492,9 @@ REV 中的配置属于同一项目的另一个提交，因此它与仓库主检�
 | `MISE_TASK_NAME`            | The task's name as `mise tasks ls` shows it. A file task's name has no script extension unless another task already has the shorter name; see [file task names](/tasks/file-tasks.html#task-grouping). |
 | `MISE_TASK_FILE`            | The task's script: the file task itself, or the file named by a TOML task's `file`. For a TOML task with an inline `run`, the config file that defines it.                                             |
 | `MISE_TASK_DIR`             | The directory that contains `MISE_TASK_FILE`.                                                                                                                                                          |
+| `MISE_AFFECTED` | 在 [`mise run --affected`](/tasks/workspace-graph.html#affected-env) 下为 `1`。 |
+| `MISE_AFFECTED_BASE` | `--affected` 比较时使用的基准修订版。使用 `--affected` 时设置。 |
+| `MISE_AFFECTED_HEAD` | `--affected` 比较时使用的目标修订版。使用 `--affected` 时设置。 |
 | `MISE_TASK_COLOR`           | The ANSI sequence for the task's label color. Empty when colors are off, the task is quiet, or the output style shows no label (`interleave`, `silent`).                                               |
 | `MISE_TASK_LOCKS`           | 任务持有的[锁](/tasks/task-configuration.html#lock)，以逗号分隔；也包括从父任务继承的锁。仅在任务持有或继承锁时设置。                       |
 | `MISE_ENV`                  | The active [config environments](/configuration/environments.html), comma-separated, when any are set.                                                                                                 |

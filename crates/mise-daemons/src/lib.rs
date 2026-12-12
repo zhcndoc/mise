@@ -282,7 +282,30 @@ fn routed_claimant(imported: &[bool]) -> Option<usize> {
     }
 }
 
+/// `files` and the global files in `available`, highest precedence first. A file
+/// in both keeps its place in `available`.
+fn provider_files(files: &ConfigMap, available: &ConfigMap) -> ConfigMap {
+    files
+        .iter()
+        .filter(|(path, _)| !available.contains_key(*path))
+        .chain(
+            available
+                .iter()
+                .filter(|(path, _)| files.contains_key(*path) || host::is_global_config(path)),
+        )
+        .map(|(path, cf)| (path.clone(), cf.clone()))
+        .collect()
+}
+
 pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
+    load_among(files, files)
+}
+
+/// [`load`] for `files` that are only part of a configuration, such as one tracked
+/// config read on its own. Daemons come from `files` alone, but a shared server
+/// is declared in global config, so the global files in `available` define the
+/// providers they select too.
+pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
     let mut declarations = IndexMap::new();
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut group_declarations = IndexMap::new();
@@ -352,7 +375,8 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
             Declaration::Preset(_) => None,
         })
         .collect();
-    let providers = providers::load_selected(files, Some(&provider_names))?;
+    let providers =
+        providers::load_selected(&provider_files(files, available), Some(&provider_names))?;
     let mut set = DaemonSet::default();
     // Local name -> qualified ID, so `depends` can name an imported daemon short.
     // Keyed by the importing root: a name means an import only in the project
@@ -1014,25 +1038,22 @@ fn build(
             .and_then(toml::Value::as_table)
             .map(|env| env.keys().cloned().collect())
             .unwrap_or_default();
+        let runtime_env = table
+            .get("env")
+            .and_then(|env| env.get(container::RUNTIME_ENV))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string);
         let built = container.build(container::Context {
             name,
             root: &root,
             namespace: &namespace,
             claim,
             env,
+            runtime_env,
             default_data_dir: state_dir(&root).join("data").join(name),
         })?;
         container::render_probes(name, &mut table, &built.probe_vars)?;
-        // The command is a POSIX shell script. Loading must still succeed on Windows,
-        // where `mise env` reads this project too; only starting the daemon fails.
-        let run = if cfg!(windows) {
-            format!(
-                "echo mise: daemon {name} cannot start: container daemons are not supported on Windows 1>&2 & exit /b 1"
-            )
-        } else {
-            built.run
-        };
-        table.insert("run".into(), toml::Value::String(run));
+        table.insert("run".into(), toml::Value::String(built.run));
         // pitchfork stops after 5s by default, in the middle of `<runtime> stop`.
         table
             .entry("stop_signal".to_string())

@@ -14,7 +14,7 @@ use crate::env_diff::EnvMap;
 use crate::install_context::InstallDependencyContext;
 use crate::path_env::PathEnv;
 use crate::toolset::Toolset;
-use crate::toolset::env_cache::{CachedEnv, compute_settings_hash, get_file_mtime};
+use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
 use crate::{dirs, env, file, github, parallel, uv};
 
@@ -30,6 +30,20 @@ fn pristine_path_without_install_dirs() -> Vec<PathBuf> {
         .filter(|p| !crate::path_env::is_mise_install_path(p.as_path(), &install_dirs))
         .cloned()
         .collect()
+}
+
+/// The part of `Toolset::env_with_path`'s PATH that does not depend on any tool:
+/// the `_.path` entries and the inherited PATH. For looking up a command before
+/// tools are installed, without running anything that may expect them.
+pub(crate) async fn path_without_tools(config: &Arc<Config>) -> Result<String> {
+    let mut path_env = PathEnv::from_iter(pristine_path_without_install_dirs());
+    let mut added = config.path_dirs().await?.clone();
+    added.extend(config.path_dirs_append().await?.clone());
+    // An entry may hold several PATH components, which `add` splits.
+    for part in added.iter().flat_map(std::env::split_paths) {
+        path_env.add(part);
+    }
+    Ok(path_env.to_string())
 }
 
 impl Toolset {
@@ -119,7 +133,11 @@ impl Toolset {
     /// forward.
     pub async fn managed_path_entries(&self, config: &Arc<Config>) -> Result<Vec<PathBuf>> {
         // The cache-aware lookup `mise env` uses, so the two cannot disagree.
-        let (_, _, user_paths, tool_paths, _) = self.env_with_path_and_split(config).await?;
+        let SplitEnv {
+            user_paths,
+            tool_paths,
+            ..
+        } = self.env_with_path_and_split(config).await?;
         Ok(self
             .child_path_env(user_paths.into_iter().chain(tool_paths))
             .managed_entries())
@@ -153,6 +171,68 @@ impl Toolset {
         Ok((env, env_remove, mise_keys))
     }
 
+    /// The environment a task of another monorepo project starts from: the process env with
+    /// this toolset's tool env and bin directories, the command wrappers `files` declare, and
+    /// the uv venv of the current directory when `task_dir` is inside that uv project.
+    /// Unlike `full_env_with_removals_and_keys`, nothing of the current project's config
+    /// (`[env]`, `_.path`, unsets) is in it: the task's own config hierarchy is resolved over
+    /// it, and `TaskBaseEnv::path` then puts that hierarchy's `_.path` entries around the
+    /// tool paths.
+    pub(crate) async fn task_base_env(
+        &self,
+        config: &Arc<Config>,
+        files: &crate::config::ConfigMap,
+        task_dir: &std::path::Path,
+    ) -> Result<TaskBaseEnv> {
+        let entries = self.env_from_tools(config).await;
+        let mut tool_paths = Vec::new();
+        let mut mise_env = EnvMap::new();
+        // the uv project is found from the current directory; it is the task's too only when
+        // the task's directory is inside it
+        if let Some(venv) = uv::uv_venv(config, self).await?
+            && let Some((uv_root, _)) = uv::uv_project(config)
+            && task_dir.starts_with(&uv_root)
+        {
+            tool_paths.push(venv.venv_path.clone());
+            mise_env.extend(venv.env.clone());
+        }
+        tool_paths.extend(
+            entries
+                .iter()
+                .filter(|(k, _, _)| k == "MISE_ADD_PATH")
+                .flat_map(|(_, v, _)| env::split_paths(v)),
+        );
+        let tool_env: EnvMap = entries
+            .into_iter()
+            .filter(|(k, _, _)| k != "MISE_ADD_PATH" && !k.starts_with("MISE_TOOL_OPTS__"))
+            .map(|(k, v, _)| (k, v))
+            .rev()
+            .collect();
+        // as in `env()`, the venv's variables win over the tools'
+        mise_env = tool_env.into_iter().chain(mise_env).collect();
+        self.prepend_packslip_manpaths(config, &mut mise_env)?;
+        tool_paths.extend(self.list_paths(config).await);
+        let wrappers = !crate::config::load_command_wrappers(
+            files,
+            self.versions
+                .values()
+                .flat_map(|versions| &versions.requests),
+        )?
+        .is_empty();
+        let mut base = TaskBaseEnv {
+            env: EnvMap::new(),
+            keys: BTreeSet::new(),
+            wrappers,
+            tool_paths,
+        };
+        mise_env.insert(PATH_KEY.to_string(), base.path(self, &[], &[]));
+        github::oauth::inject_token_env(&mut mise_env);
+        base.keys = mise_env.keys().cloned().collect();
+        base.env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
+        base.env.extend(mise_env);
+        Ok(base)
+    }
+
     /// Like full_env but skips `tools=true` env directives (load_post_env).
     /// Used for preinstall hooks where tool-dependent env vars aren't available yet,
     /// and for dependency_env where resolving tools=true modules on a partial toolset
@@ -164,6 +244,49 @@ impl Toolset {
         }
         env.extend(self.env_with_path_without_tools(config).await?);
         Ok(env)
+    }
+}
+
+/// What `Toolset::env_with_path_and_split` builds
+pub struct SplitEnv {
+    /// the mise env, with PATH
+    pub env: EnvMap,
+    /// the keys env directives unset
+    pub env_remove: BTreeSet<String>,
+    /// keys a `tools = true` directive leaves to the caller's value
+    pub caller_env_keys: BTreeSet<String>,
+    /// `_.path` and other config-provided directories
+    pub user_paths: Vec<PathBuf>,
+    /// tool bin directories
+    pub tool_paths: Vec<PathBuf>,
+    /// files whose changes invalidate this env
+    pub watch_files: Vec<PathBuf>,
+}
+
+/// What `Toolset::task_base_env` builds for a task of another monorepo project.
+pub(crate) struct TaskBaseEnv {
+    /// the process env with the toolset's env and PATH
+    pub(crate) env: EnvMap,
+    /// the keys mise set in `env`
+    pub(crate) keys: BTreeSet<String>,
+    /// the task's own config declares command wrappers
+    wrappers: bool,
+    /// the uv venv, `MISE_ADD_PATH` entries and tool bin directories, in PATH order
+    tool_paths: Vec<PathBuf>,
+}
+
+impl TaskBaseEnv {
+    /// The task's PATH, ordered as `Toolset::list_final_paths_split` orders the current
+    /// project's: the command wrappers, then the hierarchy's `_.path` entries, the tool paths,
+    /// its `position = "append"` entries, and the inherited PATH.
+    pub(crate) fn path(&self, ts: &Toolset, paths: &[PathBuf], append: &[PathBuf]) -> String {
+        let lead = self.wrappers.then(|| dirs::COMMAND_WRAPPERS.clone());
+        ts.child_path(
+            lead.into_iter()
+                .chain(paths.iter().cloned())
+                .chain(self.tool_paths.iter().cloned())
+                .chain(append.iter().cloned()),
+        )
     }
 }
 
@@ -287,8 +410,9 @@ impl Toolset {
                     "env_cache: not caching the environment: it has decrypted or redacted values \
                      (see env_cache_redacted) or a directive that is not cacheable"
                 );
-            } else if let Err(e) =
-                self.save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+            } else if let Err(e) = self
+                .save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+                .await
             {
                 debug!("env_cache: failed to save: {}", e);
             }
@@ -308,16 +432,7 @@ impl Toolset {
     /// Get environment with split paths (user_paths and tool_paths separate)
     /// This method uses the env cache when available and returns paths separately
     /// for proper handling in hook_env.
-    pub async fn env_with_path_and_split(
-        &self,
-        config: &Arc<Config>,
-    ) -> Result<(
-        EnvMap,
-        BTreeSet<String>,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-    )> {
+    pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
         if CachedEnv::is_enabled()
             && let Some(cached) = self.try_load_env_cache_full(config).await?
@@ -331,13 +446,14 @@ impl Toolset {
             }
             env.insert(PATH_KEY.to_string(), path_env.to_string());
             github::oauth::inject_token_env(&mut env);
-            return Ok((
+            return Ok(SplitEnv {
                 env,
-                cached.env_remove,
-                cached.user_paths,
-                cached.tool_paths,
-                cached.watch_files,
-            ));
+                env_remove: cached.env_remove,
+                caller_env_keys: cached.caller_env_keys,
+                user_paths: cached.user_paths,
+                tool_paths: cached.tool_paths,
+                watch_files: cached.watch_files,
+            });
         }
 
         // Compute fresh
@@ -360,8 +476,9 @@ impl Toolset {
                     "env_cache: not caching the environment: it has decrypted or redacted values \
                      (see env_cache_redacted) or a directive that is not cacheable"
                 );
-            } else if let Err(e) =
-                self.save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+            } else if let Err(e) = self
+                .save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
+                .await
             {
                 debug!("env_cache: failed to save: {}", e);
             }
@@ -371,13 +488,14 @@ impl Toolset {
         // ephemeral token is never persisted to disk.
         github::oauth::inject_token_env(&mut env);
 
-        Ok((
+        Ok(SplitEnv {
             env,
-            env_results.env_remove,
+            env_remove: env_results.env_remove,
+            caller_env_keys: env_results.caller_env_keys,
             user_paths,
             tool_paths,
-            env_results.watch_files,
-        ))
+            watch_files: env_results.watch_files,
+        })
     }
 
     /// Try to load environment from cache (returns full CachedEnv)
@@ -397,7 +515,7 @@ impl Toolset {
     }
 
     /// Save environment to cache with split paths
-    fn save_env_cache_split(
+    async fn save_env_cache_split(
         &self,
         config: &Arc<Config>,
         env: &EnvMap,
@@ -440,6 +558,17 @@ impl Toolset {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
+        // The non-tool env's caller keys count too: a `default` that yielded is not in
+        // `env`, and has to render once the caller drops its value.
+        let non_tool_results = config.env_results().await?;
+        let caller_values = caller_values(
+            env_without_path
+                .keys()
+                .chain(&env_results.caller_env_keys)
+                .chain(&non_tool_results.caller_env_keys),
+            &env::PRISTINE_ENV,
+        );
+
         let cached = CachedEnv {
             env: env_without_path,
             env_remove: env_results.env_remove.clone(),
@@ -447,6 +576,8 @@ impl Toolset {
             tool_paths: tool_paths.to_vec(),
             redactions: env_results.redactions.clone(),
             redaction_exclusions: env_results.redaction_exclusions.clone(),
+            caller_env_keys: env_results.caller_env_keys.clone(),
+            caller_values,
             created_at: now,
             watch_files,
             watch_file_mtimes,

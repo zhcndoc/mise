@@ -15,7 +15,7 @@ pub use builder::{ConfigScope, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
 use helpers::TVTuple;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use outdated_info::OutdatedInfo;
 pub use outdated_info::is_outdated_version;
@@ -35,7 +35,7 @@ use tokio::sync::OnceCell;
 pub use install_options::InstallOptions;
 pub use running::RunningProcess;
 pub use tool_deps::ensure_compatible_install_requests;
-pub use tool_request::ToolRequest;
+pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};
 pub(crate) use tool_request_set::configured_options_for_runtime_request;
 pub use tool_request_set::{
@@ -49,9 +49,11 @@ pub(crate) use tool_version_list::ToolVersionList;
 pub(crate) use tool_version_options::fill_registry_defaults;
 pub use tool_version_options::{
     CoreToolOptions, EPHEMERAL_OPT_KEYS, RawBackendOptions, ResolvedToolOptions, ToolOptionSource,
-    ToolOptions, ToolVersionOptions, parse_tool_options, redact_tool_options,
-    scalar_value_to_string, try_parse_tool_options,
+    ToolOptions, ToolVersionOptions, parse_toml_keeping_float_spelling, parse_tool_options,
+    redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
+pub use toolset_env::SplitEnv;
+pub(crate) use toolset_env::path_without_tools;
 
 mod builder;
 pub mod env_cache;
@@ -1241,10 +1243,22 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             Ok(requests) => {
                 crate::config::route_project_tool_aliases(config, &project, &cf, requests)
             }
-            Err(err) => {
-                crate::config::report_tracked_config_error(&path, &err);
-                continue;
-            }
+            // A template that cannot render here (a fragment's `vars` are not the ones of the
+            // directory prune runs in) must not hide the tools the file declares outright:
+            // they stay, and so does every installation of the tools whose version it is.
+            Err(err) => match cf.to_tool_request_set_skipping_templated() {
+                Ok(requests) => {
+                    crate::config::report_tracked_config_error(&path, &err);
+                    for short in cf.templated_tool_backends() {
+                        keep_every_installation(&short, &path, &mut needed);
+                    }
+                    crate::config::route_project_tool_aliases(config, &project, &cf, requests)
+                }
+                Err(_) => {
+                    crate::config::report_tracked_config_error(&path, &err);
+                    continue;
+                }
+            },
         };
         if templated {
             let current = crate::install_layout::snapshots::current(&path, &cf.source());
@@ -1261,7 +1275,13 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             }
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
-        crate::daemons::glue::load(&files)?.add_tool_requests(&mut requests)?;
+        // As with a tool version that no longer parses, daemons that no longer load,
+        // such as ones selecting a removed provider, are that project's problem.
+        if let Err(err) = crate::daemons::glue::load_among(&files, &config.config_files)
+            .and_then(|daemons| daemons.add_tool_requests(&mut requests))
+        {
+            crate::config::report_tracked_config_error(&path, &err);
+        }
         // Tools scoped to a task are still referenced by the config.
         let (task_requests, task_templated) =
             crate::config::task_tool_requests(config, &project, &cf, &mut workspace_graphs);
@@ -1275,7 +1295,65 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         ts.resolve_with_opts(config, &opts).await?;
         collect_needed_versions(config, &ts, offline, &path, &mut needed).await?;
     }
+    keep_daemon_provider_tools(config, offline, &mut needed).await?;
     Ok(needed)
+}
+
+/// A shared server in global `[daemon_providers]` runs a tool that is in no
+/// `[tools]` table, and the projects selecting the server don't request it either.
+async fn keep_daemon_provider_tools(
+    config: &Arc<Config>,
+    offline: bool,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let files: crate::config::ConfigMap = config
+        .config_files
+        .iter()
+        .filter(|(path, _)| crate::config::is_global_config(path))
+        .map(|(path, cf)| (path.clone(), cf.clone()))
+        .collect();
+    let names: IndexSet<String> = files
+        .values()
+        .flat_map(|cf| cf.daemon_providers().into_keys())
+        .collect();
+    let files = crate::daemons::glue::view_map(&files);
+    // One at a time, so an invalid provider doesn't leave the others unprotected.
+    for name in names {
+        let selected = std::iter::once(name.clone()).collect();
+        let result: Result<Vec<_>> = async {
+            let providers = crate::daemons::providers::load_selected(&files, Some(&selected))?;
+            let mut resolved = vec![];
+            for provider in providers.values() {
+                let daemon = provider.daemon()?;
+                if daemon.tool.is_none() {
+                    continue;
+                }
+                // The provider installs and starts its tool against its own
+                // configuration, so a project's aliases don't change which version it needs.
+                resolved.push((
+                    provider.source.clone(),
+                    crate::daemons::glue::resolve_provider_tool(&name, &provider.source, &daemon)
+                        .await?,
+                ));
+            }
+            Ok(resolved)
+        }
+        .await;
+        match result {
+            // Collecting is not isolated: an error here means the inventory is
+            // incomplete, and prune must not remove anything on that basis.
+            Ok(resolved) => {
+                for (source, (provider_config, ts)) in resolved {
+                    collect_needed_versions(&provider_config, &ts, offline, &source, needed)
+                        .await?;
+                }
+            }
+            Err(err) => crate::config::report_tracked_problem(&format!(
+                "error loading daemon provider {name}: {err:#}"
+            )),
+        }
+    }
+    Ok(())
 }
 
 /// Get all tool versions that are needed by tracked tool stub files.
@@ -1504,6 +1582,17 @@ pub async fn prunable_tools_with_sources(
                 .any(|key| needed.contains_key(key))
     });
 
+    // Safe mode left out a task file, so the tools its tasks name are missing from
+    // `needed`, and any candidate may be one of them.
+    if let Some(skipped) = crate::config::safe_mode_skipped_task_source()
+        && !to_delete.is_empty()
+    {
+        warn!(
+            "not pruning: safe mode (MISE_SAFE=1) skipped {skipped}, so the tools its tasks need are unknown"
+        );
+        to_delete.clear();
+    }
+
     // A process started before its version stopped being needed may still be
     // running from it. Removing the version would delete files from under it.
     if let Some(progress) = progress {
@@ -1617,6 +1706,82 @@ fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersio
                 .insert(source.to_path_buf());
         }
     }
+    if ba.backend_type() == crate::backend::backend_type::BackendType::Pipx
+        && let Err(err) = keep_environment_pythons(&ba, source, needed)
+    {
+        // The environments stay, but which Python they run on is unknown, so
+        // keep every Python rather than risk removing the one in use.
+        warn!("{err:#}; keeping every Python installation");
+        keep_every_installation("python", source, needed);
+    }
+}
+
+/// Keep the Pythons that every environment of a `pipx:`/`pypi:` tool depends on:
+/// the one its receipt names and the ones its virtualenv links lead to now.
+/// `keep_every_installation` keeps the environments but never reaches
+/// `keep_uv_python_variants`.
+fn keep_environment_pythons(
+    ba: &BackendArg,
+    source: &Path,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let python_ba = BackendArg::from("python");
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let python_roots = [
+        python_ba.installs_path().to_path_buf(),
+        system_installs.join(python_ba.tool_dir_name()),
+    ];
+    let mut dirs: Vec<_> = crate::install_layout::resolver::installs_of(ba)
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect();
+    // The default layout stores environments under `<tool>/<version>`, which
+    // `installs_of` does not enumerate. The listing names one copy of a version
+    // installed both for the user and for the system, so read each directory.
+    if let Some(backend) = backend::get(ba) {
+        let roots = [
+            ba.installs_path().to_path_buf(),
+            system_installs.join(ba.tool_dir_name()),
+        ];
+        dirs.extend(
+            backend
+                .list_installed_versions()
+                .into_iter()
+                .flat_map(|version| roots.iter().map(move |root| root.join(&version))),
+        );
+    }
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        match receipt_python_key(&dir, &python_ba, &python_roots)? {
+            // Without a `python` selector the receipt can name a mise Python
+            // under any identity. An interpreter from outside mise leaves no
+            // mise runtime to keep.
+            ReceiptRuntime::Python(key)
+            | ReceiptRuntime::Other {
+                installed: Some(key),
+                ..
+            } => {
+                needed.entry(key).or_default().insert(source.to_path_buf());
+            }
+            ReceiptRuntime::None
+            | ReceiptRuntime::Other {
+                installed: None, ..
+            } => {}
+        }
+        // A later patch release moves the minor version link a virtualenv goes
+        // through, away from the Python the receipt recorded.
+        let identity_installs = crate::install_layout::resolver::installs_of(&python_ba);
+        for python in crate::backend::pipx::venv_interpreters(&dir)? {
+            if let Some(install) =
+                receipt_python_containing(&python, &identity_installs, &python_roots)
+            {
+                let key = receipt_install_key(install, &python_ba, &python)?;
+                needed.entry(key).or_default().insert(source.to_path_buf());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `ba` is one of the tools named in `prune.exclude`.
@@ -1704,75 +1869,28 @@ fn keep_uv_python_variants(
         variant_dirs.sort();
         variant_dirs.dedup();
         for dir in variant_dirs {
-            let receipt = dir.join(".mise-uv/python.json");
-            let contents = match crate::file::read_to_string(&receipt) {
-                Ok(contents) => contents,
-                // Older non-selector variants have no interpreter receipt and do
-                // not own a private runtime.
-                Err(err)
-                    if err
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    continue;
+            match receipt_python_key(&dir, &python_ba, &python_roots)? {
+                ReceiptRuntime::Python(key) => {
+                    needed.entry(key).or_default().insert(source.to_path_buf());
                 }
-                Err(err) => {
-                    return Err(err).wrap_err_with(|| {
-                        format!(
-                            "cannot safely prune: failed to read Python receipt {}",
-                            receipt.display()
-                        )
-                    });
+                ReceiptRuntime::None => {}
+                ReceiptRuntime::Other { receipt, .. } => {
+                    // An administrator may have built the system copy with an
+                    // interpreter from outside mise, under a config other than
+                    // this user's; it owns no mise runtime to keep. In the user's
+                    // own directory a selector records a mise Python, so
+                    // anything else means the receipt cannot be trusted.
+                    if crate::env::install_path_category(&dir)
+                        == crate::env::InstallPathCategory::System
+                    {
+                        continue;
+                    }
+                    bail!(
+                        "cannot safely prune: Python receipt {} does not name a mise core Python runtime",
+                        receipt.display()
+                    );
                 }
-            };
-            let Some((python, version)) = selected_python_receipt(&contents, &receipt)? else {
-                // An administrator may have built the system copy with an
-                // interpreter from outside mise, under a config other than this
-                // user's; it owns no mise runtime to keep. In the user's own
-                // directory a selector records a mise Python, so anything else
-                // means the receipt cannot be trusted.
-                if crate::env::install_path_category(&dir)
-                    == crate::env::InstallPathCategory::System
-                {
-                    continue;
-                }
-                bail!(
-                    "cannot safely prune: Python receipt {} does not name a mise core Python runtime",
-                    receipt.display()
-                );
-            };
-            let identity_installs = crate::install_layout::resolver::installs_of(&python_ba);
-            match receipt_python_install(&python, &version, &identity_installs, &python_roots) {
-                Some(ReceiptPython::Identity(python_dir)) => {
-                    let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&python_dir)
-                    else {
-                        bail!(
-                            "cannot safely prune: Python receipt {} points to an unkeyable identity installation {}",
-                            receipt.display(),
-                            python_dir.display()
-                        );
-                    };
-                    needed
-                        .entry((String::new(), dir_name))
-                        .or_default()
-                        .insert(source.to_path_buf());
-                    continue;
-                }
-                Some(ReceiptPython::Legacy(name)) => {
-                    needed
-                        .entry((python_ba.short.to_string(), name))
-                        .or_default()
-                        .insert(source.to_path_buf());
-                    continue;
-                }
-                None => {}
             }
-
-            bail!(
-                "cannot safely prune: Python receipt {} points to an unknown mise Python installation {}",
-                receipt.display(),
-                python.display()
-            );
         }
     }
     for (name, dir) in crate::install_layout::resolver::installs_of(tv.ba()) {
@@ -1786,6 +1904,119 @@ fn keep_uv_python_variants(
         }
     }
     Ok(())
+}
+
+/// What the Python receipt of a `pipx:`/`pypi:` environment names.
+enum ReceiptRuntime {
+    /// The environment has no receipt, so it owns no private runtime.
+    None,
+    /// The receipt does not identify a mise core Python. Its interpreter may
+    /// still sit in a mise Python installation, whose key is `installed`.
+    Other {
+        receipt: PathBuf,
+        installed: Option<(String, String)>,
+    },
+    /// The key of the mise Python installation the receipt names.
+    Python((String, String)),
+}
+
+/// Map the Python receipt of the environment in `dir` to the key of the
+/// installation that keeps its interpreter, as `needed` names it. A receipt that
+/// cannot be read or mapped is an error rather than a guess.
+fn receipt_python_key(
+    dir: &Path,
+    python_ba: &BackendArg,
+    python_roots: &[PathBuf],
+) -> Result<ReceiptRuntime> {
+    let receipt = dir.join(".mise-uv/python.json");
+    let contents = match crate::file::read_to_string(&receipt) {
+        Ok(contents) => contents,
+        // Older non-selector variants have no interpreter receipt and do not own
+        // a private runtime.
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(ReceiptRuntime::None);
+        }
+        Err(err) => {
+            return Err(err).wrap_err_with(|| {
+                format!(
+                    "cannot safely prune: failed to read Python receipt {}",
+                    receipt.display()
+                )
+            });
+        }
+    };
+    let (python, version) = selected_python_receipt(&contents, &receipt)?;
+    let identity_installs = crate::install_layout::resolver::installs_of(python_ba);
+    let key = |install| receipt_install_key(install, python_ba, &receipt);
+    let Some(version) = version else {
+        let installed = receipt_python_containing(&python, &identity_installs, python_roots)
+            .map(key)
+            .transpose()?;
+        return Ok(ReceiptRuntime::Other { receipt, installed });
+    };
+    let Some(install) = receipt_python_install(&python, &version, &identity_installs, python_roots)
+    else {
+        bail!(
+            "cannot safely prune: Python receipt {} points to an unknown mise Python installation {}",
+            receipt.display(),
+            python.display()
+        );
+    };
+    Ok(ReceiptRuntime::Python(key(install)?))
+}
+
+/// The `needed` key of the Python installation that `from`, a receipt or a
+/// virtualenv interpreter, maps to.
+fn receipt_install_key(
+    install: ReceiptPython,
+    python_ba: &BackendArg,
+    from: &Path,
+) -> Result<(String, String)> {
+    match install {
+        ReceiptPython::Identity(python_dir) => {
+            let Some(dir_name) = crate::install_layout::resolver::dir_name_of(&python_dir) else {
+                bail!(
+                    "cannot safely prune: {} points to an unkeyable identity installation {}",
+                    from.display(),
+                    python_dir.display()
+                );
+            };
+            Ok((String::new(), dir_name))
+        }
+        ReceiptPython::Legacy(name) => Ok((python_ba.short.to_string(), name)),
+    }
+}
+
+/// The mise installation holding a receipt's interpreter, for a receipt that
+/// records no version. The interpreter may itself be a link into one, as in a
+/// virtualenv, so its fully resolved path is tried too.
+fn receipt_python_containing(
+    python: &Path,
+    identity_installs: &[(String, PathBuf)],
+    legacy_roots: &[PathBuf],
+) -> Option<ReceiptPython> {
+    [
+        Some(resolve_receipt_python(python)),
+        python.canonicalize().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|resolved| {
+        identity_installs
+            .iter()
+            .find(|(_, dir)| receipt_python_in_dir(python, &resolved, dir))
+            .map(|(_, dir)| ReceiptPython::Identity(dir.clone()))
+            .or_else(|| {
+                legacy_roots
+                    .iter()
+                    .find_map(|root| receipt_legacy_install_name(&resolved, root))
+                    .map(ReceiptPython::Legacy)
+            })
+    })
 }
 
 /// Whether a receipt's interpreter lives in `dir`. A path that only matches once the
@@ -1916,9 +2147,9 @@ fn keep_bound_node(tv: &ToolVersion, source: &Path, needed: &mut NeededVersions)
     Ok(())
 }
 
-/// The interpreter and version a receipt records, or `None` for one that names
-/// an interpreter from outside mise.
-fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<Option<(PathBuf, String)>> {
+/// The interpreter a receipt records, with its version when the receipt
+/// identifies a mise core Python.
+fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<(PathBuf, Option<String>)> {
     let (python, identity) =
         serde_json::from_str::<(PathBuf, String)>(contents).wrap_err_with(|| {
             format!(
@@ -1930,9 +2161,9 @@ fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<Option<(Pat
     let (Some("core"), Some("python"), Some(version), Some(_runtime_identity)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Ok(None);
+        return Ok((python, None));
     };
-    Ok(Some((python, version.to_string())))
+    Ok((python, Some(version.to_string())))
 }
 
 /// What a rolling `latest` points at on its remote, asked once per source for
@@ -2093,13 +2324,12 @@ mod tests {
             r#"["/data/installs/python/3.11.9/bin/python","core:python:3.11.9:old-runtime"]"#,
             receipt,
         )
-        .unwrap()
         .unwrap();
         assert_eq!(
             python,
             PathBuf::from("/data/installs/python/3.11.9/bin/python")
         );
-        assert_eq!(version, "3.11.9");
+        assert_eq!(version.as_deref(), Some("3.11.9"));
     }
 
     #[test]
@@ -2110,12 +2340,12 @@ mod tests {
 
         // The caller decides: a foreign interpreter is expected in a system copy
         // and fails closed in the user's own directory.
-        let foreign_runtime = selected_python_receipt(
+        let (_, foreign_version) = selected_python_receipt(
             r#"["/usr/bin/python3","system:python:3.12:system"]"#,
             receipt,
         )
         .unwrap();
-        assert_eq!(foreign_runtime, None);
+        assert_eq!(foreign_version, None);
     }
 
     #[cfg(unix)]

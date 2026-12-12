@@ -87,7 +87,12 @@ impl FnoxSource {
         config_env: Option<SourceConfigEnv>,
     ) -> Result<Self> {
         let declared_in = &selected.declared_in[0];
-        let (mut tool_env, mut removals) = ts.env_with_path_and_removals(config).await?;
+        // a monorepo task's source starts from that task's base env, not the current project's
+        let base = config_env.as_ref().and_then(|c| c.base.clone());
+        let (mut tool_env, mut removals) = match base {
+            Some(base) => (base, std::collections::BTreeSet::new()),
+            None => ts.env_with_path_and_removals(config).await?,
+        };
         let extra_paths = apply_config_env(&mut tool_env, &mut removals, config_env);
         let env = source_env(env::PRISTINE_ENV.clone(), tool_env, &removals, &extra_paths);
         let Some(bin) = find_binary_in(config, ts, source_path(&env)).await else {
@@ -705,6 +710,7 @@ fn catalog(doc: wire::DescribeDocument, home: &Path) -> Catalog {
             .collect(),
         tool_version: strip_control(&doc.fnox_version),
         cache: doc.daemon_enabled,
+        cache_socket: doc.daemon_socket,
     }
 }
 
@@ -811,6 +817,23 @@ mod tests {
         let unknown = &c.entries[&SecretName::new("NEW_MODE").unwrap()];
         assert_eq!(unknown.mode, Some(InjectMode::Never));
         assert!(!unknown.injectable);
+    }
+
+    #[test]
+    fn the_daemon_address_is_read_when_fnox_reports_one() {
+        let socket = |doc: &str| {
+            interpret(true, "exit status: 0", doc.as_bytes(), Path::new("/p"))
+                .ok()
+                .unwrap()
+                .cache_socket
+        };
+        assert_eq!(socket(DOC), None);
+        assert_eq!(
+            socket(
+                r#"{"schema":1,"daemon_enabled":true,"daemon_socket":"/run/fnox/a-fnoxd.sock"}"#
+            ),
+            Some(PathBuf::from("/run/fnox/a-fnoxd.sock"))
+        );
     }
 
     #[test]
@@ -1299,6 +1322,7 @@ mod tests {
         let mut tool_env = EnvMap::from([("ROOT".into(), "1".into()), ("GONE".into(), "1".into())]);
         let mut removals = BTreeSet::from(["AWS_PROFILE".to_string()]);
         let sub = SourceConfigEnv {
+            base: None,
             values: EnvMap::from([("AWS_PROFILE".into(), "staging".into())]),
             unset: BTreeSet::from(["GONE".to_string()]),
             paths: vec![PathBuf::from("/sub/bin")],

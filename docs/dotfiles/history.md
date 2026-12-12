@@ -87,6 +87,30 @@ mise dot save --description "before changing my theme"
 
 `mise bootstrap`、`mise dot apply` 和 `mise dot rollback` 等会更改跟踪文件的命令，会在操作前后各保存一个检查点；详见[操作检查点](/dotfiles/reference.html#operation-checkpoints)。
 
+### 主目录移动后 {#rehome}
+
+历史记录会使用相对于主目录的路径保存 `~` 下的文件，因此可以迁移到主目录位于其他位置的机器。在同一台机器上，设置或更改 [`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home) 可能改变 `~`。从旧主目录保存的文件尚不在新主目录中，直接从新位置保存会将它们记录为已删除。因此移动后，只要历史记录中还有在旧 `~` 下保存的文件，就会拒绝保存：`mise dot save`、监视器，以及 `mise dot rollback` 和 `mise dot pull` 在执行前创建检查点时，都会报错，并指出文件和两个主目录。
+
+`mise dot status` 会显示相同的消息并建议使用 `--rehome`。将文件复制到新主目录，再使用 `--rehome` 保存一次，将该位置下 `~` 内的所有文件纳入记录：
+
+```sh
+mise dot save --rehome
+```
+
+如果旧主目录中保存的某个文件不在新主目录中，`--rehome` 会拒绝运行，因为保存会将它记录为已删除；请复制该文件后再运行。如果无法从新主目录读取 `~` 下的所有文件，也会拒绝运行，例如文件不可读、受跟踪目录扫描到 100,000 个文件或 1 GiB 时停止，或无法再保存一个已记录的文件（超过 16 MiB 或已非普通文件），这些情况都会让历史记录保留从旧主目录保存的版本。请让文件重新可读或可保存，或排除无须保存的内容后再运行。
+
+之后保存时会读取新主目录。如果将 `MISE_TILDE_HOME` 改回原值，则会恢复从旧主目录保存。
+
+`--rehome` 会记录运行时所选配置档案中的文件。未选中的档案仍保留从旧主目录保存的内容。不选中它时可以继续保存；要保存它，须先在选中它的情况下运行 `--rehome`，例如 `mise -E work dot save --rehome`。
+
+监视器在启动时读取 `MISE_TILDE_HOME`，而服务不会继承你的 Shell 变量。请在服务的 `environment` 中设为同一值，再运行 `mise bootstrap services apply` 以带上该值重启监视器；在前台运行的监视器需要从拥有该变量的 Shell 重启：
+
+```toml
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+environment = { MISE_TILDE_HOME = 'C:\msys64\home\me' }
+```
+
 ## 自动保存 {#automatic-saves}
 
 watcher 是后台服务，会保存跟踪文件的更改，包括由编辑器、应用程序或其他命令所做的编辑。将它添加到全局配置：

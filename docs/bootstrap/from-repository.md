@@ -162,3 +162,7 @@ mise bootstrap --update
 
 To adopt a repository on another machine over SSH, see
 [Remote hosts](/bootstrap/remote.html#private-configuration-repositories).
+
+## 让主机保持最新 {#keep-a-host-up-to-date}
+
+`--from --update` 只在有人运行它时应用新提交。如果主机需要自行跟进仓库（例如 CI 运行器），可使用[拉取模式](/bootstrap/pull.html)：一个 root 服务会定时拉取仓库，仅应用由你允许的 SSH 密钥签名的提交。

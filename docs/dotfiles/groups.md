@@ -30,7 +30,7 @@ mise 遍历组的源目录，将每个文件部署到目标目录下相同的相
 | Key          | Default        | Meaning                                                                                                                                                                           |
 | ------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `root` | 组名 | 要部署的目录树。相对路径以 `dotfiles.root` 为基准。 |
-| `target`     | `~`            | The directory the tree deploys into.                                                                                                                                              |
+| `target` | `~` | 部署目录树的目标目录。此值是模板，见[目标路径模板](#group-target-templates)。 |
 | `mode`       | `symlink-each` | `symlink-each` links each file, `copy` copies each file, and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`.               |
 | `exclude`    |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                      |
 | `dot_prefix` | `false`        | Deploy `dot-<name>` names as `.<name>`, as described in [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                |
@@ -42,6 +42,18 @@ mise 遍历组的源目录，将每个文件部署到目标目录下相同的相
 A group with `mode = "symlink"` and an `entries` table is invalid: mise warns
 and ignores the whole group. With `symlink`, mise also ignores `dot_prefix`
 and `manifest`.
+
+### 目标路径模板 {#group-target-templates}
+
+组的 `target` 是一个模板，其渲染方式与[变体的目标](/dotfiles/managed.html#platform-specific-destinations)相同，因此可根据机器的环境决定组的部署目录：
+
+```toml
+[dotfile_groups.home]
+root = "home"
+target = "{{ env.HOME }}"
+```
+
+模板可使用各配置文件共有的上下文（`env`、`xdg_config_home`、`config_root` 等），不支持 `exec()` 或 `vars`。它必须渲染为绝对路径或以 `~/` 开头的路径；否则 mise 会发出警告并忽略整组。条目的键不会渲染，因此使用模板目标的条目以其完整路径为键。
 
 ## Group entries {#group-entries}
 

@@ -7,7 +7,7 @@ socialDescription: "设置 GitHub、GitLab 和 Forgejo 令牌，以访问私有�
 
 mise 会通过 [mise-versions](https://mise-versions.jdx.dev) 读取公开的 GitHub 发行版元数据，因此大多数安装不需要令牌。以下情况需要设置令牌：mise 直接调用代码托管服务的 API，例如访问私有仓库、GitHub Enterprise、自托管的 GitLab 和 Forgejo 主机，或 GitHub 匿名请求达到速率限制并返回 `403 Forbidden`。
 
-当 mise-versions 无法响应（例如超时、连接中断，或返回 `429`、`5xx`）时，mise 也会直接调用 GitHub API；[`use_versions_host`](/configuration/settings.html#use_versions_host) 为 `false` 时也一样。没有令牌时，这些调用会共享 GitHub 较低的[匿名速率限制](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。
+mise-versions 未能响应（超时、断开连接，或返回 `429` 或 `5xx`；除 `429` 外会先重试一次），或 [`use_versions_host`](/configuration/settings.html#use_versions_host) 为 `false` 时，mise 也会直接调用 GitHub API。没有令牌时，这些调用共用 GitHub 较低的[匿名速率限制](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。
 
 ## 设置令牌
 

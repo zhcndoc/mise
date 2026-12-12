@@ -8,8 +8,9 @@ use crate::backend::static_helpers::{
     apply_rename_exe, bin_name_for_download, clean_binary_name, ensure_plain_bin_name,
     ensure_safe_relative_bin_path, eval_checksum_expr, fetch_checksum_from_file_with_headers,
     fetch_checksum_from_shasums_with_headers, get_filename_from_url, lookup_value_with_fallback,
-    pinned_checksum, rename_binary_name, render_bin_path, resolve_lock_url, shasums_has_entries,
-    template_string, template_string_for_target, template_string_strict, verify_artifact,
+    pinned_checksum, platform_download, rename_binary_name, render_bin_path, resolve_lock_url,
+    shasums_has_entries, template_string, template_string_for_target, template_string_strict,
+    verify_artifact,
 };
 use crate::backend::version_list;
 use crate::backend::{MISE_BINS_DIR, runtime_path_for_install_path};
@@ -165,6 +166,13 @@ struct HttpOptions<'a> {
     literal: ToolVersionOptions,
 }
 
+/// The options a download is checked against: a pinned `checksum`, or a `checksum_url` to read
+/// the publisher's checksum from. `checksum_expr` only picks a checksum out of the file at
+/// `checksum_url`, so it is no checksum on its own. Each one is read at the top level and per
+/// platform (`HttpOptions::checksum`, `HttpOptions::checksum_url_for_target`). See
+/// [`crate::backend::options::checksum_sources`].
+pub(crate) const CHECKSUM_SOURCES: [&str; 2] = ["checksum", "checksum_url"];
+
 impl<'a> HttpOptions<'a> {
     fn new(raw: &'a ToolVersionOptions) -> Self {
         Self {
@@ -182,7 +190,7 @@ impl<'a> HttpOptions<'a> {
     }
 
     fn url(&self) -> Option<String> {
-        self.values.platform_string("url")
+        platform_download(self.raw()).url
     }
 
     fn checksum(&self) -> Option<String> {
@@ -197,8 +205,10 @@ impl<'a> HttpOptions<'a> {
         self.plain().platform_string("strip_components")
     }
 
+    /// The `bin` named with the [`Self::url`] downloaded (see [`platform_download`]), as written.
+    /// The literal copy has the same keys, so it picks the same platform entry as the `url`.
     fn bin(&self) -> Option<String> {
-        self.plain().platform_string("bin")
+        platform_download(&self.literal).bin
     }
 
     fn rename_exe(&self) -> Option<String> {
@@ -1232,10 +1242,11 @@ impl HttpBackend {
     // -------------------------------------------------------------------------
 
     /// Refuses, in safe mode, to evaluate the expression option `key` of a tool that
-    /// project config declares. Nothing limits the memory or time an expression takes
+    /// project config requests. Nothing limits the memory or time an expression takes
     /// (`0..40000000` alone is an array of that many values), and safe mode loads project
     /// config nobody reviewed. The registry's own expression for the tool still runs, and
-    /// so does every expression of a tool that only global or system config declares.
+    /// so does every expression of a tool that only global or system config declares, or
+    /// that the user named only on the command line or in their environment.
     fn ensure_safe_expr(&self, key: &str, expr: &str) -> Result<()> {
         if Settings::safe_mode()
             && crate::config::is_safe_mode_project_tool(&self.ba)

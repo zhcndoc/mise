@@ -11,7 +11,18 @@ description: "管理 Dock、Finder 和键盘等 macOS 用户偏好"
 
 管理 Dock、Finder 和键盘等 macOS 用户偏好设置。
 
-应用 `[bootstrap.settings.macos]`，包括其 `defaults`、`dock`、`finder`、`keyboard`、`trackpad` 和 `login_items` 表，以及 `[[bootstrap.settings.macos.defaults_entries]]` 表数组。偏好设置的写入方式与 `defaults write` 相同。mise 不会重启应用；Dock、Finder 等应用只有在重新启动后才会显示更改。其他 `[bootstrap.settings.<plugin>]` 配置由 bootstrap 设置插件通过 `mise bootstrap settings` 应用。
+Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
+`keyboard`, `trackpad`, and `login_items` tables, and its
+`[[bootstrap.settings.macos.defaults_entries]]` array of tables.
+Preferences are written the way `defaults write` writes them. mise does not
+restart apps: Dock, Finder, and some others show a change only after they
+relaunch. It also sets `[bootstrap.settings.macos.power]` with `pmset` and
+`scope = "system"` preferences in /Library/Preferences, both with sudo,
+turns Spotlight indexing on or off, as `[bootstrap.settings.macos.spotlight]`
+declares, with `sudo mdutil -a`, for the volumes mounted when it runs that
+Spotlight can index, and fails when a `[bootstrap.settings.macos.expect]`
+check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
+bootstrap settings plugins through `mise bootstrap settings`.
 
 ## 标志
 - **`-h --help`** — 打印帮助

@@ -67,6 +67,36 @@ fn simplify_verbatim_unc(shown: String) -> String {
     shown
 }
 
+/// What follows `base` in `path`, compared as the file system does: on Windows, without regard
+/// to case, and with `\\?\C:\…` read as `C:\…`. `Some("")` when `path` is `base` itself.
+///
+/// Both sides are compared as written, so a directory named in a different case than the file
+/// system spells it, or than `MISE_TILDE_HOME` spells it, is still the same directory.
+/// Off Windows this is `Path::strip_prefix`.
+pub fn strip_prefix_fs(path: &Path, base: &Path) -> Option<PathBuf> {
+    let path = dunce::simplified(path);
+    let base = dunce::simplified(base);
+    let mut components = path.components();
+    for expected in base.components() {
+        let actual = components.next()?;
+        if actual != expected && !(cfg!(windows) && same_name_ignoring_case(actual, expected)) {
+            return None;
+        }
+    }
+    Some(components.as_path().to_path_buf())
+}
+
+/// [`strip_prefix_fs`] against the `~` directory: the part of `path` under `~`.
+pub fn strip_tilde_home(path: &Path) -> Option<PathBuf> {
+    strip_prefix_fs(path, &dirs::TILDE_HOME)
+}
+
+/// Ordinal, as Windows compares file names: a Unicode case mapping such as the Kelvin sign to
+/// `k` does not make two names the same.
+fn same_name_ignoring_case(a: Component<'_>, b: Component<'_>) -> bool {
+    crate::file::same_path_ignoring_case(Path::new(a.as_os_str()), Path::new(b.as_os_str()))
+}
+
 pub trait PathExt {
     /// replaces $HOME with "~", and drops a Windows extended-length prefix
     fn display_user(&self) -> String;
@@ -93,7 +123,7 @@ impl PathExt for Path {
     /// rather than merely shown.
     fn display_user(&self) -> String {
         let path = dunce::simplified(self);
-        let home = dirs::HOME.to_string_lossy();
+        let home = dirs::TILDE_HOME.to_string_lossy();
         let home_str: &str = home.as_ref();
         let shown = match cfg!(unix) && path.starts_with(home_str) && home != "/" {
             true => path.to_string_lossy().replacen(home_str, "~", 1),
@@ -250,15 +280,18 @@ pub fn inject_powershell_no_profile(shell: &mut Vec<String>) {
 /// #9355.
 ///
 /// `script` is emitted exactly as written (it carries the user's own quoting).
-/// Forwarded `args` are separate argv values, so each is MSVCRT-quoted *inside*
-/// the outer pair (cmd passes those inner quotes through untouched) — preserving
-/// the spaces-in-forwarded-args fix from #6744 instead of splitting them.
+/// Forwarded `args` are separate argv values, so each is escaped with
+/// [`escape_arg_for_cmd_line`] *inside* the outer pair: the child still sees one
+/// argument per value (the spaces-in-forwarded-args fix from #6744), and cmd
+/// reads none of it as syntax. Quoting alone is not enough, because cmd ignores
+/// the `\"` that MSVCRT quoting writes for an inner quote, so that quote would
+/// end cmd's quoting and a following `&` would start another command.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn cmd_verbatim_args(shell_flags: &[String], script: &str, args: &[String]) -> Vec<String> {
     let mut body = join_cmd_script_lines(script);
     for arg in args {
         body.push(' ');
-        body.push_str(&quote_arg_for_cmd_body(arg));
+        body.push_str(&escape_arg_for_cmd_line(arg));
     }
     let mut out: Vec<String> = Vec::with_capacity(shell_flags.len() + 2);
     if !shell_flags.iter().any(|f| f.eq_ignore_ascii_case("/s")) {
@@ -267,6 +300,41 @@ pub fn cmd_verbatim_args(shell_flags: &[String], script: &str, args: &[String]) 
     out.extend(shell_flags.iter().cloned());
     out.push(format!("\"{body}\""));
     out
+}
+
+/// `verbatim`, the arguments [`cmd_verbatim_args`] built for `script` and the real forwarded
+/// args, with its command rebuilt from `redacted` instead: what to show for that command line.
+/// Escaping changes a value's text (`%` becomes `^%`), so redacting the escaped line would miss
+/// a secret that the redactor finds in the value itself.
+pub fn cmd_verbatim_display_args(
+    verbatim: &[String],
+    script: &str,
+    redacted: &[String],
+) -> Vec<String> {
+    let mut display = verbatim.to_vec();
+    if let (Some(last), Some(body)) = (
+        display.last_mut(),
+        cmd_verbatim_args(&[], script, redacted).pop(),
+    ) {
+        *last = body;
+    }
+    display
+}
+
+/// The first of `args` that cmd cannot be trusted to pass through when they are appended to
+/// `script`: one with a `"` or `%`, when `script` has a pipe.
+///
+/// cmd parses a pipe side once more in a child cmd when it is an internal command or a
+/// parenthesized block, but starts an external program directly, so the `^` escapes those two
+/// characters need depend on what the task runs. Quoting alone protects every other value either
+/// way.
+pub fn cmd_arg_unsafe_in_pipe<'a>(script: &str, args: &'a [String]) -> Option<&'a str> {
+    if !has_pipe(&join_cmd_script_lines(script)) {
+        return None;
+    }
+    args.iter()
+        .map(String::as_str)
+        .find(|arg| arg.contains(['"', '%']))
 }
 
 /// Collapse a multi-line script into the one line `cmd /c` can run.
@@ -368,10 +436,36 @@ fn last_cmd_segment(line: &str) -> &str {
     line[start..].trim()
 }
 
+/// Whether `line` has a pipe: a single `|` that is neither inside double quotes nor escaped with
+/// `^`. Where the pipe is does not matter. Telling whether appended text lands on a side of it
+/// would mean knowing which `(` opens a block (cmd opens one only where a command starts, so
+/// `echo(` and `findstr x)` are text), and guessing wrong would let an argument through, so any
+/// pipe counts.
+fn has_pipe(line: &str) -> bool {
+    let mut in_quotes = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            _ if in_quotes => {}
+            '^' => {
+                chars.next();
+            }
+            '|' => match chars.next() {
+                Some('|') => {}
+                _ => return true,
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 /// MSVCRT/`CommandLineToArgvW`-style quoting for a single argument, matching the
-/// rules `std::process::Command` uses on Windows. Used for forwarded args placed
-/// inside [`cmd_verbatim_args`]' outer quote pair so the *child program* (parsed
-/// by the C runtime) sees each as one argument. Quotes when needed: empty, or
+/// rules `std::process::Command` uses on Windows, so the *child program* (parsed
+/// by the C runtime) sees the value as one argument. It does not protect a value
+/// with a `"` or `%` from cmd itself: [`escape_arg_for_cmd_line`] builds on it to
+/// do that. Quotes when needed: empty, or
 /// containing whitespace, `"`, or a cmd.exe metacharacter (`& | < > ( ) ^`).
 /// The metacharacters matter because, after `cmd /s /c` strips the single outer
 /// quote pair, an unquoted `a&b` would be parsed by cmd as shell syntax rather

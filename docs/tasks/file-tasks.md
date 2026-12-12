@@ -110,18 +110,18 @@ cargo build
 
 `extends` 用于指定[任务模板](/tasks/templates.html)，这样多个文件任务就能共享同一组工具、环境变量和参数：
 
-~~~toml [mise.toml]
+```toml [mise.toml]
 [task_templates.rust]
 tools = { rust = "1.90" }
 env = { RUST_BACKTRACE = "1" }
-~~~
+```
 
-~~~bash [mise-tasks/build]
+```bash [mise-tasks/build]
 #!/usr/bin/env bash
 #MISE extends="rust"
-#MISE description="构建 CLI"
+#MISE description="Build the CLI"
 cargo build
-~~~
+```
 
 脚本本身就是任务命令，因此文件任务会忽略模板中的 `run`。其他设置均按照模板的[合并规则](/tasks/templates.html#merge-semantics)继承。
 
@@ -237,6 +237,8 @@ cargo build --profile "${usage_profile?}" --target "${usage_target?}"
 启用 mise 的 [shell 补全](/shell-setup.html)后，输入 `mise run build --profile <Tab>` 会显示 `dev` 和 `release`，输入 `mise run build --user <Tab>` 会显示 `mycli users` 的输出。无需单独使用 `usage` CLI。运行 `mise run build --help` 可查看任务帮助信息；[`mise generate task-docs`](/cli/generate/task-docs.html) 则会根据同一规范生成 Markdown 文档。
 
 mise 自身的选项应放在任务名称之前，例如 `mise run --dry-run build --profile release x86_64-unknown-linux-gnu`。任务名称之后的所有内容都会传给任务。
+
+将所有 `#USAGE` 行放在同一个块中。块在第一行既非 `#USAGE`、非 `#MISE`、也非 `#` 等空注释时结束，例如遇到空行、其他注释或代码。mise 会忽略其后的 `#USAGE` 行，并发出警告指出该行。带子命令的任务应将所有子命令都声明在该块中，放在处理它们的函数之前。
 
 [任务参数](/tasks/task-arguments.html)一节介绍规范语法、[在 Bash 中读取参数值](/tasks/task-arguments.html#bash-variable-expansion)以及[从环境变量读取参数](/tasks/task-arguments.html#environment-variable-backing)。
 

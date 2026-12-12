@@ -37,7 +37,7 @@ Issues 或 Discussions 中的常规缺陷报告只受理实际使用 mise 时遇
 - mise 版本不低于 `mise.toml` 中的 `min_version`。
 - Git 和 C 工具链。
 - clang 和 libclang。`mise run build` 会使用 `--all-features` 构建，并通过 bindgen 生成 `aws-lc-sys` 绑定。
-- Linux 和 macOS 需要 OpenSSL 及其头文件；Linux 还需要 `pkg-config`。`--all-features` 也会启用可选的 `openssl` 依赖，并链接系统 OpenSSL。
+- 在 Linux 上，需要 OpenSSL 及其头文件，以及 `pkg-config`。默认的 `native-tls` 功能链接系统 OpenSSL；macOS 无需这些依赖。
 - 运行 E2E 测试需要 Bash；测试用到的 zsh、fish、python3 和 jq 也需安装。
 
 在 Debian 和 Ubuntu 上：
@@ -46,7 +46,7 @@ Issues 或 Discussions 中的常规缺陷报告只受理实际使用 mise 时遇
 sudo apt-get install -y build-essential pkg-config libssl-dev clang libclang-dev
 ```
 
-在 macOS 上，使用 `xcode-select --install` 安装 Xcode Command Line Tools，并使用 `brew install openssl@3` 安装 OpenSSL。在 Windows 上，`mise run build` 只会启用默认功能。
+在 macOS 上，请使用 `xcode-select --install` 安装 Xcode Command Line Tools。在 Windows 上，`mise run build` 仅使用默认功能构建。
 
 ### 克隆并构建 {#clone-and-build}
 

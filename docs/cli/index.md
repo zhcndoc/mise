@@ -143,7 +143,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 ### Integrations and community
 
 - [`mise mcp`](/cli/mcp.html) — Run the Model Context Protocol server over stdin/stdout
-- [`mise skills`](/cli/skills.html) — List and link the agent skills that active tools ship
+- [`mise skills`](/cli/skills.html) — Add, list and link agent skills
 - [`mise patrons`](/cli/patrons.html) — Show the individuals supporting mise as Patron-tier members
 - [`mise sponsors`](/cli/sponsors.html) — Show the companies sponsoring mise and the jdx.dev open source tools
 

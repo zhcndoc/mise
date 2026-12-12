@@ -9,12 +9,14 @@ use crate::backend::pipx::PIPXBackend;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::errors::split_install_result;
 use crate::file::display_path;
+use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
     effective_minimum_release_age_for_tool, format_hidden_release_details,
     resolve_cli_minimum_release_age,
 };
 use crate::install_context::install_dependency_declarations;
 use crate::semver::split_version_prefix;
+use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::toolset::is_outdated_version;
 use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
@@ -53,6 +55,9 @@ struct ExplicitConfigBump {
 /// newest 20.x release. Use `--bump` to upgrade to the newest release overall
 /// and update the version in mise.toml. Also updates mise.lock when lockfiles
 /// are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
+///
+/// A run that names no tools also moves the skills `[skills]` declares to what
+/// their `ref` names now, unless it is `--interactive` or `--vulnerable`.
 ///
 /// The version you upgraded from is removed after the `upgrade.prune_after`
 /// setting's grace period unless a tracked config or tool stub still uses it.
@@ -364,6 +369,32 @@ impl Upgrade {
         (checked, unrun)
     }
 
+    /// Move the skills `[skills]` declares, when every tool is being upgraded:
+    /// naming tools, or choosing among them, leaves skills alone. The links of
+    /// the ones that moved follow at once, whatever happens to the tools.
+    async fn upgrade_skills(&self, config: &Arc<Config>) -> Result<DeclaredUpgrade> {
+        if !self.tool.is_empty() || self.interactive || self.vulnerable || self.for_auto_update {
+            return Ok(DeclaredUpgrade::default());
+        }
+        let scope = match self.scope() {
+            ConfigScope::GlobalOnly | ConfigScope::SystemOnly => SkillsScope::Global,
+            ConfigScope::LocalOnly => SkillsScope::Project,
+            ConfigScope::All => SkillsScope::Active,
+        };
+        let upgrade = crate::skills::upgrade_declared(
+            config,
+            scope,
+            &[],
+            self.get_before_date()?,
+            self.is_dry_run(),
+        )
+        .await?;
+        if upgrade.upgraded > 0 && !self.is_dry_run() {
+            crate::skills::sync_upgraded_skills(config, &upgrade).await;
+        }
+        Ok(upgrade)
+    }
+
     fn scope(&self) -> ConfigScope {
         if self.for_auto_update || self.global {
             ConfigScope::GlobalOnly
@@ -493,6 +524,7 @@ impl Upgrade {
         if !self.is_dry_run() && !self.for_auto_update && !Settings::get().generate_lockfiles() {
             crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
         }
+        let skills = self.upgrade_skills(&config).await?;
         let ts = self
             .toolset_builder()
             .with_resolution_progress(self.show_resolution_progress())
@@ -786,7 +818,7 @@ impl Upgrade {
                     .await?;
                     // The bump moved the active version without an install,
                     // so nothing else relinks the skills.
-                    crate::packslip::auto_sync_skills(&config).await;
+                    crate::skills::auto_sync_skills(&config).await;
                 }
             }
             let bump_outdated = if self.bump {
@@ -875,6 +907,12 @@ impl Upgrade {
                 .await?;
         }
         checked.warn_unchecked();
+        if !skills.failed.is_empty() {
+            eyre::bail!("could not upgrade skills: {}", skills.failed.join(", "));
+        }
+        if skills.upgraded > 0 && self.dry_run_code {
+            return Err(exit::request(1));
+        }
 
         Ok(())
     }
@@ -1217,6 +1255,18 @@ impl Upgrade {
                     PruneMode::None => unreachable!(),
                 }
             }
+            if matches!(prune_mode, PruneMode::Immediate) {
+                let uninstalling = to_remove
+                    .iter()
+                    .map(|(o, current)| {
+                        let tv = ToolVersion::new(o.tool_version.request.clone(), current.clone());
+                        UninstalledToolInfo::from(&tv)
+                    })
+                    .collect::<Vec<_>>();
+                for hook in [Hooks::Preuninstall, Hooks::Postuninstall] {
+                    hooks::run_uninstall_hooks(config, hook, &uninstalling, true).await;
+                }
+            }
             for o in &outdated {
                 miseprintln!("Would install {}@{}", o.name, o.latest);
             }
@@ -1471,7 +1521,11 @@ impl Upgrade {
                     ..Default::default()
                 })
                 .await?;
-            runtime_symlinks::rebuild_for_toolset(config, ts)
+            let installed_paths = successful_versions
+                .iter()
+                .map(ToolVersion::install_path)
+                .collect::<Vec<_>>();
+            runtime_symlinks::rebuild_for_toolset(config, ts, &installed_paths)
                 .await
                 .wrap_err("failed to rebuild runtime symlinks")?;
 
@@ -1635,7 +1689,13 @@ impl Upgrade {
                         .iter()
                         .map(|tv| (format!("{}@{}", tv.ba().short, tv.version), tv.style())),
                 );
-                for old_tv in immediate {
+                let uninstalling = immediate
+                    .iter()
+                    .map(UninstalledToolInfo::from)
+                    .collect::<Vec<_>>();
+                hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, false).await;
+                let mut uninstalled = Vec::with_capacity(uninstalling.len());
+                for (old_tv, info) in immediate.into_iter().zip(uninstalling) {
                     let key = format!("{}@{}", old_tv.ba().short, old_tv.version);
                     let tool = progress
                         .as_ref()
@@ -1649,6 +1709,9 @@ impl Upgrade {
                         .await;
                     if let Some(tool) = &tool {
                         tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
+                    }
+                    if result.is_ok() || info.is_removed() {
+                        uninstalled.push(info);
                     }
                     match result {
                         Err(e) => warn!(
@@ -1667,6 +1730,7 @@ impl Upgrade {
             if let Some(progress) = progress.as_mut() {
                 progress.finish(vec![]);
             }
+            hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalled, false).await;
         }
 
         mpr.finish_progress();
@@ -1702,7 +1766,7 @@ impl Upgrade {
         // the version just replaced.
         if Settings::get().skills.auto_sync {
             *config = Config::reset().await?;
-            crate::packslip::auto_sync_skills(config).await;
+            crate::skills::auto_sync_skills(config).await;
         }
 
         if successful_versions.iter().any(|v| v.short() == "python") {

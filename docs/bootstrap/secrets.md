@@ -57,7 +57,6 @@ These templates can call <code v-pre>{{ secret(name="...") }}</code>:
 
 - [`[bootstrap.files]`](/bootstrap/files.html) content with `template = true`
 - [`[dotfiles]`](/dotfiles.html) entries with `mode = "template"`
-- [`[dotfiles]`](/dotfiles/edits.html#merge-secrets) 中设置 `template = "tera"` 的 `merge = "missing"` 条目
 - [`[dotfiles]`](/dotfiles/edits.html#merge-secrets) `merge = "missing"` entries
   with `template = "tera"`
 
@@ -129,10 +128,49 @@ wins. `mise bootstrap status` includes the same secrets list as
 
 ## Remote hosts
 
-[`mise bootstrap remote`](/bootstrap/remote.html) does not copy your local
-environment to the host, so values set on this machine are not available there.
-Make the values available on the host, or use `--prompt-secrets` for an
-attended run.
+[`mise bootstrap remote`](/bootstrap/remote.html) 不会将本地环境复制到主机，所以本机设置的值需要转发后才能在主机上使用。如果不转发，请直接在主机上提供值，或在有人值守时使用 `--prompt-secrets`。
+
+### 从本机转发机密输入 {#forward-to-remote-hosts}
+
+`[bootstrap.remote.forward]` 列出由 `mise bootstrap remote` 在发起运行的机器上解析并交给每台主机初始化过程的输入。这适用于只有本机能取得的值，例如通过已登录的 `gh` 获取的短期 GitHub Actions 运行器注册令牌：
+
+```toml
+[bootstrap.secrets]
+runner_token = "ACTIONS_RUNNER_INPUT_TOKEN"
+cache_token = "MISE_CACHE_TOKEN"
+
+[bootstrap.remote.forward]
+# forward the value this machine's environment has (or --prompt-secrets asks for)
+cache_token = true
+
+[bootstrap.remote.forward.runner_token]
+command = "gh api -X POST repos/acme/app/actions/runners/registration-token --jq .token"
+
+[tasks.bootstrap]
+run = "./register-runner.sh"
+```
+
+每个条目都要指定一个 `[bootstrap.secrets]` 输入，可设为以下值之一：
+
+| 值 | 含义 |
+| --------------------- | -------------------------------------------------------------------------------------------- |
+| `true` | 转发本机上该输入对应的变量值，或通过 `--prompt-secrets` 提示输入 |
+| `{ command = "..." }` | 同上，但如果变量未设置，则在本机运行命令并使用其标准输出 |
+| `false` | 不转发，覆盖位置更远的配置文件 |
+
+在目标主机上，该值在整个 `mise bootstrap` 运行期间都位于此输入的环境变量中，因此钩子、`bootstrap` 任务和 `secret()` 模板都可使用它。示例中，`register-runner.sh` 可以运行运行器的 `config.sh`，后者自行读取 `ACTIONS_RUNNER_INPUT_TOKEN`，因此无须通过 `--token` 参数传入令牌。
+
+mise 会在初始化每台主机前，使用默认内联 Shell（Unix 上为 `sh -c`）运行该命令一次，并将 `MISE_BOOTSTRAP_REMOTE_HOST` 设为主机名。命令的标准错误和标准输入仍连接到终端，因此它可以要求你登录；输出末尾的换行会被移除。从环境或交互提示取得的值只读取一次，之后所有主机共用。值最大为 64 KiB，无法放入会改变主机运行 mise 方式的变量，例如 `PATH`、`IFS`、`HOME`、`MISE_ENV`、`MISE_NO_CONFIG`、`LD_` 或 `DYLD_` 开头的变量。命令以非零状态退出或没有输出时，mise 会停止该主机的初始化，并指出对应的机密输入。如果待转发的输入在本机未设置且没有配置命令，mise 会在连接任何主机前停止运行。
+
+机密值的传递过程：
+
+- 经主机现有的 SSH 连接，通过标准输入写入私有暂存目录中只有 SSH 用户可以读取的文件。包装程序会在 mise 启动前将文件内容读入环境并删除文件。
+- 机密值在本机和主机上均不进入命令行，也不包含在 mise 发送的项目归档中。
+- mise 会在本机的自身输出中遮盖机密值。在主机上，`mise bootstrap` 从运行开始便会遮盖从环境中读到的每个已声明输入，因此通过模板将机密值嵌入的钩子命令行也会遮盖。钩子或任务自行打印的输出由其负责，所以不要回显该值。
+- 主机上的 mise 版本必须支持转发。mise 会在解析值之前检查版本；如果主机版本过旧，无法遮盖该值，就会报错并停止该主机的初始化。
+- `--dry-run` 不运行命令，也不发送值。主机上的计划会将需要该机密的模板标记为未检查。
+
+和其他环境变量一样，初始化运行期间，以 SSH 用户或 root 身份运行的其他进程可以读取该值。
 
 ## What mise never prints
 

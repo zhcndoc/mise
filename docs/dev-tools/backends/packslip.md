@@ -169,6 +169,7 @@ The `packslip.exec`, `packslip.stampers`, and `skills.*` settings go under
 | [`prerelease`](#prerelease)                                                 | `false`                         | Include prerelease versions.                                 |
 | [`trust`](#trust)                                                           | Apply configured stampers       | Use `"vendor"` to exempt this tool from stamp requirements.  |
 | [`allow_unlogged`](#allow-unlogged)                                         | `false`                         | Accept key-signed bundles without transparency-log evidence. |
+| [`trusted_root`](#trusted-root) | Sigstore 的公共信任根 | 验证使用私有 Sigstore 实例签名的供应商。 |
 | [`ignore_requirements`](#ignore-requirements)                               | `false`                         | Install despite confirmed host requirement failures.         |
 
 ### `variant`
@@ -279,6 +280,19 @@ this option, the list uses the same policy as release bundles. 对于 GitHub 或
 ### `allow_unlogged` {#allow-unlogged}
 
 仅当你的策略接受没有透明度日志证据的密钥签名 bundle 时，才将其设置为 `true`。签名和构件验证仍会执行。
+
+### `trusted_root` {#trusted-root}
+
+指定用来验证此工具发行版的 Sigstore `trusted_root.json` 路径，以替换 Sigstore 的公共信任根。适用于使用自有 Sigstore 实例签名的供应商，例如不希望在公共透明日志中暴露私有仓库名称的公司（`packslip create --signing-config`）。信任根用于认证实例的 Fulcio 和 Rekor，允许签名的身份仍由固定的签名者决定。
+
+```toml
+[tools]
+"packslip:github.com/acme/internal-tool" = { version = "latest", trusted_root = "/etc/acme/sigstore/trusted_root.json" }
+```
+
+路径必须为绝对路径或以 `~/` 开头，以便 mise 从任何位置运行时都指向同一个文件。供应商的发行版列表会通过同一个信任根验证。[Stamps](/dev-tools/packslip-verification.html#stamps) 仍通过 Sigstore 的公共信任根验证。
+
+信任根决定哪些证书是真实的，因此项目指定的信任根可能为冒用 mise 已固定签名者身份的伪造证书背书。在[安全模式](/security.html#safe-mode)下，仅当全局或系统配置中的 `[tools]` 条目为该工具设置此选项时才生效。如果工具请求指定了其他信任根，mise 会拒绝该工具。
 
 ### `ignore_requirements` {#ignore-requirements}
 

@@ -502,7 +502,12 @@ pub(crate) fn effective_grant(
     injected: bool,
 ) -> (SecretGrant, Vec<Problem>) {
     let (own, problems) = grant_for_task(task);
-    match cli.and_then(|c| c.for_task(task, injected)) {
+    let from_cli = if task.run_phase == TaskRunPhase::Script {
+        task.parallel_parent.cli_grant.clone()
+    } else {
+        cli.and_then(|c| c.for_task(task, injected))
+    };
+    match from_cli {
         Some(from_cli) => (own.merged(from_cli), problems),
         None => (own, problems),
     }
@@ -809,7 +814,9 @@ pub(crate) async fn age_read_problems(task: &Task, grant: &SecretGrant) -> Vec<P
         return vec![];
     }
     let mut texts = vec![];
-    for (directive, _) in task.render_env_directives() {
+    let directives = task.render_env_directives();
+    crate::agecrypt::prefetch_age_directives(directives.iter().map(|(d, _)| d)).await;
+    for (directive, _) in directives {
         if let EnvDirective::Age { key, .. } = &directive
             && let Ok(plain) = crate::agecrypt::decrypt_age_directive(&directive).await
         {
@@ -903,7 +910,10 @@ pub(crate) fn orchestrates_only(task: &Task) -> bool {
     use crate::task::RunEntry;
     task.file.is_none()
         && !task.run().is_empty()
-        && !task.run().iter().any(|e| matches!(e, RunEntry::Script(_)))
+        && !task
+            .run()
+            .iter()
+            .any(|e| matches!(e, RunEntry::Script(_) | RunEntry::Parallel { .. }))
 }
 
 /// G13: the sandbox would drop the granted key.

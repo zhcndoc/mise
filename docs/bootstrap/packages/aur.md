@@ -63,6 +63,8 @@ installed, and `apply` skips it with a warning. Use `"latest"`.
 | `apply --update`                | Adds `--refresh` to the helper command               |
 | Upgrade                         | `yay -S --aur --noconfirm --refresh -- <packages>`   |
 
+启用 [`system_packages.pacman_full_upgrade`](/configuration/settings.html#system_packages.pacman_full_upgrade) 后，`apply --update` 和 `upgrade` 会先运行 `sudo pacman -Syu --noconfirm`，再运行不带 `--refresh` 的辅助程序。mise 不使用辅助程序自带的 `-Syu`，因为这样还会升级未配置的 AUR 软件包。参见[全系统升级](/bootstrap/packages/pacman.html#full-upgrade)。
+
 `upgrade` rebuilds only the configured AUR packages that are installed, not
 every foreign package on the machine. The helper can still install
 dependencies while it builds them. A dry run prints the helper command; it does
@@ -70,5 +72,13 @@ not fetch or review the PKGBUILD for you.
 
 ## Remove packages
 
-mise does not remove AUR packages. Deleting an entry leaves the package
-installed; run `pacman -R` yourself.
+删除条目会保留已安装的软件包，不支持 `state = "absent"`。要移除所有未声明的外部软件包，参见[清理](#prune)。
+
+## 清理未声明的软件包 {#prune}
+
+```sh
+mise bootstrap packages prune --manager aur --dry-run
+mise bootstrap packages prune --manager aur
+```
+
+清理会移除没有任何保留理由的外部软件包（`pacman -Qm`），包括你自行安装的 AUR 包、从本地 `PKGBUILD` 构建的包，以及所在仓库已不再配置的包。如果 pacman 报告同步数据库缺失或不可读，清理会拒绝执行，因为这会导致该仓库的包被误判为外部包。清理从不移除仓库中的包，保留规则与 [pacman 清理](/bootstrap/packages/pacman.html#prune)相同。

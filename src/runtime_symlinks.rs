@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, release_dates};
 #[cfg(unix)]
 use crate::config::SettingsExt;
 use crate::config::{Alias, Config};
@@ -333,6 +333,11 @@ fn list_symlinks_for_dir(
                 let requested = global.list_versions_by_plugin().iter().any(|(b, tvl)| {
                     b.ba() == backend.ba() && tvl.os_supported_requests().next().is_some()
                 });
+                // A request that did not resolve, such as a channel looked up offline, does
+                // not say that the link is wrong.
+                let unresolved = global.list_versions_by_plugin().iter().any(|(b, tvl)| {
+                    b.ba() == backend.ba() && tvl.versions.len() < tvl.requests.len()
+                });
                 selected
                     .iter()
                     .find_map(|tv| {
@@ -345,7 +350,7 @@ fn list_symlinks_for_dir(
                     // selects loses the link, unless this user cannot write the
                     // dir: only someone who can may take it away.
                     .or_else(|| {
-                        (shared && (requested || !writable_by_us(installs_dir)))
+                        (unresolved || shared && (requested || !writable_by_us(installs_dir)))
                             .then(|| runtime_symlink_target(&global_link))
                             .flatten()
                     })
@@ -460,12 +465,21 @@ fn pin_target(
 
 /// List real (non-symlink) installed versions in a specific directory.
 fn installed_versions_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) -> Vec<String> {
-    real_installs_in_dir(installs_dir)
+    let mut versions: Vec<String> = real_installs_in_dir(installs_dir)
         .into_iter()
         .filter(|v| !is_install_incomplete(backend, installs_dir, v))
-        .filter(|v| !VERSION_REGEX.is_match(v) && !backend.is_backend_prerelease(v))
+        .filter(|v| {
+            !VERSION_REGEX.is_match(v)
+                && !release_dates::is_marked_prerelease(&installs_dir.join(v))
+                && !backend.is_backend_prerelease(v)
+        })
         .sorted_by_cached_key(|v| (version_sort_key(v), v.to_string()))
-        .collect()
+        .collect();
+    // The last version wins each link name.
+    if backend.orders_installed_by_release_date() {
+        release_dates::sort_in_dir(installs_dir, &mut versions);
+    }
+    versions
 }
 
 /// Whether version dir `v` belongs to an install that never finished. The
@@ -491,11 +505,12 @@ fn concrete_installs_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) -> 
     installed_versions_in_dir(backend, installs_dir)
         .into_iter()
         .filter(|v| is_concrete_install(v))
-        .chain(
-            real_installs_in_dir(installs_dir)
-                .into_iter()
-                .filter(|v| is_install_incomplete(backend, installs_dir, v)),
-        )
+        .chain(real_installs_in_dir(installs_dir).into_iter().filter(|v| {
+            // A pre-release the source marked takes no link, and may be named
+            // like one.
+            is_install_incomplete(backend, installs_dir, v)
+                || release_dates::is_marked_prerelease(&installs_dir.join(v))
+        }))
         .collect()
 }
 

@@ -148,6 +148,18 @@ impl<'a> VersionsHostLogContext<'a> {
         }
     }
 
+    /// The archive list of the artifact whose sha256 is `digest`.
+    pub fn archive_list(digest: &'a str) -> Self {
+        Self {
+            endpoint: "archive_list",
+            tool: None,
+            repo: None,
+            tag: None,
+            digest: Some(digest),
+            page: None,
+        }
+    }
+
     fn github_release(repo: &'a str, tag: &'a str) -> Self {
         Self {
             endpoint: "github_release",
@@ -642,6 +654,7 @@ where
             return Err(VersionsHostUnavailable {
                 status,
                 message: format!("{err:#}"),
+                html_body: false,
             }
             .into());
         }
@@ -667,6 +680,7 @@ where
         return Err(VersionsHostUnavailable {
             status: Some(status.as_u16()),
             message,
+            html_body: is_html(&body),
         }
         .into());
     }
@@ -684,6 +698,7 @@ where
             return Err(VersionsHostUnavailable {
                 status: None,
                 message: format!("reading {url}: {err:#}"),
+                html_body: false,
             }
             .into());
         }
@@ -717,12 +732,22 @@ fn transport_error_status(err: &eyre::Report) -> Option<u16> {
 pub struct VersionsHostUnavailable {
     pub status: Option<u16>,
     pub(crate) message: String,
+    /// The response body, before it was cut for `message`, is an HTML page.
+    pub(crate) html_body: bool,
 }
 
 impl VersionsHostUnavailable {
     /// Whether this failure is temporary, so a stale cached copy may be used.
     pub fn is_temporary(&self) -> bool {
         self.status != Some(403)
+    }
+
+    /// Whether this is a 403 from a firewall in front of mise-versions (a
+    /// Cloudflare block page) rather than from mise-versions itself. The
+    /// mirror's own 403 is a plain-text sentence; a block page is HTML, and
+    /// says nothing about whether the mirror serves the request.
+    fn is_cdn_block(&self) -> bool {
+        self.html_body
     }
 }
 
@@ -740,8 +765,9 @@ pub fn is_temporarily_unavailable(err: &eyre::Report) -> bool {
 
 /// Whether a failed lookup of GitHub metadata on mise-versions is asked of
 /// api.github.com instead: mise-versions timed out, lost the connection, or
-/// answered 429 or 5xx. Anything it answered is trusted, including a 404
-/// (a missing release, tag or repository), an empty list, and a 403 (the
+/// answered 429 or 5xx, or a firewall in front of it refused the request with
+/// an HTML 403. Anything else it answered is trusted, including a 404
+/// (a missing release, tag or repository), an empty list, and its own 403 (the
 /// mirror is disabled or restricted), so normal usage doesn't spend GitHub's
 /// rate limit of 60 requests an hour without a token. An answer that doesn't
 /// check out (a wrong tag, an asset URL off github.com) is an error too, and
@@ -752,8 +778,19 @@ pub fn retries_on_github(err: &eyre::Report) -> bool {
             .downcast_ref::<VersionsHostUnavailable>()
             .is_some_and(|e| match e.status {
                 None => true,
+                Some(403) => e.is_cdn_block(),
                 Some(status) => status == 429 || (500..=599).contains(&status),
             })
+    })
+}
+
+/// Whether `err` is mise-versions' own 403, which says it does not serve the
+/// request, rather than a firewall's block page (see [`retries_on_github`]).
+pub fn is_mirror_refusal(err: &eyre::Report) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<VersionsHostUnavailable>()
+            .is_some_and(|e| e.status == Some(403) && !e.is_cdn_block())
     })
 }
 
@@ -825,6 +862,13 @@ pub fn is_not_found(err: &eyre::Report) -> bool {
                     false
                 })
     })
+}
+
+/// Whether `body` is an HTML page, judged on the whole bounded body so a long
+/// leading comment can't hide the marker from the truncated message.
+fn is_html(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("<!doctype html") || body.contains("<html")
 }
 
 fn versions_host_error_message(status: u16, body: &str) -> String {
@@ -1035,15 +1079,21 @@ fn pin_github_release_assets(
     Ok(())
 }
 
-/// API asset URLs whose asset ID and digest mise-versions chose. Only these
-/// need their identity confirmed before use (see `github::checked_api_asset_url`),
-/// and only their digest may not pick a kept download (see
-/// `digest_download_pin`); GitHub's own release data, such as for private
-/// repos, is taken as given.
-/// Filled when mise-versions data is pinned, again from each
-/// `GithubAsset::from_versions_host` when a release comes out of a cache, and
-/// from every lockfile that is read (see `remember_locked_asset_api_url`).
+/// API asset URLs whose asset ID and digest mise-versions chose. Their asset ID
+/// is confirmed before use (see `asset_api_url_needs_confirmation`), their
+/// digest may not pick a kept download (see `digest_download_pin`), and `mise
+/// lock` marks a checksum taken from it. GitHub's own release data, such as for
+/// private repos, is taken as given. Filled when mise-versions data is pinned,
+/// and again from each `GithubAsset::from_versions_host` when a release comes
+/// out of a cache.
 static MIRRORED_ASSET_API_URLS: LazyLock<std::sync::Mutex<HashSet<String>>> =
+    LazyLock::new(Default::default);
+
+/// API asset URLs read from lockfiles (see `remember_locked_asset_api_url`).
+/// Kept apart from `MIRRORED_ASSET_API_URLS`: a lockfile entry does not say
+/// where its asset ID came from, and it says nothing about where the digest in
+/// a release fetched now came from.
+static LOCKED_ASSET_API_URLS: LazyLock<std::sync::Mutex<HashSet<String>>> =
     LazyLock::new(Default::default);
 
 pub fn remember_mirrored_asset_api_url(url: &str) {
@@ -1071,7 +1121,10 @@ pub fn remember_locked_asset_api_url(url: &str) {
                 && matches!(segments[..], ["repos", _, _, "releases", "assets", _])
         });
     if is_asset {
-        remember_mirrored_asset_api_url(url);
+        LOCKED_ASSET_API_URLS
+            .lock()
+            .unwrap()
+            .insert(url.to_string());
     }
 }
 
@@ -1106,6 +1159,12 @@ fn is_plain_asset_api_url(url: &str) -> bool {
 
 pub fn is_mirrored_asset_api_url(url: &str) -> bool {
     MIRRORED_ASSET_API_URLS.lock().unwrap().contains(url)
+}
+
+/// Whether the asset ID in `url` must be confirmed before use: mise-versions
+/// supplied it, or may have supplied it to the lockfile it was read from.
+pub fn asset_api_url_needs_confirmation(url: &str) -> bool {
+    is_mirrored_asset_api_url(url) || LOCKED_ASSET_API_URLS.lock().unwrap().contains(url)
 }
 
 /// A release asset's `digest`, when it may serve as a download pin, which hands
@@ -1218,6 +1277,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mirror_refusal_is_a_plain_403() {
+        let err = |html_body| {
+            eyre::Report::new(VersionsHostUnavailable {
+                status: Some(403),
+                message: String::new(),
+                html_body,
+            })
+        };
+        assert!(is_mirror_refusal(&err(false)));
+        assert!(!is_mirror_refusal(&err(true)));
+    }
 
     #[test]
     fn test_versions_host_headers_mark_ci() {
@@ -1590,6 +1662,7 @@ mod tests {
             VersionsHostUnavailable {
                 status,
                 message: "x".to_string(),
+                html_body: false,
             }
             .into()
         };
@@ -1603,6 +1676,29 @@ mod tests {
         assert!(!is_temporarily_unavailable(&eyre::eyre!(
             "invalid response"
         )));
+    }
+
+    #[test]
+    fn test_cdn_block_403_retries_on_github() {
+        let forbidden = |body: &str| -> eyre::Report {
+            VersionsHostUnavailable {
+                status: Some(403),
+                message: versions_host_error_message(403, body),
+                html_body: is_html(body),
+            }
+            .into()
+        };
+        // The mirror's own 403 is final.
+        assert!(!retries_on_github(&forbidden(
+            "GitHub repo is not in the mise registry\n"
+        )));
+        // A firewall's block page says nothing about the mirror.
+        assert!(retries_on_github(&forbidden(
+            "<!DOCTYPE html> <html>Attention Required"
+        )));
+        // A long leading comment doesn't hide the page from the check.
+        let long = format!("<!-- {} --><html>", "x".repeat(500));
+        assert!(retries_on_github(&forbidden(&long)));
     }
 
     #[test]
@@ -1745,9 +1841,11 @@ mod tests {
     #[test]
     fn test_remember_locked_asset_api_url() {
         let asset = "https://api.github.com/repos/jdx/locked/releases/assets/1";
-        assert!(!is_mirrored_asset_api_url(asset));
+        assert!(!asset_api_url_needs_confirmation(asset));
         remember_locked_asset_api_url(asset);
-        assert!(is_mirrored_asset_api_url(asset));
+        assert!(asset_api_url_needs_confirmation(asset));
+        // Being in a lockfile does not say mise-versions supplied it.
+        assert!(!is_mirrored_asset_api_url(asset));
         // Nothing GitHub could be asked about as a release asset.
         for other in [
             "https://api.github.com/repos/jdx/locked/contents/releases/assets/1?ref=v1.0.0",
@@ -1756,7 +1854,7 @@ mod tests {
             "https://gitlab.com/api/v4/projects/jdx%2Flocked/releases/assets/1",
         ] {
             remember_locked_asset_api_url(other);
-            assert!(!is_mirrored_asset_api_url(other), "{other}");
+            assert!(!asset_api_url_needs_confirmation(other), "{other}");
             assert!(!is_plain_asset_api_url(other), "{other}");
         }
         assert!(is_plain_asset_api_url(asset));
@@ -1768,7 +1866,7 @@ mod tests {
         ] {
             assert!(!is_plain_asset_api_url(odd), "{odd}");
             remember_locked_asset_api_url(odd);
-            assert!(is_mirrored_asset_api_url(odd), "{odd}");
+            assert!(asset_api_url_needs_confirmation(odd), "{odd}");
         }
         // Not plain, and not an asset either.
         for other in [
@@ -1932,6 +2030,7 @@ mod tests {
         let unavailable: eyre::Report = VersionsHostUnavailable {
             status: transport_error_status(&err),
             message: format!("{err:#}"),
+            html_body: false,
         }
         .into();
         assert!(retries_on_github(&unavailable));

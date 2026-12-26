@@ -143,6 +143,10 @@ pub async fn plan(
             continue;
         };
         file.state = ManagedState::Absent;
+        // Unapply has no services stage, so nothing would make or clear a
+        // reload its removal recorded.
+        file.notify.clear();
+        file.on_change = Default::default();
         unapply.files.push(file);
         unapply.removals.push(removal);
     }
@@ -429,6 +433,8 @@ pub async fn plan(
         }
         scheduled.insert(directory.path.clone());
         directory.state = ManagedState::Absent;
+        directory.notify.clear();
+        directory.on_change = Default::default();
         unapply.directories.push(directory);
         unapply.removals.push(removal);
     }
@@ -602,9 +608,9 @@ fn uncovered_sections(config: &Config, environments: &[String]) -> Vec<Uncovered
             let Some(bootstrap) = config_file.bootstrap_config() else {
                 continue;
             };
-            packages += bootstrap.packages.len();
-            repos += bootstrap.repos.len();
-            compose += bootstrap.compose.len();
+            packages += bootstrap.packages.values().filter(|p| !p.is_skip()).count();
+            repos += bootstrap.repos.values().filter(|repo| !repo.skip).count();
+            compose += bootstrap.compose.values().filter(|p| !p.skip).count();
             apt_sources += bootstrap.apt.sources.len();
             dnf_repos += bootstrap.dnf.repos.len();
         }
@@ -619,7 +625,7 @@ fn uncovered_sections(config: &Config, environments: &[String]) -> Vec<Uncovered
         (
             "bootstrap.apt.sources",
             apt_sources,
-            "delete /etc/apt/sources.list.d/mise-<name>.sources",
+            "declare state = \"absent\", then run mise -E <env> bootstrap packages apply --dry-run and, if it changes only what you expect, apply (it applies every package and source in the config)",
         ),
         (
             "bootstrap.dnf.repos",
@@ -678,7 +684,7 @@ pub async fn execute(
             accounts.as_ref(),
             false,
             managed_files::MissingPrincipals::Fail,
-            opts.dry_run,
+            managed_files::ApplyMode::new(opts.dry_run, &[]),
             true,
         )?;
     }

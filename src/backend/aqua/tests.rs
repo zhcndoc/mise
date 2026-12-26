@@ -344,14 +344,6 @@ fn aqua_var(name: &str, required: bool) -> AquaVar {
 }
 
 #[test]
-fn an_ordinary_cache_path_gets_no_length_note() {
-    // The note is only worth printing when length is a plausible explanation, so on a normal
-    // machine it must stay out of the way. On unix it never appears at all.
-    let root = PathBuf::from(r"C:\Users\u\AppData\Local\Temp\mise\lock-provenance");
-    assert_eq!(AquaBackend::scratch_length_hint_for(&root), "");
-}
-
-#[test]
 fn symlink_bin_dir_is_not_created_without_existing_bins() {
     let temp = tempfile::tempdir().unwrap();
     let symlink_dir = temp.path().join(MISE_BINS_DIR);
@@ -369,33 +361,6 @@ fn symlink_bin_dir_is_not_created_without_existing_bins() {
     fs::write(&bin, b"binary").unwrap();
     AquaBackend::create_symlink_bin_dir_at(&symlink_dir, &srcs).unwrap();
     assert!(symlink_dir.join("missing-bin").exists());
-}
-
-#[test]
-#[cfg(windows)]
-fn a_deep_cache_path_says_which_variable_to_change() {
-    // Measured: at a 200-character cache, `mise install` and `mise lock` both still exit 0, so
-    // a failure here comes with no other signal about why.
-    let root = PathBuf::from(format!(r"C:\{}", "d".repeat(200)));
-    let hint = AquaBackend::scratch_length_hint_for(&root);
-    assert!(hint.contains("MISE_CACHE_DIR"), "{hint}");
-    assert!(hint.contains("260"), "{hint}");
-}
-
-#[test]
-fn the_lock_time_download_lands_in_a_sweepable_cache_directory() {
-    // Two things at once. A lockfile is a committed artifact, so what `mise lock` writes must
-    // not depend on where the machine points TEMP — and the scratch has to sit somewhere
-    // ordinary cache clearing reaches, because `TempDir` cleanup is best-effort and an orphan
-    // under the persistent downloads directory would never be collected.
-    let expected = dirs::CACHE.join("lock-provenance");
-    let dir = AquaBackend::lock_time_download_dir().unwrap();
-    assert!(
-        dir.path().starts_with(&expected),
-        "expected {} to be under {}",
-        dir.path().display(),
-        expected.display()
-    );
 }
 
 #[test]
@@ -2274,6 +2239,49 @@ fn test_rename_exe_rejects_ambiguous_and_unsafe_renames() {
 }
 
 #[test]
+fn test_rename_exe_does_not_suggest_a_name_the_package_already_has() {
+    // krew's recipe links both names from one file.
+    let pkg = files_pkg(&[
+        ("krew", Some("krew-{{.OS}}_{{.Arch}}")),
+        ("kubectl-krew", Some("krew-{{.OS}}_{{.Arch}}")),
+    ]);
+    let root = Path::new("install");
+    for name in ["kubectl-krew", "Kubectl-Krew", "krew"] {
+        let err = renamed_dsts(&pkg, root, &format!("\"{name}\""))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hint: remove rename_exe"), "{err}");
+        assert!(!err.contains("rename_exe = {"), "{err}");
+    }
+
+    // Without an installed `.exe`, the name with one is a different command.
+    let err = renamed_dsts(&pkg, root, r#""kubectl-krew.exe""#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rename_exe = {"), "{err}");
+
+    // Only Windows lets a command leave its suffix out.
+    let links = AquaBackend::srcs_for_platform(&pkg, "1.0.0", root, "windows", "amd64").unwrap();
+    for (name, not_needed) in [("kubectl-krew.exe", true), ("kubectl-krew", cfg!(windows))] {
+        let err = AquaBackend::renamed_links(links.clone(), &toml::Value::String(name.into()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err.contains("hint: remove rename_exe"), not_needed, "{err}");
+    }
+    for file in ["tool.cmd", "tool.exe"] {
+        let pkg = files_pkg(&[(file, None), ("other", None)]);
+        let err = renamed_dsts(&pkg, root, r#""tool""#)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err.contains("hint: remove rename_exe"),
+            cfg!(windows),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn test_rename_exe_keeps_the_windows_extension() {
     let pkg = files_pkg(&[("krew", Some("krew-{{.OS}}_{{.Arch}}.exe"))]);
     let root = Path::new("install");
@@ -2748,5 +2756,95 @@ fn test_other_spelling_finds_the_entry_the_filesystem_reached() {
     assert_eq!(
         other_spelling(OsStr::new("TOOL.EXE"), &listed, None),
         Some(&OsString::from("tool.exe"))
+    );
+}
+
+#[test]
+fn a_release_publish_date_replaces_the_tag_commit_date() {
+    let commit = "2020-01-01T00:00:00Z";
+    let mut tags: Vec<_> = ["released", "unreleased", "elsewhere", "from-source"]
+        .map(|name| (name.to_string(), Some(commit.to_string()), None))
+        .into();
+    let release = |tag: &str, published: &str| github::ReleaseVersion {
+        tag_name: tag.to_string(),
+        released_at: Some(published.to_string()),
+        prerelease: false,
+        has_assets: true,
+    };
+    let releases = [
+        (
+            "owner/repo",
+            vec![
+                release("released", "2026-06-01T00:00:00Z"),
+                release("elsewhere", "2026-01-01T00:00:00Z"),
+            ],
+        ),
+        (
+            "owner/binaries",
+            vec![release("elsewhere", "2026-07-01T00:00:00Z")],
+        ),
+    ]
+    .map(|(repo, releases)| (repo.to_string(), releases))
+    .into();
+    // `from-source` downloads no release
+    let release_repos = [
+        ("released", "owner/repo"),
+        ("unreleased", "owner/repo"),
+        ("elsewhere", "owner/binaries"),
+    ]
+    .map(|(tag, repo)| (tag.to_string(), repo.to_string()))
+    .into();
+    date_by_release(&mut tags, &releases, &release_repos);
+    let dates: Vec<_> = tags.iter().map(|(_, date, _)| date.as_deref()).collect();
+    assert_eq!(
+        dates,
+        [
+            Some("2026-06-01T00:00:00Z"),
+            None,
+            Some("2026-07-01T00:00:00Z"),
+            Some(commit)
+        ]
+    );
+}
+
+#[test]
+fn an_undatable_tag_hides_every_tag_of_its_version() {
+    let tag = |name: &str| (name.to_string(), None, None);
+    let mut tags = vec![tag("1.0.0"), tag("v1.0.0"), tag("v2.0.0")];
+    hide_versions_of(&mut tags, &HashSet::from(["v1.0.0"]), |tag| {
+        Some(tag.trim_start_matches('v').to_string())
+    });
+    assert_eq!(tags, vec![tag("v2.0.0")]);
+}
+
+#[test]
+fn every_tag_of_a_version_takes_its_newest_date() {
+    let tag = |name: &str, date: Option<&str>| (name.to_string(), date.map(String::from), None);
+    let old = Some("2020-01-01T00:00:00Z");
+    let new = Some("2026-01-01T00:00:00Z");
+    let mut tags = vec![
+        tag("1.0.0", old),
+        tag("v1.0.0", new),
+        tag("2.0.0", old),
+        tag("v2.0.0", None),
+        tag("3.0.0", old),
+    ];
+    let floors = date_versions_by_newest_tag(&mut tags, |tag| {
+        Some(tag.trim_start_matches('v').to_string())
+    });
+    // the version left undated is still known to be no older than its dated tag
+    assert_eq!(
+        floors,
+        HashMap::from([("2.0.0".to_string(), "2020-01-01T00:00:00Z".to_string())])
+    );
+    assert_eq!(
+        tags,
+        vec![
+            tag("1.0.0", new),
+            tag("v1.0.0", new),
+            tag("2.0.0", None),
+            tag("v2.0.0", None),
+            tag("3.0.0", old),
+        ]
     );
 }

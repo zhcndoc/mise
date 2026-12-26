@@ -177,7 +177,7 @@ owner = "root"
 
 当 mise 更改文件权限时会触发 `notify`。
 
-更改你拥有的文件权限时，会以你的身份运行。声明了 `owner` 或 `group`，或要更改其他用户拥有的文件权限时，则以 root 身份运行。在 Linux 和 macOS 上，即使文件所有者无法读取文件，也可以不使用 `sudo` 更改其权限；其他 Unix 系统可能会通过 `sudo` 重试该操作。如果 root 操作需要经过不受信任的符号链接（参见[mise 如何应用更改](#how-mise-applies-changes)），应用操作会发出警告并保留仅管理权限的文件，而不会失败。
+修改自己文件的权限模式时，mise 会以你的身份执行。如果你自己有权将文件的 `owner` 或 `group` 设为声明值，也会以你的身份执行（参见 [mise 如何应用更改](#how-mise-applies-changes)）。其他 `owner` 或 `group` 声明，以及对他人文件的模式更改，均以 root 身份执行。在 Linux 和 macOS 上，文件所有者即使没有读取权限，也可以不经 `sudo` 修改模式。在其他 Unix 系统上，mise 可能会通过 `sudo` 重试。如 [mise 如何应用更改](#how-mise-applies-changes)所述，如果 root 操作需要经过不受信任的符号链接，应用时会发出警告，仅需更改权限的文件会保持不变，操作不会因此失败。
 
 ## 所有者和所属组 {#owners-and-groups}
 
@@ -227,6 +227,8 @@ phase = "pre-packages"
 
 `mise bootstrap --only files` 会运行两个阶段，`--skip files` 会跳过两个阶段。`--only packages` 不会应用文件。`mise bootstrap files apply` 会应用所有文件和目录，不受阶段设置影响。计划会显示每个条目的阶段。
 
+<a id="restart-a-service-after-a-change"></a>
+
 ## 更改后重启服务
 
 在文件或目录中添加 `notify`，即可在 mise 更改该项时重新加载或重启[系统服务](/bootstrap/services.html#system-services)：
@@ -244,11 +246,53 @@ state = "running"
 
 变更成功后才会执行通知。`mise bootstrap` 会从两个文件阶段收集通知，然后在服务步骤中执行。`mise bootstrap files apply` 会在自己的变更完成后立即执行通知；它还会单独询问是否应用已声明系统服务的其他待处理变更，`--yes` 可自动确认。`mise bootstrap services apply` 不更改文件，因此不会产生新的通知。
 
-通知要求的重新加载或重启会保持待处理状态，直到执行。若因服务的 [`restart_when`](/bootstrap/services.html#restart-when) 检查超时、应用失败或运行中止而未执行，mise 会将它记录在状态目录中，下次运行 `mise bootstrap`、`mise bootstrap files apply` 或 `mise bootstrap services apply` 时，即使该文件没有新的变更，也会执行操作。`mise bootstrap status` 和 `mise bootstrap plan` 会显示待处理的文件变更和通知将触发的重新加载和重启。
+通知请求的重新加载或重启会一直保留到执行完毕。mise 在写入文件前先将请求记入状态目录。如果某次运行未完成通知（例如服务的 [`restart_when`](/bootstrap/services.html#restart-when) 检查超时、应用失败，或刚写完文件就停止运行），下次执行 `mise bootstrap`、`mise bootstrap files apply` 或 `mise bootstrap services apply` 时就会补上。即使文件已无变化也会执行，且不会单独提示，因为对应的文件更改已获确认。
+
+如果运行在写入文件前停止，也可能已记录重新加载请求。之后的运行会按文件原有内容重新加载，待真正写入文件时再发出通知。`mise bootstrap status` 和 `mise bootstrap plan` 会显示待应用的文件更改和待处理的通知将触发哪些重新加载和重启操作。
+
+## 更改后执行命令 {#run-a-command-after-a-change}
+
+为文件或目录添加 `on_change`，让 mise 在更改后运行命令，例如让系统读取新文件：
+
+```toml
+[bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
+content = "fs.inotify.max_user_watches = 524288"
+on_change = "sudo sysctl --system"
+
+[bootstrap.files."/etc/udev/rules.d/70-keyboard.rules"]
+source = "udev/70-keyboard.rules"
+on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
+```
+
+值可以是一条命令或命令列表。命令的运行方式与[初始化钩子](/bootstrap.html#hooks)相同，使用默认内联 Shell，以运行 mise 的用户身份执行，并可使用相同的模板变量。需要 root 权限的命令须加上 `sudo`，即使文件本身已使用该权限写入也一样。只有[受信任](/cli/trust.html)的配置才能应用这些操作。
+
+### `on_change` 命令的执行时机 {#when-onchange-commands-run}
+
+每个文件阶段的命令都会等到该阶段的所有文件和目录写入完毕后再运行：
+
+- 在 `mise bootstrap` 中，`pre-packages` 命令先于软件包安装执行，所有 `on_change` 命令都在服务步骤之前运行（因此也先于 `notify` 请求的重新加载和重启）。
+- 在 `mise bootstrap files apply` 中，两个阶段一起应用，`on_change` 命令在 `notify` 触发的重新加载和重启之前执行。
+- 若要运行移除单元或规则的命令，可以在 `state = "absent"` 条目上使用 `on_change`。
+
+多个条目列出同一命令时，每个阶段只执行一次（在 `mise bootstrap files apply` 中也只执行一次）。当条目列出多条命令时，会保留每个列表中的顺序，因此 `["a", "reload"]` 和 `["b", "reload"]` 会依次执行 `a`、`b`、`reload`。如果两个列表中相同命令的顺序相反，就无法同时保留两者的顺序，但每条命令仍只运行一次。
+
+### 持久化与重试 {#durability-and-retries}
+
+命令在成功前会一直处于待执行状态。mise 会在更改文件前将条目记入状态目录，因此如果命令失败或运行停止，下次执行 `mise bootstrap` 或 `mise bootstrap files apply` 时，即使文件已无变化也会执行该命令。首条失败的命令会中止运行，条目中的所有命令都会重新执行，直至全部成功，因此请确保命令可安全地重复运行。运行在写入文件前停止，也可能留下待执行的命令。若 mise 无法写入记录，应用会在更改任何文件前失败。
+
+[`notify`](#restart-a-service-after-a-change) 请求的重新加载或重启不会等待这些命令。即使有命令失败，之后运行 `mise bootstrap services apply` 仍会发出通知。
+
+记录只包含条目的路径和配置文件，不保存命令本身。后续运行会使用当时配置中声明的命令，方便你修正失败的命令。移除 `on_change` 或整个条目即可取消待执行的命令。
+
+`--dry-run` 只打印命令，不执行。`mise --no-hooks bootstrap`、`no_hooks` 设置和安全模式都会让命令保持待执行状态。在这些情况下试运行也不会打印命令，与钩子的行为相同。查看状态、生成计划和激活 Shell 都不会运行这些命令。
+
+[`[bootstrap.services]`](/bootstrap/services.html#system-services) 中的 `on_change` 是另一个键，用于指定通知对服务执行的操作。
 
 ## 配置合并方式
 
 不同配置层级中的条目会根据目标路径合并，参见[配置层级](/configuration.html#configuration-hierarchy)。多个配置文件声明同一路径时，mise 会整体采用最靠近项目的声明，不会合并不同文件中的键。同一文件内的两个键如果解析到相同路径（例如 `"~/.oldrc"` 和 `"/home/you/.oldrc"`），则会报错。
+
+要让继承的文件或目录保持原样，请设置 [`skip = true`](/bootstrap.html#skip)。
 
 同一路径不能同时声明为文件和目录；声明为存在的路径也不能位于声明为不存在的目录中。
 
@@ -284,7 +328,7 @@ mise bootstrap files apply             # apply after a confirmation prompt
 mise bootstrap files apply --yes       # apply without prompting
 ```
 
-状态会将每个路径列为 `create`、`update`、`remove`、`unchanged` 或 `unknown`，并显示其当前状态、目标状态以及声明它的配置文件。`unknown` 表示 mise 无法安全更改该路径：路径类型不符、经过不受信任的符号链接，或无法读取。状态行会说明原因，应用操作也会拒绝处理。读取受保护的目标时，状态检查可能会使用 `sudo`。
+状态输出将每个路径列为 `create`、`update`、`remove`、`unchanged` 或 `unknown`，同时显示当前状态、期望状态和声明它的配置。需要通过 `sudo` 执行的更改会带有标记。在状态输出和 `mise bootstrap plan` 中显示为 `create (sudo)`，在两者的 JSON 中标记为 `"needs_sudo": true`，试运行时则在行尾标记 `(with sudo)`。`unknown` 表示 mise 无法安全更改路径，可能是类型错误、经过不受信任的符号链接或无法读取。状态行会说明原因，应用时会拒绝执行。查看状态时可能通过 `sudo` 读取受保护的目标。
 
 在 `status` 和 `apply` 中使用 `--prompt-secrets`，可提示输入缺失的[密钥输入](/bootstrap/secrets.html)，而不是直接失败。`mise bootstrap plan` 会按顺序先创建受管理的父目录，再创建文件；删除时则先移除子项，再移除父目录。
 
@@ -294,9 +338,26 @@ mise bootstrap files apply --yes       # apply without prompting
 
 mise 会比较内容、类型、权限模式、所有者和用户组，只更改不一致的项目。文件会先写入目标目录下的临时文件，再重命名覆盖目标，因此读取者不会看到只写入了一部分的文件。
 
-每项更改都会尽可能以你的身份运行，因此你有写入权限的路径无需 `sudo`。如果文件系统因权限错误拒绝更改，mise 会通过 `sudo` 重试该操作以及同批次的剩余更改。有些更改始终需要 `sudo`：声明 `owner` 或 `group`、替换其他类型的路径，以及递归删除。如果你无法读取目标或搜索其某个父目录，mise 也会通过 `sudo` 检查。文件内容会通过标准输入传给提权辅助程序，不会出现在命令行中。设置 [`system_packages.sudo = false`](/configuration/settings.html#system_packages.sudo) 可禁止提权；此时需要 root 权限的更改会失败，除非 mise 本身已以 root 身份运行。
+### mise 何时使用 sudo {#when-mise-uses-sudo}
 
-以你的身份运行更改时，会像处理其他路径一样跟随符号链接的父目录，因此当 `~/.ssh` 是符号链接时，`~/.ssh/config` 仍可正常使用。以 root 身份运行更改时，mise 会逐级解析父目录。只有当符号链接位于 root 拥有且其他用户无法写入的目录中时（例如 macOS 上的 `/etc`），mise 才会跟随该链接。其他符号链接父目录都会被拒绝，因为控制该链接的用户可能会将 root 的写入重定向到 `/etc/shadow` 等文件。状态和试运行会将此类目标报告为 `unknown`，并指出所经过的符号链接；应用操作则会失败。请改为声明解析后的路径。mise 自身以 root 身份运行时，所有更改都会按此方式处理。
+mise 会尽可能以你的身份执行每项更改，因此你有权写入的路径无须 `sudo`。如果目录是本次运行中 mise 先前以你的身份创建的，评估其中的更改时会考虑该目录已创建的情况。因此，在 `/var/tmp` 下的新目录中，你拥有的文件无须 `sudo`。如果文件系统因权限不足拒绝更改，mise 会通过 `sudo` 将该项及其余更改合并为一批重试。计划和试运行也会标出这些剩余更改。
+
+以下操作始终使用 `sudo`：
+
+- 替换类型不同的路径（`replace = true`）
+- 递归移除目录（`recursive = true`）
+- 检查你无权读取或搜索的目标或父目录
+- 设置你无权自行应用的 `owner`、`group` 或权限位
+
+只要同时满足以下条件，就能在不使用 `sudo` 的情况下应用声明的 `owner` 和 `group`：所有者是你，所属组是你加入的组，权限模式没有设置仅 root 可设的位（文件的粘滞位，或未指定你所属的 `group` 时的 setgid 位），且该路径（如果存在）及最近的现有父目录都已归你所有。例如，在 `[bootstrap.files."~/.local/bin/tool"]` 中设置 `owner = "<you>"` 后，即使没有终端也能直接应用，无须 `sudo`，而 `/etc` 中的文件则会请求提权。
+
+只有至少一项更改需要提权时，mise 才会请求 `sudo`。若已知某项更改需要 `sudo`，mise 会先确认 `sudo` 可以运行，再以你的身份执行任何更改。文件内容通过标准输入传给提权后的辅助程序，绝不会出现在命令行中。设置 [`system_packages.sudo = false`](/configuration/settings.html#system_packages.sudo) 可禁止提权，此时除非 mise 已以 root 身份运行，否则需要 root 权限的更改都会失败。
+
+### 符号链接与类型不匹配 {#symlinks-and-type-mismatches}
+
+更改以你的身份执行时，会像处理其他路径一样跟随父目录的符号链接，因此当 `~/.ssh` 是符号链接时，`~/.ssh/config` 也能正常使用。
+
+如果更改以 root 身份执行（或 mise 本身以 root 身份运行），mise 会逐级解析父目录。只有当符号链接所在目录归 root 所有且其他用户均无权写入时，才会跟随链接，例如 macOS 上的 `/etc`。其他作为父目录的符号链接均会被拒绝，因为控制它的用户可能将 root 的写入操作重定向到 `/etc/shadow` 等文件。状态和试运行会将此类目标标为 `unknown`，并指出经过的符号链接，应用则会失败。请改为声明解析后的路径。
 
 如果目标类型不符（例如将目录声明为文件），状态会显示 `unknown`，应用操作会保留该目标。设置 `replace = true` 可替换不同类型的路径。文件只能替换空目录；要删除含有内容的目录，请将其声明为不存在并设置 `recursive = true`。
 
@@ -320,6 +381,7 @@ mise 会比较内容、类型、权限模式、所有者和用户组，只更改
 | `phase`        | 两者        | `"pre-packages"` 或 `"post-packages"`                                       | `"post-packages"`                                        |
 | `os`           | 两者        | 单个选择器或选择器列表                                                        | 所有平台                                                  |
 | `notify`       | 两者        | `[bootstrap.services]` 中的系统服务名称                                       | `[]`                                                      |
+| `on_change` | 两者 | 更改后运行的一条命令或命令列表 | `[]` |
 
 声明为移除的文件不能设置 `source`、`content`、`block` 或 `remove_empty`。文件如果未设置 `source`、`content` 或 `block`，则必须至少设置 `mode`、`owner` 或 `group` 中的一项。
 

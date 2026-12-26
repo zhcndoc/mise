@@ -49,7 +49,7 @@ mise 找到了一个需要先信任才能加载的项目配置文件：其中包
 mise trust ~/src/app/mise.toml
 ```
 
-在终端中键入的命令会自动信任项目，见[在终端中键入命令](/security.html#typed-in-a-terminal)。不适用该规则时，mise 会尽可能在失败前询问。如果无法询问，例如在脚本、编辑器扩展或无终端的命令中，或者你选择了拒绝，就会出现此错误。一旦选择拒绝或运行 `mise trust --ignore`，后续命令会直接跳过该配置，直到对它运行 `mise trust`。
+如[在终端中输入](/security.html#typed-in-a-terminal)所述，在终端中输入的命令会自动信任项目。在不适用此规则的情况下，mise 会尽可能在失败前询问。如果无法询问（例如在编辑器扩展、后台作业或没有终端的脚本中），或你回答 No，就会出现此错误。一旦回答 No 或运行 `mise trust --ignore`，后续命令就会跳过该配置且不报错，直到你对它运行 `mise trust`。
 
 如果 `mise run` 因当前目录中的配置不受信任或信任请求被拒绝而找不到任务，它会改为输出 `Config file(s) in <dir> are not trusted: <files>`。`mise doctor` 对不受信任文件只会报告 `failed to load config: error parsing config file: <path>`；运行 `mise trust --show` 可查看从当前目录向上的各配置目录信任状态。
 

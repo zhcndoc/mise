@@ -104,13 +104,22 @@ also updates the request in mise.toml to match.
   dependency graph that is missing, was edited, or does not describe the
   locked package. It checks the platforms `mise lock` would lock (see
   `--platform`) and the scopes `locked_scopes` enforces. It runs offline
-  and writes nothing: remote task includes are skipped, and a remote
-  config include is read from its cache, failing when it was never
-  fetched. Each platform entry lists the provenance type recorded when
-  the lockfile was generated (such as `github-attestations`), `checksum
-  only`, or `none`. A locked install may check only the recorded checksum
-  (see `locked_verify_provenance`). Combine with `--json` for one object
-  per platform entry.
+  and writes nothing: remote task and config includes are read from
+  their cache. A task include that was never fetched is skipped with a
+  warning, as is every remote task include with `task.remote_no_cache`,
+  and a config include that was never fetched fails. Each platform entry
+  lists the provenance type recorded when the lockfile was generated
+  (such as `github-attestations`), `checksum only`, or `none`. A locked
+  install may check only the recorded checksum (see
+  `locked_verify_provenance`). Combine with `--json` for one object per
+  platform entry.
+- **`--verify`** — Record a digest of each tool's installed files for verifying installs
+
+  For each platform, downloads and unpacks the locked artifacts and records
+  the digest of the files an install there would have, as `tree`. The same
+  as the `verify_installs` setting, for this run; see
+  <https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools>.
+  Experimental: needs `experimental = true`.
 - **`-h --help`** — Print help
 
 ## Examples

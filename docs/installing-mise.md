@@ -351,8 +351,7 @@ winget install jdx.mise
 scoop install mise
 ```
 
-Scoop 会通过自己的命令 shim 将 `mise` 加入 `Path`，但不会添加 mise 的工具 shims 目录，因此请另外配置激活或 shims。
-[Scoop 清单](https://github.com/ScoopInstaller/Main/blob/master/bucket/mise.json)
+Scoop 通过自带的命令垫片将 `mise` 加入 `Path`。它不会添加 mise 的工具垫片目录，因此请另行设置[激活或垫片](/shell-setup.html#windows)。将 Scoop 安装到其他驱动器不会移动 mise 的工具，参见[将工具存放到其他驱动器](/shell-setup.html#windows-data-dir)。[Scoop 清单](https://github.com/ScoopInstaller/Main/blob/master/bucket/mise.json)
 
 ### Chocolatey {#windows-chocolatey}
 

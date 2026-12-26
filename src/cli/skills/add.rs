@@ -23,8 +23,11 @@ use crate::skills::AddRequest;
 /// written to `[skills]` under its directory's name (the repository's for the
 /// root), and recorded in `mise.lock` as `mise install` would. Nothing is
 /// written if one of them cannot be fetched. An entry that already has the name is replaced.
+/// With `--all`, every skill in a directory of the repository is added instead,
+/// and entries that are already there are kept. With no directory named, that
+/// is `skills`, or the whole repository if `skills` holds none.
 ///
-/// See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+/// See https://mise.jdx.dev/dev-tools/skills.html#adding-skills
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     example(
@@ -36,6 +39,14 @@ use crate::skills::AddRequest;
         help = "Add several skills of one repository"
     ),
     example(
+        "mise skills add --all github:anthropics/skills",
+        help = "Add every skill in a repository's `skills` directory"
+    ),
+    example(
+        "mise skills add --all --dry-run github:arktypeio/arktype",
+        help = "Show the skills a repository holds, wherever it keeps them"
+    ),
+    example(
         "mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo",
         help = "Add a skill to the global config"
     ),
@@ -45,7 +56,8 @@ pub(super) struct SkillsAdd {
     /// A GitHub URL, or a repository as `github:owner/repo`
     ///
     /// For a host in the `github.enterprise_hosts` setting, its URL or
-    /// `github:host/owner/repo`
+    /// `github:host/owner/repo`. For any other git repository,
+    /// `git::<url>`, optionally followed by `//directory` and `?ref=name`
     #[usage(value_name = "SOURCE")]
     source: String,
 
@@ -73,6 +85,16 @@ pub(super) struct SkillsAdd {
     #[usage(long = "ref", value_name = "REF")]
     git_ref: Option<String>,
 
+    /// Add every skill in the directories named, or in `skills` when none is named
+    ///
+    /// Only their direct children that hold a SKILL.md are added. If none is
+    /// named and `skills` holds no skill, the whole repository is searched,
+    /// except directories whose name starts with a `.`. A skill that is
+    /// already declared is left as it is, so running it again adds what the
+    /// repository has gained.
+    #[usage(long, conflicts = ["name"])]
+    all: bool,
+
     /// The name to add the skill under, over its directory's
     #[usage(long, value_name = "NAME")]
     name: Option<String>,
@@ -97,6 +119,7 @@ impl SkillsAdd {
             paths: &self.paths,
             git_ref: self.git_ref.as_deref(),
             name: self.name.as_deref(),
+            all: self.all,
         };
         let names = request.names()?;
         let path = self.config_path(&config, &names)?;
@@ -105,7 +128,7 @@ impl SkillsAdd {
         } else {
             config
         };
-        crate::skills::add_declared(
+        let names = crate::skills::add_declared(
             &config,
             &path,
             request,
@@ -113,7 +136,7 @@ impl SkillsAdd {
             self.dry_run,
         )
         .await?;
-        if self.dry_run {
+        if self.dry_run || names.is_empty() {
             return Ok(());
         }
         // a directory the write has just made is a project now
@@ -151,7 +174,7 @@ impl SkillsAdd {
 /// Run the rest as from the project of the config file at `path`, which
 /// `--path` may put elsewhere: its settings and the files beside it decide
 /// whether the skill may be added, where it is locked and where it is linked.
-async fn enter_project_of(path: &Path, config: Arc<Config>) -> Result<Arc<Config>> {
+pub(super) async fn enter_project_of(path: &Path, config: Arc<Config>) -> Result<Arc<Config>> {
     // `.config/mise/mise.toml` and a conf.d folder are roots of their own, and
     // still part of the project around them
     let root = nested_root_project(path).unwrap_or_else(|| config_root(path));

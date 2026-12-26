@@ -400,6 +400,17 @@ async fn has_hook(config: &Arc<Config>, hook: Hooks) -> bool {
     }
 }
 
+/// Whether [`run_one_hook_with_context`] has a `hook` hook to run. It goes by the
+/// hooks this process first loaded, which a config read since may not define.
+pub async fn may_run(config: &Arc<Config>, hook: Hooks) -> bool {
+    let settings = Settings::get();
+    let off = Settings::no_hooks() || settings.no_hooks.unwrap_or(false) || settings.safe;
+    !off && all_hooks(config)
+        .await
+        .iter()
+        .any(|(_, _, h)| h.hook == hook)
+}
+
 /// The tools of an install hook's environment: the ones the config selects, with the
 /// versions in `batch` in place of theirs. `batch` holds only what the command installs, so
 /// on its own `mise install caddy` would leave the project's other tools off the PATH of a
@@ -432,6 +443,11 @@ pub(crate) async fn toolset_for_install_hooks(
 /// installing or removing a tool should not wait on lookups for the others. A failure costs
 /// the hook some of its environment, never its run.
 async fn config_toolset_for_hooks(config: &Arc<Config>, hook: Hooks) -> Toolset {
+    config_toolset(config, &hook.to_string()).await
+}
+
+/// [`config_toolset_for_hooks`] for a hook named by `hook`, which need not be in `[hooks]`.
+pub(crate) async fn config_toolset(config: &Arc<Config>, hook: &str) -> Toolset {
     let mut ts = match config.get_tool_request_set().await {
         Ok(requests) => Toolset::from(requests.clone()),
         Err(err) => {
@@ -748,6 +764,15 @@ fn matches_shell(hook: &Hook, shell_name: &str) -> bool {
 
 /// The environment a hook starts from, before its own `MISE_*` variables.
 async fn base_hook_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<EnvMap> {
+    let mut env = hook_config_env(config, ts, hook).await?;
+    for (key, value) in crate::env::mise_env_for_child() {
+        env.insert(key.to_string(), value);
+    }
+    Ok(env)
+}
+
+/// The config's env and tools as a hook of this kind sees them.
+async fn hook_config_env(config: &Arc<Config>, ts: &Toolset, hook: Hooks) -> Result<EnvMap> {
     match hook {
         // Preinstall hooks skip `tools=true` env directives since the tools
         // providing those env vars aren't installed yet (fixes #6162)

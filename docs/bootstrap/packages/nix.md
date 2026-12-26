@@ -20,6 +20,8 @@ mise bootstrap packages apply --manager nix --dry-run
 mise bootstrap packages apply --manager nix
 ```
 
+此管理器需要已安装的 Nix。要在未安装 Nix 的情况下安装 nixpkgs 工具或使用本地 flake，请使用实验性的 [`nix` 后端](/dev-tools/backends/nix.html)（由 [jdix](https://github.com/jdx/jdix) 提供支持），例如 `mise use nix:jq`。
+
 The packages belong to your Nix profile, not to a project. They use the normal
 Nix profile `PATH` setup, get no mise shims, and never need sudo.
 

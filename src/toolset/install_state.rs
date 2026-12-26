@@ -944,13 +944,20 @@ fn load_tool(short: &str) -> Option<InstallStateTool> {
     tool
 }
 
+/// The backend of the tool that a plugin `short` of type `plugin_type` provides.
+fn plugin_tool_full(short: &str, plugin_type: PluginType) -> Option<String> {
+    match plugin_type {
+        PluginType::Asdf => Some(format!("asdf:{short}")),
+        PluginType::Vfox => Some(format!("vfox:{short}")),
+        PluginType::VfoxBackend => Some(short.to_string()),
+        PluginType::Package | PluginType::BootstrapSettings => None,
+    }
+}
+
 fn merge_plugin_tools(tools: &mut InstallStateTools, plugins: &InstallStatePlugins) {
     for (short, pt) in plugins {
-        let full = match pt {
-            PluginType::Asdf => format!("asdf:{short}"),
-            PluginType::Vfox => format!("vfox:{short}"),
-            PluginType::VfoxBackend => short.clone(),
-            PluginType::Package | PluginType::BootstrapSettings => continue,
+        let Some(full) = plugin_tool_full(short, *pt) else {
+            continue;
         };
         let tool = tools
             .entry(short.clone())
@@ -1026,6 +1033,15 @@ pub(crate) fn get_tool_full(short: &str) -> Option<String> {
         .map(|full| with_request_credentials(short, full))
 }
 
+/// [`get_tool_full`] as it is once [`add_plugin`] registered a plugin `short` of type
+/// `plugin_type`: installed versions keep the backend recorded for them.
+pub(crate) fn get_tool_full_with_plugin(short: &str, plugin_type: PluginType) -> Option<String> {
+    with_tool(short, |t| t.full.clone().filter(|_| !t.versions.is_empty()))
+        .flatten()
+        .map(|full| with_request_credentials(short, full))
+        .or_else(|| plugin_tool_full(short, plugin_type))
+}
+
 /// `full` as a request spelled `short` uses it. Install state and lockfiles
 /// record a URL-named tool without its credentials; when `full` is that record
 /// of `short`, the request's own spelling, credentials included, is what
@@ -1099,7 +1115,7 @@ pub(crate) fn list_versions(short: &str) -> Vec<String> {
 /// others before they have a version link of their own. The result keeps the
 /// ordering rule everything here lists by.
 pub(crate) fn list_versions_for(ba: &BackendArg) -> Vec<String> {
-    let mut versions = list_versions(&ba.short);
+    let mut versions = list_versions(ba.install_short());
     let layout = crate::install_layout::resolver::installs_of(ba);
     if layout.is_empty() {
         return versions;
@@ -1154,7 +1170,7 @@ pub(crate) fn add_tool_version(ba: &BackendArg, install_path: &Path, version: &s
     } else {
         install_path.parent().map(Path::to_path_buf)
     };
-    let short = state_short(&ba.short).into_owned();
+    let short = state_short(ba.install_short()).into_owned();
     let full = state_short(&ba.full_without_opts()).into_owned();
     let explicit_backend = ba.records_explicit_backend();
     let opts = persistent_opts(ba);
@@ -1216,7 +1232,7 @@ pub(crate) fn add_tool_version(ba: &BackendArg, install_path: &Path, version: &s
         let scanned = if has_entry {
             None
         } else {
-            load_tool(&ba.short)
+            load_tool(ba.install_short())
         };
         let mut memo = INSTALL_STATE_TOOL_MEMO
             .lock()
@@ -1294,16 +1310,16 @@ pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> 
     let _lock = MANIFEST_LOCK.lock().expect("MANIFEST_LOCK lock failed");
     let mut manifest = read_manifest_from(path);
     let manifest_tool = ManifestTool {
-        short: state_short(&ba.short).into_owned(),
+        short: state_short(ba.install_short()).into_owned(),
         full: Some(full),
         explicit_backend: explicit,
         opts: opts_map,
     };
     manifest.insert(
-        crate::backend::tool_directory_name(&ba.short),
+        crate::backend::tool_directory_name(ba.install_short()),
         manifest_tool.clone(),
     );
-    if let Some(named) = credential_named_dir(&ba.short)
+    if let Some(named) = credential_named_dir(ba.install_short())
         && let Some(installs_dir) = path.parent()
         && installs_dir.join(&named).symlink_metadata().is_err()
     {
@@ -1311,7 +1327,7 @@ pub(crate) fn write_backend_meta_to(ba: &BackendArg, path: &Path) -> Result<()> 
     }
     write_manifest_to(path, &manifest)?;
     if let Some(installs_dir) = path.parent() {
-        let tool_manifest = tool_manifest_path(installs_dir, &ba.short);
+        let tool_manifest = tool_manifest_path(installs_dir, ba.install_short());
         if tool_manifest.parent().is_some_and(|p| p.exists()) {
             write_tool_manifest_to(&tool_manifest, &manifest_tool)?;
         }
@@ -1786,10 +1802,13 @@ pub(crate) fn clear_incomplete_marker_best_effort(ba: &BackendArg, v: &str) {
     }
 }
 
+/// The file in a version's install directory that holds its artifact
+/// checksum, to track changes in rolling releases (like "nightly").
+pub(crate) const CHECKSUM_FILE: &str = ".mise.checksum";
+
 /// Path to the checksum file for a specific tool version.
-/// Used to track changes in rolling releases (like "nightly").
 fn checksum_file_path(install_path: &Path) -> PathBuf {
-    install_path.join(".mise.checksum")
+    install_path.join(CHECKSUM_FILE)
 }
 
 /// Store the checksum for a tool version (used for rolling release tracking)

@@ -797,6 +797,10 @@ impl BrewCaskManager {
         if cask.manager.uses_homebrew_caskroom() {
             prefix::bootstrap(false)?;
         }
+        // Fetched first: it needs no lock, and a failure here leaves no stage,
+        // which another install of this cask may share, and no pending journal,
+        // which would make the next apply replace an app that is still there.
+        prepare_tap_library(&cask, &artifacts, pr).await?;
         // Held until the install ends, however it ends: dropping it removes the
         // tree and releases its lock.
         let prestaged = ancestry.prestaged.take(&cask);
@@ -999,6 +1003,9 @@ impl BrewCaskManager {
                 // preserves the partial state a genuine mid-install failure
                 // leaves for recovery.
                 let _ = file::remove_dir(&tmp_caskroom);
+                // Likewise the token directory a first install created, which
+                // is only removed when empty.
+                let _ = file::remove_dir(&caskroom_token);
                 if journal_empty {
                     // A pending journal makes the next apply report the package
                     // as not installed, which skips the already-installed fast
@@ -1580,12 +1587,14 @@ fn declared_app_cask(name: &str, spec: &crate::options::AppSpec) -> Result<Cask>
         sha256: Some(spec.sha256.clone()),
         artifacts: vec![serde_json::json!({ "app": [spec.artifact.clone()] })],
         depends_on: Default::default(),
+        container: Default::default(),
         conflicts_with: Default::default(),
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::MacosApp,
         appdir: None,
     })
@@ -1707,6 +1716,8 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         sha256: Some(sha256.to_string()),
         artifacts: app_entries,
         depends_on: Default::default(),
+        // How to unpack the download, which is the same whoever installs it.
+        container: cask.container.clone(),
         // Conflicts name Homebrew tokens, which mean nothing among `macos-app`
         // records keyed by the config's own names.
         conflicts_with: Default::default(),
@@ -1715,6 +1726,7 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
         tap_git_head: None,
         caveats: cask.caveats.clone(),
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::MacosApp,
         appdir: None,
     })
@@ -3325,21 +3337,8 @@ fn trusted_parent_is_writable(parent: &TrustedOperationParent) -> Result<bool> {
 
 #[cfg(unix)]
 pub(crate) fn current_process_groups() -> Result<Vec<nix::libc::gid_t>> {
-    // SAFETY: A null buffer with size zero is the documented way to query the
-    // number of supplementary groups and does not dereference the pointer.
-    let count = unsafe { nix::libc::getgroups(0, std::ptr::null_mut()) };
-    if count < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let mut groups = vec![0; count as usize];
-    // SAFETY: `groups` has capacity for exactly `count` gid_t values;
-    // getgroups returns an error instead of writing when that is insufficient.
-    let count = unsafe { nix::libc::getgroups(count, groups.as_mut_ptr()) };
-    if count < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    groups.truncate(count as usize);
-    Ok(groups)
+    let groups = mise_util::unix_accounts::process_groups()?;
+    Ok(groups.into_iter().map(|gid| gid.as_raw()).collect())
 }
 
 #[cfg(unix)]

@@ -11,8 +11,12 @@ description: "[实验性] 通过 bootstrap 设置插件应用 `[bootstrap.settin
 
 [实验性] 通过 bootstrap 设置插件应用 `[bootstrap.settings]`
 
-Bootstrap 设置插件读取并写入某个程序或桌面的设置，例如 Linux 发行版的外观设置。mise 会比较 `[bootstrap.settings.<plugin>]` 中的值与插件报告的值，并让插件只写入不同的值。
-参见 <https://mise.jdx.dev/bootstrap/settings-plugins.html>
+A bootstrap settings plugin reads and writes the settings of one program or
+desktop, such as a Linux distro's appearance settings. mise compares the
+values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
+and asks it to write only the ones that differ. The built-in `git` and
+`host` sections work the same way and are not experimental.
+See <https://mise.jdx.dev/bootstrap/settings-plugins.html>
 
 ## 选项
 - **`-h --help`** — 显示帮助

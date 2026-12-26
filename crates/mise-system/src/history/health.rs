@@ -58,7 +58,7 @@ pub const EXECUTABLE_GONE_ADVICE: &str = "the mise executable this watcher runs 
 pub const STALE_WATCHER_SCHEMA_ADVICE: &str = "the history watcher is running an older mise that cannot read current dotfile tracking metadata; run `mise bootstrap services apply` to restart it on the installed version";
 
 /// Whether a capture error came from a watcher whose enrollment schema
-/// predates tracked-entry exclusions, includes, and plaintext selection.
+/// predates tracked-entry exclusions, includes, plaintext selection, and merge.
 ///
 /// This is deliberately narrower than every serde unknown-field error: a
 /// future manifest must remain a capture failure, not an invitation to restart
@@ -66,7 +66,7 @@ pub const STALE_WATCHER_SCHEMA_ADVICE: &str = "the history watcher is running an
 /// fields, so its error is enough to identify the recovery path.
 pub fn is_stale_watcher_schema_error(error: &str) -> bool {
     let legacy_enrollment = ["path", "autosave", "encrypt", "variants"];
-    let newer_field = ["exclude", "include", "allow_plaintext"];
+    let newer_field = ["exclude", "include", "allow_plaintext", "merge"];
     let unknown_field = |field: &str| {
         [
             format!("unknown field `{field}`"),
@@ -106,7 +106,7 @@ impl Health {
         let error = watcher.last_error.as_deref()?;
         let parse = |at: &Option<String>| {
             at.as_deref()
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .and_then(|at| at.parse::<jiff::Timestamp>().ok())
         };
         match (parse(&watcher.last_error_at), parse(&watcher.started_at)) {
             (Some(failed), Some(started)) if failed < started => None,
@@ -131,9 +131,9 @@ pub(crate) fn write(state_dir: &Path, health: &mut Health) -> Result<()> {
 
 /// How old a record is, in seconds, if its timestamp parses.
 pub fn age_secs(health: &Health) -> Option<u64> {
-    let updated = chrono::DateTime::parse_from_rfc3339(&health.updated_at).ok()?;
-    let age = chrono::Utc::now().signed_duration_since(updated);
-    u64::try_from(age.num_seconds()).ok()
+    let updated = health.updated_at.parse::<jiff::Timestamp>().ok()?;
+    let age = jiff::Timestamp::now().duration_since(updated);
+    u64::try_from(age.as_secs()).ok()
 }
 
 #[cfg(test)]
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn identifies_a_watcher_that_cannot_read_newer_enrollment_fields() {
-        for field in ["exclude", "include", "allow_plaintext"] {
+        for field in ["exclude", "include", "allow_plaintext", "merge"] {
             let error = format!(
                 "unknown field `{field}`, expected one of `path`, `autosave`, `encrypt`, `variants` at line 79 column 15"
             );

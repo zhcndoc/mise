@@ -64,11 +64,7 @@ like a project's task directories when you work under your home directory.
 
 ### Trust
 
-Loading a task file can run code when the file contains Tera template syntax,
-because mise renders templates while it loads tasks. In a directory with no
-trusted config file, such a file, or one that lists `secrets`, must be trusted
-before mise loads it, the same way an untrusted config file must be. In
-[偏执模式](/paranoid.html)下，每个全局和系统配置以外的任务文件都必须单独信任，并绑定到其内容，即使文件位于受信任配置旁边也是如此：请为每个文件运行 `mise trust <file>`。详见[配置文件信任](/security.html#configuration-trust)。
+如果任务文件包含 Tera 模板语法，加载它时可能会执行代码，因为 mise 在加载任务时会渲染模板。除非项目已受信任，否则此类文件和列出 `secrets` 的文件与不受信任的配置文件一样，必须先获得信任，mise 才能加载。仅因由 `mise use` 或 `mise set` 写入而受信任的配置文件不算，请运行 `mise trust` 信任项目。在[严格模式](/paranoid.html)下，全局和系统配置之外的每个任务文件都需要与其内容绑定的单独信任，即使旁边有可信配置也一样。请对每个文件运行 `mise trust <file>`。参见[配置信任](/security.html#configuration-trust)。
 
 ## Which definition wins
 

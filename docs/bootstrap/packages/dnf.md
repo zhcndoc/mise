@@ -103,6 +103,28 @@ system_packages.ostree = "layer"
 | `apply --update`    | `rpm-ostree refresh-md`，然后运行安装命令                      |
 | 移除                | `rpm-ostree uninstall <packages>`                             |
 
+## 清理未声明的软件包 {#prune}
+
+[`mise bootstrap packages prune --manager dnf`](/cli/bootstrap/packages/prune.html) 会移除所有未声明且保留的软件包也不需要的包，包括你自行安装的包。务必先预览。如果是从 Workstation 版改成的服务器，清单可能超过一千个包：
+
+```sh
+mise bootstrap packages prune --manager dnf --dry-run
+mise bootstrap packages prune --manager dnf
+```
+
+满足以下任一条件就会保留软件包：
+
+- 当前配置或 mise 跟踪的可信配置在 `dnf:` 下通过包名、`name.arch` 或该包提供的名称声明了它
+- 它是已声明组（`"dnf:@core"`）中的必需、默认或条件成员。不支持环境组（`@^name`），因此请列出该环境包含的组。运行 `dnf environment info` 或在 dnf4 上运行 `dnf group info` 可列出这些组
+- 保留的软件包需要或推荐它，或它是某个保留包的补充
+- 它是 `dnf`、`rpm`、`sudo`、`mise`、发行版的 release 包、`kernel*` 包，或列在 `/etc/dnf/protected.d` 中的包
+
+mise 根据 rpm 数据库计算清单，预览不会产生任何更改。计算时忽略版本，因此如果多个已安装的包都能满足某项依赖，它们都会保留。移除时会对列出的包执行一次 `dnf remove`，mise 不会更改其安装原因。从 ostree 镜像启动的主机（如 Fedora Atomic）无法执行清理。
+
+mise 无法判断系统启动或登录还需要哪些组件，例如固件或网络工具。请在确认前声明这些包或它们所在的组。运行 `dnf repoquery --userinstalled` 可打印一份初始清单。
+
+各配置单独读取，因此某个项目中的 `state = "absent"` 条目不会移除其他项目声明的包。如果跟踪的配置无法读取（例如不受信任或解析失败），或处于安全模式，清理就会失败。如果没有终端可用于询问，除非传入 `--yes` 或已开启 [`yes`](/configuration/settings.html#yes) 设置（如 CI 环境），否则也会失败。
+
 ## 移除软件包
 
 只有分层安装软件包的 [Fedora Atomic 主机](#fedora-atomic-hosts)支持通过 mise 移除 dnf 软件包。其他主机删除条目后仍会保留该软件包，请自行运行 `dnf remove`。

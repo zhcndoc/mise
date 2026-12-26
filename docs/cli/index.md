@@ -71,6 +71,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 - [`mise upgrade`](/cli/upgrade.html) — Upgrade outdated tools
 - [`mise outdated`](/cli/outdated.html) — Show outdated tool versions
 - [`mise lock`](/cli/lock.html) — Create or refresh lockfile versions, checksums, and download URLs
+- [`mise sbom`](/cli/sbom.html) — Print a software bill of materials (SBOM) for the project's tools
 - [`mise latest`](/cli/latest.html) — Print the latest version that matches a version request
 - [`mise ls`](/cli/ls.html) — List installed and active tool versions
 - [`mise ls-remote`](/cli/ls-remote.html) — List tool versions available to install
@@ -87,6 +88,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 - [`mise reshim`](/cli/reshim.html) — Create shims for executables provided by installed tools
 - [`mise tool-stub`](/cli/tool-stub.html) — Run a tool stub file
 - [`mise packslip`](/cli/packslip.html) — Inspect and reset the signers mise has pinned for packslip tools
+- [`mise nix`](/cli/nix.html) — [experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 
 ### Shell 和环境
 
@@ -143,7 +145,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 ### Integrations and community
 
 - [`mise mcp`](/cli/mcp.html) — Run the Model Context Protocol server over stdin/stdout
-- [`mise skills`](/cli/skills.html) — Add, list and link agent skills
+- [`mise skills`](/cli/skills.html) — Add, remove, list and link agent skills
 - [`mise patrons`](/cli/patrons.html) — Show the individuals supporting mise as Patron-tier members
 - [`mise sponsors`](/cli/sponsors.html) — Show the companies sponsoring mise and the jdx.dev open source tools
 
@@ -151,6 +153,8 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 
 - [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
 - [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
+- [`mise packages`](/cli/packages.html) — [experimental] Manage native libraries for a project or task
+- [`mise status`](/cli/status.html) — Summarize what mise sets up here
 
 ## Configuration
 

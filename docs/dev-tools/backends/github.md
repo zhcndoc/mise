@@ -63,31 +63,32 @@ mise install github:user/repo
 
 ## 工具选项 {#tool-options}
 
-在 `[tools]` 下的工具条目中设置这些选项，或使用 `github:owner/repo[key=value]` 行内语法。`gitlab` 和 `forgejo` 后端也支持这些选项，GitHub 专属的验证选项除外。各自的行为差异见 [gitlab](/dev-tools/backends/gitlab.html#differences-from-the-github-backend) 和 [forgejo](/dev-tools/backends/forgejo.html#differences-from-the-github-backend)。`postinstall` 和 `os` 等各后端通用的选项见[工具选项](/dev-tools/tool-options.html)。其他选项会导致[安装失败](/dev-tools/tool-options.html#unknown-options)。
+请在 `[tools]` 的工具条目中设置这些选项，或使用 `github:owner/repo[key=value]` 内联指定。除标明仅限 GitHub 的选项外，`gitlab` 和 `forgejo` 后端也都支持这些选项，具体行为差异见 [gitlab](/dev-tools/backends/gitlab.html#differences-from-the-github-backend) 和 [forgejo](/dev-tools/backends/forgejo.html#differences-from-the-github-backend) 页面。`postinstall` 和 `os` 等所有后端都接受的选项见[工具选项](/dev-tools/tool-options.html)。使用其他任何选项都会[导致安装失败](/dev-tools/tool-options.html#unknown-options)。
 
 | 选项                                                                                         | 用途                                                               |
-| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| [`asset_pattern`](#asset-pattern)                                                            | Name the asset to download                                         |
-| [`matching`](#matching), [`matching_regex`](#matching-regex)                                 | Narrow the assets that autodetection chooses from                  |
-| [`no_app`](#no-app)                                                                          | Prefer a command-line archive over a macOS `.app` bundle           |
+| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| [`asset_pattern`](#asset-pattern)                                                            | Name the asset to download                                           |
+| [`matching`](#matching), [`matching_regex`](#matching-regex)                                 | Narrow the assets that autodetection chooses from                    |
+| [`no_app`](#no-app)                                                                          | Prefer a command-line archive over a macOS `.app` bundle             |
 | [`libc`](#libc) | 在 Linux 上选择 glibc 或 musl 构建 |
-| [`additional_asset_patterns`](#additional-asset-patterns)                                    | Extract more archives from the same release into the install       |
-| [`version_prefix`](#version-prefix)                                                          | Read versions from tags with a prefix other than `v`               |
+| [`additional_asset_patterns`](#additional-asset-patterns)                                    | Extract more archives from the same release into the install         |
+| [`version_prefix`](#version-prefix)                                                          | Read versions from tags with a prefix other than `v`                 |
 | [`version_regex`](#version-regex)                                                            | 仅列出符合模式的发布标签                                           |
-| [`prerelease`](#prerelease)                                                                  | Include prereleases                                                |
+| [`prerelease`](#prerelease)                                                                  | Include prereleases                                                  |
 | [`version_order`](#version-order) | 按语义版本或发布日期排序 |
-| [`url`](#platform-specific-urls)                                                             | Download a URL instead of a release asset on one platform          |
-| [`format`](#format)                                                                          | Set the archive format                                             |
-| [`strip_components`](#strip-components)                                                      | Remove leading directories when extracting                         |
-| [`bin_path`](#bin-path)                                                                      | Name the directory that holds the executables                      |
-| [`bin`](#bin)                                                                                | Name a single-file download                                        |
-| [`rename_exe`](#rename-exe)                                                                  | Rename executables extracted from an archive                       |
-| [`filter_bins`](#filter-bins)                                                                | Put only some executables on `PATH`                                |
-| [`checksum`](#checksum), [`size`](#size)                                                     | Pin the artifact's digest and size                                 |
-| [`github_attestations`](#github-attestations)                                                | Skip GitHub artifact attestation checks for one tool (GitHub only) |
+| [`url`](#platform-specific-urls)                                                             | Download a URL instead of a release asset on one platform            |
+| [`workflow`、`branch`、`artifact_version_regex`](#workflow-artifacts) | 从 GitHub Actions 安装构建产物，替代发行版（仅限 GitHub） |
+| [`format`](#format)                                                                          | Set the archive format                                               |
+| [`strip_components`](#strip-components)                                                      | Remove leading directories when extracting                           |
+| [`bin_path`](#bin-path)                                                                      | Name the directory that holds the executables                        |
+| [`bin`](#bin)                                                                                | Name a single-file download                                          |
+| [`rename_exe`](#rename-exe)                                                                  | Rename executables extracted from an archive                         |
+| [`filter_bins`](#filter-bins)                                                                | Put only some executables on `PATH`                                  |
+| [`checksum`](#checksum), [`size`](#size)                                                     | Pin the artifact's digest and size                                   |
+| [`github_attestations`](#github-attestations)                                                | Skip GitHub artifact attestation checks for one tool (GitHub only)   |
 | [`attestations_since`](#attestations-since) | 从指定版本开始要求提供证明（仅 GitHub） |
-| [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer) | Verify SLSA provenance (GitHub only)                               |
-| [`api_url`](#api-url)                                                                        | Use GitHub Enterprise Server or another forge host                 |
+| [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer) | Verify SLSA provenance (GitHub only)                                 |
+| [`api_url`](#api-url)                                                                        | Use GitHub Enterprise Server or another forge host                   |
 
 ### Selecting assets
 
@@ -223,6 +224,8 @@ linux-x64 = {
 ```
 
 没有发布日期的发行版排在所有有日期的发行版之前。
+
+已安装的版本也遵循相同的顺序，因此升级后，即使旧版本仍在，`latest` 也会运行较新的发行版。mise 会保存每个已安装版本的发布日期，因此离线时也能生效。对于开始记录日期之前就已安装的版本，mise 下次列出该工具的发行版时会补上日期。
 
 ### 按平台设置选项 {#per-platform-options}
 
@@ -499,6 +502,68 @@ rename_exe = "oxfmt"
 每个别名都是独立工具，拥有自己的版本和安装目录。如果一个二进制文件的名称是另一个名称的子串，请使用带锚点的 `matching_regex`（例如 `^oxlint-`），而不要使用 `matching`。
 
 不要为同一个 `github:owner/repo` 创建带不同 `matching` 值的两个条目：mise 会将它们视为一个工具，只使用第一个条目的选项，而不会安装另一个二进制文件。
+
+## 从工作流制品安装 <Badge type="warning" text="实验性" /> {#workflow-artifacts}
+
+有些项目会将每次提交的构建产物上传为 GitHub Actions 制品，很少发布发行版。将 `workflow` 设为工作流文件名即可安装这些构建产物。此功能需要 [`experimental = true`](/configuration/settings.html#experimental) 和 [GitHub 令牌](/dev-tools/github-tokens.html)：
+
+```toml
+[settings]
+experimental = true
+
+[tools."github:owner/tool"]
+version = "latest"
+workflow = "build.yml"
+minimum_release_age = "0s"
+```
+
+工作流每次成功运行都对应一个版本，以运行编号和提交命名：
+
+```sh
+$ mise ls-remote github:owner/tool
+6789-24fe1d6
+6794-001ea6b
+```
+
+mise 按照[选择发行资源](#asset-autodetection)的方式选择该次运行的一个制品。`asset_pattern`、`matching`、`bin`、`rename_exe` 等资源选项的用法相同。由于没有标签，`version_prefix` 和 `version_regex` 不会生效。
+
+| 选项                                                                                         | 用途                                                               |
+| ------------------------ | ------------------------------------------------------------------------------------- |
+| `workflow` | 指定工作流文件名，例如 `build.yml` |
+| `branch` | 安装来自仓库默认分支以外的分支的运行产物 |
+| `artifact_version_regex` | 从制品名称中读取版本，取第一个捕获组或整个匹配结果 |
+
+使用前请注意：
+
+- 即使是公开仓库，GitHub 也要求提供令牌才能下载制品。
+- GitHub 会在 90 天后删除制品，仓库也可以设置更短的保留期。此后，固定或锁定的版本将无法安装。请运行 `mise upgrade` 升级到更新的版本。
+- [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 从运行开始时算起。将工具的该选项设为 `0s`，即可立即获取最新构建。
+- 只会计入仓库自身分支上的 `push`、`schedule` 和 `workflow_dispatch` 运行，因此拉取请求不能添加版本。
+
+### 从制品名称读取版本 {#reading-versions-from-artifact-names}
+
+::: v-pre
+
+如果制品名称中包含工具版本，可通过 `artifact_version_regex` 将其用作 mise 中的版本，`asset_pattern` 可以通过 `{{ version }}` 引用它：
+
+```toml
+[tools."github:vpinball/vpinball"]
+version = "latest"
+workflow = "vpinball.yml"
+artifact_version_regex = '^VPinballX-(\d[^-]*-\d+-[0-9a-f]+)-'
+platforms.linux-x64.asset_pattern = "VPinballX-{{ version }}-linux-x64-Release.tar.gz"
+platforms.windows-x64.asset_pattern = "VPinballX-{{ version }}-windows-x64-Release.zip"
+```
+
+:::
+
+这样会列出 `10.9.0-7477-001ea6b4f` 等版本。mise 会分别请求最近 20 次运行的制品名称，每次运行发一个请求，并保存结果。没有匹配制品的运行会被省略。如果正则表达式从同一次运行中找出两个不同版本，列出版本就会失败，并指出这两个版本。请使用更精确的匹配模式。
+
+### 制品的解包方式 {#how-an-artifact-is-unpacked}
+
+除非指定 `archive: false`，否则 `actions/upload-artifact` 会将上传内容压缩为 zip，mise 会将其解压。如果 zip 中只有一个文件，就会安装该文件，如果它也是归档文件，还会继续解压。含多个文件的 zip 会按原样解压。上传会丢失执行权限，因此 mise 会恢复其中脚本和二进制文件的执行权限。不支持在同一个制品中的多个归档文件之间选择。[`format`](#format) 指定要安装的文件的格式，因此 `format = "zip"` 会解压 zip 本身，除非其中唯一的文件也是 zip，此时会解压内层 zip。如果制品使用基于 zip 的其他格式的名称，例如 `tool.jar`，则会按上传时的原样安装。
+
+下载内容会与 GitHub 为制品记录的摘要核对。如果构建提供了[制品证明](#github-attestations)，则会验证制品本身的证明，如果没有，则验证其中唯一文件的证明。`mise lock` 通常不会下载制品检查内部内容，因此即使 `mise.lock` 中没有记录证明，安装时仍会查找。如果查询时无法连接 GitHub，mise 会发出警告，并安装 `mise.lock` 固定的制品。如果要求必须提供证明，安装则会失败。如果 [`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance) 或[严格模式](/paranoid.html)强制验证，安装也会失败，除非 [`provenance_api_failures_fatal`](/configuration/settings.html#provenance_api_failures_fatal) 为 `false`。
 
 ## GitHub Enterprise Server {#self-hosted-github}
 

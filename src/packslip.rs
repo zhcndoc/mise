@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
 use packslip::model::{Artifact, Resource, ResourceSource, Statement, resource_fits};
 use reqwest::header::HeaderMap;
@@ -26,6 +26,7 @@ use crate::file;
 use crate::github;
 use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
 use crate::skills::{DeclaredSkills, MissingSkill, SYNC_STATE, Skill};
+use crate::tool_completions::Lookup;
 use crate::toolset::{ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 
@@ -40,8 +41,19 @@ pub(crate) const SKILLS_INCOMPLETE_FILE: &str = "skills-incomplete";
 /// The statement kept beside an install, if the tool came from a packslip.
 pub(crate) fn statement(install_path: &Path) -> Result<Option<Statement>> {
     let path = install_path.join(STATEMENT_FILE);
-    if !path.is_file() {
-        return Ok(None);
+    // One that cannot be looked at is an error: the install may well have it.
+    match path.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err).wrap_err_with(|| format!("reading {}", path.display())),
     }
     let text = file::read_to_string(&path)?;
     let statement: Statement =
@@ -341,6 +353,50 @@ pub(crate) async fn fetch_files(
     artifact: Option<&Artifact>,
     pr: &dyn SingleReport,
 ) -> Result<()> {
+    let from_first_sources = fetch_files_inner(tv, statement, artifact, pr, false).await?;
+    mark_fallback(&tv.install_path(), from_first_sources)
+}
+
+/// For `install_tree_complete`: an install with a fallback skill is not a
+/// baseline. Failing closed: an install that cannot say so is an error, not
+/// a baseline.
+fn mark_fallback(install_path: &Path, from_first_sources: bool) -> Result<()> {
+    if from_first_sources {
+        return Ok(());
+    }
+    file::write(install_path.join(FALLBACK_FILE), "")
+        .wrap_err("cannot mark the install as using a fallback skill source")
+}
+
+/// Written in an install where a skill came from a lower source than its
+/// first, which failed: its files are not what a lock made with the first
+/// source records.
+pub(crate) const FALLBACK_FILE: &str = ".mise-packslip-fallback";
+
+/// Like [`fetch_files`], and says whether everything the statement sources
+/// from outside the artifact is on disk when it ends: a source that failed
+/// does not count when a later one supplied the file or skill, as an install
+/// takes it. A skill a setting leaves out does not count either: the settings
+/// are part of the tree's identity.
+/// It is for `mise lock`, which does not run the unpacked tool: a skill the
+/// install would generate by running it is an error here.
+pub(crate) async fn fetch_files_complete(
+    tv: &ToolVersion,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+    pr: &dyn SingleReport,
+) -> Result<bool> {
+    let from_first_sources = fetch_files_inner(tv, statement, artifact, pr, true).await?;
+    Ok(from_first_sources && fetched_resources_present(tv, statement, artifact))
+}
+
+async fn fetch_files_inner(
+    tv: &ToolVersion,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+    pr: &dyn SingleReport,
+    for_lock: bool,
+) -> Result<bool> {
     let base = tv.install_path().join(RESOURCES_DIR);
     let fetch_skills = Settings::get().skills.fetch;
     let mut resources = selected_resources(statement, artifact);
@@ -351,7 +407,31 @@ pub(crate) async fn fetch_files(
         Some(ResourceSource::Exec) => 3,
         None => 4,
     });
+    // Whether every skill came from the first of its sources that applies
+    // here. Judged by what each source did, not by files: sources of a skill
+    // unpack into one directory.
+    let run_exec = Settings::get().packslip.exec;
+    let mut first_of = std::collections::BTreeMap::new();
+    for (index, resource) in resources.iter().enumerate() {
+        if resource.kind == "skill"
+            && let Some(name) = skill_name(resource)
+            && (run_exec || !matches!(resource.source(), Some(ResourceSource::Exec)))
+        {
+            first_of.entry(name).or_insert(index);
+        }
+    }
+    let mut from_first_sources = true;
+    let mut attempted: Option<usize> = None;
     for (index, resource) in resources.iter().copied().enumerate() {
+        if let Some(done) = attempted.take() {
+            note_skill_source(
+                &resources,
+                done,
+                &first_of,
+                &tv.install_path(),
+                &mut from_first_sources,
+            );
+        }
         // Sources are alternatives, not a set to collect: once a higher
         // source has the skill on disk, the ones below it are not fetched
         // and, in particular, a shipped skill never runs the tool.
@@ -377,6 +457,9 @@ pub(crate) async fn fetch_files(
             );
             continue;
         }
+        if resource.kind == "skill" {
+            attempted = Some(index);
+        }
         match resource.source() {
             Some(ResourceSource::Asset) => {
                 let Some(name) = asset_name(resource) else {
@@ -393,7 +476,7 @@ pub(crate) async fn fetch_files(
                         warn!("{}: asset {name} has no download URL", tv.style());
                         continue;
                     };
-                    pr.set_message(format!("download {name}"));
+                    pr.set_message(format!("fetch {name}"));
                     file::create_dir_all(dest.parent().unwrap_or(&base))?;
                     // The tool is installed by now and the asset is an extra:
                     // one that cannot be fetched is reported, not fatal. One
@@ -497,6 +580,12 @@ pub(crate) async fn fetch_files(
                 let Some((program, args)) = resource.exec.split_first() else {
                     continue;
                 };
+                if for_lock {
+                    // The binary here can be another platform's or a stand-in.
+                    bail!(
+                        "skill {skill} is generated by running the tool, which mise lock does not do"
+                    );
+                }
                 let Some(path) = installed_bin(&tv.install_path(), program) else {
                     warn!(
                         "{}: skill {skill} is generated by {program}, which the install does not hold",
@@ -545,7 +634,7 @@ pub(crate) async fn fetch_files(
                     );
                     continue;
                 };
-                pr.set_message(format!("download {rel}"));
+                pr.set_message(format!("fetch {rel}"));
                 file::create_dir_all(dest.parent().unwrap_or(&base))?;
                 if let Err(err) = HTTP
                     .download_file_with_headers(&url, &dest, &headers, Some(pr))
@@ -560,7 +649,90 @@ pub(crate) async fn fetch_files(
             _ => {}
         }
     }
-    Ok(())
+    if let Some(done) = attempted.take() {
+        note_skill_source(
+            &resources,
+            done,
+            &first_of,
+            &tv.install_path(),
+            &mut from_first_sources,
+        );
+    }
+    Ok(from_first_sources)
+}
+
+/// A skill source that was tried and left the skill in place supplied it:
+/// when it is not the skill's first source, the first one failed.
+fn note_skill_source(
+    resources: &[&Resource],
+    index: usize,
+    first_of: &std::collections::BTreeMap<&str, usize>,
+    install_path: &Path,
+    from_first_sources: &mut bool,
+) {
+    let resource = resources[index];
+    if let Some(name) = skill_name(resource)
+        && first_of.get(name) != Some(&index)
+        && resource_dir(install_path, resource).is_some()
+    {
+        *from_first_sources = false;
+    }
+}
+
+/// Whether a skill of the install exists only because the tool was run to
+/// generate it, with no archive or fetched source holding it: its text can
+/// change from one run to the next, so an install tree must not count it.
+pub(crate) fn has_exec_generated_skill(
+    install_path: &Path,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+) -> bool {
+    let skills: Vec<_> = selected_resources(statement, artifact)
+        .into_iter()
+        .filter(|r| r.kind == "skill")
+        .collect();
+    skills
+        .iter()
+        .filter(|r| matches!(r.source(), Some(ResourceSource::Exec)))
+        .filter(|r| resource_dir(install_path, r).is_some())
+        .any(|exec| {
+            !skills.iter().any(|other| {
+                skill_name(other) == skill_name(exec)
+                    && !matches!(other.source(), Some(ResourceSource::Exec))
+                    && resource_dir(install_path, other).is_some()
+            })
+        })
+}
+
+/// Whether everything [`fetch_files`] fetches, and every declared skill, is
+/// in the install now. The final state, not what each fetch reported: an
+/// asset archive that unpacked without `SKILL.md` has no skill, and a later
+/// source may still have supplied one.
+pub(crate) fn fetched_resources_present(
+    tv: &ToolVersion,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+) -> bool {
+    let install_path = tv.install_path();
+    let files = selected_resources(statement, artifact)
+        .into_iter()
+        .filter(|r| r.kind != "skill")
+        .filter(|r| {
+            matches!(
+                r.source(),
+                Some(ResourceSource::Asset | ResourceSource::Repo)
+            )
+        })
+        .all(|r| resource_path(&install_path, r).is_some());
+    files
+        && required_missing_skills(
+            statement,
+            &install_path,
+            &tv.ba().to_string(),
+            &tv.version,
+            artifact,
+        )
+        .is_empty()
 }
 
 /// Put every usable static man page into the layout `man` expects below one
@@ -720,6 +892,24 @@ impl<'a> RepoCommit<'a> {
     }
 }
 
+/// The directory fetched as a skill holds no SKILL.md.
+#[derive(Debug, thiserror::Error)]
+#[error("{dir} at {commit} holds no SKILL.md")]
+pub(crate) struct NoSkillMd {
+    dir: String,
+    commit: String,
+}
+
+impl NoSkillMd {
+    /// For the directory `rel` of `repo`; an empty `rel` is its root.
+    pub(crate) fn new(repo: &str, rel: &str, commit: &str) -> Self {
+        Self {
+            dir: shown_dir(repo, rel),
+            commit: commit.to_string(),
+        }
+    }
+}
+
 /// Fetch the skill directory `rel` of the source repository at `commit` into
 /// `dest`; an empty `rel` is the repository's root. Entries that are not
 /// plain files or directories (symlinks, submodules) are left out. A
@@ -753,14 +943,13 @@ pub(crate) async fn fetch_repo_dir(
     while let Some((rel, dest)) = dirs.pop() {
         let listing = list_repo_dir(api_url, repo, commit, &rel, &mut listed).await?;
         if skill_dir {
-            ensure!(
-                listing
-                    .entries
-                    .iter()
-                    .any(|entry| entry.name == "SKILL.md" && entry.kind == "file"),
-                "{} at {commit} holds no SKILL.md",
-                shown_dir(repo, &rel)
-            );
+            if !listing
+                .entries
+                .iter()
+                .any(|entry| entry.name == "SKILL.md" && entry.kind == "file")
+            {
+                return Err(NoSkillMd::new(repo, &rel, commit).into());
+            }
             skill_dir = false;
         }
         fetch_repo_dir_entries(source, &rel, &dest, listing, pr, &mut dirs).await?;
@@ -786,7 +975,7 @@ const MAX_REPO_DIR_ENTRIES: usize = 1024;
 
 /// The most entries GitHub's contents API lists for one directory. It leaves
 /// out the rest without saying so.
-const CONTENTS_API_LIMIT: usize = 1000;
+pub(crate) const CONTENTS_API_LIMIT: usize = 1000;
 
 /// One directory of [`fetch_repo_dir`]. `listed` counts the entries of every
 /// directory listed so far.
@@ -856,7 +1045,7 @@ async fn fetch_repo_dir_entries(
                         url_path(&path)
                     )
                 };
-                pr.set_message(format!("download {path}"));
+                pr.set_message(format!("fetch {path}"));
                 HTTP.download_file_with_headers(
                     &file_url,
                     &dest.join(&name),
@@ -1101,6 +1290,8 @@ pub(crate) fn skills_of(
                     version: version.to_string(),
                     path,
                     local: false,
+                    dirs: vec![],
+                    excluded: vec![],
                 },
             )),
             // Declared, and nothing on disk behind it. Silently dropping it
@@ -1112,6 +1303,7 @@ pub(crate) fn skills_of(
                 version: version.to_string(),
                 why: why_missing(&group),
                 from_config: false,
+                dirs: vec![],
             }),
         }
     }
@@ -1119,6 +1311,8 @@ pub(crate) fn skills_of(
     DeclaredSkills {
         found: chosen.into_iter().map(|(_, skill)| skill).collect(),
         missing,
+        unread: vec![],
+        unknown: vec![],
     }
 }
 
@@ -1129,7 +1323,11 @@ pub(crate) fn skills_of_toolset(
 ) -> Result<DeclaredSkills> {
     let mut skills = DeclaredSkills::default();
     for (backend, tv) in ts.list_current_installed_versions(config) {
-        if !keep(&tv) {
+        // `skills = false` on the tool: its skills are not wanted here, so
+        // they are neither linked nor reported missing. A `MISE_<TOOL>_VERSION`
+        // request replaces the config entry along with its options, this one
+        // included, so the skills come back while it is set.
+        if !keep(&tv) || !tv.request.options().skills_enabled() {
             continue;
         }
         let install_path = tv.install_path();
@@ -1138,6 +1336,21 @@ pub(crate) fn skills_of_toolset(
             Ok(None) => continue,
             Err(err) => {
                 warn!("{}: {err}", tv.style());
+                // every version of it: the link may still be to an earlier one
+                let ba = tv.ba();
+                let dir_name = ba.tool_dir_name();
+                skills.unread.push(crate::dirs::INSTALLS.join(&dir_name));
+                skills.unread.extend(
+                    crate::skills::shared_roots()
+                        .into_iter()
+                        .map(|root| root.join(&dir_name)),
+                );
+                skills.unread.extend(
+                    crate::install_layout::resolver::installs_of(ba)
+                        .into_iter()
+                        .map(|(_, dir)| dir),
+                );
+                skills.unread.push(install_path);
                 continue;
             }
         };
@@ -1472,26 +1685,39 @@ async fn run_tool(
 
 /// Run vendor resource generation outside the user's project, without
 /// input, under a deadline. Empty output is a failed source, never a cache hit.
-async fn run_resource_command(
+///
+/// A command that ran to its end and exited non-zero or printed nothing fails with
+/// [`NoScript`](crate::tool_completions::NoScript): running it again gives the same. One
+/// that could not be started, or passed the deadline or the size limit, fails with an
+/// ordinary error.
+pub(crate) async fn run_resource_command(
     path: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
     install_path: &Path,
     timeout: std::time::Duration,
 ) -> Result<String> {
+    use crate::tool_completions::NoScript;
+
     let work = tempfile::tempdir()?;
     let output = CmdLineRunner::new(path)
         .args(args)
         .envs(env)
         .prepend_path(vec![install_path.join(MISE_BINS_DIR)])?
         .current_dir(work.path())
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
         .with_timeout(timeout)
-        .read_isolated(4 * 1024 * 1024)
+        .output_isolated(4 * 1024 * 1024)
         .await?;
+    if !output.status.success() {
+        return Err(NoScript(format!(
+            "command exited with non-zero status: {}",
+            output.status
+        ))
+        .into());
+    }
+    let output = String::from_utf8(output.stdout)?.trim_end().to_string();
     if output.trim().is_empty() {
-        bail!("resource command produced no output");
+        return Err(NoScript("resource command produced no output".to_string()).into());
     }
     Ok(output)
 }
@@ -1532,25 +1758,103 @@ fn completion_bin<'a>(statement: &'a Statement, tool: Option<&'a str>) -> Option
         .or_else(|| statement.sole_bin())
 }
 
-fn completion_cache_path(install_path: &Path, tool: &str, shell: &str) -> Result<PathBuf> {
+/// Where what mise generates from an install is kept: in mise's cache, keyed
+/// by the install's path, not in the install. The install is what
+/// `verify_installs` hashes and what a restored build cache brings back, so a
+/// completion script a shell evaluates must not live in it, and a read-only
+/// install can still have its completions generated.
+///
+/// `identity` is what the install holds ([`install_identity`]): a path that
+/// is reinstalled with other artifacts or relinked gets another directory,
+/// so a script generated by the old binary is never read for the new one.
+fn generated_dir(install_path: &Path, identity: &str) -> PathBuf {
+    let key = mise_util::hash::hash_sha256_to_str(&format!(
+        "{}\0{identity}",
+        install_path.to_string_lossy()
+    ));
+    crate::dirs::CACHE
+        .join("packslip-generated")
+        .join(&key[..16])
+}
+
+/// The signed statement and the artifact selected from it, which decide the
+/// binary an install holds.
+fn install_identity(
+    install_path: &Path,
+    statement: &Statement,
+    artifact: Option<&Artifact>,
+) -> String {
+    // The nonce of the install that made the files: a reinstall at the same
+    // path has another, so nothing generated from the old one is read.
+    let instance =
+        std::fs::read_to_string(install_path.join(crate::backend::packslip::INSTANCE_FILE))
+            .unwrap_or_default();
+    let text = serde_json::to_string(&(statement, artifact, instance)).unwrap_or_default();
+    mise_util::hash::hash_sha256_to_str(&text)
+}
+
+fn completion_cache_path(
+    install_path: &Path,
+    identity: &str,
+    tool: &str,
+    shell: &str,
+) -> Result<PathBuf> {
     let bin = packslip::command_name(tool);
     if !file::is_plain_file_name(bin) || !file::is_plain_file_name(shell) {
         bail!("invalid completion cache identity");
     }
-    Ok(install_path
-        .join(RESOURCES_DIR)
-        .join("completions-v2")
+    Ok(generated_dir(install_path, identity)
+        .join("completions")
         .join(bin)
         .join(format!("{shell}.completion")))
 }
 
 pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) -> Result<String> {
+    find_completion(config, tool, shell, Lookup::Script).await
+}
+
+/// Fails where [`completion_script`] is sure to, as far as that can be told without
+/// running the tool.
+pub async fn check_completion(config: &Arc<Config>, tool: &str, shell: &str) -> Result<()> {
+    find_completion(config, tool, shell, Lookup::Check).await?;
+    Ok(())
+}
+
+async fn find_completion(
+    config: &Arc<Config>,
+    tool: &str,
+    shell: &str,
+    lookup: Lookup,
+) -> Result<String> {
     let ts = config.get_toolset().await?;
     let (backend, tv) = find_tool(config, ts, tool).await?;
+    // `tool` is a command (`rg`) or names the tool (`ripgrep`, its backend id). The
+    // declarations are keyed by command, so the second is resolved to the command they
+    // have for that tool.
+    let named = packslip::command_name(tool);
+    let resolved = match backend.which_spawnable(config, &tv, named).await? {
+        Some(_) => None,
+        None => crate::tool_completions::command_of(config, &backend, &tv, shell).await?,
+    };
+    let command = resolved.as_deref().unwrap_or(named);
+    // What `[completions]` declares for the command replaces what the release ships.
+    if let Some(script) =
+        crate::tool_completions::script(config, &backend, &tv, command, shell, lookup).await?
+    {
+        return Ok(script);
+    }
     let install_path = tv.install_path();
     let Some(statement) = statement(&install_path)? else {
+        if let Some(script) =
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell, lookup)
+                .await?
+        {
+            return Ok(script);
+        }
+        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
+            .await?;
         bail!(
-            "{} was not installed from a packslip, so mise does not know its completions",
+            "mise does not know the {shell} completion of {}: it was not installed from a packslip, and neither [completions] nor the registry says how {command} prints one",
             tv.style()
         );
     };
@@ -1564,9 +1868,19 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
         &install_path,
         shell,
         artifact.as_ref(),
-        Some(tool),
+        Some(command),
     );
     if sources.is_empty() {
+        // What the registry says about the command is the default for what the release
+        // does not describe.
+        if let Some(script) =
+            crate::tool_completions::registry_script(config, &backend, &tv, command, shell, lookup)
+                .await?
+        {
+            return Ok(script);
+        }
+        crate::tool_completions::ensure_registry_not_gated(config, &backend, &tv, command, shell)
+            .await?;
         if declares_completion(&statement, shell) {
             bail!(
                 "the packslip of {} declares a {shell} completion, but none of the files it names are in the install: the resource fetch failed or was skipped",
@@ -1584,13 +1898,17 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     // an exec entry says so. Because it runs the tool, its result is
     // cached beside the install so the command runs once per version and
     // shell rather than at every tab.
-    let bin = completion_bin(&statement, Some(tool)).ok_or_else(|| {
+    let bin = completion_bin(&statement, Some(command)).ok_or_else(|| {
         eyre!(
             "{} provides several executables; name the command to complete",
             tv.style()
         )
     })?;
-    let cache = completion_cache_path(&install_path, bin, shell)?;
+    // The request may have named the tool, and this is the first place its command is
+    // known: one the config turns off stays off.
+    crate::tool_completions::ensure_not_off(config, bin, shell)?;
+    let identity = install_identity(&install_path, &statement, artifact.as_ref());
+    let cache = completion_cache_path(&install_path, &identity, bin, shell)?;
     // Nothing below happens until a source that runs the tool comes up. A
     // system or shared install is read-only, and a completion that is simply
     // a file in it has to stay readable there: taking the lock first would
@@ -1599,11 +1917,50 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
     // where the install cannot be written to and so cannot be locked.
     let mut generating: Option<Option<fslock::LockFile>> = None;
     let mut skipped = Vec::new();
+    // Whether asking again could end differently: a source failed for a reason other
+    // than its generator having run and printed no script.
+    let mut may_pass = false;
     for source in sources {
         let ran_tool = matches!(
             source,
             CompletionSource::Exec(..) | CompletionSource::SpecExec { .. }
         );
+        if ran_tool && lookup == Lookup::Check {
+            // Nothing is run, so what can be told is whether there is a cached script
+            // or an executable to print one. A source with neither is passed over, as it
+            // would be once tried.
+            if file::read_to_string(&cache).is_ok_and(|cached| !cached.trim().is_empty()) {
+                return Ok(String::new());
+            }
+            let program = match &source {
+                CompletionSource::Exec(argv, _) => argv.first(),
+                CompletionSource::SpecExec { format, argv, .. } => {
+                    // The command may well be there, but usage is the one format mise
+                    // derives a script from.
+                    if format != "usage" {
+                        skipped.push(format!("mise derives no completion from a {format} spec"));
+                        may_pass = true;
+                        continue;
+                    }
+                    argv.first()
+                }
+                _ => None,
+            };
+            let reason = match program {
+                // as run_tool says of it
+                None => "an exec entry with no command".to_string(),
+                Some(program) => match backend.which(config, &tv, program).await? {
+                    // the file a run would pick, which on Windows may be one the OS
+                    // cannot start
+                    Some(path) if file::can_execute_directly(&path) => return Ok(String::new()),
+                    Some(path) => format!("{} cannot be started", file::display_path(&path)),
+                    None => format!("{} has no executable called {program}", tv.style()),
+                },
+            };
+            skipped.push(reason);
+            may_pass = true;
+            continue;
+        }
         if ran_tool && generating.is_none() {
             generating = Some(lock_generation(&cache).await);
             // An empty entry is what an interrupted generation leaves behind,
@@ -1640,7 +1997,9 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
                     // shells generating at once must not read each other's
                     // half-written file. `shell` is a plain file name: the
                     // cache path above refuses anything else.
-                    let dir = install_path.join(RESOURCES_DIR).join("specs").join(shell);
+                    let dir = generated_dir(&install_path, &identity)
+                        .join("specs")
+                        .join(shell);
                     file::create_dir_all(&dir)?;
                     let path = dir.join(format!("{bin}.{format}"));
                     file::write_atomic(&path, &spec)?;
@@ -1662,14 +2021,22 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
                 }
                 return Ok(script);
             }
-            Err(err) => skipped.push(err.to_string()),
+            Err(err) => {
+                may_pass |= !crate::tool_completions::is_no_script(&err);
+                skipped.push(err.to_string());
+            }
         }
     }
-    bail!(
+    let message = format!(
         "no usable {shell} completion for {}: {}",
         tv.style(),
         skipped.join("; ")
-    )
+    );
+    if may_pass {
+        bail!(message);
+    }
+    // Every source is a file with nothing in it or a generator that ran and gave none.
+    Err(crate::tool_completions::NoScript(message).into())
 }
 
 /// Take turns generating, so that of the shells completing one command at
@@ -1680,7 +2047,7 @@ pub async fn completion_script(config: &Arc<Config>, tool: &str, shell: &str) ->
 /// A read-only install cannot be locked and does not need to be: nothing
 /// will be cached there either, so each shell generates its own script
 /// rather than being refused a completion.
-async fn lock_generation(cache: &Path) -> Option<fslock::LockFile> {
+pub(crate) async fn lock_generation(cache: &Path) -> Option<fslock::LockFile> {
     let lock_path = cache.with_extension("lock");
     let taken = tokio::task::spawn_blocking(move || -> Result<fslock::LockFile> {
         if let Some(dir) = lock_path.parent() {
@@ -1729,13 +2096,23 @@ pub(crate) fn completion_ident(tool: &str) -> String {
 /// keeps the registrations of a version that is no longer the active one.
 pub fn stub(tool: &str, shell: usage_rs::complete::Shell) -> Result<String> {
     use usage_rs::complete::Shell;
-    let note = format!("mise completes {tool} from the packslip of whichever version is active");
+    let note = format!("mise completes {tool} with whichever version of it is active");
     let by = format!(
         "@generated by usage's installer for `mise completion {} --tool {tool} --install`",
         shell.as_str()
     );
     let ident = completion_ident(tool);
     let loader = format!("__mise_load_{ident}");
+    // Where activation registers this stub, it first saves the completion the command
+    // had under this name ([`completions::saved_name`]). A stub installed as a file has
+    // nothing saved, and the name is unset.
+    let saved = completions::saved_name(tool);
+    let no_script = crate::tool_completions::NO_SCRIPT_STATUS;
+    // What the fish loader's child shell exits with for any other failure of mise's.
+    let other_failure = no_script + 1;
+    let helpers = completions::zsh_helpers_name(tool);
+    let forget = completions::zsh_forget_helpers(tool);
+    let shadowed = completions::zsh_shadowed_name(tool);
     let stub = match shell {
         Shell::Zsh => format!(
             r#"#compdef {tool}
@@ -1747,8 +2124,63 @@ local __mise_stub="${{functions[_{tool}]}}"
 local __mise_matches="${{compstate[nmatches]:-0}}"
 # Loaded in a function of its own: a `return` in the vendor's script ends
 # that function, not this one, so the stub is always put back below.
+local __mise_status=0
 {loader}() {{
-  eval "$(command mise completion zsh --tool '{tool}' 2>/dev/null)"
+  local __mise_script
+  __mise_script="$(command mise completion zsh --tool '{tool}' 2>/dev/null)" || __mise_status=$?
+  # A vendor's script may define a helper function only where none of that
+  # name exists yet, as the ones clap generates do, and would then complete
+  # with the helpers of another version, or of the completion the command
+  # had before. So the shell's functions are first put back as they were
+  # before the script read last.
+  {forget}
+  local -a __mise_before __mise_names
+  local __mise_name __mise_line __mise_source
+  if [[ -n $__mise_script ]]; then
+    # The names this script defines are found in a subshell that keeps only
+    # the functions zsh has not loaded yet. Functions of those names in this
+    # shell are set aside, to be put back when this script is forgotten.
+    # The script's own commands may fail there, where compdef is gone too,
+    # and what it prints is dropped so it is not read as a name.
+    # Each is listed with the file it came from, quoted to keep it on one line.
+    __mise_names=(${{(f)"$({{
+      for __mise_name in ${{(k)functions}}; do
+        [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || unfunction -- $__mise_name
+      done
+      {{
+        eval "$__mise_script" >/dev/null
+      }} always {{
+        for __mise_name in ${{(k)functions}}; do
+          [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]] || print -r -- $__mise_name$'\t'${{(q)functions_source[$__mise_name]-}}
+        done
+      }}
+    }} 2>/dev/null)"}}) || :
+    typeset -gA {shadowed}
+    for __mise_line in $__mise_names; do
+      __mise_name=${{__mise_line%%$'\t'*}} __mise_source=${{(Q)__mise_line#*$'\t'}}
+      [[ $__mise_name != '_{tool}' && $__mise_name != '{loader}' ]] && (( ${{+functions[$__mise_name]}} )) || continue
+      # A function zsh loaded while the script ran, as _arguments, is the
+      # shell's own where both come from the same file, and stays. For one
+      # the shell has not loaded yet, a subshell loads it to see which.
+      if [[ $__mise_source == */"$__mise_name" ]]; then
+        if [[ ${{functions[$__mise_name]}} == 'builtin autoload -X'* ]]; then
+          [[ $__mise_source != "$(autoload +X -- $__mise_name 2>/dev/null; print -r -- ${{functions_source[$__mise_name]-}})" ]] || continue
+        else
+          [[ $__mise_source != "${{functions_source[$__mise_name]-}}" ]] || continue
+        fi
+      fi
+      {shadowed}[$__mise_name]=${{functions[$__mise_name]}}
+      unfunction -- $__mise_name
+    done
+  fi
+  # The functions the script defines are noted, to be removed with it.
+  __mise_before=(${{(k)functions}})
+  {{
+    eval "$__mise_script"
+  }} always {{
+    typeset -ga {helpers}
+    {helpers}=(${{${{(k)functions}}:|__mise_before}})
+  }}
 }}
 {loader} "$@"
 local __mise_fn="${{_comps[{tool}]:-_{tool}}}"
@@ -1761,6 +2193,31 @@ if [[ "${{compstate[nmatches]:-0}}" != "$__mise_matches" ]]; then
 elif [[ "$__mise_fn" != _{tool} || "${{functions[_{tool}]}}" != "$__mise_stub" ]]; then
   "$__mise_fn" "$@"
   __mise_ret=$?
+elif [[ $__mise_status != 0 && -n ${{{saved}:-}} && -z ${{__mise_fallback_{ident}:-}} ]]; then
+  # mise had no script to give. The stub took the place of a completion the
+  # command already had, and that one handles this completion. A script mise
+  # did give that completed in place with nothing to offer is the answer, and
+  # is left as it is.
+  # What it had may be this stub again, installed as a file. The call below
+  # sees this variable and does not fall back a second time.
+  local __mise_fallback_{ident}=1
+  if [[ -n ${{{saved}_function:-}} ]]; then
+    functions[_{tool}]="${{{saved}_function}}"
+  else
+    unfunction _{tool}
+  fi
+  compdef -- "${{{saved}}}" '{tool}'
+  if (( ${{+functions[${{{saved}}}]}} )); then
+    "${{{saved}}}" "$@"
+    __mise_ret=$?
+  fi
+  # That status says mise has no script for this version of {tool} and will
+  # not have one by asking again, so the completion it had stays until mise
+  # next registers. Any other failure may pass, and the stub is put back
+  # below to ask again at the next completion.
+  if [[ $__mise_status == {no_script} ]]; then
+    return $__mise_ret
+  fi
 fi
 functions[_{tool}]="$__mise_stub"
 compdef _{tool} '{tool}'
@@ -1775,38 +2232,95 @@ return $__mise_ret
 # The vendor's script registers its own completer, which handles this
 # completion; the stub is put back at the next prompt, so the next asks mise
 # again.
+# Hands a completion to the registration now in place for {tool}.
+{func}_hand_over() {{
+  # Since 4.1 bash retries a completion whose function returns 124, with the
+  # registration then current, options and all.
+  if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1))); then
+    return 124
+  fi
+  # An older bash, such as the 3.2 of macOS, does not retry and would offer
+  # nothing, so the registration is run from here: its function, or the
+  # words compgen makes of its other options.
+  local __mise_spec __mise_function=' -F ([^ ]+)' __mise_options='^complete(( -o [a-z]+)*)'
+  __mise_spec=$(complete -p '{tool}' 2>/dev/null)
+  # bash 4.0 has compopt, which gives the completion in progress the
+  # registration's options. Before it nothing does, and they apply from the
+  # next completion at this prompt on.
+  if [[ $__mise_spec =~ $__mise_options ]] && type compopt >/dev/null 2>&1; then
+    local __mise_option
+    for __mise_option in ${{BASH_REMATCH[1]}}; do
+      [[ $__mise_option == -o ]] || compopt -o "$__mise_option" 2>/dev/null
+    done
+  fi
+  if [[ $__mise_spec =~ $__mise_function ]]; then
+    "${{BASH_REMATCH[1]}}" "$@"
+    return 0
+  fi
+  __mise_spec=${{__mise_spec#complete }}
+  # compgen splits a word list with the shell's own IFS, so only its output
+  # is read a line at a time.
+  local __mise_word
+  COMPREPLY=()
+  while IFS= read -r __mise_word; do
+    COMPREPLY[${{#COMPREPLY[@]}}]=$__mise_word
+  done < <(eval "compgen ${{__mise_spec% *}} -- \"\$2\"" 2>/dev/null)
+  return 0
+}}
+# Puts the stub back at the next prompt.
+{func}_restub_later() {{
+  {func}_restub() {{
+    # Runs first at the prompt, so this is the last command's status,
+    # which a prompt that shows it must get back unchanged.
+    local __mise_status=$?
+    complete -F {func} '{tool}'
+    if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
+      local __mise_i
+      for __mise_i in "${{!PROMPT_COMMAND[@]}}"; do
+        [[ ${{PROMPT_COMMAND[__mise_i]}} == "{func}_restub" ]] && unset 'PROMPT_COMMAND[__mise_i]'
+      done
+    else
+      PROMPT_COMMAND=${{PROMPT_COMMAND//{func}_restub;/}}
+    fi
+    return $__mise_status
+  }}
+  if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
+    PROMPT_COMMAND=("{func}_restub" "${{PROMPT_COMMAND[@]}}")
+  else
+    PROMPT_COMMAND="{func}_restub;${{PROMPT_COMMAND:-}}"
+  fi
+}}
 {func}() {{
-  eval "$(command mise completion bash --tool '{tool}' 2>/dev/null)"
+  local __mise_script __mise_status=0
+  __mise_script=$(command mise completion bash --tool '{tool}' 2>/dev/null) || __mise_status=$?
+  eval "$__mise_script"
   local __mise_spec
   __mise_spec=$(complete -p '{tool}' 2>/dev/null)
   if [[ -n $__mise_spec && $__mise_spec != *{func}* ]]; then
-    # The vendor's registration is in place now, options and all. Hand this
-    # completion to it: 124 makes bash retry with the current registration.
-    # The stub comes back at the next prompt, so later completions ask mise
-    # again and a version switch is followed.
-    {func}_restub() {{
-      # Runs first at the prompt, so this is the last command's status,
-      # which a prompt that shows it must get back unchanged.
-      local __mise_status=$?
-      complete -F {func} '{tool}'
-      if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
-        local __mise_i
-        for __mise_i in "${{!PROMPT_COMMAND[@]}}"; do
-          [[ ${{PROMPT_COMMAND[__mise_i]}} == "{func}_restub" ]] && unset 'PROMPT_COMMAND[__mise_i]'
-        done
-      else
-        PROMPT_COMMAND=${{PROMPT_COMMAND//{func}_restub;/}}
-      fi
-      return $__mise_status
-    }}
-    if declare -p PROMPT_COMMAND 2>/dev/null | grep -q '^declare -a'; then
-      PROMPT_COMMAND=("{func}_restub" "${{PROMPT_COMMAND[@]}}")
-    else
-      PROMPT_COMMAND="{func}_restub;${{PROMPT_COMMAND:-}}"
-    fi
-    return 124
+    # The vendor's registration is in place now, options and all, and this
+    # completion is handed to it below. The stub comes back at the next
+    # prompt, so later completions ask mise again and a version switch is
+    # followed.
+    {func}_restub_later
+    {func}_hand_over "$@"
+    return $?
   fi
-  # Nothing usable came back; stay registered and offer nothing this time.
+  # mise had no script to give. Where the stub took the place of a completion
+  # the command already had, that one is put back and handles this
+  # completion. Not when what it had was this loader, from a stub installed
+  # as a file: bash would retry into it without end.
+  if [[ -n ${{{saved}:-}} && ${{{saved}}} != *{func}* ]]; then
+    complete -r '{tool}' 2>/dev/null || :
+    eval "${{{saved}}}"
+    # That status says mise has no script for this version of {tool} and will
+    # not have one by asking again, so the completion it had stays until mise
+    # next registers. Any other failure may pass, and the stub comes back at
+    # the next prompt to ask again.
+    [[ $__mise_status == {no_script} ]] || {func}_restub_later
+    {func}_hand_over "$@"
+    return $?
+  fi
+  # With nothing to go back to, stay registered and offer nothing this time.
   complete -F {func} '{tool}'
   return 0
 }}
@@ -1820,6 +2334,8 @@ complete -F {func} '{tool}'
 # The vendor's script is read in a child shell, once per completion, so its
 # registrations and helper functions never outlive the version they came
 # from and a version switch in another directory is followed at the next tab.
+# It is piped straight into `source`: held in a variable first, a script of
+# several hundred kilobytes takes seconds to read.
 function {loader}
     set -l __mise_fish (status fish-path)
     set -l __mise_line (commandline --current-process --cut-at-cursor | string collect --allow-empty)
@@ -1827,8 +2343,30 @@ function {loader}
     $__mise_fish --no-config -c '
         set fish_complete_path
         command mise completion fish --tool $argv[1] 2>/dev/null | source
+        set -l __mise_status $pipestatus[1]
+        test $__mise_status -eq {no_script}; and exit {no_script}
+        test $__mise_status -ne 0; and exit {other_failure}
         complete --do-complete "$argv[2]"
+        exit 0
     ' -- '{tool}' $__mise_line
+    set -l __mise_status $status
+    # mise had no script to give. Where the stub took the place of completions
+    # the command already had, those are put back and handle this completion.
+    if test $__mise_status -ne 0; and set -q {saved}[1]; and not string match -q -- '*{loader}*' ${saved}
+        complete -e -c '{tool}'
+        for __mise_rule in ${saved}
+            eval $__mise_rule
+        end
+        complete --do-complete "$__mise_line"
+        # That status says mise has no script for this version of {tool} and
+        # will not have one by asking again, so the completions it had stay
+        # until mise next registers. Any other failure may pass, and the stub
+        # is put back to ask again at the next completion.
+        if test $__mise_status -ne {no_script}
+            complete -e -c '{tool}'
+            complete -c '{tool}' -f -a '({loader})'
+        end
+    end
 end
 complete -c '{tool}' -f -a '({loader})'
 "#
@@ -1845,16 +2383,34 @@ function global:{loader} {{
     # this completer again through TabExpansion2, without end.
     if ($global:{loader}_busy) {{ return }}
     $global:{loader}_busy = $true
+    $__mise_stay = $true
+    $__mise_handed = $false
     try {{
         $__mise_script = @(& mise completion powershell --tool '{tool}' 2>$null) -join "`n"
+        $__mise_status = $LASTEXITCODE
+        $__mise_saved = Get-Variable -Scope Global -Name '{saved}' -ValueOnly -ErrorAction Ignore
         if ($__mise_script) {{
             Invoke-Expression $__mise_script
+        }} elseif ($null -ne $__mise_saved) {{
+            # mise had no script to give. This completer took the place of one
+            # the command already had, and that one handles this completion.
+            Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $__mise_saved
+            $__mise_handed = $true
+            # That status says mise has no script for this version of {tool}
+            # and will not have one by asking again, so the completer it had
+            # stays until mise next registers. Any other failure may pass, and
+            # this one is put back below to ask again.
+            if ($__mise_status -eq {no_script}) {{ $__mise_stay = $false }}
+        }}
+        if ($__mise_script -or $__mise_handed) {{
             $__mise_cursor = $cursorPosition - $commandAst.Extent.StartOffset
             $__mise_line = $commandAst.Extent.Text.PadRight([Math]::Max($commandAst.Extent.Text.Length, $__mise_cursor))
             (TabExpansion2 -inputScript $__mise_line -cursorColumn $__mise_cursor).CompletionMatches
         }}
     }} finally {{
-        Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:{loader}
+        if ($__mise_stay) {{
+            Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:{loader}
+        }}
         $global:{loader}_busy = $false
     }}
 }}
@@ -1873,6 +2429,34 @@ Register-ArgumentCompleter -Native -CommandName '{tool}' -ScriptBlock $function:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A loader falls back for good only where asking again gives the same, so a
+    /// generator that ran and gave no script is told apart from one that did not finish.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_generator_that_finished_has_no_script() {
+        let install = tempfile::tempdir().unwrap();
+        let run = |script: &'static str, timeout: u64| {
+            let install = install.path().to_path_buf();
+            async move {
+                run_resource_command(
+                    Path::new("/bin/sh"),
+                    &["-c".to_string(), script.to_string()],
+                    &BTreeMap::new(),
+                    &install,
+                    std::time::Duration::from_millis(timeout),
+                )
+                .await
+            }
+        };
+        assert_eq!(run("echo script", 5000).await.unwrap(), "script");
+        let failed = run("exit 1", 5000).await.unwrap_err();
+        assert!(crate::tool_completions::is_no_script(&failed), "{failed}");
+        let silent = run("true", 5000).await.unwrap_err();
+        assert!(crate::tool_completions::is_no_script(&silent), "{silent}");
+        let slow = run("sleep 5", 200).await.unwrap_err();
+        assert!(!crate::tool_completions::is_no_script(&slow), "{slow}");
+    }
 
     #[tokio::test]
     async fn test_fetch_text_returns_the_body_of_a_reachable_url() {
@@ -2496,14 +3080,42 @@ mod tests {
             vec![CompletionSource::File(root.path().join("_u"))]
         );
         assert_ne!(
-            completion_cache_path(root.path(), "t", "zsh").unwrap(),
-            completion_cache_path(root.path(), "u", "zsh").unwrap()
+            completion_cache_path(root.path(), "id", "t", "zsh").unwrap(),
+            completion_cache_path(root.path(), "id", "u", "zsh").unwrap()
         );
         assert_eq!(
-            completion_cache_path(root.path(), "t.exe", "zsh").unwrap(),
-            completion_cache_path(root.path(), "t", "zsh").unwrap()
+            completion_cache_path(root.path(), "id", "t.exe", "zsh").unwrap(),
+            completion_cache_path(root.path(), "id", "t", "zsh").unwrap()
         );
-        assert!(completion_cache_path(root.path(), "../t", "zsh").is_err());
+        assert!(completion_cache_path(root.path(), "id", "../t", "zsh").is_err());
+        // Another binary at the same path gets another cache.
+        assert_ne!(
+            completion_cache_path(root.path(), "a", "t", "zsh").unwrap(),
+            completion_cache_path(root.path(), "b", "t", "zsh").unwrap()
+        );
+        let (one, two) = (
+            statement_with(r#"[{"kind":"completion","bin":"t","shell":"zsh","archive":"_one"}]"#),
+            statement_with(r#"[{"kind":"completion","bin":"t","shell":"zsh","archive":"_two"}]"#),
+        );
+        assert_ne!(
+            install_identity(root.path(), &one, None),
+            install_identity(root.path(), &two, None)
+        );
+        let before = install_identity(root.path(), &one, None);
+        assert_eq!(before, install_identity(root.path(), &one, None));
+        // The same release installed again is another install.
+        std::fs::write(
+            root.path().join(crate::backend::packslip::INSTANCE_FILE),
+            "other",
+        )
+        .unwrap();
+        assert_ne!(before, install_identity(root.path(), &one, None));
+        // Generated scripts are not in the install the lockfile checks.
+        assert!(
+            !completion_cache_path(root.path(), "id", "t", "zsh")
+                .unwrap()
+                .starts_with(root.path())
+        );
     }
 
     #[test]
@@ -3196,6 +3808,150 @@ mod tests {
     }
 
     #[test]
+    fn an_install_missing_a_fetched_file_or_skill_is_incomplete() {
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/jdx/packslip"),
+        );
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+        let root = tempfile::tempdir().unwrap();
+        tv.install_path = Some(root.path().to_path_buf());
+        let s = statement_with(
+            r#"[
+            {"kind":"man","bin":"t","repo":"docs/t.1"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+        );
+        let artifact = Some(&s.predicate.artifacts[0]);
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        std::fs::create_dir_all(root.path().join(RESOURCES_DIR).join("repo/docs")).unwrap();
+        std::fs::write(root.path().join(RESOURCES_DIR).join("repo/docs/t.1"), "").unwrap();
+        // The skill directory is there, but it holds no SKILL.md.
+        let skill = root.path().join(RESOURCES_DIR).join("repo/skills/s");
+        std::fs::create_dir_all(&skill).unwrap();
+        assert!(!fetched_resources_present(&tv, &s, artifact));
+        std::fs::write(skill.join("SKILL.md"), "# s").unwrap();
+        assert!(fetched_resources_present(&tv, &s, artifact));
+    }
+
+    #[test]
+    fn a_failed_source_does_not_matter_when_a_later_one_supplied_the_skill() {
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/jdx/packslip"),
+        );
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+        let root = tempfile::tempdir().unwrap();
+        tv.install_path = Some(root.path().to_path_buf());
+        let s = statement_with(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/s"},
+            {"kind":"skill","name":"s","archive":"skills/s"}
+        ]"#,
+        );
+        let artifact = Some(&s.predicate.artifacts[0]);
+        // The repository source never arrived; the archive holds the skill.
+        std::fs::create_dir_all(root.path().join("skills/s")).unwrap();
+        std::fs::write(root.path().join("skills/s/SKILL.md"), "#").unwrap();
+        assert!(fetched_resources_present(&tv, &s, artifact));
+    }
+
+    #[test]
+    fn a_skill_a_lower_source_supplied_is_not_from_its_first_source() {
+        let backend = crate::backend::packslip::PackslipBackend::from_arg(
+            crate::args::BackendArg::from("packslip:github.com/jdx/packslip"),
+        );
+        let first = |statement: &Statement, setup: &dyn Fn(&Path)| {
+            let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1", &[]);
+            let root = tempfile::tempdir().unwrap();
+            tv.install_path = Some(root.path().to_path_buf());
+            setup(root.path());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let artifact = Some(&statement.predicate.artifacts[0]);
+            rt.block_on(fetch_files_inner(
+                &tv,
+                statement,
+                artifact,
+                &crate::ui::progress_report::QuietReport::new(),
+                false,
+            ))
+            .unwrap()
+        };
+        let put = |root: &Path, dir: &str| {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "#").unwrap();
+        };
+        // The first source (a repository file the install cannot fetch)
+        // fails and the exec source would run: nothing runs in a test, so
+        // the skill is absent, and the tree is judged on what is there.
+        let s = statement_with(
+            r#"[
+            {"kind":"skill","name":"s","archive":"skills/s"},
+            {"kind":"skill","name":"s","repo":"skills/s"}
+        ]"#,
+        );
+        // The first source supplied it.
+        assert!(first(&s, &|root| put(root, "skills/s")));
+        // A lower source supplied it after the first was missing.
+        assert!(!first(&s, &|root| put(
+            root,
+            &format!("{RESOURCES_DIR}/repo/skills/s")
+        )));
+        // Two fetched sources share one directory: the first having failed,
+        // the second's skill is not the first's.
+        let two = statement_with(
+            r#"[
+            {"kind":"skill","name":"s","repo":"skills/a"},
+            {"kind":"skill","name":"s","repo":"skills/b"}
+        ]"#,
+        );
+        assert!(first(&two, &|root| put(
+            root,
+            &format!("{RESOURCES_DIR}/repo/skills/a")
+        )));
+        assert!(!first(&two, &|root| put(
+            root,
+            &format!("{RESOURCES_DIR}/repo/skills/b")
+        )));
+    }
+
+    #[test]
+    fn a_fallback_that_cannot_be_marked_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(mark_fallback(root.path(), true).is_ok());
+        assert!(!root.path().join(FALLBACK_FILE).exists());
+        mark_fallback(root.path(), false).unwrap();
+        assert!(root.path().join(FALLBACK_FILE).is_file());
+        assert!(mark_fallback(&root.path().join("missing"), false).is_err());
+    }
+
+    #[test]
+    fn a_skill_only_the_tool_generated_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let s = statement_with(
+            r#"[
+            {"kind":"skill","name":"g","exec":["t","skill"]},
+            {"kind":"skill","name":"h","exec":["t","skill"]},
+            {"kind":"skill","name":"h","repo":"skills/h"}
+        ]"#,
+        );
+        let artifact = Some(&s.predicate.artifacts[0]);
+        assert!(!has_exec_generated_skill(root.path(), &s, artifact));
+        let res = root.path().join(RESOURCES_DIR);
+        for dir in ["skills/h", "repo/skills/h"] {
+            std::fs::create_dir_all(res.join(dir)).unwrap();
+            std::fs::write(res.join(dir).join("SKILL.md"), "#").unwrap();
+        }
+        // `h` has a fetched source as well as exec.
+        assert!(!has_exec_generated_skill(root.path(), &s, artifact));
+        std::fs::create_dir_all(res.join("skills/g")).unwrap();
+        std::fs::write(res.join("skills/g/SKILL.md"), "#").unwrap();
+        assert!(has_exec_generated_skill(root.path(), &s, artifact));
+    }
+
+    #[test]
     fn archive_only_skills_require_an_artifact_reinstall() {
         let s = statement_with(
             r#"[
@@ -3252,9 +4008,16 @@ mod tests {
         assert!(
             pwsh.matches("Register-ArgumentCompleter -Native -CommandName 'rg'")
                 .count()
-                == 2,
-            "registered once, and put back after delegating: {pwsh}"
+                == 3,
+            "registered once, put back after delegating, and the previous completer restored when mise has no script: {pwsh}"
         );
+        // Every shell hands a completion mise has no script for back to what the
+        // command had, under the name activation saved it by.
+        let saved = completions::saved_name("rg");
+        for shell in [Shell::Zsh, Shell::Bash, Shell::Fish, Shell::PowerShell] {
+            let stub = stub("rg", shell).unwrap();
+            assert!(stub.contains(&saved), "{stub}");
+        }
         let fish = stub("rg", Shell::Fish).unwrap();
         assert!(
             fish.contains("complete -c 'rg' -f -a '(__mise_load_rg)'"),
@@ -3280,6 +4043,18 @@ mod tests {
         assert!(
             bash.contains("return 124"),
             "non-function registrations: {bash}"
+        );
+        assert!(
+            bash.contains("BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1"),
+            "bash before 4.1 does not retry on 124: {bash}"
+        );
+        assert!(
+            fish.contains("--tool $argv[1] 2>/dev/null | source"),
+            "a large script is not held in a variable: {fish}"
+        );
+        assert!(
+            zsh.contains("unfunction -- ${__mise_helpers_rg[@]:-}"),
+            "the helpers of the version read last go first: {zsh}"
         );
         assert!(
             bash.contains("__mise_complete_cargo_2dnextest_restub"),

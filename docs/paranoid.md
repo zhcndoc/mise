@@ -76,8 +76,9 @@ mise trust .env
 - `mise run`, `mise install`, `mise exec`, `mise watch` and the `mise daemons`
   start, restart and register commands do not trust the config they load.
 - CI 不会使配置自动受信任，`--yes`、`MISE_YES=1` 和 `CI` 也不会代答信任提示。在终端中，mise 仍会询问。你键入的命令不会[自动信任项目](/security.html#typed-in-a-terminal)。
-- [`[skills]`](/dev-tools/packslip-resources.html#declared-skills) 条目必须将 `ref` 设为完整的提交 SHA，使受信任的文件明确指定其内容。
+- 指向仓库的 [`[skills]`](/dev-tools/skills.html#declared-skills) 条目必须将 `ref` 设为完整的提交 SHA，让受信任的文件明确指定内容。`path:` 或 `node_modules:` 来源链接到磁盘上的内容，不受此项检查约束。
 - Trust is not shared between git worktrees.
+- 信任项目不代表批准其 flake 的 `shellHook`。[`mise exec --flake --hook`](/cli/exec.html) 会在终端上显示钩子并请求批准。钩子文本变化时会再次询问，但其调用的脚本或程序变化时不会。未启用此类别时，只要信任项目就可以运行该钩子。
 - Trusting a monorepo root trusts only that file. Trust each subproject's config
   separately.
 
@@ -99,6 +100,20 @@ approval:
 - global and system config, which is where you turn paranoid mode on
 
 如果同时开启[安全模式](/security.html#safe-mode)，以安全模式为准。项目配置不能运行代码，因此无需信任提示即可加载，也不会标记任何内容为受信任。安全模式不加载 mise 在搜索中发现的环境文件，即使这些文件已获批准。使用绝对路径指定文件时，若启用了 `env_files`，仍需要批准。
+
+### 编程代理 {#coding-agents}
+
+未启用 `config` 类别时，信任与文件路径绑定。编程代理的沙箱通常允许写入工作区，因此代理可以编辑你已经信任的 `mise.toml`，例如添加一条 `[hooks]` 中的 `enter` 命令。会话结束后，即使你从未运行过任务，只要通过 `cd` 进入项目，[`mise activate`](/cli/activate.html) 就会在沙箱之外以你的身份运行该钩子。
+
+如果你在已信任的项目中运行编程代理，请在全局配置中启用 `config` 类别。`add` 会保留你在数组中列出或设为 `true` 的类别：
+
+```sh
+mise settings add paranoid config
+```
+
+如果 `paranoid` 只是 `"plugins"` 这样的单个名称，`add` 会替换它，因此请改为写出完整列表，例如 `mise settings paranoid=config,plugins`。如果环境中设置了 `MISE_PARANOID`，它会覆盖全局设置，不会追加到其中，因此也请在这里列出所有需要的类别，例如 `MISE_PARANOID=config,plugins`。
+
+即使启用了 `config`，[`trusted_config_paths`](/configuration/settings.html#trusted_config_paths) 涵盖的项目仍按路径受信任，因此请先移除所有涵盖该项目的条目。完成后，修改文件会使其失去信任，`mise hook-env` 和 `mise run` 会拒绝加载它，直到你阅读文件并运行 `mise trust`。即使只修改 `[tools]`，也需要重新批准，因为信任与整个文件绑定。还可以在代理沙箱中将 `mise.toml` 和 `mise.local.toml` 设为只读，作为补充措施。
 
 ### Remote includes
 

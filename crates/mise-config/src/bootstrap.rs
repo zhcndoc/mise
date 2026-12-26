@@ -22,6 +22,10 @@ use crate::{
 // `[bootstrap]` as parsed from a single mise.toml.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct BootstrapTomlConfig {
+    // Package skips without `names` that an included declaration has already answered for, so
+    // that a lower include, which that declaration replaces, cannot name them.
+    #[serde(skip)]
+    pub bound_skips: std::collections::HashSet<String>,
     /// Managed system files keyed by absolute target path
     #[serde(default)]
     pub files: IndexMap<String, managed_files::ManagedFileTomlConfig>,
@@ -47,8 +51,8 @@ pub struct BootstrapTomlConfig {
     pub compose: IndexMap<String, Templated<compose::ComposeTomlConfig>>,
     /// package manager plugins to install with `mise bootstrap plugins apply`, keyed by manager name
     #[serde(default)]
-    #[schemars(schema_with = "plugin_urls")]
-    pub plugins: IndexMap<String, String>,
+    #[schemars(schema_with = "plugin_sources")]
+    pub plugins: IndexMap<String, BootstrapPlugin>,
     /// system packages to install with `mise bootstrap packages apply`, keyed by "manager:package", or by a bare package name that mise installs with one manager chosen from system_packages.prefer (e.g. "apt:libssl-dev", "brew:postgresql@17", "dnf:openssl-devel", "pacman:base-devel")
     // String-keyed so configs using managers from newer mise versions (dnf, pacman, winget, ...)
     // parse fine on older ones.
@@ -123,7 +127,7 @@ pub struct BootstrapTomlConfig {
         "description": "the name of an account on this machine"
     }))]
     pub tools: IndexMap<String, account_tools::AccountToolsTomlConfig>,
-    /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
+    /// settings that mise bootstrap applies: the built-in git, host and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
     // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
     // `plugin_settings` labels only the plugins' entries experimental.
     #[serde(default)]
@@ -133,6 +137,7 @@ pub struct BootstrapTomlConfig {
 
 fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let macos = generator.subschema_for::<MacosSettingsTomlConfig>();
+    let host = generator.subschema_for::<HostSettingsTomlConfig>();
     // Each TOML level is one Git level: a section, then a name or a subsection, then a name.
     // Only a subsection may hold a dot, so a quoted "user.email" is not a section.
     let git_value = serde_json::json!({"$ref": "#/$defs/bootstrap_git_value"});
@@ -150,6 +155,7 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
         "propertyNames": {"pattern": "^[A-Za-z0-9_.-]+$"},
         "properties": {
             "macos": macos,
+            "host": host,
             "git": {
                 "type": "object",
                 "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
@@ -158,7 +164,10 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
                     "type": "object",
                     "description": "a Git section, such as user",
                     "patternProperties": {
-                        "^[A-Za-z][A-Za-z0-9-]*$": {"anyOf": [git_value, subsection]}
+                        "^[A-Za-z][A-Za-z0-9-]*$": {
+                            "description": "a Git variable's value, such as user.email, or a subsection, such as url.\"git@github.com:\"",
+                            "anyOf": [git_value, subsection]
+                        }
                     },
                     "additionalProperties": subsection
                 }
@@ -169,6 +178,20 @@ fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schem
             "description": plugin
         }
     })
+}
+
+/// the machine's hostname and timezone, which mise sets with sudo at the start of `mise bootstrap`; `host` is built in, not a plugin
+// Stays a raw table in `BootstrapTomlConfig::settings` so its strings can be rendered as Tera
+// templates against the declaring file's context; mise-system parses it into this type.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct HostSettingsTomlConfig {
+    /// the hostname, such as "elm" or "elm.example.com": set with hostnamectl on Linux, which also keeps the 127.0.1.1 line of /etc/hosts naming it, and as HostName and ComputerName with scutil on macOS, with its first label, such as "elm", as LocalHostName; a Tera template, so "{{ bootstrap.host.name }}" names a remote host after its inventory entry and leaves a local machine's hostname alone
+    #[schemars(length(min = 1))]
+    pub hostname: Option<String>,
+    /// the timezone, an IANA name such as "UTC" or "Europe/Berlin": set with timedatectl on Linux and systemsetup on macOS; a Tera template
+    #[schemars(length(min = 1))]
+    pub timezone: Option<String>,
 }
 
 /// `$defs/bootstrap_git_value`: the value of one Git key, under its section or subsection.
@@ -443,10 +466,75 @@ fn defaults_domain_identity(domain: &str) -> &str {
     }
 }
 
-fn plugin_urls(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+/// One `[bootstrap.plugins]` entry: a plugin source, or a source and the
+/// version whose git tag to install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapPlugin {
+    pub url: String,
+    pub version: Option<PluginVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginVersion {
+    /// `latest`, or a version or version prefix such as `0.3`
+    pub version: String,
+    /// What the tags put before the version, such as `ps5-config-v`
+    pub version_prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionedPluginDecl {
+    url: String,
+    version: String,
+    version_prefix: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for BootstrapPlugin {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match toml::Value::deserialize(deserializer)? {
+            toml::Value::String(url) => Ok(Self { url, version: None }),
+            value @ toml::Value::Table(_) => {
+                let decl: VersionedPluginDecl = value.try_into().map_err(D::Error::custom)?;
+                if decl.version.is_empty() {
+                    return Err(D::Error::custom("`version` cannot be empty"));
+                }
+                Ok(Self {
+                    url: decl.url,
+                    version: Some(PluginVersion {
+                        version: decl.version,
+                        version_prefix: decl.version_prefix,
+                    }),
+                })
+            }
+            _ => Err(D::Error::custom(
+                "a plugin is a git URL, or a table with `url` and `version`",
+            )),
+        }
+    }
+}
+
+fn plugin_sources(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let versions = crate::experimental::PLUGIN_VERSIONS;
+    let mut table = schemars::json_schema!({
+        "description": "a plugin installed from the newest git tag `version` selects",
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "plugin git URL, without a ref"},
+            "version": {"type": "string", "minLength": 1, "description": "`latest`, or a version or version prefix such as `0.3`, matched against the repository's git tags"},
+            "version_prefix": {"type": "string", "description": "what the tags put before the version, such as `ps5-config-v`"}
+        },
+        "required": ["url", "version"],
+        "additionalProperties": false
+    });
+    schemars::transform::Transform::transform(&mut versions.labels(), &mut table);
     schemars::json_schema!({
         "type": "object",
-        "additionalProperties": {"type": "string", "description": "plugin git URL"}
+        "additionalProperties": {"anyOf": [
+            {"type": "string", "description": "plugin git URL"},
+            table
+        ]}
     })
 }
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::daemons::glue::DaemonSetExt;
@@ -29,10 +31,24 @@ pub enum ConfigScope {
     SystemOnly,
 }
 
+pub use mise_util::env::PROJECT_TOOLS_ONLY_ENV;
+
+/// Whether to leave out tools that only global or system config declares.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectToolsOnly {
+    /// As the task this process runs inside does, if any.
+    #[default]
+    Inherit,
+    /// As `task_config.project_tools_only` says in the closest project config that sets it.
+    FromConfig,
+    Off,
+}
+
 #[derive(Debug, Default)]
 pub struct ToolsetBuilder {
     args: Vec<ToolArg>,
     scope: ConfigScope,
+    project_tools_only: ProjectToolsOnly,
     default_to_latest: bool,
     resolve_options: ResolveOptions,
     resolution_progress: bool,
@@ -40,7 +56,12 @@ pub struct ToolsetBuilder {
     warn_overridden_lockfiles: bool,
     skip_runtime_env: bool,
     args_are_task_tools: bool,
+    enclosing_task_tools: bool,
+    /// The args that came from the enclosing task rather than the command line.
+    inherited_task_tools: Vec<ToolArg>,
     task_tools_lockfile_owner: Option<(ToolSource, Vec<ToolArg>)>,
+    daemons_config: Option<Arc<Config>>,
+    left_out_daemons: BTreeSet<(PathBuf, String)>,
 }
 
 impl ToolsetBuilder {
@@ -63,6 +84,11 @@ impl ToolsetBuilder {
         self
     }
 
+    pub fn with_project_tools_only(mut self, project_tools_only: ProjectToolsOnly) -> Self {
+        self.project_tools_only = project_tools_only;
+        self
+    }
+
     /// The args are a task's tools (and `mise run --tool`), which the task
     /// itself declares. A task tool that no config lists is still pinned by the
     /// lockfile, so its version and dependency graph are read from it, as
@@ -70,6 +96,14 @@ impl ToolsetBuilder {
     /// lock and running did not, and the two named different install dirs.
     pub fn with_task_tool_args(mut self) -> Self {
         self.args_are_task_tools = true;
+        self
+    }
+
+    /// For `mise x` and `mise env`: when a project-only task runs them, they also take the
+    /// tools that task declares. Without this, a tool the task declares that global config
+    /// lists too would be left out with the rest of global config.
+    pub fn with_enclosing_task_tools(mut self) -> Self {
+        self.enclosing_task_tools = true;
         self
     }
 
@@ -132,31 +166,55 @@ impl ToolsetBuilder {
         self
     }
 
+    /// Take daemon tools from another project's view of its daemons.
+    pub(crate) fn with_daemons_from(mut self, config: Arc<Config>) -> Self {
+        self.daemons_config = Some(config);
+        self
+    }
+
+    /// Take no tools from these daemons, by declaring root and name.
+    pub(crate) fn without_daemons(mut self, daemons: BTreeSet<(PathBuf, String)>) -> Self {
+        self.left_out_daemons = daemons;
+        self
+    }
+
     /// Build a toolset from configuration, environment, and arguments without resolving versions.
     pub fn build_unresolved(self, config: &Arc<Config>) -> Result<Toolset> {
         let mut toolset = Toolset {
             ..Default::default()
         };
+        toolset.project_tools_only = self.only_project_tools(config);
         self.load_config_files(config, &mut toolset)?;
-        self.load_runtime_env(&mut toolset, env::vars_safe().collect())?;
-        self.load_runtime_args(&mut toolset)?;
+        self.load_runtime_overrides(&mut toolset, env::vars_safe().collect())?;
         Ok(toolset)
     }
 
-    pub async fn build(self, config: &Arc<Config>) -> Result<Toolset> {
+    /// A shim passes the task's tools to `mise x` as its args, so an arg equal to one of
+    /// them is still the task's. An arg that names another version replaces the task's.
+    fn add_enclosing_task_tools(&mut self, tools: Vec<ToolArg>) {
+        let (same, added): (Vec<_>, Vec<_>) = tools
+            .into_iter()
+            .filter(|tool| {
+                self.args.contains(tool) || !self.args.iter().any(|arg| arg.ba == tool.ba)
+            })
+            .partition(|tool| self.args.contains(tool));
+        self.args.extend(added.iter().cloned());
+        self.inherited_task_tools = same.into_iter().chain(added).collect();
+    }
+
+    pub async fn build(mut self, config: &Arc<Config>) -> Result<Toolset> {
         let mut toolset = Toolset {
             ..Default::default()
         };
         let runtime_env: EnvMap = env::vars_safe().collect();
+        toolset.project_tools_only = self.only_project_tools(config);
+        if self.enclosing_task_tools && toolset.project_tools_only {
+            self.add_enclosing_task_tools(crate::shims::task_tool_args_from_env()?);
+        }
         measure!("toolset_builder::build::load_config_files", {
             self.load_config_files(config, &mut toolset)?;
         });
-        measure!("toolset_builder::build::load_runtime_env", {
-            self.load_runtime_env(&mut toolset, runtime_env.clone())?;
-        });
-        measure!("toolset_builder::build::load_runtime_args", {
-            self.load_runtime_args(&mut toolset)?;
-        });
+        self.load_runtime_overrides(&mut toolset, runtime_env.clone())?;
         measure!("toolset_builder::build::resolve", {
             let result = toolset
                 .resolve_with_progress(config, &self.resolve_options, self.resolution_progress)
@@ -176,6 +234,25 @@ impl ToolsetBuilder {
         Ok(toolset)
     }
 
+    fn only_project_tools(&self, config: &Config) -> bool {
+        if self.scope != ConfigScope::All {
+            return false;
+        }
+        match self.project_tools_only {
+            ProjectToolsOnly::Off => false,
+            ProjectToolsOnly::Inherit => env::var_os(PROJECT_TOOLS_ONLY_ENV).is_some(),
+            // highest precedence first
+            ProjectToolsOnly::FromConfig => self
+                .config_files
+                .as_ref()
+                .unwrap_or(&config.config_files)
+                .values()
+                .filter(|cf| !config::is_global_config(cf.get_path()))
+                .find_map(|cf| cf.task_config().project_tools_only)
+                .unwrap_or(false),
+        }
+    }
+
     fn load_config_files(&self, config: &Arc<Config>, ts: &mut Toolset) -> eyre::Result<()> {
         let config_files = self.config_files.as_ref().unwrap_or(&config.config_files);
 
@@ -184,6 +261,9 @@ impl ToolsetBuilder {
         let mut per_file = Vec::with_capacity(config_files.len());
         for cf in config_files.values() {
             let is_global = config::is_global_config(cf.get_path());
+            if ts.project_tools_only && is_global {
+                continue;
+            }
             match self.scope {
                 ConfigScope::GlobalOnly if !is_global => continue,
                 ConfigScope::LocalOnly if is_global => continue,
@@ -204,7 +284,9 @@ impl ToolsetBuilder {
         let scoped_files = config_files
             .iter()
             .filter(|(_, cf)| match self.scope {
-                ConfigScope::All => true,
+                ConfigScope::All => {
+                    !ts.project_tools_only || !config::is_global_config(cf.get_path())
+                }
                 ConfigScope::LocalOnly => !config::is_global_config(cf.get_path()),
                 ConfigScope::GlobalOnly => config::is_global_config(cf.get_path()),
                 ConfigScope::SystemOnly => config::is_system_config(cf.get_path()),
@@ -212,10 +294,34 @@ impl ToolsetBuilder {
             .map(|(path, cf)| (path.clone(), cf.clone()))
             .collect();
         let scoped_daemons;
-        let daemons = if self.config_files.is_none() && matches!(self.scope, ConfigScope::All) {
-            config.daemons()?
+        let owner = self
+            .daemons_config
+            .as_ref()
+            .or(self.config_files.is_none().then_some(config));
+        let daemons = if let Some(owner) = owner
+            && matches!(self.scope, ConfigScope::All)
+            && !ts.project_tools_only
+        {
+            owner.daemons()?
         } else {
-            scoped_daemons = crate::daemons::glue::load_among(&scoped_files, &config.config_files)?;
+            // A restricted task that uses another project's daemons takes the ones that
+            // project declares, not those of its global config.
+            let (files, all_files) = match &self.daemons_config {
+                Some(view) if ts.project_tools_only => (
+                    view.config_files
+                        .iter()
+                        .filter(|(_, cf)| !config::is_global_config(cf.get_path()))
+                        .map(|(path, cf)| (path.clone(), cf.clone()))
+                        .collect(),
+                    &view.config_files,
+                ),
+                _ => (scoped_files, &config.config_files),
+            };
+            scoped_daemons = crate::daemons::glue::load_among_excluding(
+                &files,
+                all_files,
+                &self.left_out_daemons,
+            )?;
             &scoped_daemons
         };
         if !daemons.daemons.values().any(|daemon| daemon.tool.is_some()) {
@@ -229,6 +335,16 @@ impl ToolsetBuilder {
         }
         daemons.add_tool_requests(&mut requests)?;
         ts.merge(requests.into_toolset());
+        Ok(())
+    }
+
+    fn load_runtime_overrides(&self, ts: &mut Toolset, env: EnvMap) -> eyre::Result<()> {
+        measure!("toolset_builder::build::load_runtime_env", {
+            self.load_runtime_env(ts, env)?;
+        });
+        measure!("toolset_builder::build::load_runtime_args", {
+            self.load_runtime_args(ts)?;
+        });
         Ok(())
     }
 
@@ -250,21 +366,47 @@ impl ToolsetBuilder {
         for (k, v) in env {
             if let Some(tool_name) = tool_from_env_var_name(&k) {
                 let ba: Arc<BackendArg> = Arc::new(tool_name.as_str().into());
+                // The variable picks a version of a declared tool; it declares none.
+                if ts.project_tools_only
+                    && !ts.versions.contains_key(&ba)
+                    && !self.args.iter().any(|arg| arg.ba == ba)
+                {
+                    continue;
+                }
                 let source = ToolSource::Environment(k, v.clone());
                 let mut env_ts = Toolset::new(source.clone());
                 for v in v.split_whitespace() {
-                    let tvr = ToolRequest::new(ba.clone(), v, source.clone())?;
+                    let mut tvr = ToolRequest::new(ba.clone(), v, source.clone())?;
+                    // Match CLI version overrides: keep matching configured tool options.
+                    if let Some(options) = ts
+                        .versions
+                        .get(&ba)
+                        .and_then(|tvl| configured_options_for_runtime_request(&tvl.requests, &tvr))
+                    {
+                        tvr.apply_config_options(options);
+                    }
                     env_ts.add_version(tvr);
                 }
-                ts.merge(env_ts);
+                Self::merge_runtime_env(ts, env_ts);
             }
         }
         if let Some((request, source)) = postinstall {
             let mut postinstall_ts = Toolset::new(source);
             postinstall_ts.add_version(request);
-            ts.merge(postinstall_ts);
+            Self::merge_runtime_env(ts, postinstall_ts);
         }
         Ok(())
+    }
+
+    fn merge_runtime_env(ts: &mut Toolset, incoming: Toolset) {
+        for ba in incoming.versions.keys() {
+            if let Some(declared) = ts.versions.get(ba) {
+                ts.pre_env_requests
+                    .entry(ba.clone())
+                    .or_insert_with(|| declared.requests.clone());
+            }
+        }
+        ts.merge(incoming);
     }
 
     /// A postinstall hook may invoke mise again before its outer installation
@@ -379,9 +521,11 @@ impl ToolsetBuilder {
                 .map(|tvl| tvl.requests.clone())
                 .unwrap_or_default();
             let apply_arg_options = |mut tvr: ToolRequest, arg: &ToolArg| {
-                if let Some(config_options) =
-                    configured_options_for_runtime_request(&configured, &tvr)
-                {
+                tvr.reapply_alias_options();
+                if let Some(config_options) = configured_options_for_runtime_request(
+                    ts.pre_env_requests.get(&arg.ba).unwrap_or(&configured),
+                    &tvr,
+                ) {
                     tvr.apply_config_options(config_options);
                 }
                 if self.resolve_options.use_locked_version {
@@ -391,12 +535,16 @@ impl ToolsetBuilder {
                         // tool at a different version; reading only that config's
                         // lockfile would not find it. `mise x tool@1` is not declared
                         // by anything and keeps the owner scope below.
-                        _ if self.args_are_task_tools => match &self.task_tools_lockfile_owner {
-                            Some((owner, tools)) if tools.contains(arg) => {
-                                LockfileScope::Source(owner.clone())
+                        _ if self.args_are_task_tools
+                            || self.inherited_task_tools.contains(arg) =>
+                        {
+                            match &self.task_tools_lockfile_owner {
+                                Some((owner, tools)) if tools.contains(arg) => {
+                                    LockfileScope::Source(owner.clone())
+                                }
+                                _ => LockfileScope::Default,
                             }
-                            _ => LockfileScope::Default,
-                        },
+                        }
                         Some(configured) if configured.source().path().is_some() => {
                             LockfileScope::Source(configured.source().clone())
                         }
@@ -543,7 +691,7 @@ mod tests {
                 ToolsetBuilder::new()
                     .with_args(&[argument.parse().unwrap()])
                     .with_default_to_latest(true)
-                    .load_runtime_args(&mut toolset)
+                    .load_runtime_overrides(&mut toolset, EnvMap::new())
                     .unwrap();
 
                 let requests = &toolset.versions.get(&ba).unwrap().requests;
@@ -588,7 +736,7 @@ mod tests {
         );
         ToolsetBuilder::new()
             .with_args(&[arg])
-            .load_runtime_args(&mut toolset)
+            .load_runtime_overrides(&mut toolset, EnvMap::new())
             .unwrap();
 
         let requests = &toolset.versions.get(&ba).unwrap().requests;
@@ -614,7 +762,7 @@ mod tests {
                         use_locked_version,
                         ..Default::default()
                     })
-                    .load_runtime_args(&mut ts)
+                    .load_runtime_overrides(&mut ts, EnvMap::new())
                     .unwrap();
                 let tvl = ts.versions.get(&ba).unwrap();
                 assert_eq!(tvl.requests[0].version(), expected_version);
@@ -642,7 +790,7 @@ mod tests {
         let mut ts = Toolset::default();
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         let request = &ts.versions[&ba].requests[0];
         assert_eq!(request.source(), &ToolSource::Argument);
@@ -653,7 +801,7 @@ mod tests {
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(
             ts.versions[&ba].requests[0].lockfile_source(),
@@ -667,7 +815,7 @@ mod tests {
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         let task_request = ts.versions[&ba]
             .requests
@@ -683,7 +831,7 @@ mod tests {
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
             .with_task_tool_lockfile_owner(owner.clone(), &["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(ts.versions[&ba].requests[0].lockfile_source(), Some(&owner));
 
@@ -693,7 +841,7 @@ mod tests {
             .with_args(&["dummy@1".parse().unwrap(), "dummy@3".parse().unwrap()])
             .with_task_tool_args()
             .with_task_tool_lockfile_owner(owner.clone(), &["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         let sources = |version: &str| {
             ts.versions[&ba]
@@ -713,19 +861,45 @@ mod tests {
             .with_args(&["dummy@1".parse().unwrap()])
             .with_task_tool_args()
             .with_task_tool_lockfile_owner(owner, &[])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(
             ts.versions[&ba].requests[0].lockfile_source(),
             Some(&ToolSource::Argument)
         );
 
+        // A tool inherited from the enclosing task keeps the task's lookup when the
+        // command also names a tool of its own.
+        let mut ts = Toolset::default();
+        let mut builder = ToolsetBuilder::new().with_args(&["other@1".parse().unwrap()]);
+        builder.add_enclosing_task_tools(vec!["dummy@1".parse().unwrap()]);
+        builder
+            .load_runtime_overrides(&mut ts, EnvMap::new())
+            .unwrap();
+        assert_eq!(
+            ts.versions[&ba].requests[0].lockfile_scope(),
+            &LockfileScope::Default
+        );
+
+        // A shim names the task's tools itself; they are still the task's.
+        let task_tool: ToolArg = "dummy@1".parse().unwrap();
+        let mut builder = ToolsetBuilder::new().with_args(std::slice::from_ref(&task_tool));
+        builder.add_enclosing_task_tools(vec![task_tool.clone()]);
+        assert_eq!(builder.args, vec![task_tool.clone()]);
+        assert_eq!(builder.inherited_task_tools, vec![task_tool.clone()]);
+
+        // ...but another version of one is the command's own.
+        let mut builder = ToolsetBuilder::new().with_args(&["dummy@3".parse().unwrap()]);
+        builder.add_enclosing_task_tools(vec![task_tool]);
+        assert_eq!(builder.args.len(), 1);
+        assert!(builder.inherited_task_tools.is_empty());
+
         let source = ToolSource::Environment("MISE_DUMMY_VERSION".into(), "2".into());
         let mut ts = Toolset::new(source.clone());
         ts.add_version(ToolRequest::new(ba.clone(), "2", source).unwrap());
         ToolsetBuilder::new()
             .with_args(&["dummy@1".parse().unwrap()])
-            .load_runtime_args(&mut ts)
+            .load_runtime_overrides(&mut ts, EnvMap::new())
             .unwrap();
         assert_eq!(
             ts.versions[&ba].requests[0].lockfile_scope(),

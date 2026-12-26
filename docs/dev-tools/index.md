@@ -99,6 +99,8 @@ mise upgrade --global       # upgrade only tools in global config
 
 升级后，mise 会等到 [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after) 指定的时间过去后，再安排删除被替换的版本，让仍在运行的程序可以继续使用它。传入 `--prune` 可立即删除，传入 `--no-prune` 可保留；将 [`upgrade.auto_prune`](/configuration/settings.html#upgrade.auto_prune) 设为 `false`，可默认保留被替换的版本。
 
+要通过定期创建 GitHub 拉取请求替代 Renovate 或 Dependabot，让仓库中的工具、`mise.lock` 和项目依赖保持最新，请使用 `mise upgrade --pr`，参见[自动更新拉取请求](/dev-tools/upgrade-prs.html)。
+
 ## 自动更新工具 {#automatic-tool-updates}
 
 全局配置（`~/.config/mise/config.toml`）中的工具可以自动保持更新。在对应条目中设置 `auto_update`：
@@ -221,6 +223,7 @@ mise 会在一段时间内复用工具的远程版本列表：安装时最长复
 - [注册表](/registry.html)列出 mise 识别的工具简称。[后端](/dev-tools/backends/)介绍如何安装没有简称的工具，例如 `github:owner/repo`。
 - [核心工具](/core-tools.html)汇总了 Node.js、Python、Go 等由 mise 自行安装的语言指南。
 - [锁文件](/dev-tools/mise-lock.html)记录解析后的版本和校验和，使所有人都能获得相同的构建。
+- [更新拉取请求](/dev-tools/upgrade-prs.html)通过定期创建 GitHub 拉取请求，让工具、锁文件和项目依赖保持最新。
 - [Shims](/dev-tools/shims.html)介绍编辑器等不访问已激活 shell 的程序，以及延迟安装工具和命令包装器。
 - [Git 托管平台令牌](/dev-tools/github-tokens.html)介绍 GitHub 的速率限制及如何从私有仓库安装。
 - [工具别名](/dev-tools/aliases.html)可以将工具名指向另一个后端，或为版本请求命名。

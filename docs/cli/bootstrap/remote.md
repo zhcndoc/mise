@@ -43,13 +43,16 @@ copying a token to them. See <https://mise.jdx.dev/bootstrap/github-relay.html>.
 - **`--copy-links`** — Copy the targets of every symbolic link in the source instead of the links
 - **`--exclude <PATTERN>`** — Another pattern to leave out of the archive; repeat for more
 - **`--fail-fast`** — Stop after the first failed target (the same as `--max-failures 1`)
-- **`--force-dotfiles`** — Overwrite files on each target that conflict with whole-file dotfile entries
+- **`--force-dotfiles`** — Replace files on each target that conflict with whole-file dotfile entries, keeping backups if their mise makes them
 - **`--force-restart`** — Skip `restart_when` checks on each target: restart services that need it without waiting
 - **`--host <[USER@]HOST>`** — SSH destination that is not in the inventory (`[user@]host`); repeat for more
 - **`-i --identity-file <PATH>`** — SSH identity file, overriding the inventory and SSH config
 - **`-n --dry-run`** — Show what would change on each target without changing it
 
   It still connects to each target, uploads the project, stages mise, and inspects the target.
+- **`--initial-user <USER>`** — Account to create the host's inventory user with, on a host that has only root
+
+  For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See <https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root>.
 - **`--install-mise[=PATH]`** — Install the provisioned mise on each host instead of only staging it
 
   Defaults to `~/.local/bin/mise`; pass `--install-mise=<PATH>` for another path.
@@ -138,6 +141,12 @@ Ask each host's sudo password up front, then run four hosts at a time
 
 ```
 mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
+```
+
+First run on a host that has only root: create the inventory user, then run as it
+
+```
+mise bootstrap remote web1 --initial-user root
 ```
 
 Leave mise installed on the host after the run

@@ -197,6 +197,8 @@ Debian 或 Ubuntu 基础镜像可以使用 `apt:` 软件包条目；Alpine 或 W
 [`system_packages.managers`](/configuration/settings.html#system_packages.managers)
 设置排除该软件包管理器，例如 `MISE_SYSTEM_PACKAGES_MANAGERS=apt mise oci build`。
 
+不带 `--include-global` 时，使用[模板化的 `source`](/dotfiles/managed.html) 或在 `target` 中读取 `vars` 都会报错，因为模板可以读取构建主机的信息，进而决定哪些内容进入镜像。
+
 点文件会作为普通文件写入镜像：
 
 - `symlink` and `symlink-each` entries are copied as file contents, because a

@@ -102,6 +102,21 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+    /// `mise watch --manual` shows the watchexec manual page and resolves no task.
+    pub(crate) fn shows_manual(&self) -> bool {
+        self.watchexec.manual
+    }
+
+    /// Whether the task's arguments ask for its help, which watches and runs only that.
+    pub(crate) fn asks_task_help(&self) -> bool {
+        let before_separator = self
+            .args
+            .split(|arg| arg == "--")
+            .next()
+            .unwrap_or_default();
+        crate::cli::run::is_task_help(before_separator)
+    }
+
     /// `mise watch -- --help` prints this command's own help and runs nothing the project defines.
     pub(crate) fn only_prints_help(&self) -> bool {
         matches!(self.task.as_deref(), Some("-h" | "--help"))
@@ -161,8 +176,15 @@ impl Watch {
         if args.is_empty() {
             args.push("default".to_string());
         }
-        let tasks =
-            crate::task::task_list::get_task_lists(&config, &args, false, false, None).await?;
+        let tasks = crate::task::task_list::get_task_lists(
+            &config,
+            &args,
+            false,
+            false,
+            None,
+            Default::default(),
+        )
+        .await?;
         let watched_tasks = if self.skip_deps {
             tasks.to_vec()
         } else {

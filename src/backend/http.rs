@@ -7,9 +7,10 @@ use crate::backend::platform_target::PlatformTarget;
 use crate::backend::static_helpers::{
     apply_rename_exe, bin_name_for_download, clean_binary_name, ensure_plain_bin_name,
     ensure_safe_relative_bin_path, eval_checksum_expr, fetch_checksum_from_file_with_headers,
-    fetch_checksum_from_shasums_with_headers, get_filename_from_url, lookup_value_with_fallback,
-    pinned_checksum, platform_download, rename_binary_name, render_bin_path, resolve_lock_url,
-    shasums_has_entries, template_string, template_string_for_target, template_string_strict,
+    fetch_checksum_from_shasums_with_headers, for_target, get_filename_from_url,
+    lookup_value_with_fallback, pinned_checksum, platform_download, rename_binary_name,
+    render_bin_path, resolve_lock_url, shasums_has_entries, template_string,
+    template_string_for_target, template_string_strict, try_template_string_for_target,
     verify_artifact,
 };
 use crate::backend::version_list;
@@ -32,7 +33,7 @@ use eyre::{Result, WrapErr, bail};
 use mise_util::redactions::{strip_credentials_in_value, strip_url_credentials_in_value};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,6 +87,30 @@ struct CachePlan {
 struct CacheTarget<'a> {
     dir: &'a Path,
     plan: &'a CachePlan,
+}
+
+/// The name an install gives a download of `tr` that was redirected to a file
+/// called `effective`, when it differs from `path`'s: `mise lock` names the
+/// file so, so that its unpack reads the same format and binary name.
+pub(crate) fn locked_artifact_name(
+    tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
+    path: &Path,
+    effective: &str,
+) -> Option<String> {
+    let raw_opts = tr.options();
+    let opts = HttpOptions::new(&raw_opts);
+    // `format` may be set per platform: the install's is the target's.
+    let format = for_target(target, || opts.format());
+    if format.is_some()
+        || effective.contains(['/', '\\'])
+        || effective == ".."
+        || path.file_name().is_some_and(|name| name == effective)
+        || file::ExtractionFormat::from_file_name(effective) == file::ExtractionFormat::Raw
+    {
+        return None;
+    }
+    Some(effective.to_string())
 }
 
 impl FileInfo {
@@ -419,6 +444,131 @@ fn header_map(
     Ok(headers)
 }
 
+/// The options that name a URL the http backend sends `headers` to.
+const URL_OPTIONS: [&str; 4] = [
+    "url",
+    "checksum_url",
+    "version_list_url",
+    "version_date_url",
+];
+
+/// Every URL option of `opts`, as written: at the top level, in a `platforms` table, and under
+/// a flat (`platforms_linux_x64_url`) or dotted (`platforms.linux-x64.url`) platform key.
+fn url_options(opts: &ToolVersionOptions) -> Vec<&str> {
+    let is_platform_key = |key: &str| {
+        key.starts_with("platform")
+            && URL_OPTIONS.iter().any(|name| {
+                key.strip_suffix(name)
+                    .is_some_and(|rest| rest.ends_with(['_', '.']))
+            })
+    };
+    let mut urls = vec![];
+    for (key, value) in &opts.opts {
+        match value {
+            toml::Value::String(url)
+                if URL_OPTIONS.contains(&key.as_str()) || is_platform_key(key) =>
+            {
+                urls.push(url.as_str());
+            }
+            toml::Value::Table(platforms) if key == "platforms" || key == "platform" => {
+                urls.extend(
+                    platforms
+                        .values()
+                        .filter_map(toml::Value::as_table)
+                        .flatten()
+                        .filter(|(key, _)| URL_OPTIONS.contains(&key.as_str()))
+                        .filter_map(|(_, url)| url.as_str()),
+                );
+            }
+            _ => {}
+        }
+    }
+    urls
+}
+
+/// The origin a URL option names, read from its text. The option is not rendered for this: a
+/// template can run a command, and what config load substituted is in the text already. `None`
+/// when a template tag starts before the host ends, and for a URL with no host (`file://`).
+fn url_option_origin(template: &str) -> Option<url::Origin> {
+    let literal = template.split('{').next().unwrap_or_default();
+    if literal.len() < template.len() {
+        let (_, rest) = literal.split_once("://")?;
+        if !rest.contains(['/', '?', '#']) {
+            return None;
+        }
+    }
+    let origin = url::Url::parse(literal).ok()?.origin();
+    origin.is_tuple().then_some(origin)
+}
+
+/// Which of a tool's URLs its `headers` are sent to.
+///
+/// Options are layered per key. A registry tool whose config sets a `url` on a private mirror
+/// and the `headers` to fetch it keeps the registry's `version_list_url`, `version_date_url`
+/// and `checksum_url`, and the registry's download too where the entry has a `url` per
+/// platform, which wins over a top-level one. Those are public hosts the config never names,
+/// and the headers are a credential for the mirror.
+///
+/// So once a tool sets a URL option of its own, a URL that is still the registry's gets the
+/// headers only on the origin of a URL the tool set. A tool that sets none has headers that can
+/// only be for the registry's URLs, and a tool with no registry entry wrote every URL itself:
+/// both send them to every URL. Redirects are not decided here; `headers_forward` is.
+///
+/// The registry's URLs are told apart by value, not by `ToolOptionSource`: the config layer of
+/// `Config::resolve_tool_opts_with_overrides` is a request's effective options, which repeat
+/// the registry's under its own source.
+#[derive(Debug)]
+enum HeaderScope {
+    /// Every URL of the tool.
+    All,
+    /// The URLs the tool set, and the registry's on one of `origins`.
+    OwnUrls {
+        /// The registry's URL options, as stored and as [`ToolVersionOptions::literal`]
+        /// reads them, since the backend reads some options one way and some the other.
+        registry_urls: HashSet<String>,
+        origins: Vec<url::Origin>,
+    },
+}
+
+impl HeaderScope {
+    /// The scope for `opts`, a tool's effective options, over `registry`, the options its
+    /// registry entry has for this backend.
+    fn new(opts: &ToolVersionOptions, registry: &ToolVersionOptions) -> Self {
+        let literal = registry.literal();
+        let registry_urls: HashSet<String> = url_options(registry)
+            .into_iter()
+            .chain(url_options(&literal))
+            .map(str::to_string)
+            .collect();
+        let own_urls: Vec<&str> = url_options(opts)
+            .into_iter()
+            .filter(|url| !registry_urls.contains(*url))
+            .collect();
+        if registry_urls.is_empty() || own_urls.is_empty() {
+            return Self::All;
+        }
+        Self::OwnUrls {
+            origins: own_urls.into_iter().filter_map(url_option_origin).collect(),
+            registry_urls,
+        }
+    }
+
+    /// Whether the headers go with a request for `url`, which the URL option written as
+    /// `template` rendered to.
+    fn sends_to(&self, template: &str, url: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::OwnUrls {
+                registry_urls,
+                origins,
+            } => {
+                !registry_urls.contains(template)
+                    || url::Url::parse(url).is_ok_and(|url| origins.contains(&url.origin()))
+            }
+        }
+    }
+}
+
 impl HttpBackend {
     pub(crate) fn from_arg(ba: BackendArg) -> Self {
         Self { ba: Arc::new(ba) }
@@ -428,7 +578,7 @@ impl HttpBackend {
     /// makes the artifact depend on a host trait the platform key must carry.
     /// `request` holds the options a tool request adds on top of the shorthand's
     /// own, such as a `url` written in `mise.toml`.
-    fn template_uses(&self, request: Option<&ToolVersionOptions>, name: &str) -> bool {
+    pub(crate) fn template_uses(&self, request: Option<&ToolVersionOptions>, name: &str) -> bool {
         // Only URLs are templates that pick an artifact; other options can mention
         // the function in plain text.
         fn calls(value: &serde_json::Value, key: &str, call: &regex::Regex) -> bool {
@@ -525,7 +675,7 @@ impl HttpBackend {
     // -------------------------------------------------------------------------
 
     /// Get the extraction cache used by installs opting into shared extraction.
-    fn tarballs_dir() -> PathBuf {
+    pub(crate) fn tarballs_dir() -> PathBuf {
         dirs::DATA.join(HTTP_TARBALLS_DIR)
     }
 
@@ -557,11 +707,15 @@ impl HttpBackend {
     /// is hashed rather than embedded: it can already be over 220 bytes, and adding a
     /// prefix, pid and timestamp to it overflows the 255-byte `NAME_MAX`.
     fn tmp_dir_name(prefix: &str, cache_key: &str) -> Result<String> {
+        // Installs can unpack the same download into the same directory within
+        // a millisecond, from one process or from hosts sharing the directory,
+        // so the pid and time are not enough.
         Ok(format!(
-            "{prefix}-{}-{}-{}",
+            "{prefix}-{}-{}-{}-{}",
             hash::hash_blake3_to_str(cache_key),
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+            ::rand::random::<u32>()
         ))
     }
 
@@ -935,10 +1089,7 @@ impl HttpBackend {
         file::copy(file_path, &dest_file)?;
 
         file::make_executable(&dest_file)?;
-        #[cfg(windows)]
-        if let Some(interpreter) = opts.windows_script_interpreter() {
-            write_windows_script_launcher(&dest_file, &interpreter)?;
-        }
+        write_windows_script_launcher(&dest_file, opts.windows_script_interpreter())?;
         Ok(ExtractionType::RawFile { filename })
     }
 
@@ -971,8 +1122,10 @@ impl HttpBackend {
                 let bin_path = render_bin_path(&bin_path_template, tv)?;
                 dest.join(&bin_path)
             } else {
+                // Case-aware, as in discover_bin_paths: a `Bin` only Windows
+                // finds stops `mise lock` from recording a Windows digest.
                 let bin_dir = dest.join("bin");
-                if bin_dir.is_dir() {
+                if crate::backend::static_helpers::exists(&bin_dir) && bin_dir.is_dir() {
                     bin_dir
                 } else {
                     dest.to_path_buf()
@@ -1257,6 +1410,31 @@ impl HttpBackend {
         Ok(())
     }
 
+    /// `headers` for the request to `url` that the `key` option, written as `template`, makes,
+    /// or none where `scope` keeps them from it.
+    fn headers_in_scope(
+        &self,
+        scope: &HeaderScope,
+        headers: HeaderMap,
+        key: &str,
+        template: &str,
+        url: &str,
+    ) -> HeaderMap {
+        if headers.is_empty() || scope.sends_to(template, url) {
+            return headers;
+        }
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| "its host".to_string());
+        debug!(
+            "{}: not sending `headers` to {host} for {key}: that URL is the registry's, and \
+             the URL options this tool sets are on other origins",
+            self.ba.short
+        );
+        HeaderMap::new()
+    }
+
     /// Fetch versions from version_list_url if configured, with release dates from
     /// `version_date_expr` when it is set.
     async fn fetch_versions(&self, config: &Arc<Config>) -> Result<Vec<VersionInfo>> {
@@ -1282,17 +1460,32 @@ impl HttpBackend {
         }
 
         let headers = opts.headers(None)?;
-        let (versions, body) =
-            version_list::fetch_versions_with_body(&url, &headers, regex, json_path, version_expr)
-                .await?;
+        let scope = HeaderScope::new(&raw_opts, &self.ba.registry_opts());
+        let list_headers =
+            self.headers_in_scope(&scope, headers.clone(), "version_list_url", &url, &url);
+        let (versions, body) = version_list::fetch_versions_with_body(
+            &url,
+            &list_headers,
+            regex,
+            json_path,
+            version_expr,
+        )
+        .await?;
 
         let dates = if let Some(date_expr) = opts.version_date_expr() {
             let bodies = match opts.version_date_url() {
                 Some(date_url) => {
+                    let date_headers = self.headers_in_scope(
+                        &scope,
+                        headers,
+                        "version_date_url",
+                        date_url,
+                        date_url,
+                    );
                     version_list::fetch_date_sources(
                         date_url,
                         opts.version_date_next_expr(),
-                        &headers,
+                        &date_headers,
                     )
                     .await?
                 }
@@ -1325,14 +1518,17 @@ impl HttpBackend {
 
     /// Resolve the artifact URL for a target platform during `mise lock`.
     /// Renders `os()`/`arch()` for the target rather than the host.
+    /// Returns the URL as written, and as rendered.
     fn lock_url_for_target(
         &self,
         opts: &HttpOptions<'_>,
         tv: &ToolVersion,
         target: &PlatformTarget,
-    ) -> Option<String> {
-        opts.url_for_target(target)
-            .map(|template| template_string_for_target(&template, tv, target))
+    ) -> Option<(String, String)> {
+        opts.url_for_target(target).map(|template| {
+            let url = template_string_for_target(&template, tv, target);
+            (template, url)
+        })
     }
 
     /// Resolve a published checksum for a target platform without downloading
@@ -1366,6 +1562,13 @@ impl HttpBackend {
                 return None;
             }
         };
+        let headers = self.headers_in_scope(
+            &HeaderScope::new(opts.raw(), &tv.ba().registry_opts()),
+            headers,
+            "checksum_url",
+            &checksum_url_template,
+            &checksum_url,
+        );
 
         // 2a. Manifest with an extraction expression. The expression returns an
         // `algo:hash` string. The manifest is the same across platforms, so use
@@ -1420,7 +1623,6 @@ impl HttpBackend {
     }
 }
 
-#[cfg(any(windows, test))]
 fn windows_script_launcher(script: &Path, interpreter: &str) -> Result<(PathBuf, String)> {
     ensure_plain_bin_name("windows_script_interpreter", interpreter)?;
     if interpreter.is_empty()
@@ -1447,10 +1649,41 @@ fn windows_script_launcher(script: &Path, interpreter: &str) -> Result<(PathBuf,
     Ok((launcher, body))
 }
 
-#[cfg(windows)]
-fn write_windows_script_launcher(script: &Path, interpreter: &str) -> Result<()> {
-    let (launcher, body) = windows_script_launcher(script, interpreter)?;
+/// Write the `.cmd` launcher a Windows install runs `script` through, when
+/// it has an interpreter and the install is laid out for Windows: on Windows,
+/// and when `mise lock` lays out a Windows install on another host.
+fn write_windows_script_launcher(script: &Path, interpreter: Option<String>) -> Result<()> {
+    let Some(interpreter) =
+        interpreter.filter(|_| crate::backend::static_helpers::unpacks_for_windows())
+    else {
+        return Ok(());
+    };
+    let (launcher, body) = windows_script_launcher(script, &interpreter)?;
     file::write(launcher, body)
+}
+
+/// The first of `dirs` that holds `name`, by the case-aware `exists`: a
+/// `filter_bins` name that matches a file only by case, which Windows finds
+/// and this host does not, stops `mise lock` from recording a Windows digest.
+fn find_bin_source(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|src| crate::backend::static_helpers::exists(src))
+}
+
+/// The file a `.mise-bins` entry for `src` is made from. A Windows entry is a
+/// copy, which cannot dangle, and its source record has to be spelled through
+/// the install path, so only an install laid out for elsewhere resolves the
+/// link; `mise lock` lays out a Windows install as Windows does on any host.
+/// `bin_path = "."` leaves `.` components, which a source record rejects.
+fn mise_bins_source(src: PathBuf) -> PathBuf {
+    if crate::backend::static_helpers::unpacks_for_windows() {
+        src.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect::<PathBuf>()
+    } else {
+        dunce::canonicalize(&src).unwrap_or(src)
+    }
 }
 
 /// Returns install-time-only option keys for HTTP backend.
@@ -1490,6 +1723,13 @@ impl Backend for HttpBackend {
 
     fn get_type(&self) -> BackendType {
         BackendType::Http
+    }
+
+    fn configured_lock_url(&self, tv: &ToolVersion, target: &PlatformTarget) -> Option<String> {
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        // Unknown, not different, where the template does not render.
+        try_template_string_for_target(&opts.url_for_target(target)?, tv, target)
     }
 
     /// A URL template that picks its build with `avx2()` or `libc()` downloads a
@@ -1587,6 +1827,82 @@ impl Backend for HttpBackend {
         Ok(result)
     }
 
+    /// A normal install extracts into its own directory. `shared_extraction`
+    /// points that directory at a cache whose `metadata.json` changes with
+    /// `extracted_at`, so a tree taken from it would not stay the same.
+    fn records_install_tree(&self, tv: &ToolVersion) -> bool {
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        tv.install_path_is_explicit || !opts.shared_extraction()
+    }
+
+    fn unpack_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let Some(artifact) = artifacts.first() else {
+            bail!("mise.lock records no artifact");
+        };
+        if artifacts.len() > 1 {
+            bail!("{} records more than one artifact", self.id());
+        }
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        if !self.records_install_tree(tv) {
+            bail!(
+                "{} uses shared_extraction, which this digest does not unpack yet",
+                self.id()
+            );
+        }
+        let mut tv = tv.clone();
+        tv.install_path = Some(dest.to_path_buf());
+        // `install_path_for` otherwise rewrites the destination to a sibling
+        // named after the cache key, and lock would hash an empty directory.
+        tv.install_path_is_exact = true;
+        for_target(target, || {
+            let file_info = FileInfo::new(artifact, None, &opts);
+            // Without `format`, a URL whose file name says nothing can still
+            // unpack as an archive when the download is redirected or named by
+            // Content-Disposition. Lock only has the recorded URL's file name.
+            if file_info.format == file::ExtractionFormat::Raw && opts.format().is_none() {
+                bail!(
+                    "{} unpacks {} from a URL whose file name does not say the format, which this digest does not unpack yet",
+                    self.id(),
+                    target.to_key()
+                );
+            }
+            let bin_path = opts
+                .bin_path()
+                .map(|bin_path| render_bin_path(&bin_path, &tv))
+                .transpose()?;
+            let cache_plan = self.cache_plan(artifact, None, &opts, bin_path.as_deref())?;
+            self.extract_to_install_path(&tv, artifact, &cache_plan, &opts, None)?;
+            if let Some(bins) = opts.filter_bins() {
+                self.create_symlink_bin_dir(&tv, &opts, bins)?;
+            }
+            eyre::Ok(())
+        })
+    }
+
+    fn artifact_formats(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<file::ExtractionFormat> {
+        let raw_opts = tv.request.options();
+        let opts = HttpOptions::new(&raw_opts);
+        for_target(target, || {
+            artifacts
+                .iter()
+                .map(|path| FileInfo::new(path, None, &opts).format)
+                .collect()
+        })
+    }
+
     /// Resolve URL + published checksum for a target platform during `mise lock`,
     /// without downloading the artifact. Best-effort: a platform with no
     /// resolvable URL fails closed (`Err`) so the lock run reports it as skipped
@@ -1603,7 +1919,7 @@ impl Backend for HttpBackend {
         // Fail closed when the platform can't be resolved so the lock
         // orchestration reports it as skipped, rather than returning an empty
         // entry that is miscounted as a successful platform (see #7113).
-        let Some(url) = self.lock_url_for_target(&opts, tv, target) else {
+        let Some((url_template, url)) = self.lock_url_for_target(&opts, tv, target) else {
             return Err(crate::errors::Error::UnsupportedTarget(format!(
                 "no URL configured for {} on {}; skipping",
                 self.ba.full(),
@@ -1647,7 +1963,13 @@ impl Backend for HttpBackend {
         // without the credentials is an authentication error, so a missing or
         // md5/sha1 checksum is settled here from the URL with its login and
         // the configured `headers`, which are sent but not recorded either.
-        let headers = opts.headers_for_target(Some(tv.version.as_str()), target)?;
+        let headers = self.headers_in_scope(
+            &HeaderScope::new(&raw_opts, &tv.ba().registry_opts()),
+            opts.headers_for_target(Some(tv.version.as_str()), target)?,
+            "url",
+            &url_template,
+            &url,
+        );
         let headers =
             (!headers.is_empty()).then_some(crate::lockfile::DownloadHeaders::Client(headers));
         let lock_url = resolve_lock_url(&url, headers.as_ref(), &mut checksum).await?;
@@ -1763,7 +2085,13 @@ impl Backend for HttpBackend {
             }
             None => {
                 ctx.pr.set_message(format!("download {filename}"));
-                let headers = opts.headers(Some(tv.version.as_str()))?;
+                let headers = self.headers_in_scope(
+                    &HeaderScope::new(&raw_opts, &tv.ba().registry_opts()),
+                    opts.headers(Some(tv.version.as_str()))?,
+                    "url",
+                    &url_template,
+                    &url,
+                );
                 if headers.is_empty() {
                     HTTP.download_file_linked(
                         &url,
@@ -1930,8 +2258,11 @@ impl HttpBackend {
             return Ok(vec![install_path.join(bin_path)]);
         }
 
+        // These lookups go through the case-aware `exists`, so that a name
+        // only Windows finds (`Bin` for `bin`) stops `mise lock` from recording
+        // a Windows digest laid out as this host finds it.
         let bin_dir = install_path.join("bin");
-        if bin_dir.exists() {
+        if crate::backend::static_helpers::exists(&bin_dir) {
             return Ok(vec![bin_dir]);
         }
 
@@ -1940,15 +2271,21 @@ impl HttpBackend {
         if let Ok(entries) = std::fs::read_dir(&install_path) {
             for entry in entries.flatten() {
                 let sub_bin = entry.path().join("bin");
-                if entry.path().is_dir() && sub_bin.exists() {
+                if entry.path().is_dir() && crate::backend::static_helpers::exists(&sub_bin) {
                     paths.push(sub_bin);
                 }
             }
         }
 
         if paths.is_empty() {
+            paths = crate::backend::static_helpers::app_bundle_bin_paths(&install_path);
+        }
+        if paths.is_empty() {
             Ok(vec![install_path])
         } else {
+            // By name, not in the order the filesystem lists them, so every host
+            // takes a `filter_bins` name found in two of them from the same one.
+            paths.sort();
             Ok(paths)
         }
     }
@@ -1967,7 +2304,10 @@ impl HttpBackend {
         let mut src_dirs = Self::discover_bin_paths(opts, tv)?;
         // The documented lookup: `bin_path`, then `bin/`, then the install root.
         let bin_dir = install_path.join("bin");
-        if bin_dir.is_dir() && !src_dirs.contains(&bin_dir) {
+        if crate::backend::static_helpers::exists(&bin_dir)
+            && bin_dir.is_dir()
+            && !src_dirs.contains(&bin_dir)
+        {
             src_dirs.push(bin_dir);
         }
         if !src_dirs.contains(&install_path) {
@@ -1982,11 +2322,7 @@ impl HttpBackend {
                 warn!("filter_bins: '{bin_name}' must be a plain file name, skipping");
                 continue;
             }
-            let Some(src) = src_dirs
-                .iter()
-                .map(|dir| dir.join(&bin_name))
-                .find(|src| src.exists())
-            else {
+            let Some(src) = find_bin_source(&src_dirs, &bin_name) else {
                 warn!(
                     "Could not find binary '{bin_name}' in install directories. Available paths: {src_dirs:?}"
                 );
@@ -1994,17 +2330,7 @@ impl HttpBackend {
             };
             // Link the real file: a link through this install's path would dangle for
             // another tool sharing the extraction once this one is uninstalled.
-            // A Windows entry is a copy, which cannot dangle, and its source record has
-            // to be spelled through the install path, so only Unix resolves the link.
-            // `bin_path = "."` leaves `.` components, which a source record rejects.
-            let src = if cfg!(windows) {
-                src.components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .collect::<PathBuf>()
-            } else {
-                dunce::canonicalize(&src).unwrap_or(src)
-            };
-            wanted.push((bin_name, src));
+            wanted.push((bin_name, mise_bins_source(src)));
         }
 
         // The sources must outlive the rebuild below.
@@ -2255,6 +2581,138 @@ mod tests {
             assert_ne!(launcher, script);
         }
         assert!(windows_script_launcher(Path::new("tool.js"), "node & echo injected").is_err());
+    }
+
+    fn platform_target(platform: &str) -> crate::backend::platform_target::PlatformTarget {
+        crate::backend::platform_target::PlatformTarget::new(
+            crate::platform::Platform::parse(platform).unwrap(),
+        )
+    }
+
+    /// `mise lock` on any host writes the launcher a Windows install has, and
+    /// none for another platform.
+    #[test]
+    fn script_launcher_follows_the_unpack_target() {
+        use crate::backend::static_helpers::for_target;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("tool.js");
+        std::fs::write(&script, "console.log(1)").unwrap();
+        let launcher = tmp.path().join("tool.js.cmd");
+        for_target(&platform_target("linux-x64"), || {
+            write_windows_script_launcher(&script, Some("node".into()))
+        })
+        .unwrap();
+        assert!(!launcher.exists());
+        for_target(&platform_target("windows-x64"), || {
+            write_windows_script_launcher(&script, None)
+        })
+        .unwrap();
+        assert!(!launcher.exists());
+        for_target(&platform_target("windows-x64"), || {
+            write_windows_script_launcher(&script, Some("node".into()))
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&launcher).unwrap(),
+            "@echo off\r\nnode \"%~dp0tool.js\" %*\r\n"
+        );
+    }
+
+    #[test]
+    fn app_bundles_are_bin_dirs_when_nothing_else_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("1.0.0");
+        let macos = install.join("Demo.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let mut tv = http_test_tv_with_installs("1.0.0", None);
+        tv.install_path = Some(install.clone());
+        tv.install_path_is_exact = true;
+        let raw_opts = ToolVersionOptions::default();
+        let opts = HttpOptions::new(&raw_opts);
+        assert_eq!(
+            HttpBackend::discover_bin_paths(&opts, &tv).unwrap(),
+            [macos]
+        );
+
+        std::fs::create_dir_all(install.join("cli").join("bin")).unwrap();
+        assert_eq!(
+            HttpBackend::discover_bin_paths(&opts, &tv).unwrap(),
+            [install.join("cli").join("bin")]
+        );
+    }
+
+    /// Nested `bin` directories come in name order, whatever order the
+    /// filesystem lists them in, so a `filter_bins` name two of them hold
+    /// resolves to the same file on every host.
+    #[test]
+    fn nested_bin_dirs_come_in_name_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = tmp.path().join("1.0.0");
+        for dir in ["zeta", "alpha", "mid"] {
+            std::fs::create_dir_all(install.join(dir).join("bin")).unwrap();
+        }
+        let mut tv = http_test_tv_with_installs("1.0.0", None);
+        tv.install_path = Some(install.clone());
+        tv.install_path_is_exact = true;
+        let raw_opts = ToolVersionOptions::default();
+        let opts = HttpOptions::new(&raw_opts);
+        assert_eq!(
+            HttpBackend::discover_bin_paths(&opts, &tv).unwrap(),
+            ["alpha", "mid", "zeta"].map(|dir| install.join(dir).join("bin"))
+        );
+    }
+
+    /// A `filter_bins` name that matches only by case is found where the
+    /// filesystem folds case and is flagged for a Windows target where it does
+    /// not, so `mise lock` records no Windows digest a Windows install misses.
+    #[test]
+    fn filter_bins_lookup_flags_a_case_only_match_for_windows() {
+        use crate::backend::static_helpers::{for_target, unpack_depends_on_case};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Foo.exe"), "x").unwrap();
+        let dirs = [tmp.path().to_path_buf()];
+        let exact = for_target(&platform_target("windows-x64"), || {
+            (find_bin_source(&dirs, "Foo.exe"), unpack_depends_on_case())
+        });
+        assert_eq!(exact, (Some(tmp.path().join("Foo.exe")), false));
+        if tmp.path().join("foo.exe").exists() {
+            return; // this filesystem folds case, as Windows does
+        }
+        let folded = for_target(&platform_target("windows-x64"), || {
+            (find_bin_source(&dirs, "foo.exe"), unpack_depends_on_case())
+        });
+        assert_eq!(folded, (None, true));
+        let linux = for_target(&platform_target("linux-x64"), || {
+            (find_bin_source(&dirs, "foo.exe"), unpack_depends_on_case())
+        });
+        assert_eq!(linux, (None, false));
+    }
+
+    /// A Windows install copies a `.mise-bins` entry from the path `bin_path`
+    /// names, link or not, and records that path; `mise lock` on any host does
+    /// the same. Elsewhere the entry links the real file.
+    #[cfg(unix)]
+    #[test]
+    fn mise_bins_source_follows_the_unpack_target() {
+        use crate::backend::static_helpers::for_target;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("real.exe"), "x").unwrap();
+        std::os::unix::fs::symlink("real.exe", bin.join("foo.exe")).unwrap();
+        let named = tmp.path().join(".").join("bin").join("foo.exe");
+        assert_eq!(
+            for_target(&platform_target("windows-x64"), || mise_bins_source(
+                named.clone()
+            )),
+            bin.join("foo.exe")
+        );
+        assert_eq!(
+            for_target(&platform_target("linux-x64"), || mise_bins_source(
+                named.clone()
+            )),
+            dunce::canonicalize(bin.join("real.exe")).unwrap()
+        );
     }
 
     #[test]
@@ -3018,5 +3476,431 @@ mod tests {
             .cache_key(tmp.path(), &opts, &file_info, 0, Some("other"))
             .unwrap();
         assert_ne!(key, other);
+    }
+
+    /// A registry entry with one `url` for every platform, like `sentinel`'s.
+    const REGISTRY_ONE_URL: &str = r#"
+        url = "https://releases.vendor.example/tool/{{ version }}/tool_{{ version }}_{{ os() }}.zip"
+        checksum_url = "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS"
+        version_list_url = "https://releases.vendor.example/tool/index.json"
+        version_date_url = "https://api.vendor.example/v1/releases/tool"
+    "#;
+
+    /// A registry entry with a `url` per platform, like `nim`'s.
+    const REGISTRY_PLATFORM_URLS: &str = r#"
+        version_list_url = "https://vendor.example/install.html"
+        [platforms.linux-x64]
+        url = "https://vendor.example/download/tool-{{ version }}-linux_x64.tar.xz"
+        checksum_url = "https://vendor.example/download/tool-{{ version }}-linux_x64.tar.xz.sha256"
+        [platforms.macos-arm64]
+        url = "https://vendor.example/download/tool-{{ version }}-macosx_arm64.tar.xz"
+    "#;
+
+    const MIRROR_URL: &str = "https://mirror.corp.example/tool_{{ version }}.zip";
+
+    /// The registry options in `registry`, and those with the tool's own `config` layered
+    /// over them per key, as `BackendArg::resolve_opts_with_layers` layers them.
+    fn layered(registry: &str, config: &str) -> (ToolVersionOptions, ToolVersionOptions) {
+        let registry: ToolVersionOptions = toml::from_str(registry).unwrap();
+        let mut opts = registry.clone();
+        opts.apply_overrides(&toml::from_str(config).unwrap());
+        (opts, registry)
+    }
+
+    fn scope_of(registry: &str, config: &str) -> HeaderScope {
+        let (opts, registry) = layered(registry, config);
+        HeaderScope::new(&opts, &registry)
+    }
+
+    /// Whether `scope` sends headers with the request an unrendered URL option makes.
+    fn sends(scope: &HeaderScope, url: &str) -> bool {
+        scope.sends_to(url, url)
+    }
+
+    #[test]
+    fn headers_for_a_mirror_stay_off_the_registry_urls() {
+        let scope = scope_of(
+            REGISTRY_ONE_URL,
+            &format!(
+                "url = '{MIRROR_URL}'\nheaders = {{ Authorization = 'Bearer {{{{ env.T }}}}' }}"
+            ),
+        );
+        assert!(scope.sends_to(MIRROR_URL, "https://mirror.corp.example/tool_1.0.0.zip"));
+        for (template, url) in [
+            (
+                "https://releases.vendor.example/tool/index.json",
+                "https://releases.vendor.example/tool/index.json",
+            ),
+            (
+                "https://api.vendor.example/v1/releases/tool",
+                "https://api.vendor.example/v1/releases/tool",
+            ),
+            (
+                "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS",
+                "https://releases.vendor.example/tool/1.0.0/SHA256SUMS",
+            ),
+        ] {
+            assert!(!scope.sends_to(template, url), "{url}");
+        }
+    }
+
+    #[test]
+    fn headers_with_no_url_of_the_tools_own_go_to_the_registry_urls() {
+        for config in [
+            "headers = { Authorization = 'Bearer t' }",
+            "headers = { Authorization = 'Bearer t' }\nversion_regex = 'v(.*)'",
+            // restating a URL of the registry's adds no URL of the tool's own
+            "headers = { Authorization = 'Bearer t' }\n\
+             version_list_url = 'https://releases.vendor.example/tool/index.json'",
+        ] {
+            let scope = scope_of(REGISTRY_ONE_URL, config);
+            assert!(matches!(scope, HeaderScope::All), "{config}");
+            assert!(sends(
+                &scope,
+                "https://releases.vendor.example/tool/index.json"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_tool_with_no_registry_entry_sends_headers_to_every_url() {
+        let scope = scope_of(
+            "",
+            "url = 'https://a.example/t.zip'\nversion_list_url = 'https://b.example/versions'\n\
+             checksum_url = 'https://c.example/SHA256SUMS'\nheaders = { X-Api-Key = 'k' }",
+        );
+        assert!(matches!(scope, HeaderScope::All));
+        for url in [
+            "https://a.example/t.zip",
+            "https://b.example/versions",
+            "https://c.example/SHA256SUMS",
+        ] {
+            assert!(sends(&scope, url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_registry_url_gets_headers_on_the_origin_of_a_url_the_tool_set() {
+        // The tool lists versions from its own path on the release host: the registry's
+        // checksum file is on that origin, its release dates are not.
+        let scope = scope_of(
+            REGISTRY_ONE_URL,
+            "version_list_url = 'https://releases.vendor.example/private/index.json'",
+        );
+        assert!(sends(
+            &scope,
+            "https://releases.vendor.example/private/index.json"
+        ));
+        assert!(scope.sends_to(
+            "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS",
+            "https://releases.vendor.example/tool/1.0.0/SHA256SUMS",
+        ));
+        assert!(!sends(
+            &scope,
+            "https://api.vendor.example/v1/releases/tool"
+        ));
+
+        // Another scheme or port is another origin, as it is for a redirect.
+        for own in [
+            "http://releases.vendor.example/private/index.json",
+            "https://releases.vendor.example:8443/private/index.json",
+        ] {
+            let scope = scope_of(REGISTRY_ONE_URL, &format!("version_list_url = '{own}'"));
+            assert!(sends(&scope, own), "{own}");
+            assert!(
+                !scope.sends_to(
+                    "https://releases.vendor.example/tool/{{ version }}/SHA256SUMS",
+                    "https://releases.vendor.example/tool/1.0.0/SHA256SUMS",
+                ),
+                "{own}"
+            );
+        }
+    }
+
+    #[test]
+    fn headers_stay_off_a_registry_download_that_wins_over_the_tools_url() {
+        let download = "https://vendor.example/download/tool-{{ version }}-linux_x64.tar.xz";
+        let rendered = "https://vendor.example/download/tool-1.0.0-linux_x64.tar.xz";
+
+        // The registry's `platforms.<platform>.url` is read before a top-level `url`, so
+        // the mirror is not what gets downloaded.
+        let scope = scope_of(REGISTRY_PLATFORM_URLS, &format!("url = '{MIRROR_URL}'"));
+        assert!(!scope.sends_to(download, rendered));
+        assert!(!sends(&scope, "https://vendor.example/install.html"));
+
+        // A `platforms` table of the tool's own replaces the registry's, and the version
+        // list is still the registry's.
+        for config in [
+            format!("[platforms.linux-x64]\nurl = '{MIRROR_URL}'"),
+            format!("platforms_linux_x64_url = '{MIRROR_URL}'"),
+            format!("'platforms.linux-x64.url' = '{MIRROR_URL}'"),
+        ] {
+            let scope = scope_of(REGISTRY_PLATFORM_URLS, &config);
+            assert!(
+                scope.sends_to(MIRROR_URL, "https://mirror.corp.example/tool_1.0.0.zip"),
+                "{config}"
+            );
+            assert!(
+                !sends(&scope, "https://vendor.example/install.html"),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_option_origin_is_read_without_rendering() {
+        let origin = |url: &str| url::Url::parse(url).unwrap().origin();
+        for (template, expected) in [
+            (MIRROR_URL, Some("https://mirror.corp.example")),
+            ("https://host.example", Some("https://host.example")),
+            (
+                "https://host.example:8443/a",
+                Some("https://host.example:8443"),
+            ),
+            (
+                "http://host.example/a?v={{ version }}",
+                Some("http://host.example"),
+            ),
+            (
+                "https://u:p@host.example/{{ version }}",
+                Some("https://host.example"),
+            ),
+            // the host is not known until the template is rendered
+            ("https://{{ version }}.example/a", None),
+            ("https://host.example{{ exec(command='id') }}/a", None),
+            ("https://u:{{ version }}@host.example/a", None),
+            ("{{ version }}", None),
+            ("file:///opt/archives/tool-{{ version }}.tar.gz", None),
+            ("not a url", None),
+        ] {
+            assert_eq!(
+                url_option_origin(template),
+                expected.map(origin),
+                "{template}"
+            );
+        }
+
+        // A URL whose host cannot be read sends its own request with headers, and adds
+        // no origin for the registry's URLs.
+        let own = "https://{{ version }}.corp.example/tool.zip";
+        let scope = scope_of(REGISTRY_ONE_URL, &format!("url = '{own}'"));
+        assert!(scope.sends_to(own, "https://1.0.0.corp.example/tool.zip"));
+        assert!(!sends(
+            &scope,
+            "https://releases.vendor.example/tool/index.json"
+        ));
+    }
+
+    /// The same decision for a tool of the compiled-in registry, with the options layered by
+    /// `resolve_opts_with_layers` as they are for an install and a version listing.
+    #[tokio::test]
+    async fn headers_for_a_mirror_stay_off_the_urls_of_a_registry_tool() {
+        let _config = Config::get().await.unwrap();
+        let ba: BackendArg = "sentinel".into();
+        let registry = ba.registry_opts();
+        let registry_urls: Vec<String> = url_options(&registry)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            registry_urls.len() > 1,
+            "sentinel no longer has http URL options in the registry; use another http tool"
+        );
+
+        let own: ToolVersionOptions = toml::from_str(&format!(
+            "url = '{MIRROR_URL}'\nheaders = {{ Authorization = 'Bearer t' }}"
+        ))
+        .unwrap();
+        let opts = ba
+            .resolve_opts_with_layers(None, Some(own), None)
+            .into_effective();
+        let scope = HeaderScope::new(&opts, &registry);
+        assert!(scope.sends_to(MIRROR_URL, "https://mirror.corp.example/tool_1.0.0.zip"));
+        for url in &registry_urls {
+            assert!(!sends(&scope, url), "{url}");
+        }
+
+        // The config layer of a version listing is the request's effective options, which
+        // hold the registry's URLs as well.
+        let opts = ba
+            .resolve_opts_with_layers(None, Some(opts), None)
+            .into_effective();
+        let scope = HeaderScope::new(&opts, &registry);
+        for url in &registry_urls {
+            assert!(!sends(&scope, url), "{url}");
+        }
+
+        let headers_only: ToolVersionOptions =
+            toml::from_str("headers = { Authorization = 'Bearer t' }").unwrap();
+        let opts = ba
+            .resolve_opts_with_layers(None, Some(headers_only), None)
+            .into_effective();
+        let scope = HeaderScope::new(&opts, &registry);
+        for url in &registry_urls {
+            assert!(sends(&scope, url), "{url}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+    use crate::backend::platform_target::PlatformTarget;
+    use crate::lockfile::PlatformInfo;
+    use crate::platform::Platform;
+    use std::io::Write;
+
+    fn backend() -> HttpBackend {
+        HttpBackend::from_arg(BackendArg::from("http:hello"))
+    }
+
+    fn tar_gz(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut builder = jdx_tar::Builder::new(Vec::new());
+        for (path, data, mode) in files {
+            let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+            header.set_mode(*mode);
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn listed_matches(options: &[(&str, &str)], name: &str, bytes: &[u8], url: &str) {
+        let backend = backend();
+        let mut tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", options);
+        let target = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        tv.lock_platforms.insert(
+            target.to_key(),
+            PlatformInfo {
+                url: Some(url.to_string()),
+                ..Default::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let write = |root: &str, bytes: &[u8]| {
+            let path = dir.path().join(root).join("0").join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let real = write("real", bytes);
+        let formats = backend.artifact_formats(&tv, &target, std::slice::from_ref(&real));
+        let format = mise_archive_list::Format::from_name(&formats[0].to_string()).unwrap();
+        let list = mise_archive_list::list(format, bytes).unwrap();
+        let stand_in = write("stand-in", &mise_archive_list::stand_in(0, &list).unwrap());
+        let real_dest = dir.path().join("real-install");
+        backend
+            .unpack_artifacts(&tv, &target, &[real], &real_dest)
+            .unwrap();
+        let listed_dest = dir.path().join("listed-install");
+        backend
+            .unpack_artifacts(&tv, &target, &[stand_in], &listed_dest)
+            .unwrap();
+        assert_eq!(
+            crate::install_tree::digest(&real_dest, crate::install_tree::Rule::Unix).unwrap(),
+            crate::install_tree::digest_listed(
+                &listed_dest,
+                &[list],
+                crate::install_tree::Rule::Unix
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn http_records_install_trees() {
+        let backend = backend();
+        let tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[("url", "https://example.com/hello-world-1.0.0.tar.gz")],
+        );
+        assert!(backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn a_redirected_download_is_named_as_an_install_names_it() {
+        let backend = backend();
+        let linux = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let name = |options: &[(&str, &str)], recorded: &str, effective: &str| {
+            let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", options);
+            locked_artifact_name(&tv.request, &linux, Path::new(recorded), effective)
+        };
+        let url = ("url", "https://example.com/download.gz");
+        assert_eq!(
+            name(&[url], "download.gz", "hello.gz").as_deref(),
+            Some("hello.gz")
+        );
+        assert_eq!(
+            name(&[url], "tool.gz", "tool.tar.gz").as_deref(),
+            Some("tool.tar.gz")
+        );
+        assert_eq!(name(&[url], "download.gz", "download.gz"), None);
+        assert_eq!(name(&[url], "download.gz", "hello"), None);
+        assert_eq!(name(&[url], "download.gz", "../hello.gz"), None);
+        assert_eq!(
+            name(&[url, ("format", "tar.gz")], "download", "hello.gz"),
+            None
+        );
+    }
+
+    #[test]
+    fn shared_extraction_does_not_record_an_install_tree() {
+        let backend = backend();
+        let tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[
+                ("url", "https://example.com/hello-world-1.0.0.tar.gz"),
+                ("shared_extraction", "true"),
+            ],
+        );
+        assert!(!backend.records_install_tree(&tv));
+    }
+
+    #[test]
+    fn listed_http_archive_matches_the_unpacked_archive() {
+        let bytes = tar_gz(&[
+            (
+                "hello-world-1.0.0/bin/hello-world",
+                b"#!/bin/sh\necho hello world\n",
+                0o755,
+            ),
+            ("hello-world-1.0.0/README.md", b"read me", 0o644),
+        ]);
+        listed_matches(
+            &[
+                ("url", "https://example.com/hello-world-1.0.0.tar.gz"),
+                ("bin_path", "hello-world-1.0.0/bin"),
+            ],
+            "hello-world-1.0.0.tar.gz",
+            &bytes,
+            "https://example.com/hello-world-1.0.0.tar.gz",
+        );
+    }
+
+    #[test]
+    fn a_url_whose_name_hides_the_format_is_not_unpacked_for_lock() {
+        let backend = backend();
+        let tv = crate::backend::static_helpers::test_tool_version(
+            &backend,
+            "1.0.0",
+            &[("url", "https://example.com/download")],
+        );
+        let target = PlatformTarget::new(Platform::parse("linux-x64").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("download");
+        std::fs::write(&artifact, b"raw").unwrap();
+        let err = backend
+            .unpack_artifacts(&tv, &target, &[artifact], &dir.path().join("install"))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("whose file name does not say the format"),
+            "{err:#}"
+        );
     }
 }

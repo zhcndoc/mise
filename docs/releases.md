@@ -11,7 +11,7 @@ import Releases from '@jdxcode/docs-releases/Releases.vue';
 import { data } from './releases.data';
 </script>
 
-本页列出 mise 的各个发行版、所含变更及解决的问题，并说明版本号的规则。mise 每周发布多个版本。要更新，可运行 `mise self-update` 或使用最初安装 mise 的包管理器，详见[更新 mise](/installing-mise.html#updating)。
+mise 每周发布多个版本。你可以浏览各版本的更新日志条目，以及自 2026 年 9 月 23 日重新启用 GitHub Issues 后各版本中的拉取请求解决的议题。要更新，请运行 `mise self-update` 或使用当初安装 mise 的包管理器，参见[更新 mise](/installing-mise.html#updating)。
 
 ## 版本时间线 {#timeline}
 
@@ -27,4 +27,4 @@ mise 使用 `YEAR.MONTH.RELEASE` 格式的日历版本号，例如 `2026.9.1`。
 
 ## 变更计数范围 {#counts}
 
-每项变更对应[更新日志](https://github.com/jdx/mise/blob/main/CHANGELOG.md)中的一条记录，包括功能、修复、注册表新增工具或依赖更新。计数不包含“新贡献者”部分，也不包含 mise 随包附带的 aqua 注册表更新。
+[更新日志](https://github.com/jdx/mise/blob/main/CHANGELOG.md)中的每个条目计为一项更改，包括功能、修复、注册表新增项或依赖更新。计数不包含新贡献者部分和 mise 内置的 aqua 注册表更新。如果某个版本中的拉取请求关闭了议题，该议题就会计入。2026 年 9 月 23 日重新启用 GitHub Issues 之前的版本没有议题计数。

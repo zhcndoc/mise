@@ -4,7 +4,7 @@ description: "从 gitlab.com 或自托管实例的 GitLab 发行版链接安装�
 
 # gitlab 后端
 
-`gitlab` 后端会从 gitlab.com 或自托管 GitLab 实例上的项目发行版链接中安装工具。它与 [github 后端](/dev-tools/backends/github.html)共用实现，并接受相同的[工具选项](/dev-tools/backends/github.html#tool-options)；本页介绍两者的差异。
+`gitlab` 后端从 gitlab.com 或自托管实例上的 GitLab 项目发行版链接的文件中安装工具。它与 [github 后端](/dev-tools/backends/github.html)共用实现，除 GitHub 专属的证明和 SLSA 选项外，支持相同的[工具选项](/dev-tools/backends/github.html#tool-options)。
 
 <a id="usage"></a>
 
@@ -51,7 +51,20 @@ mise exec -- gitlab-runner --version
 
 ### 链接名称
 
-mise 按显示名称匹配发布链接，因此 `asset_pattern` 和 `matching` 应按 Releases 页面所显示的名称编写。mise 通常也会以链接名称为下载文件命名；若链接名称没有归档或可执行文件的扩展名，而 URL 中的文件名有，则会使用后者。名为 `for Linux x86_64` 且指向 `tool-linux.tar.gz` 的链接会下载为 `tool-linux.tar.gz` 并解压。两种名称都没有扩展名时，请像上例一样为单个二进制文件设置 [`bin`](/dev-tools/backends/github.html#bin)，或为归档设置 [`format`](/dev-tools/backends/github.html#format)。
+mise 根据 Releases 页面上的显示名称匹配发行版链接，因此编写 `asset_pattern` 和 `matching` 时，请匹配这些标签，不要使用目标文件名。
+
+下载内容会按链接的直接资源 URL（GitLab API 中的 `direct_asset_url`）里的文件名保存，`mise.lock` 和锁定安装也使用此名称。GitLab 根据 `direct_asset_path` 生成 `direct_asset_url`，因此文件名可能与链接的 `url` 中的文件名不同：
+
+- 如果标为 `for Linux x86_64` 的链接指向 `tool-linux.tar.gz`，请匹配该标签，mise 会自动解压归档文件：
+
+  ```toml
+  [tools."gitlab:myorg/mytool"]
+  version = "1.0.0"
+  asset_pattern = "for Linux x86_64"
+  ```
+
+- 如果 URL 不含归档扩展名，对于归档文件请设置 [`format`](/dev-tools/backends/github.html#format)，否则 mise 会将它作为原始可执行文件复制。
+- 原始二进制文件安装时使用去掉平台后缀的 URL 文件名（例如 `app_linux_amd64` 变为 `app`）。可像上面的 GitLab Runner 示例一样设置 [`bin`](/dev-tools/backends/github.html#bin)，或用 [`rename_exe`](/dev-tools/backends/github.html#rename-exe) 选择其他命令名称。
 
 ### 版本列表
 
@@ -87,3 +100,12 @@ GitLab API 的基础 URL，默认为 `https://gitlab.com/api/v4`。
 ## 设置
 
 [`gitlab` 设置](/configuration/settings.html#gitlab)用于选择 mise 发送的令牌；参见 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。
+
+## 故障排除 {#troubleshooting}
+
+| 现象 | 原因和解决方法 |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 项目位于嵌套子组内 | 在工具标识符中写出完整路径，例如 `gitlab:group/subgroup/project`。mise 会自动对路径进行 URL 编码，以供 GitLab API 使用。 |
+| GitLab CI 中使用 `CI_JOB_TOKEN` 时返回 `401` 或 `403` | mise 通过 `Authorization: Bearer` 请求头发送 GitLab 令牌，不使用 `JOB-TOKEN` 或 `PRIVATE-TOKEN`。请在 `MISE_GITLAB_TOKEN` 中设置个人、项目或组访问令牌，并检查 `mise token gitlab <host>`。 |
+| `mise ls-remote` 中缺少旧发行版 | mise 默认只获取最新的 100 个发行版。设置 `MISE_LIST_ALL_VERSIONS=1` 可分页获取全部发行版，也可直接固定具体版本（例如 `@16.8.0`）。 |
+| 找不到与发行版匹配的资源 | mise 用 `asset_pattern` 和 `matching` 匹配 Releases 页面上链接的显示名称，不匹配 URL 文件名，并会忽略 GitLab 自动生成的源码归档文件。 |

@@ -1,8 +1,15 @@
 mod bounded;
 #[cfg(windows)]
 pub mod ctrl_c_group;
+#[cfg(unix)]
+mod foreground;
+#[cfg(target_os = "macos")]
+pub use foreground::ForegroundWatch;
 mod resource_usage;
 
+#[cfg(unix)]
+use crate::output::same_destination;
+use crate::output::{eprint_line, print_line};
 pub use resource_usage::{ResourceUsage, UsageRecorder};
 #[cfg(unix)]
 use std::collections::HashSet;
@@ -21,6 +28,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -139,6 +148,8 @@ struct CappedLines<R> {
     reach: usize,
     /// Bytes read past the previous cut or newline: the start of the next piece.
     carry: Vec<u8>,
+    /// Replace bytes that are not UTF-8 instead of failing the line.
+    lossy: bool,
 }
 
 impl<R: tokio::io::AsyncBufRead + Unpin> CappedLines<R> {
@@ -154,6 +165,7 @@ impl<R: tokio::io::AsyncBufRead + Unpin> CappedLines<R> {
             redactor,
             reach,
             carry: Vec::new(),
+            lossy: false,
         }
     }
 
@@ -195,6 +207,9 @@ impl<R: tokio::io::AsyncBufRead + Unpin> CappedLines<R> {
             }
         }
         // Otherwise the output ended without a newline, and `buf` is its last line.
+        if self.lossy {
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
         String::from_utf8(buf)
             .map(Some)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
@@ -387,9 +402,22 @@ pub struct CmdLineRunner<'a> {
     on_stdout: Option<Box<dyn Fn(String) + Send + 'a>>,
     on_stderr: Option<Box<dyn Fn(String) + Send + 'a>>,
     stderr_as_stdout: bool,
+    /// See [`Self::share_output_pipe`].
+    #[cfg(unix)]
+    share_output_pipe: bool,
     observe_stdout: Option<OutputObserver<'a>>,
     /// Called once, after the process started and before its output is read.
     on_spawn: Option<Box<dyn FnOnce() + Send + 'a>>,
+    /// [`SWEEPS`] when the runner was made, to notice one that ran since.
+    sweeps_before: usize,
+    /// [`FAILURE_SWEEPS`] when the runner was made, see [`Self::register`].
+    failure_sweeps_before: usize,
+    /// Asked once the process is registered, see [`Self::stop_once_registered_if`].
+    stop_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+    /// Asked between tries to start a busy executable, see [`Self::stop_waiting_if`].
+    stop_waiting_check: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+    /// Set once a spawn was put off for a busy executable.
+    waited: bool,
     observe_stderr: Option<OutputObserver<'a>>,
     timeout: Option<Duration>,
     sandbox: Option<crate::sandbox::SandboxConfig>,
@@ -477,6 +505,11 @@ fn in_terminal_foreground_pgrp() -> bool {
 static SIGINT_FROM_PROCESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+// Unlike the dispatch flag, this survives a sweep between spawn and
+// registration. Each foreground child tracks delivery in RunningPid.
+#[cfg(target_os = "linux")]
+static FOREGROUND_TERMINAL_INT: AtomicBool = AtomicBool::new(false);
+
 /// Watch SIGINT from the signal handler itself: note it for
 /// [`crate::cancel::is_cancelled`], and on Linux record where it came from, so
 /// `kill_all` still passes on a SIGINT that was sent to mise alone. Call this
@@ -492,6 +525,8 @@ pub fn track_sigint() {
             signal_hook_registry::register_sigaction(nix::libc::SIGINT, |info| {
                 // The terminal sends SI_KERNEL. `kill` sends SI_USER (0),
                 // and `sigqueue`, `tgkill` and the like send negative codes.
+                FOREGROUND_TERMINAL_INT
+                    .store(info.si_code == nix::libc::SI_KERNEL, Ordering::Relaxed);
                 if info.si_code <= 0 {
                     SIGINT_FROM_PROCESS.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -514,12 +549,7 @@ pub fn track_sigint() {
 /// Whether the SIGINT `kill_all` is about to pass on has already reached the
 /// children that share mise's process group.
 #[cfg(unix)]
-fn sigint_reached_own_pgrp() -> bool {
-    // Take the flag even when it isn't needed, so it never outlives its SIGINT.
-    #[cfg(target_os = "linux")]
-    let from_process = SIGINT_FROM_PROCESS.swap(false, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(target_os = "linux"))]
-    let from_process = false;
+fn sigint_reached_own_pgrp(consume: bool) -> bool {
     // An outer mise that owns our process group signals all of it with
     // `killpg`, so the children we share it with got that SIGINT directly,
     // however it looks to us. Without this, a nested mise would pass it on a
@@ -530,11 +560,441 @@ fn sigint_reached_own_pgrp() -> bool {
     if std::env::var_os(TASK_PGID_MANAGED_ENV).is_some() {
         return true;
     }
-    !from_process && in_terminal_foreground_pgrp()
+    #[cfg(target_os = "linux")]
+    {
+        // A controlling terminal broadcasts to its foreground group even
+        // when all three standard streams are redirected. The waiter may
+        // also register after the global sweep consumed its signal origin.
+        if !consume {
+            return FOREGROUND_TERMINAL_INT.load(Ordering::Relaxed);
+        }
+        if SIGINT_FROM_PROCESS.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = consume;
+    in_terminal_foreground_pgrp()
+}
+
+/// A started command: its PID, and how many mise had started under that PID by
+/// then. The system reuses PIDs, so the PID alone can name a later command.
+type CommandId = (u32, u32);
+
+/// The processes [`signal_descendants`] asked to stop, by the command they
+/// descend from. [`wait_for_descendants`] drops them once they have exited.
+#[cfg(unix)]
+static STOPPING_DESCENDANTS: Lazy<Mutex<HashMap<CommandId, Stopping>>> =
+    Lazy::new(Default::default);
+
+static PID_GENERATIONS: Lazy<Mutex<HashMap<u32, u32>>> = Lazy::new(Default::default);
+
+/// Name the command that has just started under `pid`.
+fn claim_pid(pid: u32) -> CommandId {
+    let mut generations = PID_GENERATIONS.lock().unwrap();
+    let generation = generations.entry(pid).or_default();
+    *generation += 1;
+    (pid, *generation)
+}
+
+/// [`claim_pid`] for a command that is not listed in [`RUNNING_PIDS`]. An entry
+/// still there belongs to an earlier command, which can no longer remove it.
+#[cfg(unix)]
+fn claim_untracked_pid(pid: u32) -> CommandId {
+    let mut pids = RUNNING_PIDS.lock().unwrap();
+    pids.remove(&pid);
+    claim_pid(pid)
+}
+
+/// The newest command started under `pid`.
+fn current_command(pid: u32) -> CommandId {
+    let generations = PID_GENERATIONS.lock().unwrap();
+    (pid, generations.get(&pid).copied().unwrap_or_default())
+}
+
+/// What a command being stopped had started. PIDs are kept with their start
+/// times: a PID alone may name an unrelated process once its own has exited.
+#[cfg(unix)]
+struct Stopping {
+    /// When the command itself started, or `None` once it is known to have
+    /// exited: it was not there to be listed, or it has been reaped.
+    command_started: Option<String>,
+    /// Start time by PID.
+    descendants: HashMap<u32, String>,
+}
+
+/// Signal what a command in mise's own process group has started.
+///
+/// A command whose stdin is a terminal stays in our group (it would be stopped
+/// for reading the terminal otherwise), so `killpg` cannot name its tree and
+/// signalling its PID leaves its children running. Call this before signalling
+/// `pid`: once it exits, its children are no longer known to be its own. Those
+/// already recorded are still sent a later SIGKILL.
+///
+/// Only SIGTERM and SIGKILL are passed down. A terminal's Ctrl-C already reaches
+/// the whole group, and a second SIGINT makes some programs force-quit.
+///
+/// Returns false when the command is known to have exited, so that `pid` must
+/// not be signalled: it may name another process by now.
+#[cfg(unix)]
+fn signal_descendants(pid: u32, signal: nix::sys::signal::Signal) -> bool {
+    use nix::sys::signal::Signal::{SIGKILL, SIGTERM};
+    if !matches!(signal, SIGTERM | SIGKILL) {
+        return true;
+    }
+    remember_descendants(pid, Some(signal))
+}
+
+// A terminal interrupt already reached the whole group. Remember those
+// descendants for escalation too, without delivering SIGINT twice.
+#[cfg(unix)]
+fn remember_descendants(pid: u32, signal: Option<nix::sys::signal::Signal>) -> bool {
+    // Held from before the processes are listed until they are recorded, so that
+    // a command cannot exit and be waited for in between.
+    let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    let own_pgrp = nix::unistd::getpgrp();
+    let shares_group =
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid as i32))) == Ok(own_pgrp);
+    let command = current_command(pid);
+    let recorded = stopping.get(&command);
+    if !shares_group && !stopping.keys().any(|&(recorded, _)| recorded == pid) {
+        return true;
+    }
+    let own_pgrp = own_pgrp.as_raw() as u32;
+    let Some(table) = process_table() else {
+        // Nothing can be identified. A command with a record may have exited
+        // and left its PID to another process, unless it has yet to be reaped;
+        // one without is signalled as if it had started nothing.
+        return recorded.is_none_or(|r| r.command_started.is_some() && is_unreaped_child(pid));
+    };
+    let started = table.iter().find(|p| p.pid == pid).map(|p| &p.started);
+    let exited = recorded
+        .is_some_and(|r| r.command_started.is_none() || started != r.command_started.as_ref());
+    let mut targets = HashMap::new();
+    if shares_group && !exited {
+        for descendant in descendants_in_group(&table, pid, own_pgrp) {
+            if let Some(process) = table.iter().find(|p| p.pid == descendant) {
+                targets.insert(descendant, process.started.clone());
+            }
+        }
+    }
+    if signal == Some(nix::sys::signal::SIGKILL) {
+        // Also what an earlier command under this PID left behind, which only
+        // this can reach while `terminate_all` is running.
+        for (_, record) in stopping.iter().filter(|((of, _), _)| *of == pid) {
+            for descendant in still_running(&table, &record.descendants, own_pgrp) {
+                targets.insert(descendant, record.descendants[&descendant].clone());
+            }
+        }
+    }
+    if targets.is_empty() {
+        return !exited;
+    }
+    // Recorded even without the command's start time: it can exit while the
+    // processes are being listed, after its children were read.
+    let command_started = match recorded {
+        Some(recorded) => recorded.command_started.clone(),
+        None => started.cloned(),
+    };
+    stopping
+        .entry(command)
+        .or_insert_with(|| Stopping {
+            command_started,
+            descendants: HashMap::new(),
+        })
+        .descendants
+        .extend(targets.clone());
+    if let Some(signal) = signal {
+        for target in targets.into_keys() {
+            trace!("{signal}: {target}, started by {pid}");
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
+        }
+    }
+    !exited
+}
+
+/// Whether `pid` is a child of ours that has not been reaped, and so cannot have
+/// been given to another process. Asking takes no file descriptor, unlike
+/// [`process_table`].
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd"
+))]
+fn is_unreaped_child(pid: u32) -> bool {
+    use nix::libc;
+    // SAFETY: `siginfo_t` is plain data that `waitid` fills in, and `WNOWAIT`
+    // leaves the child to be reaped by whoever is waiting for it.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) == 0
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    ))
+))]
+fn is_unreaped_child(_pid: u32) -> bool {
+    false
+}
+
+/// SIGKILL what is recorded for `command` without touching its PID, which a
+/// later command has taken over.
+#[cfg(unix)]
+fn kill_recorded_descendants(command: CommandId) {
+    signal_recorded(|of| of == command, nix::sys::signal::Signal::SIGKILL);
+}
+
+/// Signal what the records of `wanted` commands list, and not the commands
+/// themselves. Start times are compared, so only the processes that were
+/// recorded are hit.
+#[cfg(unix)]
+fn signal_recorded(wanted: impl Fn(CommandId) -> bool, signal: nix::sys::signal::Signal) {
+    let stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    let Some(table) = process_table() else {
+        return;
+    };
+    let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
+    for (_, record) in stopping.iter().filter(|(of, _)| wanted(**of)) {
+        for target in still_running(&table, &record.descendants, own_pgrp) {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(target as i32), signal);
+        }
+    }
+}
+
+/// Whether any of `recorded` may still be running: a scan that failed
+/// (`table` is `None`) has not shown that they exited.
+#[cfg(unix)]
+fn may_be_running(table: Option<&[ProcessEntry]>, recorded: &Stopping) -> bool {
+    let own_pgrp = nix::unistd::getpgrp().as_raw() as u32;
+    table.is_none_or(|table| !still_running(table, &recorded.descendants, own_pgrp).is_empty())
+}
+
+/// Whether anything [`signal_descendants`] signalled for `command` is still
+/// running.
+#[cfg(unix)]
+fn has_stopping_descendants(command: CommandId) -> bool {
+    // Waits out a `signal_descendants` that is still recording.
+    let stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    stopping
+        .get(&command)
+        .is_some_and(|recorded| may_be_running(process_table().as_deref(), recorded))
+}
+
+/// Drop the record of what [`signal_descendants`] signalled for `command` once
+/// all of it has exited. What outlives the command's own wait stays recorded, for
+/// [`CmdLineRunner::terminate_all`] to escalate against. While that is running,
+/// every record stays: it holds PIDs across its grace period, and the record is
+/// how it knows one now names another process.
+#[cfg(unix)]
+fn forget_descendants(command: CommandId) {
+    // `TERMINATING` is set under this lock, so it cannot start during a removal.
+    let mut stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    if TERMINATING.load(Ordering::SeqCst) {
+        return;
+    }
+    if stopping
+        .get(&command)
+        .is_some_and(|recorded| !may_be_running(process_table().as_deref(), recorded))
+    {
+        stopping.remove(&command);
+    }
+}
+
+/// Note in the record of `command` that it has been reaped, so that its PID is
+/// not signalled again.
+#[cfg(unix)]
+fn mark_reaped(command: CommandId) {
+    if let Some(recorded) = STOPPING_DESCENDANTS.lock().unwrap().get_mut(&command) {
+        recorded.command_started = None;
+    }
+}
+
+/// The PIDs that only a leftover record knows: not among those `listed` in
+/// [`RUNNING_PIDS`], and with no command under them still to be reaped. A reaped
+/// command is no longer running, and its PID may be another process's by now, so
+/// only what its record lists is to be signalled. One not listed and not yet
+/// reaped is a raw command, signalled like the listed ones.
+#[cfg(unix)]
+fn retained_pids(listed: &HashSet<u32>) -> HashSet<u32> {
+    let stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    let unreaped = |pid| {
+        stopping
+            .get(&current_command(pid))
+            .is_some_and(|recorded| recorded.command_started.is_some())
+    };
+    stopping
+        .keys()
+        .map(|command| command.0)
+        .filter(|&pid| !listed.contains(&pid) && !unreaped(pid))
+        .collect()
+}
+
+/// Wait for what [`signal_descendants`] signalled for `command` to exit, so that
+/// mise does not report a task as stopped while it is still writing to the
+/// terminal. Gives up at `deadline`, which a command with piped output shares
+/// with the draining of its pipes.
+#[cfg(unix)]
+async fn wait_for_descendants(command: CommandId, deadline: Instant) {
+    mark_reaped(command);
+    while has_stopping_descendants(command) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    forget_descendants(command);
+}
+
+/// [`wait_for_descendants`], for a command run without a runtime.
+#[cfg(unix)]
+fn wait_for_descendants_blocking(command: CommandId, deadline: Instant) {
+    mark_reaped(command);
+    while has_stopping_descendants(command) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    forget_descendants(command);
+}
+
+/// Those of `recorded` still running in the process group `pgrp`. A PID whose
+/// start time differs has been reused.
+#[cfg(unix)]
+fn still_running(table: &[ProcessEntry], recorded: &HashMap<u32, String>, pgrp: u32) -> Vec<u32> {
+    table
+        .iter()
+        .filter(|p| p.pgrp == pgrp && recorded.get(&p.pid) == Some(&p.started))
+        .map(|p| p.pid)
+        .collect()
+}
+
+#[cfg(unix)]
+struct ProcessEntry {
+    pid: u32,
+    ppid: u32,
+    pgrp: u32,
+    /// Only ever compared for equality: clock ticks since boot on Linux, the
+    /// date `ps` prints elsewhere.
+    started: String,
+}
+
+/// The processes descended from `root` that are in the process group `pgrp`.
+/// One that moved to another group left on purpose, as it would escape `killpg`.
+#[cfg(unix)]
+fn descendants_in_group(table: &[ProcessEntry], root: u32, pgrp: u32) -> Vec<u32> {
+    let mut children: HashMap<u32, Vec<&ProcessEntry>> = HashMap::new();
+    for process in table {
+        children.entry(process.ppid).or_default().push(process);
+    }
+    let mut found = Vec::new();
+    let mut parents = vec![root];
+    // Each parent's children are taken once, so a table that changed while it
+    // was being read cannot make this loop.
+    while let Some(parent) = parents.pop() {
+        for child in children.remove(&parent).unwrap_or_default() {
+            parents.push(child.pid);
+            if child.pgrp == pgrp {
+                found.push(child.pid);
+            }
+        }
+    }
+    found
+}
+
+/// Every running process. Zombies are left out: they have stopped. `None` when
+/// the list could not be read in full.
+#[cfg(target_os = "linux")]
+fn process_table() -> Option<Vec<ProcessEntry>> {
+    let mut table = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let entry = entry.ok()?;
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => table.extend(parse_stat(pid, &stat)),
+            Err(err) if is_gone_or_hidden(&err) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(table)
+}
+
+/// Whether a failed read of a `/proc/PID/stat` says the process is gone, or is
+/// hidden from us and so is not ours. Other failures, such as running out of file
+/// descriptors or memory, leave it possibly there.
+#[cfg(target_os = "linux")]
+fn is_gone_or_hidden(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) || err.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_stat(pid: u32, stat: &[u8]) -> Option<ProcessEntry> {
+    // "pid (comm) state ppid pgrp ..."; comm may itself contain ") ", and need
+    // not be UTF-8: the kernel cuts it off mid-character.
+    let after_comm = stat.iter().rposition(|&b| b == b')')? + 1;
+    let mut fields = std::str::from_utf8(&stat[after_comm..])
+        .ok()?
+        .split_whitespace();
+    if fields.next()? == "Z" {
+        return None;
+    }
+    Some(ProcessEntry {
+        pid,
+        ppid: fields.next()?.parse().ok()?,
+        pgrp: fields.next()?.parse().ok()?,
+        // Field 22 of the line; 17 more are skipped to reach it.
+        started: fields.nth(16)?.to_string(),
+    })
+}
+
+/// Every running process. Zombies are left out: they have stopped. `None` when
+/// `ps` could not list them.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_table() -> Option<Vec<ProcessEntry>> {
+    let output = std::process::Command::new("/bin/ps")
+        // One `-o` each: the BSDs read all that follows the first `=` as that
+        // column's header.
+        .arg("-A")
+        .args(["-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+        .args(["-o", "state=", "-o", "lstart="])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let table = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse().ok()?;
+            let ppid = fields.next()?.parse().ok()?;
+            let pgrp = fields.next()?.parse().ok()?;
+            if fields.next()?.starts_with('Z') {
+                return None;
+            }
+            Some(ProcessEntry {
+                pid,
+                ppid,
+                pgrp,
+                started: fields.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect();
+    Some(table)
 }
 
 #[cfg(unix)]
 fn signal_process_tree(pid: u32, signal: nix::sys::signal::Signal) {
+    if !signal_descendants(pid, signal) {
+        return;
+    }
     let pid = nix::unistd::Pid::from_raw(pid as i32);
     if !should_use_pgroup() || nix::sys::signal::killpg(pid, signal).is_err() {
         let _ = nix::sys::signal::kill(pid, signal);
@@ -545,6 +1005,34 @@ fn signal_process_tree(pid: u32, signal: nix::sys::signal::Signal) {
 /// is still running.
 #[cfg(unix)]
 fn alive_process_trees(pids: &HashSet<u32>) -> HashSet<u32> {
+    let mut alive = alive_process_leaders_and_groups(pids);
+    // A command that shared mise's group is gone once it exits, though what it
+    // started may not be.
+    let stopping = STOPPING_DESCENDANTS.lock().unwrap();
+    if stopping.keys().any(|(pid, _)| pids.contains(pid)) {
+        // One scan for all of them.
+        let table = process_table();
+        alive.extend(
+            stopping
+                .iter()
+                .filter(|((pid, _), recorded)| {
+                    pids.contains(pid) && may_be_running(table.as_deref(), recorded)
+                })
+                .map(|((pid, _), _)| *pid),
+        );
+    }
+    alive
+}
+
+/// Whether sending signal 0 found anything. Only `ESRCH` says it did not: a
+/// process we may not signal, such as one run through `sudo`, gives `EPERM`.
+#[cfg(unix)]
+fn probe_found(probe: nix::Result<()>) -> bool {
+    probe != Err(nix::errno::Errno::ESRCH)
+}
+
+#[cfg(unix)]
+fn alive_process_leaders_and_groups(pids: &HashSet<u32>) -> HashSet<u32> {
     #[cfg(target_os = "linux")]
     if let Some(alive) = alive_process_trees_procfs(pids) {
         return alive;
@@ -553,46 +1041,38 @@ fn alive_process_trees(pids: &HashSet<u32>) -> HashSet<u32> {
         .copied()
         .filter(|&pid| {
             let pid = nix::unistd::Pid::from_raw(pid as i32);
-            (should_use_pgroup() && nix::sys::signal::killpg(pid, None).is_ok())
-                || nix::sys::signal::kill(pid, None).is_ok()
+            (should_use_pgroup() && probe_found(nix::sys::signal::killpg(pid, None)))
+                || probe_found(nix::sys::signal::kill(pid, None))
         })
         .collect()
 }
 
 /// Signal 0 also reaches zombies, which an init that never reaps keeps around,
-/// so read process states instead. `None` when /proc cannot be read.
+/// so read process states instead. `None` when /proc cannot be read in full.
 #[cfg(target_os = "linux")]
 fn alive_process_trees_procfs(pids: &HashSet<u32>) -> Option<HashSet<u32>> {
     let use_pgroup = should_use_pgroup();
     let entries = std::fs::read_dir("/proc").ok()?;
     let mut alive = HashSet::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.ok()?;
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+        let stat = match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(err) if is_gone_or_hidden(&err) => continue,
+            Err(_) => return None,
+        };
+        // Read as bytes: a name cut off mid-character must not hide a process.
+        let Some(process) = parse_stat(pid, &stat) else {
             continue;
         };
-        // "pid (comm) state ppid pgrp ..."; comm may itself contain ") ".
-        let Some(fields) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-            continue;
-        };
-        let mut fields = fields.split_whitespace();
-        let (Some(state), Some(_ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if state == "Z" {
-            continue;
-        }
         if pids.contains(&pid) {
             alive.insert(pid);
         }
-        if use_pgroup
-            && let Ok(pgrp) = pgrp.parse::<u32>()
-            && pids.contains(&pgrp)
-        {
-            alive.insert(pgrp);
+        if use_pgroup && pids.contains(&process.pgrp) {
+            alive.insert(process.pgrp);
         }
     }
     Some(alive)
@@ -661,6 +1141,65 @@ fn kill_job(pid: u32) -> bool {
     }
 }
 
+/// The waits between attempts to spawn a busy executable: 50ms, 100ms, 200ms,
+/// 400ms and then every 500ms, for about ten seconds of waiting in all.
+///
+/// Linux does not run a file that is open for writing, and a child that another
+/// job forked while mise was writing this one holds it open until that child's
+/// `execve` gets as far as closing it. With a cold page cache the child can
+/// spend over a second in there, reading its own program.
+struct BusyRetry {
+    attempt: u32,
+    /// The command's timeout bounds the waiting too.
+    deadline: Option<Instant>,
+}
+
+impl BusyRetry {
+    fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            attempt: 0,
+            deadline: timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
+        }
+    }
+
+    /// How long to wait before spawning again after `err`, or `None` to report it.
+    fn delay(&mut self, err: &std::io::Error) -> Option<Duration> {
+        const RETRIES: u32 = 23;
+        if !is_etxtbsy(err) || self.attempt >= RETRIES {
+            return None;
+        }
+        let mut delay = Duration::from_millis((50 << self.attempt.min(4)).min(500));
+        if let Some(deadline) = self.deadline {
+            if self.timed_out() {
+                return None;
+            }
+            delay = delay.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        self.attempt += 1;
+        trace!(
+            "retrying spawn after ETXTBSY (attempt {}/{RETRIES})",
+            self.attempt
+        );
+        Some(delay)
+    }
+
+    /// Whether the command's time is up, after which nothing is started.
+    fn timed_out(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+}
+
+#[cfg(unix)]
+fn is_etxtbsy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32)
+}
+
+#[cfg(not(unix))]
+fn is_etxtbsy(_err: &std::io::Error) -> bool {
+    false
+}
+
 /// Replaces std's "batch file arguments are invalid" with the reason, when that is a line
 /// break in an argument to a `.cmd`/`.bat` file. std refuses to spawn those because
 /// `cmd.exe` would cut the command line off at the line break, so no quoting can pass it.
@@ -694,6 +1233,12 @@ fn batch_newline_message<'a>(
         program.display(),
         position + 1,
     ))
+}
+
+/// Stop the process `pid` and everything it started.
+#[cfg(windows)]
+pub fn kill_child_tree(pid: u32) {
+    kill_process_tree(pid);
 }
 
 #[cfg(windows)]
@@ -743,6 +1288,8 @@ impl TimeoutGuard {
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let state_clone = state.clone();
         let cancel_clone = cancel.clone();
+        #[cfg(unix)]
+        let command = current_command(pid);
         thread::spawn(move || {
             let (lock, cvar) = &*cancel_clone;
             let guard = lock.lock().unwrap();
@@ -765,13 +1312,20 @@ impl TimeoutGuard {
             #[cfg(unix)]
             {
                 debug_assert!(interruptible, "Unix can always signal a command");
-                signal_process_tree(pid, nix::sys::signal::Signal::SIGTERM);
+                // A later command under this PID is not this timeout's to stop.
+                if current_command(pid) == command {
+                    signal_process_tree(pid, nix::sys::signal::Signal::SIGTERM);
+                }
                 drop(guard);
                 let guard = lock.lock().unwrap();
                 let grace_deadline = std::time::Instant::now() + TIMEOUT_GRACE;
                 let (_guard, cancelled) = wait_for_cancel_or_deadline(cvar, guard, grace_deadline);
                 if !cancelled {
-                    signal_process_tree(pid, nix::sys::signal::Signal::SIGKILL);
+                    if current_command(pid) == command {
+                        signal_process_tree(pid, nix::sys::signal::Signal::SIGKILL);
+                    } else {
+                        kill_recorded_descendants(command);
+                    }
                 }
             }
             #[cfg(windows)]
@@ -834,27 +1388,89 @@ impl Drop for TimeoutGuard {
 static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 static RAW_LOCK: Lazy<tokio::sync::RwLock<()>> = Lazy::new(|| tokio::sync::RwLock::new(()));
 
-/// Every running command, and whether [`CmdLineRunner::kill_unspared`] leaves it
-/// alone (see [`CmdLineRunner::spare_from_failure_kill`]). The two are kept in one
-/// entry so a kill never sees a command without knowing whether it is spared.
-static RUNNING_PIDS: Lazy<Mutex<HashMap<u32, bool>>> = Lazy::new(Default::default);
+// Keep the signalling policy under the same lock as the PID. In particular,
+// the Ctrl-C handler and a foreground waiter can race to forward SIGINT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunningPid {
+    Normal,
+    Spared,
+    #[cfg(unix)]
+    Foreground,
+    #[cfg(unix)]
+    Supervised,
+    #[cfg(unix)]
+    Interrupted,
+}
+
+static RUNNING_PIDS: Lazy<Mutex<HashMap<u32, RunningPid>>> = Lazy::new(Default::default);
 /// Set by [`CmdLineRunner::terminate_all`]; nothing started afterwards may keep running.
 static TERMINATING: AtomicBool = AtomicBool::new(false);
+/// How often the running commands have been signalled to stop, by `kill_all` or
+/// `kill_unspared`.
+static SWEEPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the `kill_unspared` sweeps, only ever changed under the [`RUNNING_PIDS`]
+/// lock: a command listed after a sweep it should have been part of can then tell
+/// that the sweep missed it.
+static FAILURE_SWEEPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Held while a command is started on macOS, which cannot create a pipe that is
+/// already close-on-exec.
+///
+/// std creates a pipe there and marks it afterwards. A command that another thread
+/// forks in between inherits the pipe for as long as it runs. One of these pipes
+/// tells the thread starting a command that its `execve` worked, by being closed:
+/// that thread would wait for the other command to end. With two tasks of one run,
+/// the first is then neither tracked nor seen to finish until the second ends, and
+/// the run hangs if the second is waiting for something the first leads to.
+///
+/// It is held until the command has been executed, as std returns no sooner.
+#[cfg(target_os = "macos")]
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Proof that no other command is being started, see [`SPAWN_LOCK`]. Empty where
+/// pipes are created close-on-exec, so that commands can start side by side.
+struct SpawnGuard {
+    #[cfg(target_os = "macos")]
+    _lock: MutexGuard<'static, ()>,
+}
+
+/// Keep other commands from being forked while the caller creates pipes or starts
+/// a command. Do not wait for anything else while holding it.
+fn spawn_guard() -> SpawnGuard {
+    SpawnGuard {
+        #[cfg(target_os = "macos")]
+        _lock: SPAWN_LOCK.lock().unwrap_or_else(|err| err.into_inner()),
+    }
+}
 
 /// Track a started command for `kill_all`. One that started after
 /// `terminate_all` began missed its signals, so it is killed here instead.
-fn register_running_pid(pid: u32, spared: bool) {
-    RUNNING_PIDS.lock().unwrap().insert(pid, spared);
+fn register_pid(pid: u32, policy: RunningPid) -> CommandId {
+    list_pid(pid, policy).0
+}
+
+/// [`register_pid`], also returning [`FAILURE_SWEEPS`] as of when the command was
+/// listed: those sweeps missed it, and any later one reaches it.
+fn list_pid(pid: u32, policy: RunningPid) -> (CommandId, usize) {
+    let listed = {
+        // Claimed and listed together, so that `kill_unspared` never pairs the
+        // new command with the flag of an earlier one.
+        let mut pids = RUNNING_PIDS.lock().unwrap();
+        pids.insert(pid, policy);
+        (claim_pid(pid), FAILURE_SWEEPS.load(Ordering::SeqCst))
+    };
     if TERMINATING.load(Ordering::SeqCst) {
         #[cfg(unix)]
         signal_process_tree(pid, nix::sys::signal::SIGKILL);
         #[cfg(windows)]
         kill_process_tree(pid);
     }
+    listed
 }
 
 #[cfg(all(panic = "abort", unix))]
-fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
+fn kill_pids_immediately(pids: &HashMap<u32, RunningPid>) {
     let use_pgroup = should_use_pgroup();
     for pid in pids.keys() {
         let pid = nix::unistd::Pid::from_raw(*pid as i32);
@@ -869,7 +1485,7 @@ fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
 }
 
 #[cfg(all(panic = "abort", windows))]
-fn kill_pids_immediately(pids: &HashMap<u32, bool>) {
+fn kill_pids_immediately(pids: &HashMap<u32, RunningPid>) {
     for pid in pids.keys() {
         // Not blocking on the registry, for the reason `kill_all_on_panic` gives.
         if let Ok(jobs) = RUNNING_JOBS.try_lock()
@@ -903,33 +1519,33 @@ pub fn kill_all_on_panic() {
 }
 
 /// Stop tracking a command that has finished.
-fn unregister_running_pid(pid: u32) {
-    RUNNING_PIDS.lock().unwrap().remove(&pid);
+fn unregister_running_pid(command: CommandId) {
+    let pid = command.0;
+    {
+        let mut pids = RUNNING_PIDS.lock().unwrap();
+        // The entry may be a later command's by now.
+        if current_command(pid) == command {
+            pids.remove(&pid);
+        }
+    }
+    #[cfg(unix)]
+    forget_descendants(command);
     #[cfg(windows)]
     forget_job(pid);
 }
 
-pub struct RunningPidGuard(Option<u32>);
+pub struct RunningPidGuard(Option<CommandId>);
 
 impl RunningPidGuard {
     pub fn new(pid: Option<u32>) -> Self {
-        Self::with_spared(pid, false)
-    }
-
-    /// Track a command that [`CmdLineRunner::kill_unspared`] leaves alone when
-    /// `spared` is true.
-    fn with_spared(pid: Option<u32>, spared: bool) -> Self {
-        if let Some(pid) = pid {
-            register_running_pid(pid, spared);
-        }
-        Self(pid)
+        Self(pid.map(|pid| register_pid(pid, RunningPid::Normal)))
     }
 }
 
 impl Drop for RunningPidGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            unregister_running_pid(pid);
+        if let Some(command) = self.0 {
+            unregister_running_pid(command);
         }
     }
 }
@@ -1207,8 +1823,15 @@ impl<'a> CmdLineRunner<'a> {
             on_stdout: None,
             on_stderr: None,
             stderr_as_stdout: false,
+            #[cfg(unix)]
+            share_output_pipe: false,
             observe_stdout: None,
             on_spawn: None,
+            stop_check: None,
+            stop_waiting_check: None,
+            waited: false,
+            sweeps_before: SWEEPS.load(Ordering::SeqCst),
+            failure_sweeps_before: FAILURE_SWEEPS.load(Ordering::SeqCst),
             observe_stderr: None,
             timeout: None,
             sandbox: None,
@@ -1224,6 +1847,24 @@ impl<'a> CmdLineRunner<'a> {
             #[cfg(windows)]
             ctrl_c_group: false,
         }
+    }
+
+    /// Add `mask` to the umask the child inherits, so it creates nothing with those
+    /// permissions while a stricter umask still applies. Only the child's umask
+    /// changes: this process has other threads creating files.
+    #[cfg(unix)]
+    pub fn mask_umask(mut self, mask: u32) -> Self {
+        use nix::sys::stat::{Mode, umask};
+        let mask = Mode::from_bits_truncate(mask as _);
+        // SAFETY: umask is async-signal-safe, and the closure does not allocate.
+        unsafe {
+            self.cmd.pre_exec(move || {
+                let inherited = umask(mask);
+                umask(inherited | mask);
+                Ok(())
+            });
+        }
+        self
     }
 
     pub fn with_sandbox(mut self, sandbox: crate::sandbox::SandboxConfig) -> Self {
@@ -1255,11 +1896,48 @@ impl<'a> CmdLineRunner<'a> {
 
     #[cfg(unix)]
     fn kill_where(signal: nix::sys::signal::Signal, kill_spared: bool) {
+        SWEEPS.fetch_add(1, Ordering::SeqCst);
         let use_pgroup = should_use_pgroup();
-        let already_delivered = signal == nix::sys::signal::SIGINT && sigint_reached_own_pgrp();
         let own_pgid = nix::unistd::getpgrp();
-        let pids = RUNNING_PIDS.lock().unwrap();
-        for (pid, _) in pids.iter().filter(|(_, spared)| kill_spared || !**spared) {
+        let mut pids = RUNNING_PIDS.lock().unwrap();
+        if !kill_spared {
+            FAILURE_SWEEPS.fetch_add(1, Ordering::SeqCst);
+        }
+        let already_delivered = signal == nix::sys::signal::SIGINT && sigint_reached_own_pgrp(true);
+        for (pid, policy) in pids.iter_mut() {
+            if !kill_spared && *policy == RunningPid::Spared {
+                continue;
+            }
+            // A foreground waiter escalates its own interrupt. In particular
+            // exit::kill_all sends SIGTERM immediately after the first SIGINT.
+            match (*policy, signal) {
+                // Registration may fall between the two global dispatches.
+                // The waiter forwards to the payload. Signalling its
+                // monitor here would immediately tear down the sandbox.
+                (RunningPid::Supervised, nix::sys::signal::SIGINT) => continue,
+                (RunningPid::Foreground | RunningPid::Supervised, nix::sys::signal::SIGTERM)
+                    if crate::cancel::is_cancelled() =>
+                {
+                    continue;
+                }
+                // Only the waiter knows if Darwin delivered SIGINT to
+                // the group. Never wait for its observer under this lock.
+                #[cfg(target_os = "macos")]
+                (RunningPid::Foreground, nix::sys::signal::SIGINT)
+                    if crate::cancel::is_cancelled() =>
+                {
+                    continue;
+                }
+                (RunningPid::Foreground, nix::sys::signal::SIGINT) => {
+                    *policy = RunningPid::Interrupted;
+                    foreground::interrupt_foreground(*pid, sigint_reached_own_pgrp(false));
+                    continue;
+                }
+                (RunningPid::Interrupted, nix::sys::signal::SIGINT | nix::sys::signal::SIGTERM) => {
+                    continue;
+                }
+                _ => {}
+            }
             let pid = *pid as i32;
             let nix_pid = nix::unistd::Pid::from_raw(pid);
             // A terminal Ctrl-C, or an outer mise's `killpg`, already reached
@@ -1270,13 +1948,15 @@ impl<'a> CmdLineRunner<'a> {
                 trace!("{signal}: {pid} already signalled");
                 continue;
             }
+            if !signal_descendants(pid as u32, signal) {
+                continue;
+            }
             if use_pgroup {
                 trace!("{signal}: pgid {pid}");
                 // Each tracked PID is also the leader of its own pgid (set
                 // via setpgid(0,0) in pre_exec), so killpg targets the whole
-                // descendant tree. Fall back to plain kill for the rare case
-                // where setpgid was skipped (TTY stdin) — still better than
-                // silently dropping the signal.
+                // descendant tree. Fall back to plain kill where setpgid was
+                // skipped (TTY stdin); `signal_descendants` covered the rest.
                 if nix::sys::signal::killpg(nix_pid, signal).is_err()
                     && let Err(e) = nix::sys::signal::kill(nix_pid, signal)
                 {
@@ -1305,10 +1985,14 @@ impl<'a> CmdLineRunner<'a> {
 
     #[cfg(windows)]
     fn kill_where(kill_spared: bool) {
+        SWEEPS.fetch_add(1, Ordering::SeqCst);
         let killers: Vec<_> = {
             let pids = RUNNING_PIDS.lock().unwrap();
+            if !kill_spared {
+                FAILURE_SWEEPS.fetch_add(1, Ordering::SeqCst);
+            }
             pids.iter()
-                .filter(|(_, spared)| kill_spared || !**spared)
+                .filter(|(_, policy)| kill_spared || **policy != RunningPid::Spared)
                 .map(|(pid, _)| pid)
                 .filter(|pid| !kill_job(**pid))
                 .filter_map(|pid| {
@@ -1334,19 +2018,42 @@ impl<'a> CmdLineRunner<'a> {
         }
     }
 
+    /// Whether [`CmdLineRunner::terminate_all`] has begun, after which a command
+    /// is killed as it starts.
+    pub fn is_terminating() -> bool {
+        TERMINATING.load(Ordering::SeqCst)
+    }
+
     /// Stop every running command the way a per-command timeout does: SIGTERM,
     /// then SIGKILL for whatever has not exited after the grace period. Windows
     /// has no graceful stop yet, so it force-kills the trees at once. Commands
     /// started from here on are killed as they start, for the rest of the process.
     pub async fn terminate_all() {
-        TERMINATING.store(true, Ordering::SeqCst);
+        {
+            // See `forget_descendants`.
+            #[cfg(unix)]
+            let _records = STOPPING_DESCENDANTS.lock().unwrap();
+            TERMINATING.store(true, Ordering::SeqCst);
+        }
         #[cfg(unix)]
         {
             // Kept past the leaders' exit: a shell that dies on SIGTERM leaves
             // RUNNING_PIDS while a child ignoring it keeps the group alive.
             let mut pids: HashSet<u32> = RUNNING_PIDS.lock().unwrap().keys().copied().collect();
+            let retained = retained_pids(&pids);
+            // A command that has finished waiting is no longer listed, but
+            // what it left behind is still recorded, and a raw command is
+            // never listed.
+            pids.extend(STOPPING_DESCENDANTS.lock().unwrap().keys().map(|c| c.0));
+            let stop = |pid, signal| {
+                if retained.contains(&pid) {
+                    signal_recorded(|command| command.0 == pid, signal);
+                } else {
+                    signal_process_tree(pid, signal);
+                }
+            };
             for &pid in &pids {
-                signal_process_tree(pid, nix::sys::signal::SIGTERM);
+                stop(pid, nix::sys::signal::SIGTERM);
             }
             let deadline = Instant::now() + TIMEOUT_GRACE;
             loop {
@@ -1359,7 +2066,7 @@ impl<'a> CmdLineRunner<'a> {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             for &pid in &pids {
-                signal_process_tree(pid, nix::sys::signal::SIGKILL);
+                stop(pid, nix::sys::signal::SIGKILL);
             }
         }
         #[cfg(windows)]
@@ -1418,6 +2125,23 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
+    /// Give the child one pipe for stdout and stderr when mise's own two
+    /// streams go to the same place, so its lines come out in the order it
+    /// wrote them: two pipes are read independently and nothing orders them.
+    ///
+    /// Every line then arrives as stdout, so this is only for callers that
+    /// pipe both streams and treat their lines alike. It changes nothing when
+    /// mise's streams are redirected apart, or when there is anything to redact:
+    /// a secret written in two pieces has to stay on one line to be found, which
+    /// a write to the other stream in between would break. A failure's error
+    /// then has no "last stderr" to quote: any line it picked might have been
+    /// stdout.
+    #[cfg(unix)]
+    pub fn share_output_pipe(mut self) -> Self {
+        self.share_output_pipe = true;
+        self
+    }
+
     pub fn stderr_as_stdout(mut self) -> Self {
         self.stderr_as_stdout = true;
         self
@@ -1435,6 +2159,80 @@ impl<'a> CmdLineRunner<'a> {
     pub fn with_stderr_observer<F: Fn(&str) + Send + 'a>(mut self, observer: F) -> Self {
         self.observe_stderr = Some(chain_observers(self.observe_stderr.take(), observer));
         self
+    }
+
+    /// Stop the command with SIGTERM, as [`Self::kill_unspared`] does, when `stop` says so
+    /// once the process is registered. A caller that checked `stop` before the spawn covers
+    /// the gap until the process could be signalled: a sweep that ran meanwhile missed it.
+    /// It also ends the waiting for a busy executable.
+    pub fn stop_once_registered_if<F: Fn() -> bool + Send + Sync + 'a>(mut self, stop: F) -> Self {
+        self.stop_check = Some(Box::new(stop));
+        self
+    }
+
+    /// Give up waiting for a busy executable when `stop` says so. Unlike
+    /// [`Self::stop_once_registered_if`], a command that started is left alone. `stop`
+    /// reads what has happened so far, so it also sees a failure whose sweep ran
+    /// before this runner was made.
+    pub fn stop_waiting_if<F: Fn() -> bool + Send + Sync + 'a>(mut self, stop: F) -> Self {
+        self.stop_waiting_check = Some(Box::new(stop));
+        self
+    }
+
+    /// Track the process that has just started as `pid`, and stop it if something
+    /// that stops this command happened before it was tracked.
+    ///
+    /// A process can run for a while before mise gets to track it: the thread that
+    /// started it may not be scheduled again at once. A [`Self::kill_unspared`] in
+    /// that time cannot see the process, so it is stopped here in its place.
+    fn register(&self, pid: u32) -> CommandId {
+        let policy = if self.spared {
+            RunningPid::Spared
+        } else {
+            RunningPid::Normal
+        };
+        let (command, failure_sweeps) = list_pid(pid, policy);
+        self.stop_if_missed(pid, failure_sweeps);
+        command
+    }
+
+    /// Stop a command that has just started if it was to be stopped before it could
+    /// be reached. Takes [`FAILURE_SWEEPS`] as of its start.
+    fn stop_if_missed(&self, pid: u32, failure_sweeps: usize) {
+        if self.missed_failure_kill(failure_sweeps) || self.asked_to_stop() {
+            self.stop_started(pid);
+        }
+    }
+
+    /// Whether a [`Self::kill_unspared`] that this command is not spared from has run
+    /// since the runner was made, given the current value of [`FAILURE_SWEEPS`].
+    fn missed_failure_kill(&self, failure_sweeps: usize) -> bool {
+        !self.spared && failure_sweeps != self.failure_sweeps_before
+    }
+
+    /// [`Self::register`], until the returned guard is dropped.
+    fn register_guard(&self, pid: Option<u32>) -> RunningPidGuard {
+        RunningPidGuard(pid.map(|pid| self.register(pid)))
+    }
+
+    /// Whether the callbacks say that the process that has just started must stop,
+    /// see [`Self::stop_once_registered_if`].
+    ///
+    /// A command that waited for its busy executable is held to the rules of that wait
+    /// until here: what happened since the last check found no process to signal.
+    fn asked_to_stop(&self) -> bool {
+        if self.waited {
+            self.ensure_not_stopped().is_err()
+        } else {
+            self.stop_check.as_ref().is_some_and(|stop| stop())
+        }
+    }
+
+    fn stop_started(&self, pid: u32) {
+        #[cfg(unix)]
+        signal_process_tree(pid, nix::sys::signal::SIGTERM);
+        #[cfg(windows)]
+        kill_process_tree(pid);
     }
 
     /// Run `on_spawn` once the process has started. It does not run when the command is
@@ -1688,7 +2486,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
-        register_running_pid(id, self.spared);
+        let command = self.register(id);
         trace!("Started process: {id} for {}", self.get_program());
         let (tx, rx) = channel();
         if let Some(stdout) = cp.stdout.take() {
@@ -1840,7 +2638,12 @@ impl<'a> CmdLineRunner<'a> {
         }
         // Removed after rx loop drains (not inside ExitStatus arm) so kill_all
         // can still reach this PID while output is being processed.
-        unregister_running_pid(id);
+        #[cfg(unix)]
+        wait_for_descendants_blocking(
+            command,
+            drain_deadline.unwrap_or_else(|| Instant::now() + PIPE_DRAIN_TIMEOUT),
+        );
+        unregister_running_pid(command);
         if let Some(g) = &timeout_guard {
             g.cancel();
         }
@@ -1884,13 +2687,33 @@ impl<'a> CmdLineRunner<'a> {
         #[cfg(unix)]
         prepare_execute_child(self.cmd.as_std_mut());
         self.interrupt_on_timeout();
-        let mut cp = self
-            .spawn_waitable()
-            .await
-            .map_err(|err| self.name_missing_program(err))
-            .wrap_err_with(|| format!("failed to execute command: {self}"))?;
+        #[cfg(unix)]
+        let shared_output = self.open_shared_output()?;
+        // Both streams arrive on stdout then, and one bad byte must not end it.
+        #[cfg(unix)]
+        let lossy_stdout = shared_output.is_some();
+        #[cfg(not(unix))]
+        let lossy_stdout = false;
+        let mut cp = match self.spawn_waitable().await {
+            Ok(cp) => cp,
+            // Cancelled while waiting for a busy executable: it never started.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && is_cancelled() => {
+                return Err(crate::errors::ProcessError::TaskInterrupted.into());
+            }
+            Err(err) => {
+                return Err(self.name_missing_program(err))
+                    .wrap_err_with(|| format!("failed to execute command: {self}"));
+            }
+        };
+        #[cfg(unix)]
+        if let Some(reader) = shared_output {
+            // The command still holds the write ends; the read sees no end
+            // until they are closed.
+            self.cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            cp.stdout = Some(reader);
+        }
         let id = cp.id;
-        register_running_pid(id, self.spared);
+        let command = self.register(id);
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
@@ -1906,6 +2729,7 @@ impl<'a> CmdLineRunner<'a> {
             let line_redactor = line_redactor.clone();
             tokio::spawn(async move {
                 let mut lines = CappedLines::new(TokioBufReader::new(stdout), line_redactor);
+                lines.lossy = lossy_stdout;
                 loop {
                     match lines.next_line().await {
                         Ok(Some(line)) => {
@@ -2086,7 +2910,9 @@ impl<'a> CmdLineRunner<'a> {
                 ChildProcessOutput::Signal(_) => {}
             }
         }
-        unregister_running_pid(id);
+        #[cfg(unix)]
+        wait_for_descendants(command, drain_deadline).await;
+        unregister_running_pid(command);
         if let Some(g) = &timeout_guard {
             g.cancel();
         }
@@ -2104,6 +2930,29 @@ impl<'a> CmdLineRunner<'a> {
         }
 
         Ok(())
+    }
+
+    /// The read end of the one pipe [`Self::share_output_pipe`] asks for, with
+    /// its write end set as both of the child's output streams. Set up before the
+    /// spawn, so that a failure here leaves no child behind.
+    #[cfg(unix)]
+    fn open_shared_output(&mut self) -> std::io::Result<Option<tokio::process::ChildStdout>> {
+        // Asked of the runner, which also knows the secrets registered for the
+        // whole process, such as another task's.
+        if !self.share_output_pipe
+            || !self.line_redactor().patterns_arc().is_empty()
+            || !same_destination()
+        {
+            return Ok(None);
+        }
+        let (reader, writer) = {
+            let _guard = spawn_guard();
+            std::io::pipe()?
+        };
+        self.stdio.stdout = Some(writer.try_clone()?.into());
+        self.stdio.stderr = Some(writer.into());
+        let reader = std::process::ChildStdout::from(OwnedFd::from(reader));
+        tokio::process::ChildStdout::from_std(reader).map(Some)
     }
 
     /// Run a command while incrementally hashing its raw stdout and stderr.
@@ -2157,7 +3006,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
-        let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
+        let _running_pid = self.register_guard(cp.id());
         trace!("Started process: {id} for {}", self.get_program());
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
@@ -2300,12 +3149,33 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
 
+        // Before the timeout is cancelled: one that redirected its output can
+        // outlive both pipes, and only the timeout would kill it.
+        // The command's identity from when it started: it has been reaped, so
+        // its PID may be another's by now.
+        #[cfg(unix)]
+        if let Some(command) = _running_pid.0 {
+            wait_for_descendants(command, drain_deadline).await;
+        }
+        // Likewise for its own process group, which the shell can leave behind.
+        #[cfg(unix)]
+        if timed_out_by_exit.is_some() {
+            let group = HashSet::from([id]);
+            while !alive_process_trees(&group).is_empty() && Instant::now() < drain_deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         if let Some(guard) = &timeout_guard {
             guard.cancel();
         }
         let status = status.expect("command wait must complete");
         if let Some(timeout) = timed_out_by_exit {
             bail!("timed out after {timeout:?}");
+        }
+        // Signalled, so the status is kept: a run tells a command mise stopped apart
+        // from one that failed by it.
+        if status.code().is_none() {
+            return Err(ScriptFailed(self.get_program(), Some(status), None).into());
         }
         if !status.success() {
             bail!("exited with non-zero status: {status}");
@@ -2343,7 +3213,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id();
-        let _running_pid = RunningPidGuard::with_spared(id, self.spared);
+        let _running_pid = self.register_guard(id);
         trace!(
             "Started process: {} for {}",
             id.unwrap_or_default(),
@@ -2401,7 +3271,7 @@ impl<'a> CmdLineRunner<'a> {
             .map_err(|err| self.name_missing_program(err))
             .wrap_err_with(|| format!("failed to execute command: {self}"))?;
         let id = cp.id().unwrap_or_default();
-        let _running_pid = RunningPidGuard::with_spared(cp.id(), self.spared);
+        let _running_pid = self.register_guard(cp.id());
         if let Some(text) = self.stdin.take()
             && let Some(mut stdin) = cp.stdin.take()
         {
@@ -2460,13 +3330,21 @@ impl<'a> CmdLineRunner<'a> {
         let mut cp = self
             .spawn_with_etxtbsy_retry()
             .map_err(|err| self.name_missing_program(err))?;
+        // Tracked, so that `kill_all` reaches it when a signal or a panic ends
+        // mise but did not reach the terminal's process group.
+        let running = self.register_guard(Some(cp.id()));
         let timeout_guard = self
             .timeout
             .map(|t| TimeoutGuard::new(t, cp.id(), self.interruptible()));
+        #[cfg(unix)]
+        let command = current_command(cp.id());
         let status = cp.wait()?;
-        #[cfg(windows)]
-        forget_job(cp.id());
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
+        // Before it is unregistered, which forgets what it left running.
+        #[cfg(unix)]
+        wait_for_descendants_blocking(command, Instant::now() + PIPE_DRAIN_TIMEOUT);
+        // Also forgets its Windows job.
+        drop(running);
         if let Some(g) = &timeout_guard {
             g.cancel();
         }
@@ -2489,13 +3367,20 @@ impl<'a> CmdLineRunner<'a> {
         self.stdio.stdout = Some(Stdio::inherit());
         self.stdio.stderr = Some(Stdio::inherit());
         self.interrupt_on_timeout();
-        let mut cp = self
-            .spawn_waitable()
-            .await
-            .map_err(|err| self.name_missing_program(err))?;
+        let mut cp = match self.spawn_waitable().await {
+            Ok(cp) => cp,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted && is_cancelled() => {
+                return Err(crate::errors::ProcessError::TaskInterrupted.into());
+            }
+            Err(err) => return Err(self.name_missing_program(err).into()),
+        };
         // Nothing writes to a piped stdin here; close it as above.
         drop(cp.stdin.take());
         let id = cp.id;
+        // Not tracked, but its PID may have been an earlier command's.
+        #[cfg(unix)]
+        let command = claim_untracked_pid(id);
+        self.stop_if_missed(id, FAILURE_SWEEPS.load(Ordering::SeqCst));
         if is_cancelled() {
             #[cfg(unix)]
             signal_process_tree(id, nix::sys::signal::SIGINT);
@@ -2509,6 +3394,8 @@ impl<'a> CmdLineRunner<'a> {
         #[cfg(windows)]
         forget_job(id);
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
+        #[cfg(unix)]
+        wait_for_descendants(command, Instant::now() + PIPE_DRAIN_TIMEOUT).await;
         if let Some(g) = &timeout_guard {
             g.cancel();
         }
@@ -2561,6 +3448,27 @@ impl<'a> CmdLineRunner<'a> {
         true
     }
 
+    /// Fails once a command still waiting for its busy executable must not start
+    /// any more: what would have stopped it, had it been running, has happened.
+    /// A sweep by [`Self::kill_unspared`] or Ctrl-C reaches only commands that
+    /// have a process, and cleanup spared from them still gets to start.
+    fn ensure_not_stopped(&self) -> std::io::Result<()> {
+        let swept = !self.spared
+            && (SWEEPS.load(Ordering::SeqCst) != self.sweeps_before
+                || crate::cancel::is_cancelled());
+        if swept
+            || TERMINATING.load(Ordering::SeqCst)
+            || self.stop_check.as_ref().is_some_and(|stop| stop())
+            || self.stop_waiting_check.as_ref().is_some_and(|stop| stop())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                crate::errors::StoppedBeforeStart,
+            ));
+        }
+        Ok(())
+    }
+
     /// Spawns the command, then runs the [`Self::with_on_spawn`] callback once it started.
     fn spawn_with_etxtbsy_retry(&mut self) -> std::io::Result<std::process::Child> {
         let child = self.spawn_std_child_with_etxtbsy_retry()?;
@@ -2583,10 +3491,14 @@ impl<'a> CmdLineRunner<'a> {
                 is_leader,
             );
         }
-        let mut attempt = 0;
+        let mut retry = BusyRetry::new(self.timeout);
         loop {
             let cmd = leader.as_mut().unwrap_or(&mut self.cmd);
-            match cmd.as_std_mut().spawn() {
+            let spawned = {
+                let _guard = spawn_guard();
+                cmd.as_std_mut().spawn()
+            };
+            match spawned {
                 #[cfg(windows)]
                 Ok(mut child) => {
                     use std::os::windows::io::AsRawHandle;
@@ -2599,10 +3511,20 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
-                    Some(delay) => std::thread::sleep(delay),
-                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
-                },
+                Err(err) => {
+                    let Some(delay) = retry.delay(&err) else {
+                        return Err(explain_spawn_error(cmd.as_std(), err));
+                    };
+                    std::thread::sleep(delay);
+                    self.waited = true;
+                    self.ensure_not_stopped()?;
+                    if retry.timed_out() {
+                        return Err(explain_spawn_error(
+                            leader.as_ref().unwrap_or(&self.cmd).as_std(),
+                            err,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2629,14 +3551,25 @@ impl<'a> CmdLineRunner<'a> {
         &mut self,
     ) -> std::io::Result<std::process::Child> {
         self.prepare_spawn();
-        let mut attempt = 0;
+        let mut retry = BusyRetry::new(self.timeout);
         let child = loop {
-            match self.cmd.as_std_mut().spawn() {
+            let spawned = {
+                let _guard = spawn_guard();
+                self.cmd.as_std_mut().spawn()
+            };
+            match spawned {
                 Ok(child) => break child,
-                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => return Err(explain_spawn_error(self.cmd.as_std(), err)),
-                },
+                Err(err) => {
+                    let Some(delay) = retry.delay(&err) else {
+                        return Err(explain_spawn_error(self.cmd.as_std(), err));
+                    };
+                    tokio::time::sleep(delay).await;
+                    self.waited = true;
+                    self.ensure_not_stopped()?;
+                    if retry.timed_out() {
+                        return Err(explain_spawn_error(self.cmd.as_std(), err));
+                    }
+                }
             }
         };
         if let Some(on_spawn) = self.on_spawn.take() {
@@ -2664,10 +3597,14 @@ impl<'a> CmdLineRunner<'a> {
                 is_leader,
             );
         }
-        let mut attempt = 0;
+        let mut retry = BusyRetry::new(self.timeout);
         loop {
             let cmd = leader.as_mut().unwrap_or(&mut self.cmd);
-            match cmd.spawn() {
+            let spawned = {
+                let _guard = spawn_guard();
+                cmd.spawn()
+            };
+            match spawned {
                 #[cfg(windows)]
                 Ok(mut child) => {
                     // SAFETY: `child` owns the handle, and is the process with this ID.
@@ -2681,10 +3618,20 @@ impl<'a> CmdLineRunner<'a> {
                 }
                 #[cfg(not(windows))]
                 Ok(child) => return Ok(child),
-                Err(err) => match Self::etxtbsy_backoff(&err, &mut attempt) {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => return Err(explain_spawn_error(cmd.as_std(), err)),
-                },
+                Err(err) => {
+                    let Some(delay) = retry.delay(&err) else {
+                        return Err(explain_spawn_error(cmd.as_std(), err));
+                    };
+                    tokio::time::sleep(delay).await;
+                    self.waited = true;
+                    self.ensure_not_stopped()?;
+                    if retry.timed_out() {
+                        return Err(explain_spawn_error(
+                            leader.as_ref().unwrap_or(&self.cmd).as_std(),
+                            err,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2753,19 +3700,24 @@ impl<'a> CmdLineRunner<'a> {
             // Use pre_exec to apply Landlock/seccomp in the child process
             // before it execs the target program. This avoids restricting the mise process.
             let sandbox = sandbox.clone();
+            // Read here rather than after fork: it opens and reads the program.
+            let executables =
+                sandbox.launch_executables(&initial_program, self.cmd.as_std().get_current_dir());
+            // the filter also refuses terminal input injection, which every
+            // sandbox needs
+            let filters = if sandbox.restricts_more_than_env() {
+                crate::sandbox::seccomp_build(&sandbox)?
+            } else {
+                Vec::new()
+            };
             unsafe {
                 self.cmd.as_std_mut().pre_exec(move || {
                     if sandbox.needs_landlock() {
-                        crate::sandbox::landlock_apply(&sandbox, &initial_program)
+                        crate::sandbox::landlock_apply(&sandbox, &executables)
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                     }
-                    // the filter also refuses terminal input injection, which every
-                    // sandbox needs
-                    if sandbox.restricts_more_than_env() {
-                        crate::sandbox::seccomp_apply(&sandbox)
-                            .map_err(|e| std::io::Error::other(e.to_string()))?;
-                    }
-                    Ok(())
+                    crate::sandbox::seccomp_install(&filters)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
                 });
             }
         }
@@ -2821,27 +3773,6 @@ impl<'a> CmdLineRunner<'a> {
         Ok(())
     }
 
-    /// How long to wait before spawning again after `err`, or `None` to give
-    /// up: three retries of a busy executable, at 50ms, 100ms and 200ms.
-    fn etxtbsy_backoff(err: &std::io::Error, attempt: &mut u32) -> Option<Duration> {
-        if !Self::is_etxtbsy(err) || *attempt >= 3 {
-            return None;
-        }
-        *attempt += 1;
-        trace!("retrying spawn after ETXTBSY (attempt {attempt}/3)");
-        Some(Duration::from_millis(50 * (1 << (*attempt - 1))))
-    }
-
-    #[cfg(unix)]
-    fn is_etxtbsy(err: &std::io::Error) -> bool {
-        err.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32)
-    }
-
-    #[cfg(not(unix))]
-    fn is_etxtbsy(_err: &std::io::Error) -> bool {
-        false
-    }
-
     fn on_stdout(&self, line: String) {
         let _lock = OUTPUT_LOCK.lock().unwrap();
         if let Some(observer) = &self.observe_stdout {
@@ -2859,11 +3790,10 @@ impl<'a> CmdLineRunner<'a> {
                 pr.set_process_output(line)
             }
         } else {
-            let mut stdout = std::io::stdout().lock();
             let _ = if console::colors_enabled() {
-                writeln!(stdout, "{line}\x1b[0m")
+                print_line(format_args!("{line}\x1b[0m"))
             } else {
-                writeln!(stdout, "{line}")
+                print_line(format_args!("{line}"))
             };
         }
     }
@@ -2886,8 +3816,7 @@ impl<'a> CmdLineRunner<'a> {
                     pr.set_process_output(line);
                 }
             } else {
-                let mut stdout = std::io::stdout().lock();
-                let _ = writeln!(stdout, "{line}");
+                let _ = print_line(format_args!("{line}"));
             }
             return;
         }
@@ -2901,11 +3830,10 @@ impl<'a> CmdLineRunner<'a> {
                 }
             }
             None => {
-                let mut stderr = std::io::stderr().lock();
                 let _ = if console::colors_enabled_stderr() {
-                    writeln!(stderr, "{line}\x1b[0m")
+                    eprint_line(format_args!("{line}\x1b[0m"))
                 } else {
-                    writeln!(stderr, "{line}")
+                    eprint_line(format_args!("{line}"))
                 };
             }
         }

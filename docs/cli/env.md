@@ -20,13 +20,13 @@ JSON, dotenv, and shell output contain actual variable values, including secrets
 Tools you pass as TOOL@VERSION arguments are installed first if they are missing;
 missing tools from the config are reported, not installed.
 
-输出值会在需要时加引号并转义，确保 mise 能以相同内容重新读取。Docker `--env-file` 等不会解析引号的工具会将引号作为值的一部分接收。
-
 ## Arguments
 - **`[TOOL@VERSION]…`** — Tools to include in addition to those in the config, such as `node@24`
 
 ## 标志
 - **`-D --dotenv`** — 以 dotenv 格式输出
+
+  输出值会在需要时加引号并转义，确保 mise 能以相同内容重新读取。Docker `--env-file` 等不会解析引号的工具会将引号作为值的一部分接收。
 - **`-J --json`** — 以 JSON 格式输出
 - **`-s --shell <SHELL>`** — 为其生成环境变量的 Shell 类型
 
@@ -35,6 +35,25 @@ missing tools from the config are reported, not installed.
 - **`--redacted`** — 仅包含标记为要隐藏的变量；其值会以未屏蔽的形式打印
 - **`--values`** — 仅显示环境变量的值
 - **`--paths`** — 按 PATH 顺序逐行打印 mise 管理的 PATH 条目
+- **`--flake[=FLAKE]`** — [experimental] Add a local flake's development shell to the environment
+
+  FLAKE is a local directory with an optional #name, as for `mise nix
+  dev`. Without a value, the nearest flake's default shell. Its
+  stdenv setup runs once in a sandbox, and what it exports becomes the
+  top layer of the environment: its variables win over every tool,
+  [env] and task variable, and its PATH entries come first. The shell
+  hook does not run unless `mise x` is given --hook.
+- **`--no-flake`** — Run without a flake development shell
+- **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
+
+  Only `mise x` runs the hook. For tasks, use
+  `mise x --flake --hook -- mise run TASK`, which runs them
+  inside the shell, below the project's tools and [env]. The hook is
+  project code. It runs with your permissions, files and network, in
+  bash, and what it exports reaches the command. Trusting the project
+  is enough to run it, also after it changes, and `mise x` trusts the
+  project's mise config by itself. In paranoid mode's config category
+  mise asks you to approve its exact text first.
 - **`-h --help`** — 打印帮助
 
 ## 示例

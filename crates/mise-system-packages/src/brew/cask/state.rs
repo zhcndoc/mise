@@ -139,7 +139,9 @@ pub(super) fn write_homebrew_metadata(
     version: &str,
     on_request: bool,
 ) -> Result<()> {
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S%.3f").to_string();
+    let timestamp = jiff::Timestamp::now()
+        .strftime("%Y%m%d%H%M%S%.3f")
+        .to_string();
     // Built beside `.metadata` and renamed into place, so a failed write never
     // leaves a bare `.metadata` that would read as Homebrew ownership.
     let stage = token_dir.join(format!(
@@ -175,7 +177,7 @@ fn install_time(version_dir: &Path) -> i64 {
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or_else(
-            || chrono::Utc::now().timestamp(),
+            || jiff::Timestamp::now().as_second(),
             |age| age.as_secs() as i64,
         )
 }
@@ -1675,13 +1677,38 @@ pub(super) fn apply_cask_prune_plan_in(
             );
             continue;
         }
+        // The plan may predate another transaction's journal; recheck under
+        // the locks so the journal written below is exclusively this attempt's.
+        if cask_journal_pending_in(state_dir, CaskManager::BrewCask, &candidate.token) {
+            warn!(
+                "brew-cask:{}: skipped because an incomplete cask transaction is pending",
+                candidate.token
+            );
+            continue;
+        }
+        let mut journal = CaskTransactionJournal {
+            schema_version: 1,
+            token: &candidate.token,
+            version: &candidate.version,
+            completed: Vec::new(),
+        };
+        // What each target looked like before this attempt: the receipt's
+        // fingerprint when validation just confirmed it, a fresh one for a
+        // forced prune (its targets may already differ, e.g. self-updated apps).
+        let baseline: Vec<Option<CaskTargetFingerprint>> = candidate
+            .receipt
+            .targets
+            .iter()
+            .map(|target| {
+                if candidate.forced.is_some() {
+                    cask_target_fingerprint(&target.path).ok()
+                } else {
+                    Some(target.fingerprint.clone())
+                }
+            })
+            .collect();
+        let caskroom_started = std::cell::Cell::new(false);
         let mut remove = || -> Result<()> {
-            let mut journal = CaskTransactionJournal {
-                schema_version: 1,
-                token: &candidate.token,
-                version: &candidate.version,
-                completed: Vec::new(),
-            };
             write_cask_journal_in(state_dir, CaskManager::BrewCask, &journal)?;
             for (index, target) in candidate.receipt.targets.iter().enumerate() {
                 if candidate.forced.is_none() || forced_prune_target_removable(candidate, target)? {
@@ -1701,6 +1728,7 @@ pub(super) fn apply_cask_prune_plan_in(
                     &format!("prune_target[{index}]"),
                 )?;
             }
+            caskroom_started.set(true);
             file::remove_all(&candidate.version_dir)?;
             record_cask_action_in(
                 state_dir,
@@ -1720,10 +1748,48 @@ pub(super) fn apply_cask_prune_plan_in(
         };
         match remove() {
             Ok(()) => removed.push(candidate),
-            Err(err) => warn!(
-                "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
-                candidate.token
-            ),
+            Err(err) => {
+                warn!(
+                    "brew-cask:{}: failed to apply planned removal; continuing: {err:#}",
+                    candidate.token
+                );
+                // A removal that failed before touching anything has nothing to
+                // resume; a leftover journal would make the cask look missing.
+                // An empty `completed` list alone does not prove that: a
+                // recursive removal can fail halfway through its first target,
+                // so every target must still match its pre-attempt fingerprint.
+                // Only this attempt's own journal (and its temp file) is deleted.
+                // Once the Caskroom removal has started it may be partial.
+                if journal.completed.is_empty()
+                    && !caskroom_started.get()
+                    && candidate.receipt.targets.iter().zip(&baseline).all(
+                        |(target, before)| match (before, cask_target_fingerprint(&target.path)) {
+                            (Some(before), Ok(now)) => *before == now,
+                            _ => false,
+                        },
+                    )
+                {
+                    let path = cask_journal_path_in(
+                        state_dir,
+                        CaskManager::BrewCask,
+                        &candidate.token,
+                        &candidate.version,
+                    );
+                    // A failed first write can leave only the temp file behind.
+                    for stale in [path.clone(), path.with_extension("tmp")] {
+                        if let Err(err) = std::fs::remove_file(&stale)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            debug!(
+                                "brew-cask:{}: could not remove unused journal: {err:#}",
+                                candidate.token
+                            );
+                        }
+                    }
+                    // Drops the token directory only when no other journal is left.
+                    let _ = path.parent().map(file::remove_dir);
+                }
+            }
         }
     }
     // Only now is it known which casks stayed, and so what they share.

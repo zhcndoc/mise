@@ -182,9 +182,9 @@ ssh 从上到下读取文件，并对每个选项使用找到的第一个值。�
 
 | 名称 | 平台 | 套接字 |
 | ------------- | -------- | --------------------------------------------------------------------------- |
-| `"secretive"` | macOS | `~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh` |
-| `"1password"` | macOS | `~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock` |
-| `"1password"` | Linux | `~/.1password/agent.sock` |
+| `"secretive"` | macOS    | `~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh` |
+| `"1password"` | macOS    | `~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock`          |
+| `"1password"` | Linux    | `~/.1password/agent.sock`                                                   |
 
 当套接字尚不存在时，状态查询和应用会发出警告，通常意味着应用尚未安装或未运行。mise 不会自动安装这些应用。Secretive 是图形应用；若要通过 mise 安装，请将其 cask 添加到 [`[bootstrap.packages]`](/bootstrap/packages/brew-cask.html)：
 
@@ -238,6 +238,7 @@ mise bootstrap ssh status --missing  # exit 1 if anything would change
 mise bootstrap ssh apply --dry-run   # list removed keys, the diff, and each write
 mise bootstrap ssh apply             # apply after a confirmation prompt
 mise bootstrap ssh apply --yes       # apply without prompting
+mise bootstrap ssh apply --authorized-keys  # only authorized_keys, no Host entries
 ```
 
 `mise bootstrap` 会在[系统文件](/bootstrap/files.html)之后、[服务](/bootstrap/services.html)之前应用 `ssh`；可用 `--only ssh` 单独选择，或用 `--skip ssh` 跳过。`mise bootstrap status` 会列出相同的条目。

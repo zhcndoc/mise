@@ -33,15 +33,16 @@ so it also completes your project's task names and tool versions. See
 - **`--force`** — 替换目标路径中不是由 mise 写入的文件
 
   **Effect:** modifies state
-- **`--tool <TOOL>`** — Generate completions for a tool installed with the `packslip:` backend
+- **`--tool <TOOL>`** — Generate completions for a tool that mise installed
 
   TOOL is the tool or one of its executables; with --install, pass the
   executable's name. The script matches the version active in the current
-  directory and comes from the most verifiable source its packslip offers: a
-  file the vendor shipped, a script derived from its CLI spec, or a command of
-  the tool's own. With --install, mise writes a small stub that asks mise for
-  the script each time the shell completes the tool, so it follows version
-  changes without being rewritten.
+  directory. It comes from the command that `[completions]` declares for the
+  executable, or else from the most verifiable source the tool's packslip
+  offers: a file the vendor shipped, a script derived from its CLI spec, or a
+  command of the tool's own. With --install, mise writes a small stub that asks
+  mise for the script each time the shell completes the tool, so it follows
+  version changes without being rewritten.
 - **`-h --help`** — Print help
 
 ## 示例

@@ -25,6 +25,9 @@ pub enum PackageTomlConfig {
     "not": {"anyOf": [{"required": ["url"]}, {"required": ["sha256"]}, {"required": ["artifact"]}]}
 }}))]
 pub struct PackageOptionsTomlConfig {
+    /// leave this entry out, even if a lower config declares it: mise does nothing to what it names
+    #[serde(default)]
+    pub skip: bool,
     /// version pin in the manager's native format, or "latest"
     #[serde(default = "latest_package_version")]
     pub version: String,
@@ -68,7 +71,11 @@ pub struct PackageOptionsTomlConfig {
     /// snap only: install with classic confinement
     #[serde(default)]
     pub classic: Option<bool>,
-    /// desired package state; macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent
+    /// brew only: formula build options, as `brew install --with-*` takes them without the leading dashes, e.g. ["with-custom-kernel"]; an entry with options is built from source
+    #[serde(default, deserialize_with = "deserialize_formula_options")]
+    #[schemars(inner(regex(pattern = r"^[^-\s]\S*$")))]
+    pub options: Vec<String>,
+    /// desired package state; apt, macports, pacman, scoop, snap, zypper, and dnf layering packages with rpm-ostree support absent
     #[serde(default)]
     pub state: PackageDesiredStateTomlConfig,
     /// package names per manager for a key without a manager prefix, e.g. { apt = "libssl-dev", dnf = "openssl-devel" }; a manager not listed uses the key as the name
@@ -108,6 +115,28 @@ pub enum PackageDesiredStateTomlConfig {
 }
 
 impl PackageTomlConfig {
+    pub fn is_skip(&self) -> bool {
+        matches!(self, Self::Options(options) if options.skip)
+    }
+
+    /// Whether the entry says anything about how to install the package, beyond
+    /// where it applies and what it is named.
+    pub fn declares_options(&self) -> bool {
+        match self {
+            Self::Version(_) => true,
+            Self::Options(options) => {
+                options.version != latest_package_version()
+                    || options.adopt.is_some()
+                    || options.appdir.is_some()
+                    || options.cask.is_some()
+                    || options.channel.is_some()
+                    || options.classic.is_some()
+                    || !options.options.is_empty()
+                    || self.has_app_download_fields()
+            }
+        }
+    }
+
     pub fn version(&self) -> &str {
         match self {
             Self::Version(version) => version,
@@ -126,6 +155,14 @@ impl PackageTomlConfig {
         match self {
             Self::Options(options) => options.appdir.as_deref(),
             Self::Version(_) => None,
+        }
+    }
+
+    /// The formula build options this entry declares.
+    pub fn formula_options(&self) -> &[String] {
+        match self {
+            Self::Options(options) => &options.options,
+            Self::Version(_) => &[],
         }
     }
 
@@ -216,6 +253,23 @@ where
         return Err(serde::de::Error::custom(
             "os must contain at least one non-empty selector",
         ));
+    }
+    Ok(values)
+}
+
+/// Deserialize formula option names, written without the leading `--`.
+fn deserialize_formula_options<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    if let Some(value) = values
+        .iter()
+        .find(|v| v.is_empty() || v.starts_with('-') || v.chars().any(char::is_whitespace))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "invalid formula option {value:?}: write the option's name without the leading dashes, e.g. \"with-foo\""
+        )));
     }
     Ok(values)
 }

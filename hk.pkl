@@ -14,7 +14,7 @@ local linters = new Mapping<String, Step> {
         check_first = false
     }
     // uses builtin oxfmt linter config; run via `mise x` so hk picks up
-    // the mise-pinned oxfmt rather than whatever happens to be on
+    // the mise-locked oxfmt rather than whatever happens to be on
     // PATH (e.g. a Homebrew oxfmt), keeping local and CI in sync.
     ["oxfmt"] = (Builtins.oxfmt) {
       batch = false
@@ -63,22 +63,11 @@ local linters = new Mapping<String, Step> {
         effect = "read"
       }
     }
+    // hk's own check, list and fix commands pass `--apply-ignore`, so they
+    // follow .editorconfig (2-space indents, `simplify = true`). Adding `-s`
+    // would make shfmt ignore .editorconfig and reindent with tabs.
     ["shfmt"] = (Builtins.shfmt) {
       match_any = null
-      check_list_files = new CommandSpec {
-        command = """
-files=$(shfmt -l -s {{ files }})
-if [ -n "$files" ]; then
-  echo "$files"
-  exit 1
-fi
-"""
-        effect = "read"
-      }
-      fix = new CommandSpec {
-        command = "shfmt -w -s {{ files }}"
-        effect = "write"
-      }
       glob = bash_glob
       exclude = bash_exclude
     }
@@ -127,33 +116,26 @@ fi
           effect = "write"
         }
     }
-    // lints GitHub Actions workflows (jdx/jactionlint, security and policy linter for workflows)
-    ["jactionlint"] {
-        glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/actions/**/action.yml", ".github/actions/**/action.yaml", ".github/dependabot.yml", ".github/dependabot.yaml")
-        batch = true
-        check = new CommandSpec {
-          command = "jactionlint {{ files }}"
-          effect = "read"
-        }
-        fix = new CommandSpec {
-          command = "jactionlint --fix {{ files }}"
-          effect = "write"
-        }
-    }
-    // docs/public/llms.txt is built from each page's lead paragraph and the sidebar, so
+    // lints GitHub Actions workflows (jdx/arbitre, security and policy linter for workflows)
+    ["arbitre"] = Builtins.arbitre
+    // docs/public/llms.txt is built from each page's description and the sidebar, so
     // any docs edit can change it; CI fails when `mise run render` would.
     // Reads the committed docs/cli pages and cli_commands.ts, which the
     // render:usage and render:help tasks keep current.
+    // The same step writes the mise.toml reference as Markdown, from schema/mise.json,
+    // under docs/public/configuration. Both are committed because `cargo build` packs
+    // them into mise's own skill (build/agent_docs) and cannot run node.
     ["render-llms"] {
-        glob = List("docs/**/*.md", "docs/.vitepress/sidebar.ts", "docs/.vitepress/llms.ts")
+        glob = List("docs/**/*.md", "docs/.vitepress/sidebar.ts", "docs/.vitepress/llms.ts", "schema/mise.json", "docs/config-reference.data.ts", "docs/components/config-reference-*.ts", "docs/.vitepress/mise-toml/schema.ts", "docs/.vitepress/reference-md.ts")
         // the output is outside the glob, so name it for the pre-commit hook to stage
-        stage = List("docs/public/llms.txt")
+        stage = List("docs/public/llms.txt", "docs/public/configuration/**/*.md")
         check = new CommandSpec {
-          command = "node docs/.vitepress/llms.ts > /dev/null && git diff --exit-code -- docs/public/llms.txt"
+          // `git diff` does not see a reference file that was never added
+          command = "node docs/.vitepress/llms.ts > /dev/null && node docs/.vitepress/reference-md.ts > /dev/null && git diff --exit-code -- docs/public/llms.txt docs/public/configuration && test -z \"$(git ls-files --others --exclude-standard -- docs/public/configuration)\""
           effect = "write"
         }
         fix = new CommandSpec {
-          command = "node docs/.vitepress/llms.ts"
+          command = "node docs/.vitepress/llms.ts && node docs/.vitepress/reference-md.ts"
           effect = "write"
         }
     }

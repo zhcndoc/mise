@@ -54,6 +54,15 @@ class MacOSVersion
     @host ||= new(ENV.fetch("MISE_BREW_MACOS_VERSION"))
   end
 
+  # What `MacOS.version` reports. Like Homebrew, it drops the patch release:
+  # "15" for 15.3.1, "10.15" for 10.15.7.
+  def self.release
+    @release ||= begin
+      parts = host.to_s.split(".")
+      new(parts.first(parts.first.to_i >= 11 ? 1 : 2).join("."))
+    end
+  end
+
   def self.from_symbol(symbol) = new(SYMBOLS.fetch(symbol.to_sym))
   def initialize(version) = (@version = version.to_s)
 
@@ -63,7 +72,13 @@ class MacOSVersion
     version_parts <=> other.version_parts
   end
 
-  def version_parts = @version.split(".").map(&:to_i)
+  # Trailing zeros do not count, so 15 and 15.0 are equal, as they are in the
+  # source build shim.
+  def version_parts
+    parts = @version.split(".").map(&:to_i)
+    parts.pop while parts.size > 1 && parts.last.zero?
+    parts
+  end
 
   def same_release?(other)
     other = self.class.from_symbol(other) if other.is_a?(Symbol)
@@ -75,6 +90,15 @@ class MacOSVersion
 
   def to_s = @version
 end
+
+# A class body may ask for the macOS release, often inside `on_macos`:
+# `skip_clean "libexec" if MacOS.version >= "27"`.
+module OS
+  module Mac
+    def self.version = MacOSVersion.release
+  end
+end
+MacOS = OS::Mac
 
 module Hardware
   module CPU
@@ -147,7 +171,10 @@ end
 # runs here: mise only records which class a URL names, and downloads a GitHub
 # release asset itself, authenticated with the configured GitHub credentials.
 module Kernel
-  HOMEBREW_INTERNAL_LIBS = %w[download_strategy formula utils utils/github utils/curl utils/formatter].freeze
+  HOMEBREW_INTERNAL_LIBS = %w[
+    download_strategy formula utils utils/github utils/curl utils/formatter
+    language/java language/node language/perl language/php language/python
+  ].freeze
   alias_method :mise_original_require, :require
   def require(name) = HOMEBREW_INTERNAL_LIBS.include?(name.to_s) ? true : mise_original_require(name)
 end
@@ -248,11 +275,41 @@ class BottleSpec
   def respond_to_missing?(*) = true
 end
 
+# What `build` answers in a formula's class body (`depends_on "x" if
+# build.with?("y")`): the options the config selected, as the build shim sees
+# them. An option is off unless selected, except one the formula makes
+# default-on with `without-<name>` (which a `:recommended` dependency does).
+class MetadataBuildOptions
+  SELECTED = ENV.fetch("MISE_BREW_OPTIONS", "").split.freeze
+
+  def initialize(klass) = @klass = klass
+
+  def with?(name)
+    name = name.respond_to?(:option_name) ? name.option_name : name.to_s
+    return true if include?("with-#{name}")
+    return false if @klass.declared_options.include?("with-#{name}")
+    @klass.declared_options.include?("without-#{name}") && !include?("without-#{name}")
+  end
+
+  def without?(name) = !with?(name)
+  def head? = false
+  def stable? = true
+  def bottle? = false
+  def include?(name) = SELECTED.include?(name.to_s)
+  def used_options = SELECTED.map { |name| "--#{name}" }
+  def unused_options = []
+end
+
 class Formula
   class << self
+    def build = (@build ||= MetadataBuildOptions.new(self))
+
     attr_reader :source_url, :source_using, :source_tag, :source_sha256, :explicit_version, :revision_value,
                 :runtime_dependencies, :build_dependencies, :keg_only_value,
                 :keg_only_reason_value
+
+    def declared_options = (@declared_options ||= [])
+    def option(name, *) = declared_options << name.to_s
 
     def unsupported_requirements = (@unsupported_requirements ||= [])
     attr_reader :bottle_spec
@@ -309,13 +366,21 @@ class Formula
       # because its lone key is a Symbol rather than a String.)
       return if name.is_a?(Symbol)
       kinds = Array(kind)
+      # Homebrew gives each of these an option of its own
+      short_name = name.to_s.split("/").last
+      declared_options << "with-#{short_name}" if kinds.include?(:optional)
+      declared_options << "without-#{short_name}" if kinds.include?(:recommended)
       return if kind == :test || (!kinds.empty? && kinds.all? { |value| value == :test })
+      # an optional or recommended one counts only if this build selects it
+      return if (kinds.include?(:optional) || kinds.include?(:recommended)) && !build.with?(short_name)
       target = kind == :build || kinds.include?(:build) ? @build_dependencies : @runtime_dependencies
       target << name.to_s
     end
 
-    def uses_from_macos(spec = nil, **)
-      depends_on(spec) if OS.linux?
+    # older formulae pass the bounds as a trailing positional hash
+    def uses_from_macos(spec = nil, _bounds = nil, **options)
+      return unless OS.linux?
+      depends_on(spec.nil? ? options.select { |key, _| key.is_a?(String) } : spec)
     end
 
     def stable(&block)
@@ -516,6 +581,7 @@ metadata = {
   "ruby_source_path" => ENV.fetch("MISE_BREW_SOURCE_PATH"),
   "ruby_source_checksum" => { "sha256" => ENV.fetch("MISE_BREW_SOURCE_CHECKSUM") },
   "tap_git_head" => ENV.fetch("MISE_BREW_TAP_COMMIT"),
-  "unsupported_requirements" => Formula.unsupported_requirements
+  "unsupported_requirements" => Formula.unsupported_requirements,
+  "options" => klass.declared_options
 }
 puts JSON.generate(metadata)

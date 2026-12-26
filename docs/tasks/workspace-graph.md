@@ -150,17 +150,45 @@ mise run --affected --affected-base origin/main --affected-head HEAD test
 
 使用 `--affected-committed` 可忽略工作区内容，确保每次运行可复现。head 版本不是当前检出提交时，`--affected-uncommitted` 和 `--affected-untracked` 会失败。
 
-mise 会选择：
+mise 将每个更改的文件映射到受影响项目的方式：
 
-- 拥有每个更改文件的项目（即包含该文件的最深层项目根目录）；
-- 选中配置通过 [`include`](/configuration.html#include) 包含发生变更文件的每个项目，效果与文件本就在项目中相同。因此，共用的 `toolsets/go.toml` 即使不属于任何项目，也只会选中引入它的项目。配置也适用于其目录下的嵌套项目，因此也会选中它们。如果没有任何项目包含该文件、文件被位于所有项目之外的配置（例如根 `mise.toml`）包含，或 mise 无法读取所有配置，那么项目之外的文件变更仍会选中所有项目；
-- 如果发生变更的文件不属于任何项目，或匹配 [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task)，会选中所有项目，下列文件除外；
-- 发生变更的文件匹配 [`monorepo.affected_ignore`](#affected-ignore) 时，不选中任何项目；
-- 不属于任何项目的根工作区清单发生变更时，只选中对应提供程序的项目（见[详细说明](#affected-root-manifests)）；
-- 如果变更的是 `pnpm-lock.yaml`、`uv.lock` 或 `Cargo.lock`，仅选中锁文件条目发生变化的项目；计入工作树时，会将它与合并基点比较。对于 `uv.lock` 和 `Cargo.lock`，会选中直接或通过其他软件包依赖条目新增、删除或变更的软件包的各个工作区成员。如果无法确定变更归属（锁文件解析失败、新建或删除，工作区成员新增或删除，软件包列表之外的内容发生变更，或没有成员依赖变更的软件包），则会选中该生态系统的所有项目。最后一种情况适用于不含 `[project]` 表的 uv 工作区根：uv 会将其 `[dependency-groups]` 安装到每个成员共用的环境中，因此某个软件包改变会选中所有 uv 项目。将组声明在使用它的成员中，可使变更只选中这些成员。其他锁文件按普通文件处理；
-- 直接或间接依赖于已选项目的所有项目。
+| 更改的文件 | 选中的项目 |
+| --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 项目内的文件 | 包含该文件且层级最深的项目根目录。 |
+| 匹配 [`monorepo.affected_ignore`](#affected-ignore) 的文件 | 不选中任何项目，除非该文件还匹配 `task_config.global_inputs`。 |
+| 通过 [`include`](/configuration.html#include) 引入的文件 | 配置中引入该文件的所有项目，以及嵌套在对应配置目录下的项目（因此共享的 `toolsets/go.toml` 只选中引入它的项目）。如果文件位于所有项目之外，且没有项目引入它、引入它的配置位于所有项目之外（如根目录的 `mise.toml`），或 mise 无法读取全部配置，仍会选中所有项目。 |
+| 不属于任何项目的工作区根清单 | 只选中匹配的提供程序所对应的项目（[详情](#affected-root-manifests)）。 |
+| `pnpm-lock.yaml`、`uv.lock` 或 `Cargo.lock` | 只选中锁文件条目发生变化的项目（[详情](#affected-lockfiles)）。 |
+| 位于所有项目之外的其他文件，或匹配 [`task_config.global_inputs`](/tasks/caching.html#inputs-shared-by-every-task) 的文件 | 所有项目。 |
 
-随后，mise 在这些项目中运行匹配的任务。依赖任务照常执行，因此选中的任务也可以运行未变更项目中的前置任务。
+对于每个选中的项目，mise 也会选中直接或间接依赖它的所有项目，然后在这些项目中运行匹配的任务。这些任务的依赖照常运行，因此选中的任务仍有可能在未更改的项目中运行前置任务。
+
+### 确定锁文件更改影响的项目 {#affected-lockfiles}
+
+对于 `pnpm-lock.yaml`、`uv.lock` 和 `Cargo.lock`，mise 会比较合并基线与目标修订版（或适用时的工作树）中的锁文件，仅选中受条目变动影响的项目：
+
+| 锁文件 | 归属规则 |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Cargo.lock` | 直接或间接依赖条目被添加、移除或更改的软件包的所有 Cargo 工作区成员。 |
+| `uv.lock` | 直接或间接依赖条目被添加、移除或更改的软件包的所有 uv 工作区成员。没有 `[project]` 的虚拟 uv 工作区根目录会将自身的 `[dependency-groups]` 安装到共享环境中，因此这些包发生变化时会选中所有 uv 项目。要将选择范围限定在使用某组的成员中，请在这些成员内声明该组。 |
+| `pnpm-lock.yaml` | 锁文件条目发生变化的各个 Node.js 工作区包。pnpm 11 及更高版本可将 `pnpm-lock.yaml` 写成两份 YAML 文档，第一份用于锁定 pnpm 本身和配置依赖。如果第一份文档发生变化，就会选中所有 Node.js 项目。 |
+
+如果无法将某项更改归到具体项目，mise 就会退回到选中该生态系统的所有项目。可能的情况包括锁文件无法解析、新增或删除锁文件、添加或移除工作区成员、包列表之外的字段发生变化，或更改的包没有任何工作区成员依赖。其他锁文件按普通文件处理。
+
+### 依赖或读取其他项目的任务 {#affected-task-edges}
+
+在以下情况下，无论任务属于哪个项目，只要匹配也会被选中：
+
+- 通过 `depends` 直接或间接依赖的任务受到影响。例如，`lib` 发生变化后，设置了 `depends = ["//lib:build"]` 的测试会运行
+- 更改的文件匹配其 `sources`，例如 `../api/openapi.json`。只有 Git 报告为已更改的文件才能匹配，因此要跟踪生成的文件或被忽略的文件，请在 `depends` 中列出生成它的任务。匹配 `affected_ignore` 的文件，以及 mise 已归到具体项目的锁文件和工作区根清单，不计入此项。使用了任务参数的 `sources` 条目不参与匹配。
+
+mise 不会仅为读取脚本头而获取远程任务。对匹配的远程任务，只有 TOML 定义中的 `sources` 会计入，且只有 TOML 定义中也有 `depends` 时，才会读取文件头中的 `depends`。作为依赖访问的远程任务会被获取，因此其文件头会计入。如果 `--tag` 让 mise 获取匹配任务以读取文件头标签，这些任务的文件头也会计入。
+
+如果 mise 无法解析任务的依赖，就会发出警告，也不会根据这些依赖选中该任务。
+
+这会选中该任务和依赖它的任务。项目图中不会添加新的边，因此不会选中该项目中的其他任务。
+
+既没有清单也没有 [`[monorepo.projects]`](#project-overrides) 条目的配置根目录不算项目。其中的任务会按上述规则选中，也会在某项更改选中所有项目时被选中。如果配置根目录位于 monorepo 根目录之下，其内部文件发生变化时也会选中这些任务。
 
 然后，mise 会在这些项目中运行匹配的任务。任务依赖项仍按常规执行，因此已选任务仍可能在未更改的项目中运行前置任务。
 
@@ -180,6 +208,8 @@ Affected tasks:
 ```
 
 `--affected-json` 会以对象形式输出相同的选择结果，其中包含 `base` 和 `head` 版本、受影响的 `projects`（含根目录和原因），以及匹配的 `tasks`（含项目 ID）。
+
+在受影响项目之外被选中的任务，其 `projects` 列表为空，并会列出 `reasons`（`changed-source`、`affected-dependency`、`changed-path` 或 `global-path`）。如果 mise 无法解析其依赖，`dependencies` 就是 `null`。`--affected-explain` 会在该任务下打印相同的信息。
 
 每个任务也会列出其 `dependencies`：通过 `depends` 和 `depends_post` 直接或间接运行的每个任务，以及各任务所属的项目。依赖任务可能隶属于不受影响的项目。CI 计划程序可以据此恢复任务所需的缓存，或跳过会由另一个选中任务执行的作业。使用 `--skip-deps` 时不会运行其他任务，因此该列表为空。
 
@@ -283,7 +313,7 @@ mise run //apps/web:build
 mise //...:test
 ```
 
-该任务会在软件包目录中运行 `<package manager> run <script> --`，并将任务参数传递给脚本。mise 会依次从 `pnpm-workspace.yaml`、根目录的 `packageManager` 字段和锁文件（`bun.lock` 或 `bun.lockb`、`pnpm-lock.yaml`、`yarn.lock`、`package-lock.json` 或 `npm-shrinkwrap.json`）判断包管理器；如果都没有，则回退到 npm。包管理器必须位于 `PATH` 中，例如通过 `[tools]` 提供。 [`mise tasks info`](/cli/tasks/info.html) 会将该软件包的 `package.json` 显示为任务来源。
+任务在包目录中运行 `<package manager> run <script>` 并透传任务参数。对于 npm，会在脚本名称后添加 `--`，以便向脚本传递选项。mise 依次根据 `pnpm-workspace.yaml`、根目录的 `packageManager` 字段和锁文件（`bun.lock` 或 `bun.lockb`、`pnpm-lock.yaml`、`yarn.lock`、`package-lock.json` 或 `npm-shrinkwrap.json`）选择包管理器，最后回退到 npm。包管理器必须位于 `PATH` 上，例如通过 `[tools]` 提供。[`mise tasks info`](/cli/tasks/info.html) 会将包的 `package.json` 显示为任务来源。
 
 mise 导入的是文本，因此不会将其渲染为[模板](/templates.html)。脚本正文会原样显示为任务描述。如果脚本名称、软件包路径，或适用于该脚本的 `turbo.json` 模式和依赖项包含模板语法（<span v-pre>`{{`、`{%` 或 `{#`</span>），则会跳过该脚本并发出警告，因为 mise 会渲染任务的命令、别名、源、输出和依赖项。
 
@@ -344,6 +374,32 @@ depends = ["^build"]
 现在运行 `node:@acme/web#build` 时，mise 会先在 `@acme/web` 依赖的每个项目中运行 `build`，再构建 `@acme/web`。mise 会沿整个项目关系图遍历，包括没有 `build` 任务的项目，并跳过缺少该任务的项目。对于不在项目关系图中的配置根目录，`^build` 不会执行任何操作。
 
 `^` 只能用于 `depends`。mise 会拒绝在 `depends_post` 和 `wait_for` 中使用它，因为这两个字段不表示前置依赖。上游依赖同时适用于导入任务和显式任务，并与其他 `depends` 条目共用同一调度器，支持循环检测、去重、并行执行和[缓存键](/tasks/caching.html#what-goes-into-the-cache-key)传递。
+
+## 上游源文件 {#upstream-sources}
+
+锁文件按路径记录工作区成员，不记录其内容。因此，在 `sources` 中列出 `uv.lock`、`bun.lock`、`Cargo.lock` 或其他锁文件，并不会让任务在其使用的成员代码发生变化时过期。`--affected` 会选中该任务，但随后的新鲜度检查会跳过它。在 `sources` 中为 glob 模式加上 `^` 前缀，可将其应用于所有上游项目：
+
+```toml
+[tasks.test]
+run = "uv run --frozen pytest"
+sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
+```
+
+如果项目依赖 `packages/store`，而它又依赖 `packages/model`，那么 `^src/**` 就代表 `../model/src/**` 和 `../store/src/**`。现在，任一目录中的更改都会触发测试。`mise tasks info <task>` 会显示展开后的列表。
+
+你可以选择上游项目中的哪些文件计入检查，因此其测试或 README 不一定会使依赖它的任务过期。对于布局不同的上游项目，需要另加条目，例如 `^lib/**` 或 `^pyproject.toml`。如果条目在某个项目中没有匹配项，就不会为该项目添加任何内容。
+
+`!^` 从每个上游项目中排除文件。与其他[排除项](/tasks/task-configuration.html#excluding-sources)一样，它作用于排在它之前的条目：
+
+```toml
+sources = ["src/**", "^src/**", "!^src/**/*_test.go"]
+```
+
+任务所属的项目由定义它的配置决定，与其 `dir` 指向的项目无关。请在项目自身的 `mise.toml` 中定义任务。如果在根配置中定义任务，即使设置 `dir = "packages/api"`，该任务也不会获得 `packages/api` 的上游项目。
+
+如果任务所属的项目没有上游项目，就会丢弃该任务的 `^` 条目，因此可以在任务模板或根任务默认值中为每个项目使用这些条目。如果 `sources` 最终为空，任务每次都会运行。上游项目的组成发生变化时，也会触发任务运行。
+
+`^` 可用于任务、任务模板和根任务默认值中的 `sources`，不能用于 `task_config.global_inputs` 或 `task_config.input_groups`。它要求设置 `monorepo_root = true`。
 
 ## 项目覆盖 {#project-overrides}
 

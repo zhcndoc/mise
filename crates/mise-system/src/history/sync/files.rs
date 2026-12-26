@@ -206,6 +206,18 @@ fn control_file(path: &str) -> bool {
             && (path.starts_with("config.") || path.starts_with("mise.")))
 }
 
+/// Whether `object` is a stored encrypted-file envelope rather than plaintext.
+pub(super) fn is_envelope(repo: &HistoryRepo, object: &Object) -> Result<bool> {
+    Ok(envelope(repo, object, agecrypt::MAX_ENCRYPTED_BYTES)?.is_some())
+}
+
+/// The mode an encrypted object records for its plaintext, or `None` when
+/// `object` is not an envelope. The tree entry itself is always `100644`.
+#[cfg(any(not(unix), test))]
+pub(crate) fn envelope_mode(repo: &HistoryRepo, object: &Object) -> Result<Option<String>> {
+    Ok(envelope(repo, object, agecrypt::MAX_ENCRYPTED_BYTES)?.map(|envelope| envelope.mode))
+}
+
 fn envelope(repo: &HistoryRepo, object: &Object, limit: u64) -> Result<Option<Envelope>> {
     // A gitlink names a commit in another repository, not a readable blob.
     if object.0 == "160000" {
@@ -246,7 +258,12 @@ impl std::fmt::Display for Locked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cannot unlock {}; run mise dot pull interactively with a matching age identity",
+            "cannot unlock {}: none of this machine's age identities decrypts this version. \
+             It keeps the recipients it was encrypted to, so provide a matching identity: \
+             an age key in age.txt, MISE_AGE_KEY, or a file named by the age.key_file or \
+             age.identity_files settings; or an SSH private key without a passphrase at \
+             ~/.ssh/id_ed25519, ~/.ssh/id_rsa, or a path listed in the \
+             age.ssh_identity_files setting. Run interactively if it is a hardware plugin",
             self.0
         )
     }
@@ -543,6 +560,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -657,6 +675,10 @@ mod tests {
             let encrypted =
                 encrypt(&repo, "tracked/home/secret", &object, "scheme", &recipients).unwrap();
             assert_eq!(encrypted.0, "100644");
+            assert_eq!(
+                envelope_mode(&repo, &encrypted).unwrap().as_deref(),
+                Some(mode)
+            );
             let wire = repo.cat_object(&encrypted.1).unwrap();
             assert!(!wire.windows(16).any(|w| w == b"private contents"));
             assert_eq!(

@@ -8,7 +8,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::file::{self, ExtractionFormat};
 use crate::http::HTTP;
-use crate::lockfile::{self, Lockfile, PlatformInfo};
+use crate::lockfile::{self, PlatformInfo, transaction::GuardedLockfile};
 use crate::minisign;
 use crate::platform::Platform;
 use crate::toolset::{ResolveOptions, ToolVersion};
@@ -207,8 +207,8 @@ impl ToolStub {
                 &sidecar.lockfile_path,
                 stub_path,
                 &sidecar.checked_content,
-                || {
-                    sidecar.write()?;
+                |guard| {
+                    sidecar.write(guard)?;
                     write_stub(Some(&sidecar.checked_content))
                 },
             )?,
@@ -633,7 +633,11 @@ exec "$MISE_BIN" tool-stub "$0" "$@"
         let checksum = self.checksum_algorithm.checksum(&bytes);
 
         // Detect binary path if this is an archive
-        let bin_path = if ExtractionFormat::from_file_name(&filename).is_archive() {
+        let format = ExtractionFormat::from_file_name(&filename);
+        // Stubs for macOS downloads can be generated anywhere, but only macOS
+        // can look inside a `.dmg` or `.pkg`.
+        let can_unpack = cfg!(target_os = "macos") || !format.is_macos_package();
+        let bin_path = if format.is_archive() && can_unpack {
             // Update progress message for extraction and reuse the same progress reporter
             pr.set_message(format!("extract {filename}"));
             match self
@@ -1070,20 +1074,18 @@ fn with_unchanged_stub<T>(
     lockfile: &Path,
     stub: &Path,
     checked: &str,
-    write: impl FnOnce() -> Result<T>,
+    write: impl FnOnce(&GuardedLockfile<'_>) -> Result<T>,
 ) -> Result<T> {
-    let _lock = crate::lock_file::LockFile::new(lockfile)
-        .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-        .lock()?;
+    let guard = GuardedLockfile::lock(lockfile, None)?;
     ensure_unchanged(stub, checked)?;
-    write()
+    write(&guard)
 }
 
 impl SidecarLock {
     /// Records the lock data, called through [`with_unchanged_stub`], which holds the lock.
-    fn write(&self) -> Result<()> {
+    fn write(&self, guard: &GuardedLockfile<'_>) -> Result<()> {
         let stub = &self.stub_path;
-        let mut lockfile = Lockfile::read(&self.lockfile_path)?;
+        let mut lockfile = guard.read()?;
         let tv = &self.tv;
         let short = &tv.ba().short;
         let backend_full = tv.ba().stored_full();
@@ -1106,7 +1108,7 @@ impl SidecarLock {
             lockfile.bind_request(short, &tv.request.version(), &tv.version, &options);
         }
         lockfile.add_tool_stub(&self.lockfile_path, stub)?;
-        lockfile.write(&self.lockfile_path)
+        guard.write(&lockfile)
     }
 }
 
@@ -1222,13 +1224,14 @@ mod tests {
         let stub = dir.path().join("t");
         std::fs::write(&stub, "version = \"1\"\n").unwrap();
 
-        let held = crate::lock_file::LockFile::new(&lockfile).lock().unwrap();
+        let target = crate::lockfile::transaction::write_target(&lockfile).unwrap();
+        let held = crate::lock_file::LockFile::new(&target).lock().unwrap();
         let (started, waiting) = std::sync::mpsc::channel();
         let run = {
             let (lockfile, stub) = (lockfile.clone(), stub.clone());
             std::thread::spawn(move || {
                 started.send(()).unwrap();
-                with_unchanged_stub(&lockfile, &stub, "version = \"1\"\n", || {
+                with_unchanged_stub(&lockfile, &stub, "version = \"1\"\n", |_| {
                     std::fs::write(&stub, "version = \"1\"\n# rewritten from the old text\n")?;
                     Ok(())
                 })

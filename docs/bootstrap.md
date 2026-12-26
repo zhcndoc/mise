@@ -70,6 +70,7 @@ mise bootstrap: running `bootstrap` task
 | [`[dotfile_groups]`, `[bootstrap] dotfile_groups`](/dotfiles/groups.html) | dotfiles 目录树，以及机器要应用的目录树                                                     |
 | [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)                | 在 shell 启动文件中激活 mise                                                               |
 | [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)          | 登录 shell                                                                                 |
+| [`[bootstrap.settings.host]`](/bootstrap/host.html) | 机器的主机名和时区 |
 | [`[bootstrap.settings.git]`](/bootstrap/git-config.html) | Git 全局配置中的键，例如 `user.email` 和 `safe.directory` |
 | [`[bootstrap.settings.macos]`](/bootstrap/macos-defaults.html) | macOS 的 Dock、Finder、键盘、触控板、登录项及任意 `defaults write` 域的用户偏好设置，以及 Spotlight 索引；另见[电源设置、整机偏好设置与主机检查](/bootstrap/macos-host.html) |
 | [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)                | 通过 bootstrap 设置插件应用设置，例如 Linux 桌面外观                                        |
@@ -102,37 +103,38 @@ mise bootstrap --adopt you/setup
 
 在更改任何内容之前，mise 会解析 `[bootstrap.files]` 模板和 `mode = "template"` 的 `[dotfiles]` 条目所使用的 [`[bootstrap.secrets]`](/bootstrap/secrets.html) 输入，并渲染这些模板。如果缺少某个值，运行会在首次更改之前停止。
 
-之后，`mise bootstrap` 会按顺序执行以下步骤。第二列中的部分名称可用于 `--only` 和 `--skip`；只有对应部分运行时，该部分的钩子才会运行。括号中的旧名称仍然有效，但会显示弃用警告，并将在 mise 2027.10.4 中移除。
+随后，`mise bootstrap` 按顺序执行以下步骤。第二列中的部分名称可用于 `--only` 和 `--skip`。各部分的钩子只在执行该部分时运行。括号内的旧名称仍可使用，但会打印弃用警告，计划在 mise 2027.10.4 中移除。
 
 | 步骤 | 部分（`--only`、`--skip`）          | 应用内容                                                                                                                                              | 钩子                            |
 | ---- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| 1    | `accounts`                         | [`[bootstrap.users]` 与 `[bootstrap.groups]`](/bootstrap/accounts.html)                                                                               |                                 |
-| 2    | `plugins`                          | [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html)                                                                                             |                                 |
-| 3    | `files`                            | 带有 [`phase = "pre-packages"`](/bootstrap/files.html) 的文件和目录                                                                                   |                                 |
-| 4    | `packages`                         | [`[bootstrap.apt.sources]`](/bootstrap/packages/apt.html#sources)，然后是内置包管理器的 [`[bootstrap.packages]`](/bootstrap/packages/)                 | `pre-packages`、`post-packages` |
-| 5    | `files`                            | 其余的 [`[bootstrap.files]` 和 `[bootstrap.directories]`](/bootstrap/files.html)                                                                       |                                 |
-| 6 | `ssh` | [`[bootstrap.ssh]`](/bootstrap/ssh.html) 中的授权公钥和 `~/.ssh/config` 中的 Host 条目 | |
-| 7 | `services` | [`[bootstrap.services]`](/bootstrap/services.html) 中的服务，设置了 `requires_tools = true` 的用户服务除外 | |
-| 8    | `firewall`                         | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html)                                                                                                                                        |                                 |
-| 9    | `compose`                          | [`[bootstrap.compose]`](/bootstrap/compose.html)                                                                                                                                                |                                 |
-| 10   | `repos`                            | [`[bootstrap.repos]`](/bootstrap/repos.html)                                                                                                                                                    | `pre-repos`, `post-repos`       |
-| 11   | `dotfiles`                         | [`[dotfiles]`](/dotfiles.html)                                                                                                                                                                  | `pre-dotfiles`, `post-dotfiles` |
-| 12   | `mise-shell-activate` (`shell`)    | [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)                                                                                                                                      |                                 |
-| 13   | `macos-defaults` (`defaults`)      | [`[bootstrap.settings.macos]`](/bootstrap/macos-defaults.html)                                                                                                                                  | `pre-defaults`, `post-defaults` |
-| 14   | `macos-launchd-agents` (`launchd`) | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                                                                                                                                   |                                 |
-| 15   | `macos-launchd-daemons`            | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons)                                                                                                                    |                                 |
-| 16   | `linux-systemd-units` (`systemd`)  | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                                                                                                                                    |                                 |
-| 17   | `user`                             | [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)                                                                                                                                | `pre-user`, `post-user`         |
-| 18 | `tools` | 按照 `mise install` 的行为应用 `[tools]`，再为其他账户应用 [`[bootstrap.tools]`](/bootstrap/account-tools.html) | `pre-tools`、`post-tools` |
-| 19 | `packages` | [软件包管理器插件](/bootstrap/packages/plugins.html)提供的软件包 | |
-| 20 | `settings` | 通过[初始化设置插件](/bootstrap/settings-plugins.html)应用 [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)，以及应用 [`[bootstrap.settings.git]`](/bootstrap/git-config.html) | |
-| 21 | `services` | 设置了 `requires_tools = true` 的用户服务 | |
-| 22 | `task` | [`bootstrap` 任务](#the-bootstrap-task)（如有） | |
-| 23   | `final-hook`                       |                                                                                                                                                                                                 | `final`                         |
+| 1 | `settings` | [`[bootstrap.settings.host]`](/bootstrap/host.html)：主机名和时区 | |
+| 2 | `accounts` | [`[bootstrap.users]` 和 `[bootstrap.groups]`](/bootstrap/accounts.html) | |
+| 3    | `plugins`                          | [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html)                                                                                                                                       |                                 |
+| 4 | `files` | 设置了 [`phase = "pre-packages"`](/bootstrap/files.html) 的文件和目录 | |
+| 5 | `packages` | 先处理 [`[bootstrap.apt.sources]`](/bootstrap/packages/apt.html#sources)，再处理内置包管理器提供的 [`[bootstrap.packages]`](/bootstrap/packages/) | `pre-packages`、`post-packages` |
+| 6 | `files` | 其余的 [`[bootstrap.files]` 和 `[bootstrap.directories]`](/bootstrap/files.html) | |
+| 7 | `ssh` | [`[bootstrap.ssh]`](/bootstrap/ssh.html) 授权密钥和 `~/.ssh/config` 中的 Host 条目 | |
+| 8 | `services` | [`[bootstrap.services]`](/bootstrap/services.html)，不含设置了 `requires_tools = true` 的用户服务 | |
+| 9 | `firewall` | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html) 和 [`[bootstrap.macos.firewall]`](/bootstrap/firewall.html#macos) | |
+| 10   | `compose`                          | [`[bootstrap.compose]`](/bootstrap/compose.html)                                                                                                                                                |                                 |
+| 11   | `repos`                            | [`[bootstrap.repos]`](/bootstrap/repos.html)                                                                                                                                                    | `pre-repos`, `post-repos`       |
+| 12   | `dotfiles`                         | [`[dotfiles]`](/dotfiles.html)                                                                                                                                                                  | `pre-dotfiles`, `post-dotfiles` |
+| 13   | `mise-shell-activate` (`shell`)    | [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html)                                                                                                                                      |                                 |
+| 14   | `macos-defaults` (`defaults`)      | [`[bootstrap.settings.macos]`](/bootstrap/macos-defaults.html)                                                                                                                                  | `pre-defaults`, `post-defaults` |
+| 15   | `macos-launchd-agents` (`launchd`) | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                                                                                                                                   |                                 |
+| 16   | `macos-launchd-daemons`            | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons)                                                                                                                    |                                 |
+| 17   | `linux-systemd-units` (`systemd`)  | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                                                                                                                                    |                                 |
+| 18   | `user`                             | [`[bootstrap.user]`](/bootstrap/shell.html#set-your-login-shell)                                                                                                                                | `pre-user`, `post-user`         |
+| 19 | `tools` | 像 `mise install` 一样处理 `[tools]`，再为其他账户处理 [`[bootstrap.tools]`](/bootstrap/account-tools.html) | `pre-tools`、`post-tools` |
+| 20 | `packages` | 来自[包管理器插件](/bootstrap/packages/plugins.html)的软件包 | |
+| 21 | `settings` | 通过[初始化设置插件](/bootstrap/settings-plugins.html)处理的 [`[bootstrap.settings]`](/bootstrap/settings-plugins.html)，以及 [`[bootstrap.settings.git]`](/bootstrap/git-config.html) | |
+| 22 | `services` | 设置了 `requires_tools = true` 的用户服务 | |
+| 23 | `task` | [`bootstrap` 任务](#the-bootstrap-task)（如果存在） | |
+| 24   | `final-hook`                       |                                                                                                                                                                                                 | `final`                         |
 
-在第 4 步中，mise 添加 apt 软件源前会先运行 `pre-packages` 钩子。
+在第 5 步中，`pre-packages` 钩子会在 mise 添加 apt 源之前运行。
 
-`post-packages` 钩子紧接在第 4 步之后运行。如果 `[bootstrap.packages]` 中有软件包来自软件包管理器插件，则在第 19 步安装完这些软件包后运行。即使指定了 `--skip tools`，第 21 步也会运行。
+`post-packages` 钩子通常在第 5 步之后立即运行。如果 `[bootstrap.packages]` 中有来自包管理器插件的软件包，该钩子则会等到第 20 步安装完这些包后再运行。即使指定 `--skip tools`，第 22 步也会执行。
 
 ### 重复运行与失败处理 {#reruns-and-failures}
 
@@ -161,7 +163,7 @@ mise bootstrap --skip tools,task
 | `--update`         | 快进更新[全局配置检出目录](/bootstrap/from-repository.html)，刷新软件包元数据，并更新[声明的仓库](/bootstrap/repos.html) |
 | `--upgrade` | 在软件包固定版本和工具版本范围内升级已安装的包和工具，效果与 `mise bootstrap packages upgrade` 及 `mise upgrade` 一致 |
 | `--self-update` | 先运行 `mise self-update`，再用新版本进行初始化。若更新失败，则跳过整个应用过程 |
-| `--force-dotfiles` | 替换与整文件 `[dotfiles]` 条目冲突的现有文件，而不是停止执行                                                                                                   |
+| `--force-dotfiles` | 替换与 `[dotfiles]` 整文件条目冲突的现有文件，并保留[备份](/dotfiles/managed.html#backups) |
 | `--prune-dotfiles` | 移除由 dotfile 组部署、且当前没有活动条目继续部署的文件，类似于 `mise dot apply --prune`                                                                          |
 | `--skip-dirty`     | 跳过存在本地更改的 `[bootstrap.repos]` 检出目录，而不是报错                                                                                                      |
 | `--prompt-secrets` | 提示输入环境中缺少的[密钥输入](/bootstrap/secrets.html)                                                                                                         |
@@ -170,6 +172,39 @@ mise bootstrap --skip tools,task
 | `-y`, `--yes`      | 无需确认提示，直接应用配置                                                                                                                                      |
 
 `--update` 如何刷新软件包元数据取决于包管理器，部分包管理器无需刷新。详见[应用或记录软件包](/bootstrap/packages/#apply-or-record-packages)。`--upgrade` 的范围不包括 mise 本身、代码仓库或容器镜像，也不会重启服务。`--dry-run` 会跳过 `--self-update`。
+
+## 跳过继承的条目 {#skip}
+
+设置 `skip = true` 可忽略低优先级配置声明的某个条目，例如多台机器共享 `~/.config/mise/config.toml`，但其中一台只需应用部分配置时。在 `~/.config/mise/config.local.toml` 中写入：
+
+```toml
+[bootstrap.packages]
+"apt:docker.io" = { skip = true }
+
+[bootstrap.files."/etc/nginx/nginx.conf"]
+skip = true
+
+[bootstrap.services.nginx]
+skip = true
+```
+
+mise 随后不会对该条目指定的对象执行任何操作，既不安装、创建或更改，也不启动、停止或删除。状态和计划输出也会省略该条目。相比之下，`state = "absent"` 会移除对象。mise 之前配置好的内容会保持原样，`mise bootstrap packages prune` 也会保留跳过的软件包。显式指定被跳过的软件包时，例如执行 `mise bootstrap packages apply apt:docker.io`，仍会安装它。
+
+`skip` 适用于以下表，无须指定条目中的其他键：
+
+- `[bootstrap.packages]`
+- `[bootstrap.files]` 和 `[bootstrap.directories]`
+- `[bootstrap.repos]`
+- `[bootstrap.services]`
+- `[bootstrap.compose]`
+- `[bootstrap.linux.systemd.units]`
+- `[bootstrap.macos.launchd.agents]` 和 `[bootstrap.macos.launchd.daemons]`
+
+对已跳过条目的引用会被忽略，不会导致应用失败。文件或目录不会通过 `notify` 通知已跳过的服务，Compose 项目也不会等待 `depends_on` 中已跳过的条目。跳过某个条目不会自动跳过依赖它的条目，因此也要一并跳过后者。
+
+被跳过的 systemd 单元或 LaunchAgent 仍会占用原有名称。用户作用域的 `[bootstrap.services]` 仍不能声明同名条目，以免覆盖已安装的内容。
+
+对于软件包，请使用与继承条目相同的键。带前缀的键（如 `"apt:jq"`）也会跳过原本要通过 `apt` 安装的不带前缀的 `jq` 条目。跳过条目会保留它所替换的低优先级条目的 `names`。如果直接替换某个包的唯一声明，请在跳过条目中保留其 `names`，以便清理时仍能识别应保留的包。对于文件、目录和软件包，如果跳过条目指定了 `os`（软件包还可指定 `env`），则仅在选择器匹配时生效。在命令行中指定软件包时，例如执行 `mise bootstrap packages apply apt:jq`，仍会安装它。
 
 ## Preview and inspect {#previewing-changes}
 
@@ -230,14 +265,16 @@ mise bootstrap status --last-applied --json
 2h ago (2026-11-28T21:03:00Z) by me@laptop with mise 2026.11.5, env mac-ci, commit bfb7b1f: 3 changed, 41 unchanged
 ```
 
-记录包含 mise 版本、时间、应用变更的用户、选定的配置环境、运行结束时配置文件的哈希（包括 dotfiles 步骤写入的文件）、`--only` 或 `--skip` 指定的部分，以及运行前计划中各类资源的数量（已变更、未变更和未知）。生成计划需要渲染模板，因此如果跳过了 `files`、配置文件调用了 `exec()`，或某个 `[bootstrap.files]` 条目是模板，记录中就没有资源数量：模板执行的命令不能运行第二次。远程运行还会记录源 Git 提交、本地检出是否有未提交改动，以及发起运行的 `user@host`。记录中没有密钥或文件内容。试运行、运行失败或用户拒绝确认时都不会写入记录。
+记录中包含 mise 版本、时间、执行应用操作的用户、所选配置环境、运行结束时配置文件的哈希值（含点文件步骤写入的文件）、`--only` 或 `--skip` 指定的部分，以及运行前生成的计划中各类资源的数量（有变化、无变化和未知）。远程运行还会记录源仓库的 Git 提交、本地检出目录是否有未提交的更改，以及发起运行的 `user@host`。
+
+生成该计划会渲染模板，为避免重复执行模板中的命令，如果跳过了 `files`、配置文件调用了 `exec()`，或 `[bootstrap.files]` 中的条目是模板，本次运行就不会统计资源数量。记录中绝不包含密钥或文件内容。试运行、运行失败或用户拒绝确认时，不会写入记录。
 
 mise 会在无需询问密码时将记录写入 root 所有的文件，也就是以 root 身份运行或可以使用 `sudo -n` 时（例如本次运行刚使用过 sudo）：
 
 | 平台 | 位置 |
 | -------- | ------------------------------------------- |
-| macOS | `/var/db/mise/bootstrap/last-applied.json` |
-| Linux | `/var/lib/mise/bootstrap/last-applied.json` |
+| macOS    | `/var/db/mise/bootstrap/last-applied.json`  |
+| Linux    | `/var/lib/mise/bootstrap/last-applied.json` |
 
 其余情况下，记录会写入 `$MISE_STATE_DIR/bootstrap/last-applied.json`，通常是 `~/.local/state/mise/bootstrap/last-applied.json`。读取时会显示两者中较新的记录。
 
@@ -294,16 +331,9 @@ fi
 
 hook 会在 `mise bootstrap` 期间运行。`pre-dotfiles` 和 `post-dotfiles` hook 也会在 [`mise dot apply`](/cli/dotfiles/apply.html) 前后运行。其他分区子命令（例如 `mise bootstrap repos apply`）不会运行 hook；`--no-hooks`、`MISE_NO_HOOKS=1` 和[安全模式](/security.html#safe-mode)会跳过所有 hook。
 
-Each command runs with the shell from
-[`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)
-(or
-[`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)),
-as inline tasks do. A failing hook stops the run, and a dry run prints each
-command instead of running it. A dry run never calls `exec()`, so it prints a
-hook whose template calls `exec()`, or reads a var computed with it, as written,
-with a note that gives the render error. Hooks run in mise's own environment, not a task
-environment, so a command that needs tools from `[tools]` should go through
-`mise exec --`, as above, or move to the [`bootstrap` task](#the-bootstrap-task).
+与内联任务一样，每条命令都使用 [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args)（或 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)）指定的 Shell 执行。钩子失败会中止运行。试运行只打印各条命令，不会执行。试运行从不调用 `exec()`，所以如果钩子的模板调用了 `exec()` 或读取了用它计算的变量，就会按原样打印钩子，并附上渲染错误。
+
+钩子在 mise 自身的环境中运行，因此需要使用 `[tools]` 中工具的命令应像上例那样通过 `mise exec --` 执行，或移到 [`bootstrap` 任务](#the-bootstrap-task)中。同理，钩子中不会设置 `[env]` 的值。钩子启动的 `mise` 会使用通过 `-E` 或 `MISE_ENV` 选择的环境，钩子中的 `MISE_ENV` 列出当前启用的环境。
 
 Hook commands are [Tera templates](/templates.html) rendered with the declaring
 config's context, such as <code v-pre>{{ config_root }}</code>,
@@ -331,7 +361,9 @@ run = [
 
 每次运行 `mise bootstrap` 都会执行此任务，因此请为只应执行一次的步骤添加判断条件。对于共享[setup 仓库](/bootstrap/setup.html)的机器，接管配置时会在文件还原后运行一次任务。通过 `mise dot pull` 或监视器还原的共享更改不会触发任务；请运行 `mise bootstrap` 以应用更改并运行任务。使用 `--skip task` 可跳过任务。
 
-只包含 `[tasks]` 的项目文件无需授予信任即可加载，其中的同名任务可以覆盖你自己的任务。因此，只有当 `bootstrap` 及其调用的全部任务（通过 `depends` 或 `run` 引用）都来自全局配置或受信任的项目时，mise 才会运行它。其他项目任务无需满足这一条件。mise 根据找到任务文件的位置判断归属。即使项目中的任务文件是指向 `~/.config/mise/tasks` 的符号链接，它仍属于该项目。如果这一检查失败，mise 会停止并报告不受信任的文件。可以信任该项目，改在其他目录运行 `mise bootstrap`，或传入 `--skip task`。
+只含 `[tasks]` 的项目文件无须信任即可加载，其中的任务可能替换你的同名任务。因此，只有当 `bootstrap` 任务及其直接或间接调用的所有任务（包括 `depends` 和 `run` 条目指定的任务）都来自全局配置或可信项目时，mise 才会运行它。项目中的其他任务不受影响。
+
+任务文件的归属取决于 mise 发现它的位置。项目中的文件即使是指向 `~/.config/mise/tasks` 的符号链接，也属于项目任务。如果任务或其依赖项不受信任，运行会在此步骤停止，并报错指出不受信任的文件。请信任该项目、从其他目录运行 `mise bootstrap`，或传入 `--skip task`。
 
 <a id="templates"></a>
 
@@ -346,13 +378,16 @@ run = [
 | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) | 守护进程中的每个字符串值 |
 | [`[bootstrap.compose]`](/bootstrap/compose.html)              | Compose 项目中的文本值和列表值；不包括 `state` 等字段                  |
 | [`[bootstrap.hooks]`](#hooks)                                 | 钩子命令                                                              |
+| [`[bootstrap.settings.host]`](/bootstrap/host.html) | 主机名和时区 |
 | [`[bootstrap.files]`](/bootstrap/files.html)                  | 文件内容，仅当 `template = true` 时                                   |
 | [`[dotfiles]`](/dotfiles.html)                                | 文件内容，仅当 `mode = "template"` 或 `template = "tera"` 时         |
 | [`[bootstrap.repeat]`](/bootstrap/repeat.html) | 每个键和字符串均可使用 `repeat.item`；文件内容的规则同上 |
 
 其他内容（包括配置部分的键、软件包规格、仓库路径和 macOS 默认设置）都会按原样使用。
 
-渲染使用声明条目的配置文件所提供的模板上下文，所以 <code v-pre>{{ config_root }}</code> 不受运行 `mise bootstrap` 的目录影响。对于单元、代理、Compose 项目和钩子，它指配置根目录。项目配置使用项目目录，全局配置使用 `MISE_GLOBAL_CONFIG_ROOT`（默认为 `$HOME`）。在 `[bootstrap.files]` 的内容模板中，它指包含该声明的文件所在的目录。详见[将内容渲染为模板](/bootstrap/files.html#render-content-as-a-template)。受管理文件的内容模板也可使用 <code v-pre>{{ target }}</code>。所有 bootstrap 模板都可通过 <code v-pre>{{ bootstrap.host }}</code> 访问正在初始化的机器，包括[远程主机](/bootstrap/remote.html#per-host-values)的清单值和 `vars`。`[bootstrap.files]` 模板及设有 `mode = "template"` 的 `[dotfiles]` 条目可以调用 <code v-pre>{{ secret(name="...") }}</code>。设有 `template = "tera"` 的代码块、单行和合并编辑不支持这一调用。
+渲染使用声明该条目的配置文件的模板上下文，因此 <code v-pre>{{ config_root }}</code> 不受运行 `mise bootstrap` 的位置影响。对于单元、代理、Compose 项目和钩子，它是配置根目录，即项目目录，全局配置则使用 `MISE_GLOBAL_CONFIG_ROOT`（默认为 `$HOME`）。对于 `[bootstrap.files]` 内容模板，它是声明该条目的文件所在的目录，详见[将内容渲染为模板](/bootstrap/files.html#render-content-as-a-template)。
+
+托管文件的内容模板还可使用 <code v-pre>{{ target }}</code>。所有初始化模板都可使用 <code v-pre>{{ bootstrap.host }}</code>，它表示正在配置的机器，包含[远程主机](/bootstrap/remote.html#per-host-values)的清单值和 `vars`。`[bootstrap.files]` 模板和设置了 `mode = "template"` 的 `[dotfiles]` 条目可以调用 <code v-pre>{{ secret(name="...") }}</code>，设置了 `template = "tera"` 的块编辑、行编辑和合并编辑则不能调用。
 
 不包含模板语法的值会跳过渲染器，因此单元、代理或 Compose 项目中的字面值 `%h`、`%i` 或 `$HOME` 会原样保留在生成文件中。各部分文档中说明的 `~` 展开仍会在之后进行。
 

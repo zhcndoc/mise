@@ -9,8 +9,9 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use mise_config::daemons::{
     DaemonCommandDecl, DaemonCommandNamedPortAuto, DaemonContainerDecl, DaemonContainerPortTable,
-    DaemonContainerRuntime, DaemonNamedPortAuto, DaemonPortAuto, DaemonPresetDecl,
-    DaemonProjectDecl, DaemonProviderDecl, DaemonProviderRefDecl, DaemonProxyTls, DaemonTaskDecl,
+    DaemonContainerRuntime, DaemonExtendsDecl, DaemonNamedPortAuto, DaemonPortAuto,
+    DaemonPresetDecl, DaemonProjectDecl, DaemonProviderDecl, DaemonProviderNamedPortAuto,
+    DaemonProviderPortAuto, DaemonProviderRefDecl, DaemonProxyTls, DaemonTaskDecl,
 };
 use mise_config::de::struct_fields;
 use mise_config::schema::{property_enum, type_enum};
@@ -20,7 +21,8 @@ use crate::host::{ConfigFileView, ConfigMap};
 use crate::{Daemon, container, presets, providers, urls};
 
 /// The non-test source of every module that reads a daemon declaration.
-const SOURCES: [&str; 6] = [
+const SOURCES: [&str; 7] = [
+    include_str!("templates.rs"),
     include_str!("lib.rs"),
     include_str!("container.rs"),
     include_str!("ports.rs"),
@@ -55,6 +57,7 @@ fn declared_keys() -> BTreeSet<&'static str> {
     keys.extend(fields::<DaemonProjectDecl>());
     keys.extend(fields::<DaemonProviderRefDecl>());
     keys.extend(fields::<DaemonProviderDecl>());
+    keys.extend(fields::<DaemonExtendsDecl>());
     keys
 }
 
@@ -64,6 +67,8 @@ fn port_table_keys() -> BTreeSet<&'static str> {
     keys.extend(fields::<DaemonNamedPortAuto>());
     keys.extend(fields::<DaemonCommandNamedPortAuto>());
     keys.extend(fields::<DaemonContainerPortTable>());
+    keys.extend(fields::<DaemonProviderPortAuto>());
+    keys.extend(fields::<DaemonProviderNamedPortAuto>());
     keys
 }
 
@@ -102,8 +107,10 @@ fn sample(form: &str, key: &str) -> toml::Value {
         (_, "container_port") => "v = 6379",
         (_, "data_dir") => "v = 'data'",
         (_, "data_mount") => "v = '/data'",
+        (_, "extends") => "v = 'base'",
         (_, "image") => "v = 'redis:8'",
         (_, "init") => "v = ['mise run migrate']",
+        (_, "main_checkout") => "v = true",
         (_, "mise") => "v = false",
         (_, "name") => "v = 'db'",
         (_, "options") => "v = { database = 'app' }",

@@ -1,9 +1,13 @@
 ---
-description: "[实验性] 编写 Lua 插件来应用 bootstrap 设置，例如 Linux 桌面的外观设置。"
+description: "编写实验性的 Lua 插件，读写 mise.toml 中的初始化设置，例如桌面或应用偏好设置。"
 socialDescription: "Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop."
 ---
 
 # 编写设置插件 <Badge type="warning" text="实验性" /> {#writing-settings-plugins}
+
+::: warning 实验性功能
+设置插件是实验性功能。用户必须设置 [`experimental = true`](/configuration/settings.html#experimental) 或 `MISE_EXPERIMENTAL=1` 才能运行它们。内置的 `git`、`host` 和 `macos` 配置节不需要 `experimental`。
+:::
 
 设置插件根据 `[bootstrap.settings.<plugin>]` 配置节应用某个程序或桌面的设置，例如 Linux 发行版的外观设置。插件会报告当前值，并写入有变更的值。mise 负责将它们与配置比较并确定要写入的内容。用户可按 bootstrap 的[设置插件](/bootstrap/settings-plugins.html)指南配置插件。
 
@@ -42,6 +46,22 @@ mise bootstrap settings apply desk
 mise bootstrap settings status --missing desk
 ```
 
+## metadata.lua {#metadata-lua}
+
+`metadata.lua` 位于插件根目录，定义 `PLUGIN` 表。`name` 和 `version` 为必填项，其余元数据字段均可选：
+
+```lua [metadata.lua]
+PLUGIN = {
+  name = "desk",
+  version = "0.1.0",
+  description = "Manage desktop appearance settings",
+  homepage = "https://github.com/your-org/mise-desk",
+  license = "MIT",
+}
+```
+
+请让 `metadata.lua` 只包含静态赋值，因为 mise 每次加载插件时都会执行它。
+
 ## mise.plugin.toml {#mise-plugin-toml}
 
 `mise.plugin.toml` 可省略。它的 `[bootstrap-settings]` 表声明插件的需求，插件类型由钩子决定。除 `supports_version_pins` 外，该表接受与 [`[package-manager]`](/package-plugin-development.html#mise-plugin-toml) 相同的键：
@@ -52,6 +72,8 @@ requires = ["hyprctl"]  # programs the hooks run
 os = ["linux"]          # platforms the plugin runs on
 ```
 
+这些钩子与包管理器钩子使用[相同的环境](/package-plugin-development.html#hook-environment)，包括 mise 加载的配置中的 `[env]` 值。
+
 ## 键 {#keys}
 
 mise 会将配置部分展开为点分隔的键。`[bootstrap.settings.desk.appearance]` 中的 `blur = true` 会变成值为 `true` 的 `appearance.blur` 键。列表仍作为一个整体值处理。
@@ -61,8 +83,40 @@ mise 会将配置部分展开为点分隔的键。`[bootstrap.settings.desk.appe
 `ctx.keys` 包含 mise 要查询的键：通常是所有已声明的键；写入后则只包含刚刚写入的键。请在 `values` 中返回你能够识别的 `ctx.keys` 中每个键的当前值。未设置的键不要返回。
 
 ```lua [hooks/settings_read.lua]
+local cmd = require("cmd")
+local json = require("json")
+local NULL = json.decode("null")
+
+local KEYS = {
+  ["appearance.blur"] = { option = "decoration:blur:enabled", as_bool = true },
+  ["appearance.blur_strength"] = { option = "decoration:blur:size" },
+}
+
 function PLUGIN:SettingsRead(ctx)
-  return { values = { ["appearance.blur"] = false, ["appearance.blur_strength"] = 2 } }
+  local values = {}
+  for _, key in ipairs(ctx.keys) do
+    local spec = KEYS[key]
+    if spec then
+      local out = cmd.exec('hyprctl -j getoption "$OPT"', {
+        env = { OPT = spec.option },
+      })
+      local decoded = json.decode(out)
+      local raw = decoded.bool
+      if raw == nil or raw == NULL then
+        raw = decoded.int
+      end
+      if raw ~= nil and raw ~= NULL then
+        if type(raw) == "boolean" then
+          values[key] = raw
+        elseif spec.as_bool then
+          values[key] = raw ~= 0
+        else
+          values[key] = raw
+        end
+      end
+    end
+  end
+  return { values = values }
 end
 ```
 
@@ -70,18 +124,63 @@ mise 会在检查状态、试运行以及每次写入前后调用此钩子。请
 
 ## SettingsWrite {#settingswrite}
 
-`ctx.changes` 只包含值不一致的键；每个键都是一个含有 `key`、`from`（未设置时为 `nil`）和 `to` 的表。请逐项写入。可以不返回内容，也可以返回 `follow_up`，其中列出需要用户执行、变更才会生效的步骤：
+`ctx.changes` 只包含值不同的键，每个键对应一张表，含 `key`、`from`（未设置时为 `nil`）和 `to`。请逐项写入，不要重置无关的键。可以不返回任何内容，也可以返回 `follow_up`，列出用户为使更改显现而必须执行的步骤。本例使用 `hyprctl keyword`，适用于 Hyprland 旧式的 `hyprland.conf` 配置：
 
 ```lua [hooks/settings_write.lua]
+local cmd = require("cmd")
+
+local FOLLOW_UP = "add the values to hyprland.conf to persist across restarts"
+local KEYS = {
+  ["appearance.blur"] = {
+    option = "decoration:blur:enabled",
+    format = function(v)
+      if type(v) ~= "boolean" then
+        error("appearance.blur must be a boolean")
+      end
+      return v and "true" or "false"
+    end,
+  },
+  ["appearance.blur_strength"] = {
+    option = "decoration:blur:size",
+    format = function(v)
+      if type(v) ~= "number" or math.abs(v) == math.huge or math.floor(v) ~= v then
+        error("appearance.blur_strength must be an integer")
+      end
+      return string.format("%d", v)
+    end,
+  },
+}
+
 function PLUGIN:SettingsWrite(ctx)
+  -- Validate every change before mutating any setting.
+  local pending = {}
   for _, change in ipairs(ctx.changes) do
-    -- write change.to for change.key
+    local spec = KEYS[change.key]
+    if not spec then
+      error("unknown setting: " .. change.key)
+    end
+    table.insert(pending, { option = spec.option, value = spec.format(change.to) })
   end
-  return { follow_up = { "log out and back in to apply the new theme" } }
+
+  local wrote = false
+  for _, item in ipairs(pending) do
+    local ok, err = pcall(cmd.exec, 'hyprctl keyword "$OPT" "$VAL"', {
+      env = { OPT = item.option, VAL = item.value },
+    })
+    if not ok then
+      if wrote then
+        error(tostring(err) .. " (earlier changes applied; " .. FOLLOW_UP .. ")")
+      end
+      error(err)
+    end
+    wrote = true
+  end
+
+  return { follow_up = { FOLLOW_UP } }
 end
 ```
 
-运行 `SettingsWrite` 后，mise 会再次调用 `SettingsRead`；如果某个键仍不一致，就会报错并列出 `follow_up` 步骤。mise 按值比较数字，因此 `4` 和 `4.0` 相同；其他值必须类型相同，因此 `4` 与 `"4"` 不同。Lua 只能精确保存不超过 2^53 的整数，所以 mise 拒绝写入更大的整数。
+执行 `SettingsWrite` 后，mise 会再次调用 `SettingsRead`。如果仍有键的值不同，就会报错并在错误信息中列出 `follow_up` 步骤。mise 按数值比较数字，因此 `4` 和 `4.0` 匹配。其他值的类型必须相同，所以 `4` 和 `"4"` 不匹配。Lua 5.1 将数字存储为 64 位浮点数，只能精确表示不超过 2^53 的整数，因此 mise 会拒绝写入更大的整数。建议使用针对具体键的命令。解码并重写整个配置文件可能导致丢失文件权限、并发运行时产生竞态，或使其他大于 2^53 的整数被舍入。
 
 ## 规则 {#rules}
 
@@ -90,6 +189,17 @@ end
 - 请在 `requires` 中列出钩子会运行的所有程序。
 
 这些钩子可以使用 [Plugin Lua 参考](/plugin-lua-modules.html)中的 `cmd`、`json`、`file` 等模块。
+
+## 故障排查 {#troubleshooting}
+
+| 现象 | 原因和解决方法 |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plugin <name> is not a bootstrap settings plugin` | 目录必须包含 `metadata.lua`、`hooks/settings_read.lua` 和 `hooks/settings_write.lua`，且不能包含 `hooks/backend_install.lua`。 |
+| 命令拒绝运行设置插件的配置节 | 请设置 [`experimental = true`](/configuration/settings.html#experimental) 或 `MISE_EXPERIMENTAL=1`。 |
+| `<plugin>: <key> is <actual> after writing <declared>` | 写入后 `SettingsRead` 返回了不同的值或类型（例如返回 `"4"` 而非 `4`）。请确认两个钩子读写的是同一底层存储，并且保留了 TOML 类型。 |
+| `<plugin> needs '<binary>', which was not found` | `requires` 列出的某个程序在 `PATH` 和全局 `[tools]` 中均不存在。请在主机上安装它，或将其添加到全局 `[tools]`。 |
+| 在运行 `SettingsWrite` 前整数值被拒绝 | Lua 5.1 使用 64 位浮点数表示数字，超过 2^53 时会丢失精度。请将更大的整数保存为字符串。 |
+| 钩子失败且错误信息不明确 | 运行 `MISE_DEBUG=1 mise bootstrap settings status <plugin>` 或 `MISE_DEBUG=1 mise bootstrap settings apply --dry-run <plugin>` 检查 Lua 堆栈跟踪和命令输出。 |
 
 ## 随发行版分发 {#system-plugins}
 

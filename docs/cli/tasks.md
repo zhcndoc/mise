@@ -3,7 +3,7 @@ description: "管理任务"
 ---
 
 <!-- 由 usage-cli 根据 usage 规范生成 -->
-# `mise 任务`
+# `mise tasks`
 
 - **用法：** `mise tasks [FLAGS] [TASK] [SUBCOMMAND]`
 - **别名：** `t`、`task`
@@ -18,7 +18,6 @@ With no subcommand, lists tasks like `mise tasks ls` and accepts the same flags.
 - **`[TASK]`** — Task to show, as `mise tasks info` does
 
 ## Flags
-- **`--tag <TAG>`** — 仅显示带有此标签的任务；可重复指定多个标签
 - **`-g --global`** — Only show global tasks
 - **`-J --json`** — Output in JSON format
 - **`-l --local`** — Deprecated alias for --no-global
@@ -31,6 +30,7 @@ With no subcommand, lists tasks like `mise tasks ls` and accepts the same flags.
 - **`-a --all`** — Include tasks from every project in the monorepo, not only the current directory's hierarchy
 - **`--hidden`** — Show hidden tasks
 - **`--name-only`** — Print only task names, one per line (for fzf and similar tools)
+- **`--tag <TAG>`** — 仅显示带有此标签的任务；可重复指定多个标签
 - **`--no-header`** — Do not print the table header
 - **`--sort <COLUMN>`** — Column to sort by (default: name)
 
@@ -68,8 +68,9 @@ mise tasks --hidden --sort source
 - [`mise tasks graph [FLAGS]`](/cli/tasks/graph.html)
 - [`mise tasks history [-s --summary] [-J --json] [TASK]`](/cli/tasks/history.html)
 - [`mise tasks info [-J --json] <TASK>`](/cli/tasks/info.html)
-- [`mise tasks ls [FLAGS]`](/cli/tasks/ls.html)
 - [`mise tasks log [--path] <TASK>`](/cli/tasks/log.html)
+- [`mise tasks ls [FLAGS]`](/cli/tasks/ls.html)
+- [`mise tasks plan [-J --json] <TASK> [ARGS]…`](/cli/tasks/plan.html)
 - [`mise tasks rm [FLAGS] <TASKS>…`](/cli/tasks/rm.html)
 - [`mise tasks set [FLAGS] <TASK> [-- RUN]…`](/cli/tasks/set.html)
 - [`mise tasks validate [--errors-only] [--json] [TASKS]…`](/cli/tasks/validate.html)

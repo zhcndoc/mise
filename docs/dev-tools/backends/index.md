@@ -63,6 +63,7 @@ mise exec -- rg --version
 | [dotnet](/dev-tools/backends/dotnet.html)                                                                                         | NuGet 上的 .NET 工具                          | `dotnet:GitVersion.Tool`           | .NET SDK 和工具的运行时                            |
 | [spm](/dev-tools/backends/spm.html)                                                                                               | Swift 包中的可执行文件                         | `spm:nicklockwood/SwiftFormat`     | Swift                                            |
 | [conda](/dev-tools/backends/conda.html)                                                                                           | Conda 包及其依赖                              | `conda:ffmpeg`                     | 无其他依赖                                        |
+| [nix](/dev-tools/backends/nix.html)（实验性） | 通过 jdix 安装 nixpkgs 软件包和使用本地 flake | `nix:jq` | `experimental = true`，Linux x64 或 macOS arm64 |
 | [spinel](/dev-tools/backends/spinel.html)（实验性）                                                                               | 编译为原生可执行文件的 Ruby 程序                | `spinel:tobi/try`                  | `experimental = true`、Spinel、Git、C 编译器      |
 | [vfox](/dev-tools/backends/vfox.html)                                                                                             | 由 Lua 插件安装的工具                           | `vfox:version-fox/vfox-cmake`      | 信任插件代码                                      |
 | [asdf](/dev-tools/backends/asdf.html)（旧版）                                                                                    | 由 shell 脚本插件安装的工具                     | `asdf:MetricMike/asdf-awscli`      | Bash 和 Unix 工具；Windows 不支持                  |
@@ -151,7 +152,7 @@ disable_backends = ["asdf", "vfox"]
 
 运行 `mise settings disable_backends=asdf,vfox` 也会将相同设置写入全局配置。该命令会替换整个列表，因此要列出所有想禁用的后端。
 
-之后解析简称时会跳过注册表中的这些后端；安装 `asdf:owner/asdf-tool` 这样的显式标识符则会失败。已安装的版本会保留在磁盘上，重新启用后端即可继续使用。无论此设置如何，mise 在 Windows 上都不会使用 asdf 后端。
+此后，简写名称会跳过注册表列表中的这些后端，使用 `asdf:owner/asdf-tool` 等显式标识符安装则会失败。已安装的版本会留在磁盘上并保留垫片，重新启用后端即可继续使用。为列出这些垫片对应的可执行文件，reshim 仍会运行已安装的或通过 `path:` 指定的 asdf 或 vfox 插件工具的 `list-bin-paths` 脚本或钩子。无论如何设置，mise 都不会在 Windows 上使用 asdf 后端。
 
 ### 仅允许指定的后端 {#enable-backends}
 

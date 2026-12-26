@@ -26,6 +26,12 @@ pub(crate) fn completion_request(argv: &[OsString]) -> Option<String> {
     }
 
     let mut spec = super::usage::completion_spec();
+    // Before any `:::` restart, which drops the flags the scope is read from.
+    let typed_words = request
+        .split
+        .words
+        .get(1..request.split.cword)
+        .unwrap_or(&[]);
     let restarted = restart_after_task_separator(&spec, &request);
     let request = restarted.as_ref().unwrap_or(&request);
     // A cursor past the last word is on an empty one.
@@ -40,7 +46,9 @@ pub(crate) fn completion_request(argv: &[OsString]) -> Option<String> {
     if let Some(exe) = &exe {
         run_mise_by_path(&mut spec, exe);
     }
-    tell_task_mounts_the_word(&mut spec.cmd, word, exe.as_deref().unwrap_or("mise"));
+    let program = exe.as_deref().unwrap_or("mise");
+    let scope = task_scope_flag(&spec, typed_words);
+    tell_task_mounts_the_word(&mut spec.cmd, word, scope, program);
     complete_spec(&spec, request).ok().or_else(compiled)
 }
 
@@ -132,15 +140,26 @@ fn windows_exe_word(exe: &str) -> Option<String> {
 /// A mount's command is fixed text, so without this `mise tasks --usage` cannot tell `mise run
 /// <TAB>` from `mise run //<TAB>` and offers every spelling of every task. With the word it
 /// offers the one that fits, and keeps the others as hidden aliases.
-fn tell_task_mounts_the_word(cmd: &mut usage::SpecCommand, word: &str, program: &str) {
+///
+/// `scope` is the `--global` or `--no-global` of the typed line, which the mount would
+/// otherwise not see.
+fn tell_task_mounts_the_word(
+    cmd: &mut usage::SpecCommand,
+    word: &str,
+    scope: Option<&str>,
+    program: &str,
+) {
     let task_mount = format!("{program} tasks --usage");
     for mount in &mut cmd.mounts {
         if mount.run == task_mount {
             mount.run = format!("{task_mount} --complete-word={}", shell_words::quote(word));
+            if let Some(scope) = scope {
+                mount.run = format!("{} {scope}", mount.run);
+            }
         }
     }
     for sub in cmd.subcommands.values_mut() {
-        tell_task_mounts_the_word(sub, word, program);
+        tell_task_mounts_the_word(sub, word, scope, program);
     }
 }
 
@@ -369,56 +388,112 @@ fn restart_after_task_separator(
     Some(restarted)
 }
 
+/// Whether `word` is one of `flags` whose value is the next word.
+fn takes_value(flags: &[&usage::SpecFlag], word: &str) -> bool {
+    if word.contains('=') {
+        return false;
+    }
+    if let Some(long) = word.strip_prefix("--") {
+        return flags
+            .iter()
+            .any(|f| f.arg.is_some() && f.long.iter().any(|l| l == long));
+    }
+    // A short cluster takes a value only when its first value-taking flag ends the word.
+    let Some(cluster) = word.strip_prefix('-') else {
+        return false;
+    };
+    let mut chars = cluster.chars();
+    while let Some(c) = chars.next() {
+        let Some(flag) = flags.iter().find(|f| f.short.contains(&c)) else {
+            return false;
+        };
+        if flag.arg.is_some() {
+            return chars.as_str().is_empty();
+        }
+    }
+    false
+}
+
+/// Whether the short cluster `word` (`-g`, `-qg`) holds `--global`. Scanning stops at the
+/// first flag that takes a value, since the rest of the word is that value.
+fn short_bundle_has_global(flags: &[&usage::SpecFlag], word: &str) -> bool {
+    let Some(cluster) = word.strip_prefix('-').filter(|c| !c.starts_with('-')) else {
+        return false;
+    };
+    // `-g` counts only when the whole cluster parses, as it does for the command.
+    let mut global = false;
+    for c in cluster.chars() {
+        let Some(flag) = flags.iter().find(|f| f.short.contains(&c)) else {
+            return false;
+        };
+        global |= flag.long.iter().any(|l| l == "global");
+        if flag.arg.is_some() {
+            break;
+        }
+    }
+    global
+}
+
+/// The next command word, past `flags` and the values they take, and whether a `--` ended
+/// the flags first.
+fn next_word<'a>(
+    rest: &mut std::slice::Iter<'a, String>,
+    flags: &[&usage::SpecFlag],
+) -> Option<(&'a String, bool)> {
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            return rest.next().map(|w| (w, true));
+        }
+        if !word.starts_with('-') {
+            return Some((word, false));
+        }
+        if takes_value(flags, word) {
+            rest.next();
+        }
+    }
+    None
+}
+
+/// The `--global` or `--no-global` that `mise run` was given ahead of its first task.
+///
+/// Words after a task name are that task's arguments, so a flag there does not count.
+fn task_scope_flag(spec: &usage::Spec, words: &[String]) -> Option<&'static str> {
+    let root: Vec<_> = spec.cmd.flags.iter().collect();
+    let mut rest = words.iter();
+    let (first, false) = next_word(&mut rest, &root)? else {
+        return None;
+    };
+    let mut cmd = spec.cmd.find_subcommand(first)?;
+    if cmd.name == "tasks" {
+        let (word, _) = next_word(&mut rest, &root)?;
+        cmd = cmd.find_subcommand(word)?;
+    }
+    if cmd.name != "run" {
+        return None;
+    }
+    let flags: Vec<_> = cmd.flags.iter().chain(root).collect();
+    while let Some(word) = rest.next() {
+        match word.as_str() {
+            "--global" => return Some("--global"),
+            "--no-global" => return Some("--no-global"),
+            "--" => break,
+            w if short_bundle_has_global(&flags, w) => return Some("--global"),
+            w if !w.starts_with('-') => break,
+            w if takes_value(&flags, w) => {
+                rest.next();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether the words before a `:::` make a `mise run` line: `run`, `tasks run`, or a task
 /// named in place of a command (`mise <task>`, or `mise -- <task>` for a task named like one).
 fn runs_tasks(spec: &usage::Spec, words: &[String]) -> bool {
-    let takes_value = |word: &str| {
-        if word.contains('=') {
-            return false;
-        }
-        if let Some(long) = word.strip_prefix("--") {
-            return spec
-                .cmd
-                .flags
-                .iter()
-                .any(|f| f.arg.is_some() && f.long.iter().any(|l| l == long));
-        }
-        // A short cluster takes a value only when its first value-taking flag ends the word.
-        let Some(cluster) = word.strip_prefix('-') else {
-            return false;
-        };
-        let mut chars = cluster.chars();
-        while let Some(c) = chars.next() {
-            let Some(flag) = spec.cmd.flags.iter().find(|f| f.short.contains(&c)) else {
-                return false;
-            };
-            if flag.arg.is_some() {
-                return chars.as_str().is_empty();
-            }
-        }
-        false
-    };
-    // The next command word, past flags and the values they take, and whether a `--` ended
-    // the flags first.
-    fn next_word<'a>(
-        rest: &mut std::slice::Iter<'a, String>,
-        takes_value: &dyn Fn(&str) -> bool,
-    ) -> Option<(&'a String, bool)> {
-        while let Some(word) = rest.next() {
-            if word == "--" {
-                return rest.next().map(|w| (w, true));
-            }
-            if !word.starts_with('-') {
-                return Some((word, false));
-            }
-            if takes_value(word) {
-                rest.next();
-            }
-        }
-        None
-    }
+    let root: Vec<_> = spec.cmd.flags.iter().collect();
     let mut rest = words.iter();
-    let Some((first, after_dashes)) = next_word(&mut rest, &takes_value) else {
+    let Some((first, after_dashes)) = next_word(&mut rest, &root) else {
         return false;
     };
     let Some(cmd) = spec.cmd.find_subcommand(first) else {
@@ -429,7 +504,7 @@ fn runs_tasks(spec: &usage::Spec, words: &[String]) -> bool {
     }
     match cmd.name.as_str() {
         "run" => true,
-        "tasks" => next_word(&mut rest, &takes_value)
+        "tasks" => next_word(&mut rest, &root)
             .is_some_and(|(w, _)| cmd.find_subcommand(w).is_some_and(|c| c.name == "run")),
         _ => false,
     }
@@ -572,15 +647,16 @@ pub(crate) struct Completion {
     #[usage(long, requires = "--install", effect = "write")]
     force: bool,
 
-    /// Generate completions for a tool installed with the `packslip:` backend
+    /// Generate completions for a tool that mise installed
     ///
     /// TOOL is the tool or one of its executables; with --install, pass the
     /// executable's name. The script matches the version active in the current
-    /// directory and comes from the most verifiable source its packslip offers: a
-    /// file the vendor shipped, a script derived from its CLI spec, or a command of
-    /// the tool's own. With --install, mise writes a small stub that asks mise for
-    /// the script each time the shell completes the tool, so it follows version
-    /// changes without being rewritten.
+    /// directory. It comes from the command that `[completions]` declares for the
+    /// executable, or else from the most verifiable source the tool's packslip
+    /// offers: a file the vendor shipped, a script derived from its CLI spec, or a
+    /// command of the tool's own. With --install, mise writes a small stub that asks
+    /// mise for the script each time the shell completes the tool, so it follows
+    /// version changes without being rewritten.
     #[usage(long, verbatim_doc_comment)]
     tool: Option<String>,
 }
@@ -590,11 +666,29 @@ impl Completion {
         let shell = self.shell.or(self.shell_type).unwrap();
         if let Some(tool) = &self.tool {
             if self.install {
-                return self.install_tool_stub(tool, shell.into());
+                self.install_tool_stub(tool, shell.into())?;
+                Self::check_tool_completion(tool, shell).await;
+                return Ok(());
             }
             let config = crate::config::Config::get().await?;
-            let script =
-                crate::packslip::completion_script(&config, tool, shell.packslip_name()).await?;
+            let script = match crate::packslip::completion_script(
+                &config,
+                tool,
+                shell.packslip_name(),
+            )
+            .await
+            {
+                Ok(script) => script,
+                // Its own status, by which a shell's loader tells a version of the
+                // tool that has no completion script from a failure that may pass.
+                Err(err) if crate::tool_completions::is_no_script(&err) => {
+                    error!("{err:#}");
+                    return Err(crate::exit::request(
+                        crate::tool_completions::NO_SCRIPT_STATUS,
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
             miseprintln!("{}", script.trim());
             return Ok(());
         }
@@ -639,6 +733,19 @@ impl Completion {
         })?;
         Self::report_install(&done);
         Ok(())
+    }
+
+    /// Warn when the stub just installed has nothing to load as things stand. The stub is
+    /// kept: it asks again at each completion, so another version or setting can answer.
+    /// The tool is not run, since installing only writes a file.
+    async fn check_tool_completion(tool: &str, shell: Shell) {
+        let check = async {
+            let config = crate::config::Config::get().await?;
+            crate::packslip::check_completion(&config, tool, shell.packslip_name()).await
+        };
+        if let Err(err) = check.await {
+            warn!("installed, but {tool} will not complete yet: {err:#}");
+        }
     }
 
     /// Say where a script went and what, if anything, is left to do. Everything goes to
@@ -774,7 +881,7 @@ mod shell_name_tests {
         let word = "a|mise b";
         let mut spec = super::super::usage::completion_spec();
         run_mise_by_path(&mut spec, exe);
-        tell_task_mounts_the_word(&mut spec.cmd, word, exe);
+        tell_task_mounts_the_word(&mut spec.cmd, word, None, exe);
         fn mounts(cmd: &usage::SpecCommand, out: &mut Vec<String>) {
             out.extend(cmd.mounts.iter().map(|m| m.run.clone()));
             for sub in cmd.subcommands.values() {
@@ -1249,5 +1356,25 @@ mod shell_name_tests {
         let script = Cli::completion_script(usage_rs::complete::Shell::Bash);
         assert!(script.contains("mise' __complete_word__"), "{script}");
         assert!(!script.contains("command usage"), "{script}");
+    }
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+
+    fn scope(spec: &usage::Spec, line: &[&str]) -> Option<&'static str> {
+        let words: Vec<String> = line.iter().map(|s| s.to_string()).collect();
+        task_scope_flag(spec, &words)
+    }
+
+    #[test]
+    fn short_global_is_found_alone_and_bundled() {
+        let spec = crate::cli::usage::spec();
+        assert_eq!(scope(&spec, &["run", "-g", ""]), Some("--global"));
+        assert_eq!(scope(&spec, &["tasks", "run", "-g", ""]), Some("--global"));
+        assert_eq!(scope(&spec, &["run", "-qg", ""]), Some("--global"));
+        assert_eq!(scope(&spec, &["run", "-q", ""]), None);
+        assert_eq!(scope(&spec, &["run", "-gZ", ""]), None);
     }
 }

@@ -323,16 +323,26 @@ pub fn requests_from_config(config: &Config) -> Result<Vec<UserServiceRequest>> 
     if requests.is_empty() {
         return Ok(requests);
     }
-    let units = crate::systemd_from_config(config);
-    let agents = crate::launchd_from_config(config);
+    // Names as declared, not the requests built from them: an entry that fails
+    // validation is skipped with a warning, but its unit or plist may already be
+    // installed, and a service of the same name must not take it over. The same
+    // goes for a `skip = true` entry, which leaves whatever is installed alone.
+    let mut units = std::collections::HashSet::new();
+    let mut agents = std::collections::HashSet::new();
+    for cf in config.config_files().values() {
+        if let Some(sys) = cf.bootstrap_config() {
+            units.extend(sys.linux.systemd.units.into_iter().map(|(name, _)| name));
+            agents.extend(sys.macos.launchd.agents.into_iter().map(|(name, _)| name));
+        }
+    }
     for request in &requests {
-        if units.iter().any(|unit| unit.name == request.name) {
+        if units.contains(&request.name) {
             bail!(
                 "user service '{}' is also declared in [bootstrap.linux.systemd.units]; declare it once",
                 request.name
             );
         }
-        if agents.iter().any(|agent| agent.name == request.name) {
+        if agents.contains(&request.name) {
             bail!(
                 "user service '{}' is also declared in [bootstrap.macos.launchd.agents]; declare it once",
                 request.name
@@ -803,6 +813,9 @@ pub async fn apply(
             return Ok(None);
         }
     }
+    // one of these may be the history watcher, which must not wait for the
+    // operation this apply is part of before it exits
+    let _stopping = (!dry_run).then(crate::history::watch::stop::announce);
     // A service whose restart waits for its `restart_when` check is applied
     // after the others, as soon as its check passes.
     let mut gated = vec![];
@@ -859,7 +872,7 @@ enum Restart {
 
 async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool) -> Result<()> {
     if request.state == ServiceState::Absent {
-        remove_named(&request.name, dry_run).await?;
+        remove_installed(&request.name, dry_run).await?;
         return Ok(());
     }
     if cfg!(target_os = "linux") {
@@ -884,6 +897,12 @@ async fn apply_one(request: &UserServiceRequest, restart: Restart, dry_run: bool
 /// Remove the installed definition for `name`, declared or not. Returns
 /// whether one existed.
 pub async fn remove_named(name: &str, dry_run: bool) -> Result<bool> {
+    // the service may be the history watcher: see `apply`
+    let _stopping = (!dry_run).then(crate::history::watch::stop::announce);
+    remove_installed(name, dry_run).await
+}
+
+async fn remove_installed(name: &str, dry_run: bool) -> Result<bool> {
     if !valid_name(name) {
         bail!("user service name '{name}' must contain only letters, numbers, '.', '_', or '-'");
     }
@@ -906,6 +925,33 @@ pub async fn remove_named(name: &str, dry_run: bool) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::services_common::ServiceScope;
+
+    /// A launchd agent that fails validation is skipped, but its plist may be
+    /// installed: a user service of the same name must still be refused.
+    #[test]
+    fn a_service_cannot_take_the_name_of_an_invalid_agent() {
+        let config = crate::test_host::config_with_file(
+            Path::new("/project/mise.toml"),
+            r#"
+            [bootstrap.services.watch]
+            scope = "user"
+            command = "/bin/watch"
+
+            [bootstrap.macos.launchd.agents.watch]
+            program = "/bin/watch"
+            keep_alive = true
+            keep_alive_path_state = { "/tmp/active" = true }
+            "#,
+        );
+        assert!(crate::launchd_from_config(config.as_ref()).is_empty());
+        let err = requests_from_config(config.as_ref())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("also declared in [bootstrap.macos.launchd.agents]"),
+            "{err}"
+        );
+    }
 
     fn user_config(command: &str) -> ServiceTomlConfig {
         ServiceTomlConfig {

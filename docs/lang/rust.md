@@ -59,9 +59,11 @@ cargo_home = "~/.local/share/cargo"
 
 也可以通过 `MISE_RUSTUP_HOME` 和 `MISE_CARGO_HOME` 环境变量设置这些选项。若在 `[env]` 中设置 `RUSTUP_HOME` 或 `CARGO_HOME`，则其优先级高于以上所有设置。
 
-如果尚未初始化 `~/.rustup` 和 `~/.cargo`，且未配置其他目录，mise 会复用通过 Homebrew、APT 或 pacman 等软件包管理器安装的 rustup。`PATH` 中必须有包含 `rustup`、`cargo` 和 `rustc` 代理命令的目录。如果显式设置了 Rust 或 Cargo 主目录，mise 则会自行初始化 rustup。
+如果 `~/.rustup` 和 `~/.cargo` 均未初始化，且未配置主目录，mise 会复用通过 Homebrew、APT 或 pacman 等包管理器安装的 rustup。你的 `PATH` 中必须有一个目录包含 `rustup`、`cargo` 和 `rustc` 代理程序。mise 在 `PATH` 上为它们添加的链接不算。如果 rustup 自身的目录已不在 `PATH` 上，mise 会为尚未安装的工具链自行配置 rustup。如果显式指定 Rust 或 Cargo 主目录，mise 就会改用自己的 rustup 初始化流程。指向默认目录的 `RUSTUP_HOME` 或 `CARGO_HOME` 环境变量不算显式指定的主目录，因为 `mise env` 和激活操作本身就会导出这些变量。
 
 `cargo install` 会将二进制文件放入 `$CARGO_HOME/bin`，该目录位于 `PATH` 中，并由所有工具链共享。若要为项目固定 Rust CLI 版本，请使用 [`cargo:` 后端](/dev-tools/backends/cargo.html)安装，例如运行 `mise use cargo:ripgrep`。
+
+该目录还包含 rustup 的 `rust-analyzer` 代理程序。如果工具链没有 `rust-analyzer` 组件，该代理就会失败。要独立于工具链更新 rust-analyzer，请运行 `mise use rust-analyzer`。这样无论两者谁列在前面，独立的二进制文件都会优先于代理程序。
 
 ## 环境变量
 

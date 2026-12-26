@@ -19,16 +19,19 @@ node = { version = "24", postinstall = "corepack enable" }
 除非表中列出了适用后端，否则这些选项适用于任何工具条目。某个后端专用的选项（例如 GitHub 的 `matching`）见各[后端页面](/dev-tools/backends/)。核心工具（例如 Node.js）的选项见各自的[语言页面](/core-tools.html)。
 
 | 选项 | 作用 |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `version`             | [版本请求](/dev-tools/versions.html)。对于[其他类型的请求](/dev-tools/versions.html#scopes)，可改用 `prefix`、`ref` 或 `path`。                                                                                                                                                                    |
 | `os`                  | 仅在指定平台安装和使用工具；参阅[按操作系统选择工具](#os-specific-tools)。                                                                                                                                                                                                                         |
 | `depends`             | 先安装这些工具；参阅[工具依赖项](#tool-dependencies)。                                                                                                                                                                                                                                            |
 | `install_env`         | 为安装工具的命令（构建脚本、软件包管理器、插件钩子）及其 `postinstall` 设置环境变量。解析和下载工具时，mise 也会读取其中的 GitHub、GitLab 和 Forgejo 令牌变量；参阅[令牌](/dev-tools/github-tokens.html)。                                                                                          |
 | `postinstall`         | 工具安装后运行的命令；参阅[工具安装后命令](#tool-postinstall-commands)。                                                                                                                                                                                                                          |
+| `preuninstall` | 在 mise 移除该工具的已安装版本之前运行的命令，参见[工具卸载命令](#tool-uninstall-commands)。 |
+| `postuninstall` | 同上，在版本移除后运行。 |
 | `lazy`、`lazy_bins`   | 首次运行工具命令时才安装；参阅[延迟安装工具](/dev-tools/shims.html#lazy-tools)。                                                                                                                                                                                                                  |
 | `auto_update` | 仅限全局配置，在工具运行前更新，详见[自动更新工具](/dev-tools/#automatic-tool-updates)。 |
 | `minimum_release_age` | 仅选择已发布至少指定时长（例如 `3d`）或在指定日期之前发布的版本。没有发布日期的版本仍可安装，mise 安装时会发出警告。详见[最低发布时长](/security.html#minimum-release-age)。 |
-| `bump` | 设为 `false` 可让工具退出 `mise upgrade --bump` 和 `mise outdated --bump` 的调整范围，只在当前请求范围内更新，且不重写 mise.toml。显式指定工具（`mise upgrade node --bump`）时仍会调整。`.tool-versions` 不支持此选项。 |
+| `bump` | 设为 `false` 可让 `mise upgrade --bump` 和 `mise outdated --bump` 跳过该工具的版本要求更新。它仍会在请求范围内升级，mise.toml 不会被重写。关于配置范围以外新版本的提示也会省略该工具。显式指定工具（`mise upgrade node --bump`）时仍会提高版本要求。不能用于 `.tool-versions`。 |
+| `skills` | 设为 `false` 可从 `mise skills sync` 和 `mise skills ls` 中排除工具附带的代理技能，参见[排除单个工具的技能](/dev-tools/skills.html#leave-out-a-tools-skills)。 |
 | `prerelease`          | 在 `mise ls-remote` 和解析 `latest` 或版本前缀时包含预发行版。除核心 `java` 插件外，所有后端都支持；参阅 [`prereleases`](/configuration/settings.html#prereleases)。                                                                                                                               |
 | `version_order` | 对 aqua、github、gitlab、forgejo 和 http 工具，按 `semver` 或 `source` 排序。github、gitlab 和 forgejo 还支持 `published_at`。详见[版本排序](/dev-tools/versions.html#version-ordering)。 |
 
@@ -190,6 +193,29 @@ node = { version = "24", postinstall = { run = "corepack enable", when = "always
 - `MISE_PROJECT_ROOT`：当前项目根目录；没有活动项目时则为配置根目录。
 
 `postinstall` 执行失败会导致安装失败。
+
+## 工具卸载命令 {#tool-uninstall-commands}
+
+当 mise 移除该工具的已安装版本时，会运行 `preuninstall` 和 `postuninstall`，例如用于清理 `postinstall` 在安装目录以外创建的文件：
+
+```toml [mise.toml]
+[tools]
+node = { version = "24", postinstall = 'node --version > ~/.node-"$MISE_TOOL_VERSION"', postuninstall = 'rm -f ~/.node-"$MISE_TOOL_VERSION"' }
+```
+
+每移除一个版本，它们就会运行一次，即使该工具的其他版本仍然保留。触发它们的命令与 [`[hooks]` 卸载钩子](/hooks.html#preuninstall-postuninstall-hook)相同，包括 `mise uninstall`、`mise prune`、`mise unuse` 和 `mise upgrade`。全局 `preuninstall` 在它们之前运行，全局 `postuninstall` 在它们之后运行。
+
+mise 在安装版本时记录这些命令，当 `mise install`、`mise use` 或 `mise upgrade` 发现版本已安装时，会更新记录。即使从配置中移除该工具后，这些命令也仍会运行，`mise unuse` 正是在执行移除操作前先修改配置。只要仍有配置请求该版本，就会运行该配置中的命令。
+
+::: warning
+由于记录与安装的版本一起保存，即使你在项目之外移除该版本，项目的卸载命令也会运行。
+:::
+
+只有声明命令的配置文件[受信任](/cli/trust.html)时，命令才会运行。执行 `mise trust --untrust` 后、项目被删除后，或适用于该项目的其他 `.toml` 配置需要信任但尚未获得信任时，mise 会发出警告，直接移除版本，不执行命令。安全模式下不会记录任何内容。
+
+每条命令都是一个字符串。没有 `when` 选项，命令只在移除版本时运行。只要声明它们的文件所属的配置根目录仍存在，就会从该目录启动。无论从哪里移除版本，命令都会获得该目录配置提供的环境，包括仍可解析的 `[env]` 值，以及 `PATH` 上该工具的 `bin` 目录和已配置的工具。命令还会获得 `MISE_TOOL_NAME`、`MISE_TOOL_VERSION`、`MISE_TOOL_INSTALL_PATH`、`MISE_CONFIG_FILE`、`MISE_CONFIG_ROOT` 和 `MISE_PROJECT_ROOT`。由于 mise 不记录工具的 `install_env`，命令无法获得它。模板在版本移除前渲染。
+
+命令失败会发出警告，不会阻止移除。安全模式会跳过这些命令。`--dry-run` 会显示将要执行的命令，但不加载其他项目的配置，因此显示的命令可能已被相应项目在上次安装后修改。`mise install --force` 等重新安装操作不会运行这些命令。在移除某版本并执行其命令期间，另一项移除同一版本的操作会失败，并保留该版本，即使该操作由命令自身发起也一样。
 
 ## 后续步骤 {#next-steps}
 

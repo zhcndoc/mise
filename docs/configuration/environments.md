@@ -103,6 +103,8 @@ mise set --env staging API_URL=https://staging.example.com # writes mise.staging
 
 ## 在任务和模板中使用环境
 
+要让某个任务始终使用指定环境，请设置其 [`mise_env`](/tasks/task-configuration.html#mise-env)。
+
 mise 会将所选环境以逗号分隔后作为 `MISE_ENV` 导出给任务和其他子命令。模板可通过 <code v-pre>{{ mise_env }}</code> 读取相同的列表：
 
 ```mise-toml [mise.toml]
@@ -146,20 +148,36 @@ deprecation warning during the migration, set `env_conf_d = false` explicitly.
 启用[`auto_env`](/configuration/settings.html#auto_env) 后，mise 还会根据当前平台将以下环境视为生效的配置环境：
 
 | 环境           | 值                                                   |
-| ------------- | ---------------------------------------------------- |
-| `{os_family}` | `unix` (not defined on Windows; use `windows`)       |
-| `{os}`        | `linux`, `macos`, `windows`                          |
-| `{os}-{arch}` | such as `linux-x64`, `macos-arm64`, or `windows-x64` |
+| ------------- | ----------------------------------------------------- |
+| `{os_family}` | `unix` (not defined on Windows; use `windows`)        |
+| `{os}`        | `linux`, `macos`, `windows`                           |
+| `{distro}` | Linux 上的 `alpine`、`arch`、`debian`、`fedora`、`suse` |
+| `wsl` | 在 WSL 发行版中 |
+| `{os}-{arch}` | such as `linux-x64`, `macos-arm64`, or `windows-x64`  |
 
 体系结构使用 mise 中的名称：`x86_64` 会映射为 `x64`，`aarch64` 会映射为 `arm64`。
 
+发行版系列取自 `/etc/os-release` 中的 `ID` 和 `ID_LIKE` 条目，以首个出现在表中的值为准。因此 Ubuntu 和 Linux Mint 归为 `debian`，Manjaro 归为 `arch`，Rocky Linux 归为 `fedora`。`ubuntu` 视为 `debian`，`rhel` 和 `centos` 视为 `fedora`，`opensuse` 视为 `suse`。未列出上述任一名称的发行版（例如 NixOS）不会获得发行版环境。最多只会有一个发行版环境。
+
+mise 通过 WSL 添加到发行版中的内容（`/run/WSL` 或 `binfmt_misc` 中的 `WSLInterop` 条目）识别 WSL，因此运行在 WSL 内核上的容器（如 Docker Desktop 中的容器）不算 WSL。没有 `/run/WSL` 时，带有 Docker 或 Podman 容器标记（`/.dockerenv` 或 `/run/.containerenv`）的文件系统绝不会被视为 WSL。
+
+这些名称描述的是运行 mise 的机器。[远程初始化](/bootstrap/remote.html)时，由目标主机上的 mise 根据当地生效的 `auto_env` 设置进行检测。
+
 之后，所有配置位置中的 `mise.windows.toml`、`mise.macos-arm64.toml` 和 `mise.unix.toml` 等文件及其 `.local.toml` 变体都会自动加载；mise 还会选择对应的锁文件，例如 `mise.windows.lock`。
 
-平台环境的优先级低于手动选择的环境。从低到高依次为：`unix`、`{os}`、`{os}-{arch}`，然后是 `-E` 或 `MISE_ENV` 选中的环境。与同时选择多个环境时相同，此顺序适用于同一类文件，因此 `mise.linux.local.toml` 仍会覆盖 `mise.ci.toml`。平台环境只影响配置文件发现和锁文件选择，因此 <code v-pre>{{ mise_env }}</code> 及传给任务的 `MISE_ENV` 只会列出你手动选择的环境。
+平台环境的优先级低于你选择的环境。从低到高依次为 `unix`、`{os}`、`{distro}`、`wsl`、`{os}-{arch}`，然后是通过 `-E` 或 `MISE_ENV` 指定的条目。因此，如果某个工具在 `config.debian.toml` 和 `config.wsl.toml` 中均有设置，会采用 WSL 的值，而 `config.linux-x64.toml` 会覆盖这两者。与选择多个环境时一样，此顺序适用于同类文件之间，因此 `mise.linux.local.toml` 仍会覆盖 `mise.ci.toml`。这些环境会影响配置文件发现、锁文件选择和[初始化软件包的 `env` 条件](/bootstrap/packages/#by-config-environment)。<code v-pre>{{ mise_env }}</code> 和传给任务的 `MISE_ENV` 变量只会列出你选择的环境。
+
+与其他环境一样，在 `mise.debian.toml` 中声明的工具锁定在 `mise.debian.lock` 中，Debian 系机器会自动选择这个锁文件（任何通过 `MISE_ENV` 或 `-E` 选择 `debian` 的机器也一样）。`mise.toml` 中的工具仍锁定在 `mise.lock` 中，由所有机器共享。
 
 ### 推出
 
-`auto_env` 默认关闭。mise 2027.6.0 起会默认启用；从 2026.12.0 到该版本发布前，如果发现新默认值会加载的平台配置文件，mise 会发出警告。如需现在选择行为，请在 `.miserc.toml` 中设置：
+`auto_env` 默认关闭。mise 2027.6.0 将默认开启它。从 2026.12.0 起到那时，mise 发现按新默认设置将会加载的平台配置文件时会发出警告。
+
+::: warning 你可能已在使用的名称
+如果你自行选择名为 `alpine`、`arch`、`debian`、`fedora`、`suse` 或 `wsl` 的环境，例如用来表示机器角色，开启 `auto_env` 后，每台匹配的机器都会加载相应文件，无论 `MISE_ENV` 是否指定该环境。通过 `env = "debian"` 限定的[初始化软件包](/bootstrap/packages/#by-config-environment)也会在这些机器上生效。发行版名称和 `wsl` 比 `unix`、`{os}` 及 `{os}-{arch}` 引入得晚。如果你之前已经设置 `auto_env = true`，升级后这些新名称就会生效，且不会发出警告。请重命名用于指定角色而非平台的文件。
+:::
+
+要立即作出选择，请在 `.miserc.toml` 中设置：
 
 ```toml [.miserc.toml]
 auto_env = false # keep the old behavior and silence the warning

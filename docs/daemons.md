@@ -62,7 +62,7 @@ run = "npm run dev"
 | -------------------------------------------------------------------------------------------------------------------- | ----------------- |
 | Daemon、服务预设及设置 `daemons` 的任务                                                                         | 2.25.0            |
 | [稳定 URL](/daemons/worktrees.html#stable-urls-per-worktree)（`proxy`、`proxy_tls`）                           | 2.26.0            |
-| [`proxy_idle_timeout`](/daemons/worktrees.html#stop-idle-daemons)                                             | 2.27.0            |
+| [`proxy_idle_timeout`](/daemons/worktrees.html#stop-idle-daemons)                                                    | 2.27.0            |
 | [以任务运行的 daemon](#daemons-that-run-a-task)                                                                  | 2.28.0            |
 | 在 [Windows](/daemons/presets.html#windows) 上正常停止 PostgreSQL                                                | 2.29.0            |
 | 在 [`run`](#use-env-and-vars-in-run) 中使用 <code v-pre>{{ env.NAME }}</code> 和 <code v-pre>{{ vars.NAME }}</code> | 2.30.0            |
@@ -122,16 +122,45 @@ greeting = "hello"
 run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 ```
 
+## 守护进程模板 {#daemon-templates}
+
+多个守护进程共用一些键时，可在 `[daemon_templates.<name>]` 下定义守护进程模板。每个守护进程用 `extends` 指定模板，只需覆盖不同的部分。模板本身不会作为守护进程启动任何程序：
+
+```toml
+[daemon_templates.registry]
+port = { auto = true, base = 5432 }
+proxy = false
+env = { POSTGRES_PASSWORD = "dev" }
+init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }}"
+ready_cmd = "{{ runtime }} exec {{ container }} pg_isready -U postgres"
+
+[daemons.db]
+extends = "registry"
+image = "registry.example.com/team/db:3"
+data_mount = "/var/lib/postgresql"
+
+[daemons.reporting]
+extends = "registry"
+image = "registry.example.com/team/reporting:7"
+port = { auto = true, base = 5532 }
+env = { POSTGRES_DB = "reporting" }
+```
+
+除 `extends`、`project`、`provider` 和 `resource` 外，模板接受的键与守护进程相同。守护进程中设置的键会替换模板中的同名键（包括 `init` 和 `runtime_args` 等列表），但 `env`、`ports` 和 `options` 按键合并。容器的 `init` 命令可以使用[容器变量](/daemons/containers.html#variables)。
+
+守护进程可以继承本项目、父目录或全局配置中的模板。多个文件定义同名模板时，以优先级最高的文件为准。关于全局模板、路径解析和各仓库间的端口间隔，请参见[跨项目复用声明](/daemons/sharing.html#reuse-a-declaration-across-projects)。
+
 ## Daemon 配置键 {#daemon-keys}
 
-| Key                    | Forms                           | Meaning                                                                                                                                                                                                            |
+| Key                    | Forms                           | Meaning                                                                                                                                                                                                                                          |
 | ---------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `run`                  | custom, preset                  | Shell command for the long-running process. On a preset, it replaces the preset's command.                                                                                                                         |
-| `task`, `args`         | task                            | A mise task to run as the process, and the arguments passed to it. See [Run a task as a daemon](#daemons-that-run-a-task).                                                                                         |
+| `extends` | 自定义、任务、容器、预设 | 用于继承配置键的[守护进程模板](#daemon-templates)。 |
+| `run`                  | custom, preset                  | Shell command for the long-running process. On a preset, it replaces the preset's command.                                                                                                                                                       |
+| `task`, `args`         | task                            | A mise task to run as the process, and the arguments passed to it. See [Run a task as a daemon](#daemons-that-run-a-task).                                                                                                                       |
 | `image` | 容器 | 使用 Docker、Podman 或 wslc 运行的容器镜像。参见[容器守护进程](/daemons/containers.html)，其中还介绍了 `command`、`container_port`、`ports`、`volumes`、`data_mount`、`runtime` 和 `runtime_args`。 |
-| `preset`, `version`    | preset                          | A [service preset](/daemons/presets.html) and the version request for its tool.                                                                                                                                    |
-| `tool`                 | preset                          | Installs the server from a different tool than the preset's default.                                                                                                                                               |
-| `options`              | preset                          | [Preset options](/daemons/presets.html#preset-options), such as `options.database`.                                                                                                                                |
+| `preset`, `version`    | preset                          | A [service preset](/daemons/presets.html) and the version request for its tool.                                                                                                                                                                  |
+| `tool`                 | preset                          | Installs the server from a different tool than the preset's default.                                                                                                                                                                             |
+| `options`              | preset                          | [Preset options](/daemons/presets.html#preset-options), such as `options.database`.                                                                                                                                                              |
 | `port` | 自定义、任务、容器、预设 | 固定端口、`"auto"` 或 `{ auto = true, base = 3000 }`。单独使用 `"auto"` 仅适用于预设，其他类型使用自动端口时需要 `base`。详见[端口](/daemons/worktrees.html#ports)。 |
 | `ports`                | custom, task, preset, container | 覆盖预设的[命名端口](/daemons/worktrees.html#named-ports)、容器的[映射端口](/daemons/containers.html#several-ports)，或自定义 daemon 的[命名端口](/daemons/worktrees.html#named-ports-on-custom-daemons)。 |
 | `init`                 | custom, task, container, preset | 进程启动前运行的[设置命令](#setup-before-the-process-starts)。 |
@@ -140,20 +169,19 @@ run = "exec echo {{ vars.greeting | quote }} {{ env.AUDIENCE | quote }}"
 | `proxy`                | custom, task, container, preset | 守护进程的主机名标签；设为 `false` 时不使用主机名。详见[按守护进程配置代理](/daemons/worktrees.html#per-daemon-proxy-settings)。 |
 | `proxy_tls`            | custom, task, container, preset | `"terminate"` 或 `"passthrough"`：由代理还是守护进程处理 TLS。 |
 | `proxy_idle_timeout`   | custom, task, container, preset | 代理启动的守护进程空闲多久后停止。详见[停止空闲守护进程](/daemons/worktrees.html#stop-idle-daemons)。 |
-| `project`, `name`      | reference                       | Another project's directory, and the daemon's name there. See [Use a daemon from another project](/daemons/sharing.html#use-a-daemon-from-another-project).                                                        |
-| `provider`, `resource` | provider                        | A shared server, and the database or account to use on it. See [Shared server providers](/daemons/sharing.html#shared-server-providers).                                                                           |
+| `project`, `name`      | reference                       | Another project's directory, and the daemon's name there. See [Use a daemon from another project](/daemons/sharing.html#use-a-daemon-from-another-project).                                                                                      |
+| `provider`, `resource` | provider                        | A shared server, and the database or account to use on it. See [Shared server providers](/daemons/sharing.html#shared-server-providers).                                                                                                         |
 
-Any other key, such as `ready_port`, `ready_cmd`, `depends`, `auto`, or
-`boot_start`, is passed to pitchfork. mise adjusts two of them: it rewrites a
-`depends` entry that names a [`project` reference](/daemons/sharing.html#use-a-daemon-from-another-project)
-to the referenced daemon's full ID, and it runs `ready_cmd` and `health_cmd`
-through `mise x`, so they see the project's tools and `[env]`, unless the
-daemon sets `mise = false`. Either can also be an argument array, which
-pitchfork 2.30.0 and later runs without a shell. See
-pitchfork's
-[configuration reference](https://pitchfork.jdx.dev/reference/configuration).
-A `project` reference accepts only `project` and `name`, and a `provider`
-reference accepts only `provider` and `resource`.
+守护进程的 `depends` 可以指定父级配置声明的守护进程，例如在 monorepo 根目录中声明的守护进程：
+
+```toml
+# in a subproject, where the root declares [daemons.postgres]
+[daemons.api]
+run = "npm start"
+depends = ["postgres"]
+```
+
+其他键（如 `ready_port`、`ready_cmd`、`depends`、`auto`、[`hooks`](#hooks) 或 `boot_start`）会传给 pitchfork。mise 会调整两类配置。对于指向 [`project` 引用](/daemons/sharing.html#use-a-daemon-from-another-project)或从父级配置继承的守护进程的 `depends` 条目，它会将其改写为对应守护进程的完整 ID。除非守护进程设置了 `mise = false`，否则 mise 会通过 `mise x` 执行 `ready_cmd` 和 `health_cmd`，使它们可以使用项目的工具和 `[env]`。两者也都可以写成参数数组，pitchfork 2.30.0 及更高版本会直接执行，无须 Shell。参见 pitchfork 的[配置参考](https://pitchfork.jdx.dev/reference/configuration)。`project` 引用只接受 `project` 和 `name`，`provider` 引用只接受 `provider` 和 `resource`。
 
 ## Start daemons before a task {#tasks-that-require-daemons}
 
@@ -169,9 +197,44 @@ daemons = ["postgres", "redis"]
 run = "npm test"
 ```
 
-`mise run test` 会启动所需的 daemon，并等待 pitchfork 报告它们已就绪。已运行的 daemon 会被复用，并在任务退出后继续运行。这可以替代启动后台进程并不断轮询其状态的前置任务。
+`mise run test` 会启动所需的守护进程，并等待 pitchfork 报告它们已就绪。已经运行的守护进程会被复用，除非你要求[停止它们](#stop-after-the-run)，否则任务退出后它们会继续运行。这样就无须通过前置任务启动和轮询后台进程。
+
+只有 `daemons` 而没有 `run` 的任务只负责启动守护进程：
+
+```toml
+[tasks."db:start"]
+daemons = ["postgres", "redis"]
+```
 
 单个 daemon 使用字符串，多个 daemon 使用列表；设置为 `true` 则启动任务所属项目声明的所有 daemon。任务也可以按本地名称或完整 ID 指定[其他项目中的 daemon](/daemons/sharing.html#use-a-daemon-from-another-project)；`true` 不包含这些 daemon。启动 daemon 会被视为依赖项，因此 `--skip-deps` 会跳过启动。
+
+### 运行结束后停止守护进程 {#stop-after-the-run}
+
+如果服务器只用于一次测试，就应随测试结束而停止。请将条目写成表并设置 `stop = "after"`：
+
+```toml
+[daemons]
+postgres = "18"
+
+[daemons.api]
+run = "cargo run --bin api-server"
+port = 50051
+
+[tasks."test:api"]
+daemons = [{ name = "api", stop = "after" }, "postgres"]
+run = "cargo test --test api"
+```
+
+`mise run test:api` 会启动两者，并在运行结束时停止 `api`，无论运行成功、失败、达到 `--timeout` 限制，还是被 Ctrl-C 中断。`postgres` 会继续运行。
+
+- 只会停止本次运行启动的守护进程。如果 `api` 已在运行，就会直接使用，不会重启，也会让它继续运行。
+- 守护进程会等到包括 `depends_post` 任务在内的整次运行结束时才停止，不会在请求它的单个任务完成后立即停止。
+- 如果同一次运行中的其他任务也需要该守护进程且未设置 `stop = "after"`，或者某个将继续运行的守护进程依赖它，它就会继续运行。
+- 它通过 `depends` 依赖的守护进程会继续运行。若要一并停止某个依赖，请显式列出它并设置 `stop = "after"`。
+- 如果在第一次运行期间启动第二个 `mise run`，后者会复用该守护进程，但第一次运行结束时仍会将它停止。
+- 强制终止 mise（`SIGTERM` 或 `SIGKILL`）会让守护进程继续运行。
+
+此功能需要 mise 2026.12.16 或更高版本。旧版本不接受表形式的条目。
 
 只有运行开始前解析出的任务（即你指定的任务及其 `depends`）会启动对应 daemon。通过 `run = [{ task = "..." }]` 调用的任务不会启动 daemon。关于 monorepo 中的名称解析、`--dry-run` 和安全模式，请参阅 [`daemons` 任务选项](/tasks/task-configuration.html#daemons)；运行 `mise tasks info <task>` 可查看任务关联的 daemon。
 
@@ -216,6 +279,28 @@ ready_port = 3000
 
 就绪检查会在初始化之后开始，因此等待此 daemon 的任务和其他 daemon 也会等待 `init` 完成。对于预设，即使覆盖了 `run`，预设自身的数据初始化仍会先于你的 `init` 命令运行。
 
+## 守护进程就绪时运行命令 {#hooks}
+
+pitchfork 的[生命周期钩子](https://pitchfork.jdx.dev/guides/lifecycle-hooks)适用于 mise 守护进程，mise 会原样传递 `hooks` 表。使用 `on_ready` 可执行需要守护进程端口的操作，例如将端口写入各个 [Git 工作树](/daemons/worktrees.html)中编辑器的数据源文件：
+
+```toml
+[daemons.postgres]
+preset = "postgres"
+version = "18"
+port = "auto"
+hooks = { on_ready = "mise run ide:datasource" }
+
+[tasks."ide:datasource"]
+shell = "sh -c"
+run = ''': "${PGPORT:?}" && test -r .idea/dataSources.xml && perl -pi -e 's#(jdbc:postgresql://localhost:)\d+#$1$ENV{PGPORT}#g' .idea/dataSources.xml'''
+```
+
+此示例需要 Unix Shell 和 Perl。它会重写文件中所有已包含端口的 `localhost` PostgreSQL URL 的端口。未指定端口的 URL（例如 `jdbc:postgresql://localhost/mydb`）及其他数据源保持原样。如果 `PGPORT` 为空，任务会失败且不触碰文件。如果文件缺失或不可读，任务也会失败。请勿用于符号链接文件，因为 `perl -pi` 会将链接替换为普通文件。
+
+任务可以读取守护进程导出的变量，本例中为 `PGPORT`。钩子命令本身还会获得 `PITCHFORK_PORT`，即守护进程的第一个端口。
+
+`on_ready` 会在守护进程每次启动并通过就绪检查时运行，因此请确保命令可以安全地重复执行。守护进程已经运行时不会触发。钩子在后台运行，`mise daemons start` 和[需要该守护进程](#tasks-that-require-daemons)的任务不会等待它，钩子失败也不会导致启动失败。钩子的输出会被丢弃。
+
 ## 管理 daemon {#manage-running-daemons}
 
 这些命令中的 daemon 名称可以是简写（`api`）或完整 ID（`shop/api`）。其他标志会传递给 pitchfork。
@@ -234,11 +319,7 @@ ready_port = 3000
 | [`mise daemons tui`](/cli/daemons/tui.html)                 | 打开 pitchfork 控制面板。                                                                                                                                                                                                                              |
 | [`mise daemons providers`](/cli/daemons/providers.html)     | 管理[共享服务器](/daemons/sharing.html#shared-server-providers)。                                                                                                                                                                                      |
 
-`logs` 和 `tui` 需要已运行的 supervisor，否则会失败；请先启动 daemon。修改 daemon 声明后，下次启动或重启时才会生效。
-
-### 环境配置档案 {#environment-profiles}
-
-同一时间只能使用一个 [`MISE_ENV`](/configuration/environments.html) 配置档案运行项目的 daemon。切换配置档案前，请先停止项目 daemon 并退出其 shell 会话。
+`logs` 和 `tui` 要求监督进程正在运行，否则会失败。请先启动一个守护进程。对守护进程声明的更改在下次启动或重启时生效。一个项目的守护进程一次只能在一个 [`MISE_ENV`](/configuration/environments.html) 配置环境下运行。切换配置环境前，请停止项目的守护进程并退出其 Shell 会话。
 
 ## 随 shell 自动启动和停止 {#automatic-start-and-stop}
 
@@ -325,6 +406,7 @@ mise 会将组及其完整 daemon ID 写入生成的 pitchfork 配置，因此 `
 
 - [搭建开发环境](/daemons/development-stack.html)：运行多项服务，为每个 worktree 分配 URL，并配置登录时启动的 supervisor。
 - [服务预设](/daemons/presets.html)：PostgreSQL、Redis、CockroachDB、NATS 和 SpiceDB 及其选项。
+- [容器守护进程](/daemons/containers.html)：使用 Docker、Podman 或 wslc，让容器镜像与项目守护进程一起运行。
 - [端口、URL 与 worktree](/daemons/worktrees.html)：在多个 Git worktree 中同时运行相同的 daemon。
 - [在项目间共享 daemon](/daemons/sharing.html)：启动其他仓库的 daemon，或共用一台数据库服务器。
 - [数据与清理](/daemons/data.html)：查找、重置和清理 daemon 数据。

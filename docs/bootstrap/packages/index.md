@@ -54,19 +54,19 @@ mise bootstrap packages apply
 | 管理器                                                      | 适用系统                                          | 版本固定                                              | `state = "absent"` | 导入、清理                              |
 | ----------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------- | ------------------ | ----------------------------------------- |
 | [`apk`](/bootstrap/packages/apk.html)                       | Alpine Linux                                      | Yes                                                 | No                 | No                                        |
-| [`apt`](/bootstrap/packages/apt.html)                       | Debian, Ubuntu, and derivatives                   | Yes                                                 | No                 | No                                        |
-| [`aur`](/bootstrap/packages/aur.html)                       | Arch-based Linux with `yay` or `paru`             | No                                                  | No                 | No                                        |
+| [`apt`](/bootstrap/packages/apt.html) | Debian、Ubuntu 及其衍生版 | 是 | 是 | 清理 |
+| [`aur`](/bootstrap/packages/aur.html) | 安装了 `yay` 或 `paru` 的 Arch 系 Linux | 否 | 否 | 清理 |
 | [`brew`](/bootstrap/packages/brew.html)                     | macOS on Apple Silicon, Linux x86_64 and arm64    | No; use a versioned formula such as `postgresql@17` | No                 | Import and prune                          |
 | [`brew-cask`](/bootstrap/packages/brew-cask.html)           | macOS; font casks on Linux                        | No                                                  | No                 | Prune casks mise installed                |
 | [`choco`](/bootstrap/packages/choco.html)                   | Windows（需安装 Chocolatey；请在提升权限的终端中运行） | 是                                                   | 否                   | 否                                         |
-| [`dnf`](/bootstrap/packages/dnf.html) | Fedora、RHEL 及其衍生发行版 | 是 | 仅 Atomic 主机 | 否 |
+| [`dnf`](/bootstrap/packages/dnf.html) | Fedora、RHEL 及其衍生版 | 是 | 仅限 Atomic 主机 | 清理 |
 | [`flatpak`](/bootstrap/packages/flatpak.html)               | Linux with `flatpak`; system-wide installation    | No                                                  | No                 | No                                        |
 | [`flatpak-user`](/bootstrap/packages/flatpak.html)          | Linux with `flatpak`; per-user installation       | No                                                  | No                 | No                                        |
 | [`macos-app`](/bootstrap/packages/macos-app.html)           | macOS                                             | Required                                            | No                 | No                                        |
 | [`macports`](/bootstrap/packages/macports.html) | 安装了 MacPorts 的 macOS | 否 | 是 | 否 |
 | [`mas`](/bootstrap/packages/mas.html)                       | macOS with `mas` from mise `[tools]` or on `PATH` | No                                                  | No                 | No                                        |
 | [`nix`](/bootstrap/packages/nix.html)                       | Linux and macOS with `nix` on `PATH`              | No; pin the flake source instead                    | No                 | No; can export to NixOS                   |
-| [`pacman`](/bootstrap/packages/pacman.html)                 | Arch-based Linux                                  | No                                                  | Yes                | No                                        |
+| [`pacman`](/bootstrap/packages/pacman.html) | Arch 系 Linux | 否 | 是 | 清理 |
 | [`scoop`](/bootstrap/packages/scoop.html)                   | Windows with Scoop                                | Yes; `upgrade` skips pinned entries                 | Yes                | No                                        |
 | [`snap`](/bootstrap/packages/snap.html)                     | Linux with `snap`                                 | No; set a `channel` instead                         | Yes                | No                                        |
 | [`winget`](/bootstrap/packages/winget.html)                 | Windows with WinGet                               | Yes                                                 | No                 | No                                        |
@@ -178,7 +178,7 @@ system_packages.managers = ["apt"]
 
 ## 移除软件包 {#remove-a-package-declaratively}
 
-`macports`、`pacman`、`scoop`、`snap` 和 `zypper` 会移除声明为 `state = "absent"` 的软件包。在分层安装软件包的 [Fedora Atomic 主机](/bootstrap/packages/dnf.html#fedora-atomic-hosts)上，`dnf` 也支持这一操作。
+`apt`、`macports`、`pacman`、`scoop`、`snap` 和 `zypper` 会移除声明为 `state = "absent"` 的软件包。在通过分层方式安装软件包的 [Fedora Atomic 主机](/bootstrap/packages/dnf.html#fedora-atomic-hosts)上，`dnf` 也会这样做。
 
 ```toml
 [bootstrap.packages]
@@ -192,7 +192,7 @@ system_packages.managers = ["apt"]
 
 ## 声明如何合并 {#semantics}
 
-软件包声明会沿[配置层级](/configuration.html#configuration-hierarchy)合并。项目配置会向全局列表添加软件包；更局部的文件若包含相同键，则会取代全局条目，包括其版本和 `state`。
+软件包声明会沿[配置层级](/configuration.html#configuration-hierarchy)合并。项目可向全局列表添加软件包，位置更接近当前目录的文件中的同名条目会替换整个全局条目，包括版本和 `state`。如果某台机器不需要处理某个全局包，请在更接近当前目录的文件中为该键设置 [`skip = true`](/bootstrap.html#skip)。
 
 如果条目的管理器未知，mise 会提示安装软件包插件并忽略该条目。这样，尚不支持该管理器的 mise 版本也能读取此配置。
 
@@ -257,6 +257,10 @@ mise bootstrap packages upgrade --dry-run
 mise bootstrap packages upgrade --manager apt
 ```
 
+启用 [Shell 补全](/cli/completion.html)后，按 Tab 可根据 `[bootstrap.packages]` 补全 `upgrade` 和 `apply` 的 `manager:package` 参数。候选项只包含能在本机运行且未声明为不存在的条目。
+
+在命令行中指定的软件包不会采用 `[bootstrap.packages]` 中固定的版本（`macos-app` 条目除外）。要应用固定版本，请运行 `upgrade`，不传软件包参数。
+
 缺少的软件包会被跳过并产生警告；请使用 `apply` 安装它们。由管理器决定哪个版本是最新版本。支持固定版本的管理器会将条目升级到指定版本，各管理器页面说明了具体执行方式。
 
 若要在一次运行中安装缺少的软件包并升级已安装的软件包，请使用 `mise bootstrap --upgrade`。它会在 `packages` 阶段升级软件包，并在 `tools` 阶段升级工具（与 `mise upgrade` 相同，但不带 `--bump`），然后运行 post 阶段钩子。它不会更新 mise 自身、软件仓库或容器镜像。`--dry-run` 只会预览已安装的软件包和工具的升级；对于即将由本次运行安装的内容，必须等安装后才能确定升级行为。
@@ -278,11 +282,17 @@ mise bootstrap packages import --manager brew
 mise bootstrap packages prune --manager brew --dry-run
 ```
 
-`prune` 会保留当前配置以及 mise 为其他项目跟踪的所有受信任配置文件中声明的软件包，且涵盖每个配置环境。默认使用 `--manager brew`。具体移除内容取决于管理器：
+清理会保留当前配置或 mise 为其他项目跟踪的任一可信配置文件在任何配置环境中声明的软件包。默认使用 `--manager brew`。
+
+各配置单独读取，因此某个项目中的 `state = "absent"` 条目或 `os` 筛选条件不会移除其他项目声明的包。仅有 `state = "absent"` 的条目不会让包得以保留。若跟踪的配置因不受信任或解析失败等原因无法读取，清理会失败。请信任或修复该配置，或将其加入 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)。安全模式会忽略项目配置中的声明，因此清理也会失败。
+
+清理会移除哪些内容取决于包管理器：
 
 | 管理器          | prune 会移除的内容                                                                                                                                                                     |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | brew            | 未声明，也不是已声明 formula 或 cask 所需依赖的已链接 formula，包括 Homebrew 安装的 formula；见 [brew](/bootstrap/packages/brew.html#importing-and-pruning)                               |
+| apt、dnf | 未声明且保留的软件包也不需要的包，参见 [apt](/bootstrap/packages/apt.html#prune) 和 [dnf](/bootstrap/packages/dnf.html#prune) |
+| pacman、aur | 未声明、未列入保留清单且保留的软件包也不需要的仓库包或外部包，参见 [pacman](/bootstrap/packages/pacman.html#prune) |
 | brew-cask       | 仅移除由 mise 安装且此后未更改的 cask；见 [brew-cask](/bootstrap/packages/brew-cask.html#prune)                                                                                           |
 | 软件包插件      | 仅在插件支持卸载时移除由 mise 安装的软件包；见[插件](/bootstrap/packages/plugins.html#prune)                                                                                               |
 

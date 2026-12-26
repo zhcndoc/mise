@@ -42,8 +42,6 @@ flowchart TB
 
 请先检查受跟踪文件及其早期检查点。连接后会共享完整历史记录，包括连接之前的中间保存；从当前文件中删除的密钥仍会保留在旧提交中。请使用私有仓库，并在首次保存需要加密的文件之前配置[加密](/dotfiles/encryption.html)。如果不想在共享历史中包含某个文件，就不要跟踪它；之后取消跟踪或排除文件，也不会删除它在历史中的早期版本。
 
-Git 无法同步[对象格式](https://git-scm.com/docs/hash-function-transition)不同的仓库（SHA-1 和 SHA-256）。新的本地历史仓库使用 Git 为新仓库设置的格式，可通过 Git 配置中的 `init.defaultObjectFormat` 选择。连接不同格式的远程源时，mise 会将本地历史转换为该格式，保留所有检查点及编号，并在 `$MISE_STATE_DIR/history/` 中以 `repo-<format>-<time>.git` 保存原始仓库；可以删除它。转换后，尚未应用的冲突处理决定需要重新选择。如果历史恢复为作出决定时的格式，例如新远程源被拒绝，则会恢复这些决定。转换会等待 `mise dot capture` 等正在运行的历史操作完成。识别空远程源的格式需要 Git 2.41 或更高版本。使用旧版 Git 时，向不同格式的空远程源发布会失败，监视器也会停止同步，直到你连接其他远程源或重启监视器。
-
 ## 连接 origin {#sharing-across-machines}
 
 创建一个空的私有仓库，将 `you/setup` 替换为仓库名称，然后使用 [`mise dot origin set`](/cli/dotfiles/origin/set.html) 进行连接：
@@ -52,6 +50,14 @@ Git 无法同步[对象格式](https://git-scm.com/docs/hash-function-transition
 mise dot origin set https://github.com/you/setup.git --sync sync
 mise dot status
 ```
+
+对于 GitHub 仓库，与 [`mise bootstrap --adopt`](/bootstrap/from-repository.html) 一样，`OWNER/REPO` 是 `https://github.com/OWNER/REPO.git` 的简写：
+
+```sh
+mise dot origin set you/setup --sync sync
+```
+
+如果运行命令的位置也存在 `you/setup` 路径，mise 会拒绝处理，避免猜测。请用 `./you/setup` 表示本地仓库，或用完整 URL 指定 GitHub 仓库。mise 会将本地相对路径保存为绝对路径，方便之后从任意目录同步时找到该仓库。
 
 任何 Git URL 都可使用，包括自托管服务器：
 
@@ -69,11 +75,7 @@ keeps its own version.
 
 mise 会先打印连接预览，再连接并执行首次同步。在所有模式下，首次同步都会拉取内容。除 `fetch-only` 外，它也会推送保存的检查点，所以即使选择 `manual`，连接时也会共享已保存的内容。之后，使用 `--sync sync` 时，监视程序会推送保存的变更，并定期获取和应用来自其他机器的变更。其他模式见[选择同步模式](#choose-a-sync-mode)。mise 默认使用仓库的默认分支，可通过 `--branch` 指定其他分支。仓库没有分支时，会在首次推送中创建 `main`。
 
-mise writes the connection to `[history.origin]` in your
-`~/.config/mise/config.local.toml`, so it stays on this machine, and the mode
-to the [`history.sync`](/configuration/settings.html#history.sync) setting.
-`mise dot origin` shows what is connected, and `mise dot origin --remove`
-disconnects; local checkpoints and fetched history stay.
+mise 会将连接信息写入 `~/.config/mise/config.local.toml` 的 `[history.origin]` 中，使其仅保留在本机，并将模式写入同一文件中的 [`history.sync`](/configuration/settings.html#history.sync) 设置。通过 `--sync` 或提示选择的模式都会写入此处，即使其他配置文件已设置该模式也一样，因此之后移除其他文件不会影响此连接的同步方式。`mise dot origin` 显示已连接的仓库，`mise dot origin --remove` 会断开连接，本地检查点及已获取的历史都会保留。
 
 To bring another machine into the same setup, follow
 [Set up a machine](/bootstrap/setup.html#set-up-another-machine), which adopts
@@ -199,6 +201,8 @@ mise dot pull --take-remote ~/.zshrc
 mise dot pull --keep-local ~/.zshrc
 ```
 
+`--keep-local` 会发布本机保存的版本，因此如果文件在这里从未被记录，请先保存。共享暂停期间，这也适用于传入的设置已跟踪、但本机尚未应用的文件。即使在拉取完成前本地配置尚无相关声明，`mise dot save` 也会记录当前实际副本。此次保存会保留本机当前的跟踪更改，不会应用传入的跟踪设置。如果机器尚无检查点，直接使用 `--keep-local` 就能保留当前文件，提前保存反而会创建独立的历史。
+
 要在一条命令中以相同方式解决所有冲突，请使用全局选项形式。随后可以通过 `--keep-local` 和 `--take-remote` 指定例外：
 
 ```sh
@@ -208,6 +212,12 @@ mise dot pull --keep-local-all
 ```
 
 `--keep-local-all` 要求所有保留的文件都已保存；如果存在未保存的编辑，请先运行 `mise dot save`。
+
+要通过脚本列出冲突，请将计划打印为 JSON。每条因冲突而等待处理的路径都有一个 `conflict` 类型，例如 `same-hunk`：
+
+```sh
+mise dot pull --dry-run --json | jq -r '.paths[] | select(.conflict) | .path'
+```
 
 要合并双方更改，请根据冲突差异编辑当前文件，显式保存合并后的文件（即使文件使用 `--no-autosave` 跟踪也适用），然后保留已保存的本地版本：
 
@@ -226,6 +236,23 @@ mise dot pull --dry-run --take-remote ~/.zshrc
 mise 在继续之前会再次检查计划，较新的本地或远程更改可能使之前的决定失效，届时需要重新选择。
 
 传入配置无效、本地路径不安全，或你检出目录中存在涉及受跟踪路径的已暂存 Git 变更（请先提交或取消暂存），都会阻止整批应用。`mise dot status` 和 `mise doctor` 会列出相关路径及上次成功应用的信息。有些冲突无法通过 `pull` 解决，例如跟踪或加密设置有变化、平台变体未启用，或者历史有多个 Git 合并基线。此时 `status` 会打印可在另一份克隆中运行的 Git 命令。
+
+### 保留只追加文件的双方内容 {#union-merge}
+
+同步已经能合并对同一文件不同行的更改。如果两台机器各自在同一文件末尾添加一行，就会因改动位置相同而发生冲突。对于总应保留两行的文件，例如索引、列表或日志，请在跟踪条目上设置 `merge = "union"`：
+
+```toml
+[dotfiles]
+"~/.config/app/notes" = { mode = "track", merge = "union" }
+```
+
+当双方修改了相同的行时，同步会先保留本机的行，再接上对方的行，不会暂停。设置在目录上时，会应用于其中的每个文件。
+
+仅在这种合并结果有效时使用。如果同一行被编辑，两个版本都会保留。如果一方编辑而另一方删除，该行也会保留。对于 JSON 或 TOML 等结构化文件，结果可能无效或出现重复键。
+
+以下情况仍会暂停同步：二进制文件、符号链接、一方删除而另一方修改的文件，以及两台机器各自独立创建、没有共同版本可供合并的文件。`merge = "union"` 不能与 `encrypt` 同用。
+
+此设置会跟随条目同步到你的其他机器。设置前请先升级所有机器上的 mise，因为旧版 mise 无法读取共享的条目。
 
 ### 冲突通知 {#conflict-notifications}
 
@@ -274,14 +301,7 @@ mise 创建提交时会用机器的主机名替换 `{hostname}`，因此在 `wor
 
 3. 运行 `mise dot paths` 检查每个条目来自哪个配置文件，然后运行 `mise dot save`。
 
-若要继续使用相同的远程仓库，请将本地历史发布到单独的分支，以免修改默认分支。先用 `mise dot status` 找到历史记录仓库，然后运行：
-
-```sh
-git --git-dir <local-history> push <url> refs/heads/main:refs/heads/mise-history
-mise dot origin set <url> --branch mise-history
-```
-
-如果不需要将两者放在同一处，使用一个独立的空私有仓库会更简单。若要连接已有提交的 origin，请参阅[解决无关历史记录](#resolve-unrelated-histories)。
+如果要继续使用同一个远程仓库，而非另建空的私有仓库，请将本地历史发布到独立分支，保持默认分支不变。参见[保留本地检查点](#keep-local-checkpoints)。将已有提交的仓库连接为远程源的其他方法见[解决历史不相关的问题](#resolve-unrelated-histories)。
 
 ## Resolve unrelated histories {#resolve-unrelated-histories}
 
@@ -297,10 +317,11 @@ mise dot origin set <url> --branch mise-history
 mise dot origin set <empty-repository-url>
 ```
 
-若要改用现有仓库，请先使用 Git 将本地历史记录推送到其中的新分支（`mise dot status` 会将其路径列为 Local history），然后连接该分支：
+如果要改用现有仓库，请在 `mise dot status` 的 Repository（`Local history`）下找到本地历史路径，将本地历史推送到该仓库的新分支，然后连接该分支：
 
 ```sh
-mise dot origin set <url> --branch <name>
+git --git-dir <local-history> push <url> refs/heads/main:refs/heads/mise-history
+mise dot origin set <url> --branch mise-history
 ```
 
 分支必须已存在；只有仓库尚无分支时，`origin set` 才会创建分支。
@@ -322,6 +343,14 @@ Git 会将受跟踪路径存储为相对于 `home/` 或 `config/` 的路径，�
 同步会使用 Git 历史关系、快进和合并提交。推送会保留已保存的提交及其 Git 作者身份。推送被拒绝时会再次获取并协调历史。mise 从不强制推送；发生历史分叉或无关时会留给你处理。写入传入更改前，它会检查整批内容，包括配置、必需的源文件、已提交文件和未保存的本地编辑。
 
 在新机器上接管仓库时，mise 会还原共享配置和受跟踪文件，然后运行 bootstrap；之后拉取时只还原文件，不会再次运行 setup。参见[从仓库进行 Bootstrap](/bootstrap/from-repository.html#shared-dotfile-history)。
+
+### Git 对象格式（SHA-1 和 SHA-256） {#git-object-format}
+
+Git 无法同步[对象格式](https://git-scm.com/docs/hash-function-transition)不同的仓库（SHA-1 和 SHA-256）。新建本地历史时，使用 Git 为新仓库指定的格式（由 `init.defaultObjectFormat` 配置）。连接格式不同的远程源时：
+
+- mise 会转换本地历史以匹配远程格式，保留所有检查点及其编号，并在 `$MISE_STATE_DIR/history/` 中留下一份名为 `repo-<format>-<time>.git` 的备份（可自行删除）。转换会等待正在运行的历史操作（如 `mise dot capture`）完成。
+- 转换后，尚未应用的冲突处理决定需要重新确认。如果历史切回原格式（例如新远程源被拒绝时），之前的决定会恢复。
+- 检测空远程源的格式需要 Git 2.41 或更高版本。如果使用旧版 Git，向格式不同的空远程源发布会失败，监视器会停止同步，直到连接其他远程源或重启监视器。
 
 ### 混用不同 mise 版本 {#mixed-mise-versions}
 

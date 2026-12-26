@@ -10,6 +10,7 @@
 //! build environment points at real kegs in the canonical prefix.
 
 use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use eyre::{WrapErr, bail};
@@ -21,6 +22,7 @@ use super::resolve::ResolvedFormula;
 use super::tag;
 use eyre::Result;
 use mise_settings::Settings;
+use mise_ui::multi_progress_report::MultiProgressReport;
 use mise_ui::progress_report::SingleReport;
 use mise_util::cmd::CmdLineRunner;
 use mise_util::file::{ExtractOptions, ExtractionFormat};
@@ -31,6 +33,10 @@ const HOMEBREW_CORE_RAW: &str = "https://raw.githubusercontent.com/Homebrew/home
 
 /// does this formula have a bottle that can be poured on this machine?
 pub(super) fn has_bottle(formula: &Formula) -> bool {
+    // bottles are built with a formula's default options
+    if !formula.selected_options.is_empty() {
+        return false;
+    }
     // undocumented override for testing the source-build pipeline with
     // formulae that do have bottles (comma-separated names)
     if let Ok(force) = mise_util::env::var("MISE_SYSTEM_BREW_FORCE_SOURCE")
@@ -110,6 +116,9 @@ fn pick_tap_bottle<'a>(
 
 /// why `has_bottle` is false, for log/dry-run output
 pub(super) fn missing_bottle_reason(formula: &Formula) -> String {
+    if !formula.selected_options.is_empty() {
+        return format!("options: {}", formula.selected_options.join(", "));
+    }
     match formula.bottle_files() {
         Some(files) if !files.is_empty() => {
             let mut tags: Vec<String> = files.keys().cloned().collect();
@@ -184,7 +193,11 @@ pub(super) async fn build(
     // complete. Recheck after locking because another process may have
     // installed this formula while the downloads above were in progress.
     let _commit_lock = pour::commit_lock(pr)?;
-    if pour::keg_installed(name, &pkg_version) {
+    // a rebuild that stopped during the downloads is undone first, so that
+    // this build gets its own rollback and no later recovery undoes it
+    pour::recover_set_aside_kegs()?;
+    let installed = pour::keg_installed(name, &pkg_version);
+    if installed && pour::built_with(name, &formula.selected_options) {
         return Ok(());
     }
 
@@ -215,14 +228,39 @@ pub(super) async fn build(
     // Formulae bake the final keg path into binaries, so the build installs
     // straight into the Cellar (same as brew); a failed build removes the keg.
     let keg = pour::keg_path(name, &pkg_version);
-    if keg.exists() {
-        mise_util::file::remove_all(&keg)?;
-    }
+    // A working keg being rebuilt with other options is set aside, and put
+    // back if the new build fails.
+    let previous = if installed {
+        Some(pour::SetAsideKeg::new(name, &pkg_version)?)
+    } else {
+        if keg.exists() {
+            mise_util::file::remove_all(&keg)?;
+        }
+        None
+    };
 
     pr.set_message("build from source".to_string());
     // Like `brew`, start from a clean environment: toolchain variables from the
     // caller's shell (GOROOT, CC, GOFLAGS, CARGO_HOME, ...) must not reach the build.
+    // A formula that reads an answer, such as a y/N confirmation, gets the
+    // terminal: raw mode, because the question has no trailing newline and
+    // would never come through line-buffered output. Without a terminal its
+    // stdin stays empty and the formula decides what that means.
+    let interactive = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && reads_stdin(&ruby, &formula_rb).await?;
+    if interactive {
+        info!(
+            "{name} reads from the terminal: its build output is shown in full, without redaction"
+        );
+    }
+    // Keep the progress display from drawing over the question.
+    let _progress_pause = interactive
+        .then(MultiProgressReport::try_get)
+        .flatten()
+        .map(|report| report.pause_progress());
     let cmd = CmdLineRunner::new(&ruby)
+        .raw(interactive)
         .arg(&shim_path)
         .current_dir(&buildpath)
         .env_clear()
@@ -271,6 +309,10 @@ pub(super) async fn build(
             );
         }
         return Err(err);
+    }
+    if let Some(previous) = previous {
+        previous.discard()?;
+        super::maintenance::remove_dangling_links(name, &keg)?;
     }
     mise_util::file::remove_all(&build_root)?;
     Ok(())
@@ -381,11 +423,11 @@ fn stage_source(archive: &Path, build_root: &Path, basename: &str) -> Result<Pat
     // `basename` is the upstream file name — the cache entry's own name
     // carries a checksum prefix that must not leak into the build tree
     let format = ExtractionFormat::detect(archive, basename)?;
-    if format.is_archive() {
+    if format.is_archive() && !format.is_macos_package() {
         mise_util::file::extract_archive(archive, &stage, format, &ExtractOptions::default())
             .wrap_err_with(|| format!("failed to extract {}", archive.display()))?;
     } else {
-        // a bare file (script, single binary): stage it as-is
+        // a bare file (script, single binary, installer): stage it as-is
         mise_util::file::copy(archive, stage.join(basename))?;
     }
     let entries: Vec<PathBuf> = mise_util::file::ls(&stage)?.into_iter().collect();
@@ -393,6 +435,32 @@ fn stage_source(archive: &Path, build_root: &Path, basename: &str) -> Result<Pat
         [single] if single.is_dir() => Ok(single.clone()),
         _ => Ok(stage),
     }
+}
+
+/// Exits 0 when the Ruby file in `ARGV[0]` refers to `$stdin` or `STDIN`. Ruby's
+/// own lexer tells a reference, even one interpolated into a heredoc, from a
+/// comment or the text of a string.
+const STDIN_REFERENCE_RB: &str = r#"
+source = File.read(ARGV[0], encoding: "UTF-8")
+found = Ripper.lex(source).any? do |_, type, token|
+  (type == :on_gvar && token == "$stdin") || (type == :on_const && token == "STDIN")
+end
+exit(found ? 0 : 1)
+"#;
+
+/// Whether the formula reads from stdin, as one that asks a question does.
+/// Ruby runs with the build's environment, so that the caller's `RUBYOPT` or
+/// `RUBYLIB` cannot change the answer.
+async fn reads_stdin(ruby: &Path, formula_rb: &Path) -> Result<bool> {
+    let output = tokio::process::Command::new(ruby)
+        .env_clear()
+        .envs(allowed_inherited_env(std::env::vars_os()))
+        .args(["--disable-gems", "-rripper", "-e", STDIN_REFERENCE_RB])
+        .arg(formula_rb)
+        .output()
+        .await
+        .wrap_err("failed to check whether the formula reads stdin")?;
+    Ok(output.status.success())
 }
 
 /// Variables a formula build still inherits from the caller, mirroring the
@@ -455,25 +523,38 @@ fn build_env(
     let host_tag = tag::host_tag();
     let rf_tag = super::resolve::dep_tag(&rf.formula, &host_tag);
     let mut deps: Vec<&ResolvedFormula> = vec![];
-    let mut seen: std::collections::HashSet<&str> =
-        std::iter::once(rf.formula.name.as_str()).collect();
-    let mut queue = super::resolve::install_deps(&rf.formula, &rf_tag);
-    while let Some(dep) = queue.pop() {
-        let Some(other) = by_name.get(dep.as_str()) else {
+    // by identity: two taps can each have a formula of the same name
+    let mut seen: std::collections::HashSet<String> =
+        std::iter::once(super::resolve::formula_identity(&rf.formula)).collect();
+    // each name with the formula that names it, which says what tap a name
+    // without one is looked up in
+    let mut queue: Vec<(&String, &ResolvedFormula)> =
+        super::resolve::install_deps(&rf.formula, &rf_tag)
+            .into_iter()
+            .map(|dep| (dep, rf))
+            .collect();
+    while let Some((dep, dependent)) = queue.pop() {
+        let Some(other) = super::resolve::dependency(&by_name, dependent, dep) else {
             continue;
         };
-        if !seen.insert(other.formula.name.as_str()) {
+        if !seen.insert(super::resolve::formula_identity(&other.formula)) {
             continue;
         }
         deps.push(other);
         let other_tag = super::resolve::dep_tag(&other.formula, &host_tag);
-        queue.extend(super::resolve::runtime_deps(&other.formula, &other_tag));
+        queue.extend(
+            super::resolve::runtime_deps(&other.formula, &other_tag)
+                .into_iter()
+                .map(|dep| (dep, other)),
+        );
     }
-    let dep_opts: Vec<PathBuf> = deps
-        .iter()
-        .map(|other| opt.join(&other.formula.name))
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut dep_opts: Vec<PathBuf> = vec![];
+    for other in &deps {
+        let path = opt.join(&other.formula.name);
+        if path.is_dir() && !dep_opts.contains(&path) {
+            dep_opts.push(path);
+        }
+    }
 
     let mut path: Vec<String> = dep_opts
         .iter()
@@ -535,6 +616,7 @@ fn build_env(
                     .to_string(),
             ),
             ("MISE_BREW_MAKE_JOBS", jobs.to_string()),
+            ("MISE_BREW_OPTIONS", rf.formula.selected_options.join(" ")),
             ("PATH", path.join(":")),
             ("MAKEFLAGS", format!("-j{jobs}")),
             ("HOMEBREW_PREFIX", prefix.display().to_string()),
@@ -560,6 +642,9 @@ fn build_env(
     }
     if !ldflags.is_empty() {
         env.insert("LDFLAGS".into(), ldflags.join(" "));
+    }
+    if let Some(node) = super::resolve::node_keg(&by_name, rf, &rf_tag) {
+        env.insert("MISE_BREW_NODE".into(), node.to_string());
     }
     env
 }
@@ -623,6 +708,8 @@ mod tests {
             bottle.insert("stable".to_string(), BottleSpec { files });
         }
         Formula {
+            options: vec![],
+            selected_options: vec![],
             name: "test".to_string(),
             tap: None,
             from_tap_source: false,
@@ -853,6 +940,105 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
+    async fn only_formulae_that_read_stdin_get_the_terminal() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let formula_rb = tmp.path().join("example.rb");
+        for (source, expected) in [
+            ("answer = $stdin.gets", true),
+            ("answer = ::STDIN.gets", true),
+            ("x = <<~EOS\n  #{$stdin.gets}\nEOS\n", true),
+            ("system \"make\", \"install\"", false),
+            ("# reads nothing from $stdin or STDIN", false),
+            ("x = 1 # not $stdin", false),
+            ("puts \"STDIN and $stdin are not required\"", false),
+            ("MY_STDIN = $stdin_path", false),
+        ] {
+            mise_util::file::write(&formula_rb, source)?;
+            assert_eq!(reads_stdin(&ruby, &formula_rb).await?, expected, "{source}");
+        }
+        Ok(())
+    }
+
+    /// A formula that warns before a first install asks whether an earlier
+    /// version exists, copies a resource's download, and reads command output.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_supports_install_checks_and_downloads() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        let cache = tmp.path().join("cache");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::create_dir_all(&cache)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        // already in the cache, so nothing is downloaded
+        let sha256 = mise_util::hash::hash_sha256_to_str("wheel");
+        mise_util::file::write(cache.join(format!("{sha256}--model.whl")), "wheel")?;
+        mise_util::file::write(
+            &formula_rb,
+            format!(
+                r#"class Example < Formula
+  resource "model" do
+    url "https://example.invalid/model.whl"
+    sha256 "{sha256}"
+  end
+
+  def install
+    (share/"installed").write(any_version_installed?.to_s)
+    cp resource("model").cached_download, share/"model.whl"
+    (share/"output").write(Utils.safe_popen_read({{ "WORD" => "hi" }}, "sh", "-c", "printf $WORD"))
+    $stdin.wait_readable(1)
+  end
+end
+"#
+            ),
+        )?;
+        let install = |version: &str| -> Result<String> {
+            let output = std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .stdin(std::process::Stdio::null())
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", version)
+                .env("MISE_BREW_PKG_VERSION", version)
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", &cache)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let share = cellar.join("example").join(version).join("share");
+            assert_eq!(
+                mise_util::file::read_to_string(share.join("model.whl"))?,
+                "wheel"
+            );
+            assert_eq!(mise_util::file::read_to_string(share.join("output"))?, "hi");
+            mise_util::file::read_to_string(share.join("installed"))
+        };
+
+        assert_eq!(install("1.0.0")?, "false");
+        // a keg without a receipt is not an installed version
+        assert_eq!(install("1.1.0")?, "false");
+        mise_util::file::write(cellar.join("example/1.0.0/INSTALL_RECEIPT.json"), "{}")?;
+        assert_eq!(install("2.0.0")?, "true");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
     async fn shim_pathname_write_creates_parents() -> Result<()> {
         let Some(ruby) = super::super::tap::test_ruby().await? else {
             return Ok(());
@@ -905,6 +1091,77 @@ end
             )?,
             "completions fish\n"
         );
+        Ok(())
+    }
+
+    /// `require "language/node"` loads, `setup_npm_environment` puts the
+    /// named node keg's npm on PATH once, and a helper mise lacks is named.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_supports_requiring_language_node() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r#"require "language/node"
+
+class Example < Formula
+  def install
+    2.times { Language::Node.setup_npm_environment }
+    (share/"path").write(ENV["PATH"])
+    Language::Node.std_npm_install_args(libexec)
+  end
+end
+"#,
+        )?;
+
+        let build_path = |node: Option<&str>| -> Result<Vec<PathBuf>> {
+            let mut command = std::process::Command::new(&ruby);
+            command
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .env("PATH", "/usr/bin:/bin")
+                .env_remove("MISE_BREW_NODE");
+            if let Some(node) = node {
+                command.env("MISE_BREW_NODE", node);
+            }
+            let output = command.output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            assert!(
+                stderr.contains("formula uses `Language::Node.std_npm_install_args`"),
+                "{stderr}"
+            );
+            let path = mise_util::file::read_to_string(cellar.join("example/1.0.0/share/path"))?;
+            Ok(std::env::split_paths(&path).collect())
+        };
+
+        let npm_bin = tmp.path().join("opt/node@24/libexec/bin");
+        let entries = build_path(Some("node@24"))?;
+        assert_eq!(entries.first(), Some(&npm_bin), "{entries:?}");
+        assert_eq!(
+            entries.iter().filter(|e| **e == npm_bin).count(),
+            1,
+            "{entries:?}"
+        );
+        let entries = build_path(None)?;
+        assert_eq!(entries, [PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
         Ok(())
     }
 
@@ -1118,6 +1375,279 @@ end
         Ok(())
     }
 
+    /// The `Pathname` script writers leave runnable wrappers, and one the shim
+    /// lacks is reported as unsupported rather than as a `NoMethodError`.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_writes_wrapper_scripts() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        // the wrappers must take the paths literally
+        let prefix = tmp.path().join("pre $cash}x's");
+        let cellar = prefix.join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        // brackets show where each argument begins and ends
+        let script = "#!/bin/sh\nprintf '%s' \"${GREETING:-none}\"\nprintf '[%s]' \"$@\"\n";
+        for name in ["tool", "plain", "moved"] {
+            let path = buildpath.join(name);
+            mise_util::file::write(&path, script)?;
+            mise_util::file::make_executable(&path)?;
+        }
+        let show = buildpath.join("show-java-home");
+        mise_util::file::write(&show, "#!/bin/sh\nprintf '%s' \"$JAVA_HOME\"\n")?;
+        mise_util::file::make_executable(&show)?;
+        // a stand-in openjdk, linked under opt the way a poured keg is
+        let jdk = cellar.join("openjdk/21.0.1");
+        let java_home = if cfg!(target_os = "macos") {
+            "libexec/openjdk.jdk/Contents/Home"
+        } else {
+            "libexec"
+        };
+        let java = jdk.join(java_home).join("bin/java");
+        mise_util::file::create_dir_all(java.parent().unwrap())?;
+        mise_util::file::write(&java, "#!/bin/sh\nprintf 'java'\nprintf '[%s]' \"$@\"\n")?;
+        mise_util::file::make_executable(&java)?;
+        mise_util::file::create_dir_all(prefix.join("opt"))?;
+        std::os::unix::fs::symlink(&jdk, prefix.join("opt/openjdk"))?;
+
+        let formula_rb = tmp.path().join("example.rb");
+        let run = |install: &str| -> Result<std::process::Output> {
+            mise_util::file::write(
+                &formula_rb,
+                format!("class Example < Formula\n  def install\n{install}\n  end\nend\n"),
+            )?;
+            Ok(std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", &prefix)
+                .env("MISE_BREW_CELLAR", &cellar)
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .output()?)
+        };
+
+        let output = run(r#"    libexec.install "tool", "plain", "show-java-home"
+    (libexec/"b[i]n").install "moved"
+    (libexec/"b[i]n/.keep").write("kept")
+    bin.write_exec_script libexec/"tool"
+    (bin/"with-env").write_env_script libexec/"plain", GREETING: "hi"
+    (bin/"with-args").write_env_script libexec/"plain", "--flag", GREETING: "hey"
+    (libexec/"b[i]n").env_script_all_files libexec/"real", GREETING: "yo"
+    bin.write_jar_script libexec/"app.jar", "jarred", "-Xmx1g", java_version: "21"
+    (bin/"literal-home").write_env_script libexec/"show-java-home", Language::Java.java_home_env("21")
+    (bin/"default-home").write_env_script libexec/"show-java-home", Language::Java.overridable_java_home_env("21")"#)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keg = cellar.join("example/1.0.0");
+        let jar = keg.join("libexec/app.jar");
+        // a space, an empty argument, and a pattern that matches the cwd
+        let args = ["a b", "", "*"];
+        let passed = "[a b][][*]";
+        for (wrapper, expected) in [
+            ("bin/tool", format!("none{passed}")),
+            ("bin/with-env", format!("hi{passed}")),
+            ("bin/with-args", format!("hey[--flag]{passed}")),
+            ("libexec/b[i]n/moved", format!("yo{passed}")),
+            (
+                "bin/jarred",
+                format!("java[-Xmx1g][-jar][{}]{passed}", jar.display()),
+            ),
+        ] {
+            let output = std::process::Command::new(keg.join(wrapper))
+                .args(args)
+                .current_dir(&buildpath)
+                .env_remove("GREETING")
+                .env_remove("JAVA_HOME")
+                .output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{wrapper}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let home = prefix.join("opt/openjdk").join(java_home);
+        let home = home.to_string_lossy();
+        for (wrapper, set, expected) in [
+            ("bin/literal-home", Some("/elsewhere"), home.as_ref()),
+            ("bin/default-home", None, home.as_ref()),
+            ("bin/default-home", Some("/elsewhere"), "/elsewhere"),
+        ] {
+            let mut command = std::process::Command::new(keg.join(wrapper));
+            command.env_remove("JAVA_HOME");
+            if let Some(value) = set {
+                command.env("JAVA_HOME", value);
+            }
+            let output = command.output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{wrapper}"
+            );
+        }
+        // like Homebrew, dotfiles stay where they are
+        assert_eq!(
+            mise_util::file::read_to_string(keg.join("libexec/b[i]n/.keep"))?,
+            "kept"
+        );
+
+        let output = run(r#"    bin.write_imaginary_script "tool""#)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "formula uses `Pathname#write_imaginary_script`, which mise's source-build shim does not support"
+            ),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
+    /// The JDK the formula depends on at run time wins over other installed
+    /// ones, and a jar launcher is not written without a matching one.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_java_home_follows_runtime_dependencies() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::create_dir_all(tmp.path().join("opt"))?;
+        for (name, version) in [("openjdk", "21.0.2"), ("openjdk@21", "21.0.1")] {
+            let keg = tmp.path().join("Cellar").join(name).join(version);
+            mise_util::file::create_dir_all(&keg)?;
+            std::os::unix::fs::symlink(&keg, tmp.path().join("opt").join(name))?;
+        }
+        let run = |body: &str| -> Result<std::process::Output> {
+            mise_util::file::write(
+                &formula_rb,
+                format!("class Example < Formula\n{body}\nend\n"),
+            )?;
+            Ok(std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .output()?)
+        };
+
+        for (depends_on, expected) in [
+            (r#"depends_on "openjdk@21""#, "opt/openjdk@21/"),
+            (r#"depends_on "openjdk@21" => :build"#, "opt/openjdk/"),
+            (r#"depends_on "openjdk@21" => :optional"#, "opt/openjdk/"),
+            (
+                r#"depends_on "openjdk@21" => :recommended"#,
+                "opt/openjdk@21/",
+            ),
+        ] {
+            let output = run(&format!(
+                "  {depends_on}\n  def install\n    (prefix/\"home\").write(Language::Java.java_home(\"21\").to_s)\n  end"
+            ))?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let home =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/home"))?;
+            assert!(home.contains(expected), "{depends_on}: {home}");
+        }
+
+        let output = run(
+            "  def install\n    bin.write_jar_script libexec/\"app.jar\", \"app\", java_version: \"17\"\n  end",
+        )?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("no installed openjdk matches Java 17"),
+            "{stderr}"
+        );
+        Ok(())
+    }
+
+    /// `build.with?` works in the class body as well as in `install`, and sees
+    /// the options the config selected.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_answers_build_options_in_the_class_body() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            "class Example < Formula\n  option \"with-fancy\"\n  depends_on \"python@3.12\" => :optional\n  uses_from_macos \"zlib\" => :recommended\n  uses_from_macos \"bzip2\", { since: :catalina }\n  uses_from_macos \"expat\", since: :catalina\n  FANCY = build.with?(\"fancy\")\n  ZLIB = build.with?(\"zlib\")\n  def install\n    (prefix/\"fancy\").write(FANCY.to_s)\n    (prefix/\"zlib\").write(ZLIB.to_s)\n    (prefix/\"declared\").write(self.class.declared_dependency_names.join(\",\"))\n  end\nend\n",
+        )?;
+        for (options, expected) in [
+            ("", "false"),
+            ("with-fancy", "true"),
+            ("with-python@3.12", "false"),
+        ] {
+            let output = std::process::Command::new(&ruby)
+                .arg(&shim)
+                .current_dir(&buildpath)
+                .env("MISE_BREW_PREFIX", tmp.path())
+                .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+                .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+                .env("MISE_BREW_NAME", "example")
+                .env("MISE_BREW_VERSION", "1.0.0")
+                .env("MISE_BREW_PKG_VERSION", "1.0.0")
+                .env("MISE_BREW_BUILDPATH", &buildpath)
+                .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+                .env("MISE_BREW_OPTIONS", options)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let got =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/fancy"))?;
+            assert_eq!(got, expected, "options: {options:?}");
+            // an unselected optional dependency does not steer the python helpers
+            let declared =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/declared"))?;
+            assert_eq!(
+                declared.contains("python@3.12"),
+                options == "with-python@3.12",
+                "{declared}"
+            );
+            // a recommended `uses_from_macos` is default-on on Linux only
+            let zlib =
+                mise_util::file::read_to_string(tmp.path().join("Cellar/example/1.0.0/zlib"))?;
+            assert_eq!(zlib, cfg!(target_os = "linux").to_string());
+        }
+        Ok(())
+    }
+
     /// `bin.install` makes the installed file executable, as Homebrew does,
     /// but keeps it writable so a later `inreplace` works, even when the source was a plain download with mode 0644. Other
     /// directories keep the source's mode.
@@ -1168,6 +1698,208 @@ end
         assert_eq!(mode("sbin/admin")?, 0o755);
         assert_eq!(mode("share/example/data")?, 0o644);
         assert_eq!(mode("share/example/bin/nested")?, 0o644);
+        Ok(())
+    }
+
+    /// Once `install` has run, scripts and native binaries in `bin` and `sbin`
+    /// are executable and other files are not, however they got there, as
+    /// Homebrew's cleaner leaves them. `skip_clean` paths, other directories and
+    /// files written by `post_install` keep their mode.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_cleans_exec_dir_modes_after_install() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        // ELF on Linux, a universal Mach-O on macOS
+        std::fs::write(buildpath.join("native"), std::fs::read("/bin/ls")?)?;
+        mise_util::file::write(buildpath.join("data"), "plain text\n")?;
+        mise_util::file::write(buildpath.join("kept"), "plain text\n")?;
+        for (name, mode) in [("native", 0o644), ("data", 0o755), ("kept", 0o600)] {
+            std::fs::set_permissions(buildpath.join(name), std::fs::Permissions::from_mode(mode))?;
+        }
+        let formula_rb = tmp.path().join("example.rb");
+        mise_util::file::write(
+            &formula_rb,
+            r##"class Example < Formula
+  skip_clean "bin/raw"
+
+  def install
+    (bin/"tool").write <<~SH
+      #!/bin/sh
+      echo tool
+    SH
+    (sbin/"admin").write "#!/bin/sh\n"
+    (bin/"sub/helper").write "#!/usr/bin/env bash\n"
+    (bin/"sub/locked").write "#!/bin/sh\n"
+    (bin/"sub/locked").chmod 0111
+    bin.install "native", "data"
+    (bin/"raw").write "#!/bin/sh\n"
+    (libexec/"script").write "#!/bin/sh\n"
+    libexec.install "kept"
+    bin.install_symlink libexec/"kept"
+  end
+
+  def post_install
+    (bin/"late").write "#!/bin/sh\n"
+  end
+end
+"##,
+        )?;
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let keg = tmp.path().join("Cellar/example/1.0.0");
+        let mode = |p: &str| -> Result<u32> {
+            Ok(std::fs::metadata(keg.join(p))?.permissions().mode() & 0o777)
+        };
+        for (path, expected) in [
+            ("bin/tool", 0o755),
+            ("sbin/admin", 0o755),
+            ("bin/sub/helper", 0o755),
+            ("bin/sub/locked", 0o755),
+            ("bin/native", 0o755),
+            ("bin/data", 0o644),
+            // a symlink's target is outside bin and is left alone
+            ("libexec/kept", 0o600),
+        ] {
+            assert_eq!(mode(path)?, expected, "{path}");
+        }
+        for path in ["bin/raw", "bin/late", "libexec/script"] {
+            assert_eq!(mode(path)? & 0o111, 0, "{path}");
+        }
+        let tool = std::process::Command::new(keg.join("bin/tool")).output()?;
+        assert_eq!(String::from_utf8_lossy(&tool.stdout), "tool\n");
+        Ok(())
+    }
+
+    /// On macOS only a Mach-O executable is a native command, whether thin or
+    /// any slice of a universal file. The formula answers `OS.mac?` itself, so
+    /// every header layout is read wherever the tests run.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_reads_mach_o_headers_for_exec_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        const EXECUTE: u32 = 2;
+        const DYLIB: u32 = 6;
+        // magic, cputype, cpusubtype, filetype
+        let thin = |magic: u32, filetype: u32, big_endian: bool| -> Vec<u8> {
+            [magic, 7, 3, filetype]
+                .iter()
+                .flat_map(|word| {
+                    if big_endian {
+                        word.to_be_bytes()
+                    } else {
+                        word.to_le_bytes()
+                    }
+                })
+                .collect()
+        };
+        // a universal file, whose header is big-endian, with one page per slice
+        let fat = |wide: bool, filetypes: &[u32]| -> Vec<u8> {
+            let magic: u32 = if wide { 0xcafe_babf } else { 0xcafe_babe };
+            let mut file = [magic, filetypes.len() as u32]
+                .map(u32::to_be_bytes)
+                .concat();
+            for index in 0..filetypes.len() {
+                let offset = 4096 * (index as u64 + 1);
+                file.extend([7_u32, 3].map(u32::to_be_bytes).concat());
+                if wide {
+                    file.extend([offset, 16].map(u64::to_be_bytes).concat());
+                    file.extend([12_u32, 0].map(u32::to_be_bytes).concat());
+                } else {
+                    file.extend([offset as u32, 16, 12].map(u32::to_be_bytes).concat());
+                }
+            }
+            for (index, filetype) in filetypes.iter().enumerate() {
+                file.resize(4096 * (index + 1), 0);
+                file.extend(thin(0xfeed_facf, *filetype, false));
+            }
+            file
+        };
+        // a Java class file shares the universal magic
+        let class = [0xcafe_babe_u32, 61, 0, 0].map(u32::to_be_bytes).concat();
+        // a corrupt header, pointing at a slice past the end of the file
+        let mut outside = fat(true, &[EXECUTE]);
+        outside[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        let cases = [
+            ("outside", outside, 0o644),
+            ("thin64", thin(0xfeed_facf, EXECUTE, false), 0o755),
+            ("thin32", thin(0xfeed_face, EXECUTE, false), 0o755),
+            ("thin64-be", thin(0xfeed_facf, EXECUTE, true), 0o755),
+            ("thin32-be", thin(0xfeed_face, EXECUTE, true), 0o755),
+            ("dylib", thin(0xfeed_facf, DYLIB, false), 0o644),
+            ("fat", fat(false, &[DYLIB, EXECUTE]), 0o755),
+            ("fat64", fat(true, &[DYLIB, EXECUTE]), 0o755),
+            ("fat-dylib", fat(false, &[DYLIB, DYLIB]), 0o644),
+            ("class", class, 0o644),
+            ("truncated", vec![0xcf, 0xfa], 0o644),
+        ];
+
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        for (name, bytes, _) in &cases {
+            std::fs::write(buildpath.join(name), bytes)?;
+        }
+        let formula_rb = tmp.path().join("example.rb");
+        mise_util::file::write(
+            &formula_rb,
+            r#"class Example < Formula
+  def install
+    def OS.mac? = true
+    bin.install Dir["*"]
+  end
+end
+"#,
+        )?;
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", tmp.path().join("Cellar"))
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bin = tmp.path().join("Cellar/example/1.0.0/bin");
+        for (name, _, expected) in cases {
+            let mode = std::fs::metadata(bin.join(name))?.permissions().mode() & 0o777;
+            assert_eq!(mode, expected, "{name}");
+        }
         Ok(())
     }
 
@@ -1245,6 +1977,65 @@ end
             assert!(!output.status.success(), "{feature}: {stderr}");
             assert!(stderr.contains(feature), "{feature}: {stderr}");
         }
+        Ok(())
+    }
+
+    /// `brew` runs `post_install` away from the staged source, so a command
+    /// there such as `python -c "import pkg"` loads what was installed rather
+    /// than the uncompiled `./pkg` in the source tree.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_runs_post_install_outside_the_build_tree() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        let cellar = tmp.path().join("Cellar");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(buildpath.join("source-only"), "")?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r#"class Example < Formula
+  def install
+    (prefix/"install-sees-source").write(File.exist?("source-only").to_s)
+  end
+
+  def post_install
+    (prefix/"post-install-entries").write(Dir.children(".").join(","))
+    (prefix/"post-install-cwd").write(Dir.pwd)
+  end
+end
+"#,
+        )?;
+
+        let output = std::process::Command::new(ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", &cellar)
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let keg = cellar.join("example/1.0.0");
+        let read = |name: &str| mise_util::file::read_to_string(keg.join(name));
+        assert_eq!(read("install-sees-source")?, "true");
+        assert_eq!(read("post-install-entries")?, "");
+        // the scratch directory does not outlive the build
+        assert!(!std::path::Path::new(&read("post-install-cwd")?).exists());
         Ok(())
     }
 
@@ -1412,6 +2203,65 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             ),
             (format!("{module}.py"), body.into()),
         ]
+    }
+
+    /// `build.with?` follows the selected options and recommended dependencies.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn shim_build_options_follow_the_selection() -> Result<()> {
+        let Some(ruby) = super::super::tap::test_ruby().await? else {
+            return Ok(());
+        };
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("shim.rb");
+        let formula_rb = tmp.path().join("example.rb");
+        let buildpath = tmp.path().join("build");
+        mise_util::file::create_dir_all(&buildpath)?;
+        mise_util::file::write(&shim, SHIM_RB)?;
+        mise_util::file::write(
+            &formula_rb,
+            r##"
+class Example < Formula
+  option "without-docs"
+  option "without-man"
+  depends_on "libfoo" => :recommended
+  depends_on "libbar" => :recommended
+
+  def install
+    answers = %w[extras grammar libfoo libbar docs man].map { |name| "#{name}=#{build.with?(name)}" }
+    prefix.mkpath
+    (prefix/"answers").write answers.join(" ")
+  end
+end
+"##,
+        )?;
+        let cellar = tmp.path().join("Cellar");
+        let output = std::process::Command::new(&ruby)
+            .arg(&shim)
+            .current_dir(&buildpath)
+            .env("MISE_BREW_PREFIX", tmp.path())
+            .env("MISE_BREW_CELLAR", &cellar)
+            .env("MISE_BREW_FORMULA_FILE", &formula_rb)
+            .env("MISE_BREW_NAME", "example")
+            .env("MISE_BREW_VERSION", "1.0.0")
+            .env("MISE_BREW_PKG_VERSION", "1.0.0")
+            .env("MISE_BREW_BUILDPATH", &buildpath)
+            .env("MISE_BREW_CACHE", tmp.path().join("cache"))
+            .env(
+                "MISE_BREW_OPTIONS",
+                "with-extras without-libbar without-man",
+            )
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            mise_util::file::read_to_string(cellar.join("example/1.0.0/answers"))?,
+            "extras=true grammar=false libfoo=true libbar=false docs=true man=false"
+        );
+        Ok(())
     }
 
     /// `virtualenv_install_with_resources` (qmk, and most Python CLI formulae):

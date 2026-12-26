@@ -82,11 +82,32 @@ branch = "main"
 | `filter`       | 传入 `--filter=<spec>`；例如使用 `"blob:none"` 可执行无 blob 克隆。                                       |
 | `depth`        | 浅克隆时传入 `--depth <n> --no-single-branch`；不能与完整提交 SHA 或以 `refs/` 开头的 `ref` 一起使用。     |
 | `submodules`   | 为 `true` 时传入 `--recurse-submodules`；若同时设置 `filter`，还会传入 `--also-filter-submodules`。        |
+| `config` | 一个 `key=value` 字符串或此类字符串的列表，每项均通过 `--config=<key=value>` 传入，用于设置新仓库的 Git 配置 |
 
 ```toml
 [bootstrap.repos]
 "~/src/large" = { url = "git@github.com:example/large.git", filter = "blob:none", depth = 1 }
+"~/src/work" = { url = "git@github.com:example/work.git", config = ["user.email=me@work.example", "core.autocrlf=false"] }
 ```
+
+Git 在获取任何内容之前应用 `config`，因此 `remote.origin.fetch` 等设置会影响克隆操作本身。若要更改现有仓库的配置，请在其中运行 `git config`，或使用 [`mise bootstrap repos exec`](#run-a-command-in-every-repository)。
+
+## 裸仓库 {#bare}
+
+设置 `bare = true` 可通过 `git clone --bare` 克隆。指定的路径就是仓库本身，不包含工作树，适合通过 [`git worktree`](https://git-scm.com/docs/git-worktree) 检出工作树来操作的仓库。
+
+裸克隆会将远程分支复制为本地分支且不设置获取引用规范，因此之后执行 `git fetch` 不会更新任何分支。要将远程分支跟踪为 `origin/*`，请通过 `config` 设置引用规范：
+
+```toml
+[bootstrap.repos]
+"~/src/project.git" = { url = "git@github.com:example/project.git", bare = true, config = "remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*" }
+```
+
+裸仓库只要存在且其 origin 与 `url` 匹配，状态就是 `current`。`apply` 只会克隆缺失的仓库。`update` 会在其中运行 `git fetch --prune --tags origin`，更新获取引用规范指定的引用，保持可能已被工作树检出的本地分支不变。
+
+即使 Git 的 [`safe.bareRepository`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-safebareRepository) 设为 `explicit`，声明的裸仓库也能正常使用。mise 仅针对该仓库在命令行中允许此操作。与其他检出目录一样，Git 仍会检查所有权。
+
+`bare` 不能与需要工作树的 `ref` 或 `submodules` 同用。如果声明了 `bare = true`，但检出目录中存在工作树，或未作此声明却存在裸仓库，就会发生冲突。
 
 ## 可选仓库 {#optional}
 
@@ -165,11 +186,11 @@ git config --global --add safe.directory /srv/app
 - 带查询字符串或片段的 URL，以及带用户名或密码的 `https://` URL
 - 本地路径和 `file://` URL
 
+<a id="run-a-command-in-every-repository"></a>
+
 ## 在每个仓库中运行命令
 
-[`mise bootstrap repos exec`](/cli/bootstrap/repos/exec.html) 会在每个已存在且 origin 匹配的检出项
-中运行命令，包括有本地修改的检出项。它会直接运行命令，不经过 shell，并将检出目录设为工作目录；
-缺失或冲突的仓库会显示警告并跳过：
+[`mise bootstrap repos exec`](/cli/bootstrap/repos/exec.html) 会在每个已存在且 origin 匹配的检出目录中执行命令，包括有本地更改的目录。它以检出目录为工作目录，直接执行命令，不经过 Shell。对于缺失或冲突的仓库，会发出警告并跳过。它会清除将 Git 绑定到特定仓库的环境变量（例如 `GIT_DIR` 和 `GIT_INDEX_FILE`），因此即使在设置了这些变量的环境（如 Git 钩子）中，Git 命令也会作用于各自的仓库：
 
 ```sh
 mise bootstrap repos exec -- git status --short
@@ -187,6 +208,8 @@ mise bootstrap repos exec --dry-run -- git pull
 跨[配置层级](/configuration.html#configuration-hierarchy)时，条目按展开后的路径合并，因此
 `"~/src/project"` 和 `"/home/you/src/project"` 是同一条目。更靠近项目的配置会整体替换该路径
 对应的条目。
+
+要让继承的仓库保持原样，请设置 [`skip = true`](/bootstrap.html#skip)。
 
 ## 移除仓库声明
 
@@ -232,6 +255,9 @@ mise bootstrap repos update --skip-dirty     # skip checkouts with local changes
 | `filter` | 部分克隆过滤器，例如 `"blob:none"`，见[克隆选项](#clone-options) | 无 |
 | `depth` | 浅克隆的提交数，至少为 `1` | 无，克隆完整历史 |
 | `submodules` | `true` 将同时克隆子模块 | `false` |
+| `bare` | `true` 表示执行裸克隆，参见[裸仓库](#bare) | `false` |
+| `config` | 首次克隆使用的 `key=value` 格式的 Git 配置，或此类配置的列表 | 无 |
+| `optional` | `true` 表示 Git 失败时只警告而不中止，参见[可选仓库](#optional) | `false` |
 
 ## 另请参阅
 

@@ -105,14 +105,7 @@ you adopt. Setup repositories always come from their latest commit, so
 `--update` only refreshes package metadata and `[bootstrap.repos]` in the
 bootstrap that follows.
 
-Track the mise configuration and any template sources on the first machine, so
-bootstrap can recreate tools and services and render templates here. If a file
-on this machine differs from the shared version, adoption pauses before it
-writes anything or runs bootstrap, so you can decide each file. `--dry-run`
-shows the files it would write and those held for a decision.
-`--replace-history` discards unrelated local history while adopting. It does
-not resolve files that differ; add `--take-remote-all` to take the repository's
-version of each.
+在第一台机器上跟踪 mise 配置和所有模板源文件，以便在这里通过初始化重新创建工具和服务并渲染模板。如果本机文件与共享版本不同，接管会在写入任何内容或运行初始化之前暂停，让你逐个文件决定如何处理。`--dry-run` 会列出计划写入的文件和等待决定的文件。`--replace-history` 会在接管时丢弃无关的本地历史，但不会解决文件差异。添加 `--take-remote-all` 可对所有差异文件采用仓库版本，要保留本地版本的文件则分别指定 `--keep-local <path>`。将 `--json` 与 `--dry-run` 配合使用，可打印供脚本读取的计划。
 
 [Set up a machine](/bootstrap/setup.html#set-up-another-machine) walks through
 adopting a setup repository, including files that already exist. For

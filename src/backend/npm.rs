@@ -49,10 +49,12 @@ const NPM_IGNORE_SCRIPTS_ARG: &str = "--ignore-scripts=true";
 const NPM_PACKAGE_MANAGER_IDENTITY_KEY: &str = "npm.package_manager";
 const PNPM_MIN_RELEASE_AGE_VERSION: &str = "10.16.0";
 const PNPM_GLOBAL_DIR_ENV_VERSION: &str = "12.0.0";
+/// From this version `pnpm add --global pnpm` fails in favor of `pnpm self-update`.
+const PNPM_SELF_ADD_REFUSED_VERSION: &str = "11.0.0";
 
 /// Whether the tool name is a git source (`git+https://…`, `github:o/r`, …)
 /// rather than a registry package.
-fn is_git_spec(name: &str) -> bool {
+pub(super) fn is_git_spec(name: &str) -> bool {
     ["git+", "git://", "github:", "gitlab:", "bitbucket:"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -517,10 +519,9 @@ pub(crate) fn ensure_node_option_unlocked(
     }
     // `--locked` and the `locked` setting both go through `invocation_locked_for`, which
     // exempts tools the global override file declares.
-    let locked = config.invocation_locked_for(
-        request.source(),
-        invocation_locked || Settings::get().locked,
-    ) || request.tool_config_locked(config, true);
+    let locked = config
+        .invocation_locked_for_request(request, invocation_locked || Settings::get().locked)
+        || request.tool_config_locked(config, true);
     if locked {
         eyre::bail!(
             "{} sets the node option, which locked mode does not support yet: mise.lock does not record the selected Node\n\
@@ -532,6 +533,12 @@ pub(crate) fn ensure_node_option_unlocked(
 }
 
 /// The file in an install directory that records the Node its executables were bound to.
+/// An empty file mise writes into the install path of every npm tool it
+/// installs with bun.
+fn bun_install_marker(install_path: &Path) -> PathBuf {
+    install_path.join(".mise-bun")
+}
+
 pub(crate) fn bound_node_receipt(install_path: &Path) -> PathBuf {
     install_path.join(".mise-node.json")
 }
@@ -621,6 +628,57 @@ enum AllowBuilds {
     None,
     All,
     Packages(Vec<String>),
+}
+
+/// Whether `bun pm untrusted` reports any dependency whose scripts the install
+/// blocked. Only bun's "none found" message counts as none, so an output bun
+/// words differently runs `bun pm trust --all`, which fails loudly if there is
+/// nothing to trust, rather than skipping scripts the user approved.
+///
+/// The message must open the output. A listing opens with a package path and
+/// quotes each blocked script's command, which a package controls, so the
+/// same words further down are not bun's answer.
+fn bun_has_untrusted_scripts(untrusted_output: &str) -> bool {
+    !untrusted_output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with("Found 0 untrusted dependencies"))
+}
+
+/// Point bun's dependency-script allowlist at `allow_builds`.
+///
+/// A global install reads `trustedDependencies` from `package.json` in
+/// `BUN_INSTALL_GLOBAL_DIR`. When that list is present, bun runs scripts only
+/// for the packages it names, and its built-in list of trusted packages no
+/// longer applies. Without `allow_builds` the list is empty, so no dependency
+/// script runs. `allow_builds = true` leaves the manifest alone, because bun
+/// can only trust every package after the install, with `bun pm trust --all`.
+fn write_bun_global_manifest(install_path: &Path, allow_builds: &AllowBuilds) -> Result<()> {
+    let trusted = match allow_builds {
+        AllowBuilds::All => return Ok(()),
+        AllowBuilds::None => vec![],
+        AllowBuilds::Packages(packages) => packages.clone(),
+    };
+    let manifest_path = install_path.join("package.json");
+    let mut manifest = match std::fs::read_to_string(&manifest_path) {
+        Ok(contents) => serde_json::from_str::<Value>(&contents)
+            .map_err(|err| eyre::eyre!("failed to parse {}: {err}", manifest_path.display()))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(err) => return Err(err.into()),
+    };
+    let Some(fields) = manifest.as_object_mut() else {
+        eyre::bail!("{} is not a JSON object", manifest_path.display());
+    };
+    fields.insert(
+        "trustedDependencies".to_string(),
+        serde_json::json!(trusted),
+    );
+    crate::file::create_dir_all(install_path)?;
+    crate::file::write(
+        &manifest_path,
+        format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+    )?;
+    Ok(())
 }
 
 /// How far a tool opts out of aube's non-registry-source gate.
@@ -1080,11 +1138,11 @@ fn npm_view_program_in(env: &mut BTreeMap<String, String>, cwd: &Path) -> eyre::
         };
         let candidate = dir.join("npm");
         let has_npm = candidate.is_file() && crate::file::is_spawnable(&candidate);
-        let npm_is_mise = has_npm && super::is_mise_binary(&candidate);
+        let npm_is_mise = has_npm && super::which::is_mise_binary(&candidate);
         if npm_is_mise {
             skipped_mise_shim.get_or_insert(candidate.clone());
         }
-        if super::is_mise_binary(&dir.join("node")) {
+        if super::which::is_mise_binary(&dir.join("node")) {
             removed_any = true;
             continue;
         }
@@ -1280,26 +1338,15 @@ impl Backend for NPMBackend {
         // dependencies do not add missing tools, and not every package needs node.
         // Explicit non-aube package managers — or `npm.shell_out` — need their CLI
         // on PATH.
-        let settings = Settings::get();
-        let shell_out = settings.npm.shell_out;
-        let tool_name = self.tool_name();
-
-        // Resolve the effective installer the same way `package_manager_for_install`
-        // does: `auto` is the embedded aube, or npm under `shell_out`; an explicit
-        // choice is always honored.
-        let installer = match settings.npm.package_manager {
-            NpmPackageManager::Auto if shell_out => NpmPackageManager::Npm,
-            NpmPackageManager::Auto => NpmPackageManager::Aube,
-            package_manager => package_manager,
-        };
+        let shell_out = Settings::get().npm.shell_out;
+        let installer = Self::resolved_package_manager();
 
         // Avoid a circular dependency when installing the configured external
-        // package manager itself (e.g. npm:bun with package_manager=bun):
-        // bootstrap that install through npm. Embedded aube has no such cycle —
-        // it installs any package, including bun/pnpm/npm.
-        if tool_name == installer.to_string()
-            && !matches!(installer, NpmPackageManager::Auto | NpmPackageManager::Aube)
-        {
+        // package manager itself (e.g. npm:bun with package_manager=bun): it is
+        // not its own dependency, and npm bootstraps it when no copy of it is
+        // around (`installer_for_install`). Embedded aube has no such
+        // cycle — it installs any package, including bun/pnpm/npm.
+        if self.is_own_installer(installer) {
             return Ok(vec!["node", "npm"]);
         }
 
@@ -1333,6 +1380,7 @@ impl Backend for NPMBackend {
     fn validate_locked_graph(&self, config: &Config, tv: &ToolVersion) -> Result<()> {
         let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
         self.check_aube_graph_requirement(
+            config,
             tv,
             Self::resolved_package_manager(),
             source_lockfile_version,
@@ -1376,10 +1424,22 @@ impl Backend for NPMBackend {
 
     /// A package `.npmrc` routes to another registry is not the public npm
     /// package of the same name, so it has no known advisory source.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let name = self.tool_name();
-        if !npm_registry::is_public_registry(&npm_registry::package_registry(&name)) {
-            return vec![];
+        // `config` is the one asking for the version, whose `[env]` can name
+        // another registry than the current directory's in a monorepo.
+        match npm_registry::package_registry(config, &name).await {
+            Ok(registry) if npm_registry::is_public_registry(&registry) => {}
+            Ok(_) => return vec![],
+            // The name is not sent to OSV without knowing it is a public one.
+            Err(err) => {
+                warn!("not checking npm:{name}, its registry could not be read: {err:#}");
+                return vec![];
+            }
         }
         crate::audit::queries_for(&self.get_type(), &name, &tv.version)
     }
@@ -1454,7 +1514,7 @@ impl Backend for NPMBackend {
                 .collect::<BTreeMap<_, _>>();
             return Ok(Some(crate::hash::hash_to_str(&(env, npmrcs))));
         }
-        let registry = npm_registry::package_registry(&self.tool_name());
+        let registry = npm_registry::package_registry(config, &self.tool_name()).await?;
         Ok((!npm_registry::is_public_registry(&registry)).then_some(registry))
     }
 
@@ -1504,7 +1564,7 @@ impl Backend for NPMBackend {
         // for version metadata. User .npmrc and NPM_CONFIG_* registry/auth
         // settings still apply via aube-registry's config loader.
         timeout::run_with_timeout_async(
-            async || npm_registry::list_versions(&self.tool_name()).await,
+            async || npm_registry::list_versions(config, &self.tool_name()).await,
             Settings::get().fetch_remote_versions_timeout(),
         )
         .await
@@ -1614,7 +1674,7 @@ impl Backend for NPMBackend {
                             if Settings::get().npm.shell_out {
                                 return this.latest_dist_tag_npm_view(config).await;
                             }
-                            npm_registry::latest_dist_tag(&this.tool_name()).await
+                            npm_registry::latest_dist_tag(config, &this.tool_name()).await
                         },
                         |_| !may_be_stale || !fetched.load(std::sync::atomic::Ordering::Relaxed),
                     )
@@ -1653,9 +1713,7 @@ impl Backend for NPMBackend {
         ctx: &InstallContext,
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
-        let package_manager = self
-            .package_manager_for_install(&ctx.config, Some(&ctx.ts))
-            .await;
+        let package_manager = self.installer_for_install(ctx, &tv).await.package_manager;
         if package_manager == NpmPackageManager::Aube
             && tv.aube_lock.is_none()
             && let Some(version) = tv
@@ -1669,6 +1727,7 @@ impl Backend for NPMBackend {
         // still satisfy the graph requirements of the entry it will replace.
         let source_lockfile_version = self.aube_lockfile_version(&ctx.config, &tv)?;
         self.check_aube_graph_requirement(
+            &ctx.config,
             &tv,
             package_manager,
             source_lockfile_version,
@@ -1688,9 +1747,9 @@ impl Backend for NPMBackend {
             && graph_wanted
             && tv.aube_lock.is_none()
             && (source_lockfile_version.is_some_and(|v| v >= 2)
-                || Self::aube_lock_creation_enabled(&tv))
+                || Self::aube_lock_creation_enabled(&ctx.config, &tv)?)
         {
-            tv.aube_lock = Some(self.resolve_aube_lock(&tv).await?);
+            tv.aube_lock = Some(self.resolve_aube_lock(&ctx.config, &tv).await?);
         }
         if let Some(lock) = &tv.aube_lock {
             let lock = if !ctx.locked && lock.load().is_err() {
@@ -1728,7 +1787,7 @@ impl Backend for NPMBackend {
         {
             let source_lockfile_version = self.aube_lockfile_version(config, tv)?;
             if source_lockfile_version.is_some_and(|version| version >= 2)
-                || Self::aube_lock_creation_enabled(tv)
+                || Self::aube_lock_creation_enabled(config, tv)?
             {
                 return Ok(false);
             }
@@ -1742,11 +1801,13 @@ impl Backend for NPMBackend {
         mut tv: ToolVersion,
     ) -> Result<ToolVersion> {
         forget_aube_install_health(&tv.install_path());
-        let package_manager = self
-            .package_manager_for_install(&ctx.config, Some(&ctx.ts))
-            .await;
-        self.check_install_deps(&ctx.config, package_manager, Some(&ctx.ts))
-            .await;
+        let installer = self.installer_for_install(ctx, &tv).await;
+        let package_manager = installer.package_manager;
+        // A copy installing itself was already found, possibly where this check does not look.
+        if package_manager == NpmPackageManager::Npm || !self.is_own_installer(package_manager) {
+            self.check_install_deps(&ctx.config, package_manager, Some(&ctx.ts))
+                .await;
+        }
         let request_options = tv.request.options().literal();
         let options = NpmOptions::new(&request_options);
         // Lock lookup needs matching install options, but the repository a
@@ -1788,9 +1849,9 @@ impl Backend for NPMBackend {
         let package = self.package_install_spec(ctx, &tv, &options).await?;
         let install_before_args = match ctx.before_date {
             Some(before_date) => {
-                self.warn_if_package_manager_may_not_support_release_age(ctx, package_manager)
+                self.warn_if_package_manager_may_not_support_release_age(ctx, &installer)
                     .await;
-                self.build_transitive_release_age_args(&ctx.config, package_manager, before_date)
+                self.build_transitive_release_age_args(&ctx.config, &installer, before_date)
                     .await
             }
             None => Vec::new(),
@@ -1821,7 +1882,7 @@ impl Backend for NPMBackend {
         match package_manager {
             NpmPackageManager::Auto => unreachable!("auto package manager should be resolved"),
             NpmPackageManager::Aube => {
-                let verifier = self.provenance_verifier(&tv);
+                let verifier = self.provenance_verifier(&ctx.config, &tv);
                 let install_path = tv.install_path();
                 let receipt = bound_node_receipt(&install_path);
                 if receipt.exists() {
@@ -1860,21 +1921,83 @@ impl Backend for NPMBackend {
                     .await?;
             }
             NpmPackageManager::Bun => {
-                let mut cmd =
-                    CmdLineRunner::new(self.spawn_program(&ctx.config, Some(&ctx.ts), "bun").await)
-                        .arg("install")
-                        .arg(&package)
-                        .arg("--global")
-                        // Isolated linker does not symlink binaries into BUN_INSTALL_BIN properly.
-                        // https://github.com/jdx/mise/discussions/7541
-                        .arg("--linker")
-                        .arg("hoisted")
-                        .args(install_before_args)
+                // bun links the package's own executables here. Create it up
+                // front so `list_bin_paths` never falls back to the
+                // `node_modules/.bin` that holds every dependency's executables.
+                let bin_dir = tv.install_path().join("bin");
+                crate::file::create_dir_all(&bin_dir)?;
+                // Marks the install for `bin_paths_for_install_path`, which
+                // cannot rely on bun's lockfile: `--no-save` skips it.
+                crate::file::write(bun_install_marker(&tv.install_path()), "")?;
+                let allow_builds = options.allow_builds()?;
+                write_bun_global_manifest(&tv.install_path(), &allow_builds)?;
+                let bun = self.installer_program(ctx, &installer, "bun").await;
+                let install_env = self.installer_env(ctx).await?;
+                let tool_paths = ctx.ts.list_paths(&ctx.config).await;
+                let dependency_paths = self
+                    .dependency_toolset(&ctx.config)
+                    .await?
+                    .list_paths(&ctx.config)
+                    .await;
+                let bun_command = || -> Result<CmdLineRunner> {
+                    CmdLineRunner::new(&bun)
                         .with_pr(ctx.pr.as_ref())
-                        .envs(ctx.ts.env_with_path_without_tools(&ctx.config).await?)
+                        .envs(&install_env)
                         .env_values(tv.install_env())
                         .env("BUN_INSTALL_GLOBAL_DIR", tv.install_path())
-                        .env("BUN_INSTALL_BIN", tv.install_path().join("bin"))
+                        .env("BUN_INSTALL_BIN", &bin_dir)
+                        .prepend_path(tool_paths.clone())?
+                        .prepend_path(dependency_paths.clone())
+                        .map(|cmd| cmd.current_dir(tv.install_path()))
+                        .and_then(|cmd| self.without_own_shims(cmd))
+                };
+                let mut cmd = bun_command()?
+                    .arg("install")
+                    .arg(&package)
+                    .arg("--global")
+                    // Isolated linker does not symlink binaries into BUN_INSTALL_BIN properly.
+                    // https://github.com/jdx/mise/discussions/7541
+                    .arg("--linker")
+                    .arg("hoisted")
+                    .args(install_before_args);
+                if let Some(args) = options.bun_args() {
+                    cmd = cmd.args(shell_words::split(args)?);
+                }
+                cmd.execute()?;
+                if matches!(allow_builds, AllowBuilds::All) {
+                    // Bun has no install flag that trusts every dependency, and
+                    // the names are unknown until the install resolves them. Run
+                    // the scripts the install blocked, as `bun pm trust` does.
+                    // That command fails when no blocked script is left, so ask
+                    // first: `bun pm untrusted` only lists, and runs no script
+                    // whose output could be mistaken for bun's.
+                    let untrusted = bun_command()?
+                        .args(["pm", "untrusted", "--global"])
+                        .read()
+                        .await?;
+                    if bun_has_untrusted_scripts(&untrusted) {
+                        bun_command()?
+                            .args(["pm", "trust", "--all", "--global"])
+                            .execute()?;
+                    }
+                }
+            }
+            NpmPackageManager::Pnpm => {
+                // Absolute, as pnpm installing itself runs in another directory.
+                let global_dir = std::path::absolute(tv.install_path())?;
+                let bin_dir = global_dir.join("bin");
+                crate::file::create_dir_all(&bin_dir)?;
+                let pnpm_version = self.installer_version(ctx, &installer, "pnpm").await;
+                let use_global_dir_env = Self::pnpm_uses_global_dir_env(pnpm_version.as_deref());
+                let mut cmd =
+                    CmdLineRunner::new(self.installer_program(ctx, &installer, "pnpm").await)
+                        .arg("add")
+                        .arg("--global")
+                        .arg(&package)
+                        .args(install_before_args)
+                        .with_pr(ctx.pr.as_ref())
+                        .envs(self.installer_env(ctx).await?)
+                        .env_values(tv.install_env())
                         .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
                         .prepend_path(
                             self.dependency_toolset(&ctx.config)
@@ -1882,58 +2005,24 @@ impl Backend for NPMBackend {
                                 .list_paths(&ctx.config)
                                 .await,
                         )?
-                        .current_dir(tv.install_path());
-                if let Some(args) = options.bun_args() {
-                    cmd = cmd.args(shell_words::split(args)?);
-                }
-                cmd.execute()?;
-            }
-            NpmPackageManager::Pnpm => {
-                let bin_dir = tv.install_path().join("bin");
-                crate::file::create_dir_all(&bin_dir)?;
-                let pnpm_version = crate::backend::semver_version_from_toolsets_or_path(
-                    self,
-                    &ctx.config,
-                    &ctx.ts,
-                    "pnpm",
-                )
-                .await;
-                let use_global_dir_env = Self::pnpm_uses_global_dir_env(pnpm_version.as_deref());
-                let mut cmd = CmdLineRunner::new(
-                    self.spawn_program(&ctx.config, Some(&ctx.ts), "pnpm").await,
-                )
-                .arg("add")
-                .arg("--global")
-                .arg(&package)
-                .args(install_before_args)
-                .with_pr(ctx.pr.as_ref())
-                .envs(ctx.ts.env_with_path_without_tools(&ctx.config).await?)
-                .env_values(tv.install_env())
-                .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
-                .prepend_path(
-                    self.dependency_toolset(&ctx.config)
-                        .await?
-                        .list_paths(&ctx.config)
-                        .await,
-                )?
-                // required to avoid pnpm error "global bin dir isn't in PATH"
-                // https://github.com/pnpm/pnpm/issues/9333
-                .prepend_path(vec![bin_dir.clone()])?
-                // pnpm 11+ links packages through a global virtual store outside the
-                // install dir by default, which breaks a restored MISE_DATA_DIR cache.
-                // `virtualStoreType` only exists in newer pnpm, so use the setting
-                // every pnpm 11+ honors. pnpm 10 and older have no global store.
-                .env("PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE", "false");
+                        // required to avoid pnpm error "global bin dir isn't in PATH"
+                        // https://github.com/pnpm/pnpm/issues/9333
+                        .prepend_path(vec![bin_dir.clone()])?
+                        // pnpm 11+ links packages through a global virtual store outside the
+                        // install dir by default, which breaks a restored MISE_DATA_DIR cache.
+                        // `virtualStoreType` only exists in newer pnpm, so use the setting
+                        // every pnpm 11+ honors. pnpm 10 and older have no global store.
+                        .env("PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE", "false");
                 if use_global_dir_env {
                     // pnpm 12's replacement Rust CLI does not accept both path settings
                     // as flags, but reads them from PNPM_CONFIG_* environment variables.
                     cmd = cmd
-                        .env("PNPM_CONFIG_GLOBAL_DIR", tv.install_path())
+                        .env("PNPM_CONFIG_GLOBAL_DIR", &global_dir)
                         .env("PNPM_CONFIG_GLOBAL_BIN_DIR", &bin_dir);
                 } else {
                     cmd = cmd
                         .arg("--global-dir")
-                        .arg(tv.install_path())
+                        .arg(&global_dir)
                         .arg("--global-bin-dir")
                         .arg(&bin_dir);
                 }
@@ -1941,14 +2030,30 @@ impl Backend for NPMBackend {
                     cmd = cmd.args(shell_words::split(args)?);
                 }
                 cmd = cmd.args(options.allow_build_args()?);
-                cmd.execute()?;
+                if self.is_own_installer(NpmPackageManager::Pnpm) {
+                    // Where its version, and so the flags above, came from.
+                    cmd = cmd.current_dir(Self::self_install_dir(&tv));
+                }
+                self.without_own_shims(cmd)?.execute()?;
             }
             _ => {
+                let self_install = self.is_own_installer(Self::resolved_package_manager());
+                // With no copy to run, bare `npm` could only be mise's shim, which would wait
+                // on the lock this install holds.
+                if self_install && installer.outside_mise.is_none() {
+                    eyre::bail!(
+                        "npm:{} needs an npm outside mise's shims to install it: \
+                         install node, or set npm.package_manager to aube",
+                        self.display_tool_name()
+                    );
+                }
                 let npm_args = options.npm_args().map(shell_words::split).transpose()?;
                 let allow_builds = options.allow_builds()?;
                 let allow_builds_requested = !matches!(allow_builds, AllowBuilds::None);
                 let supports_allow_scripts = allow_builds_requested
-                    && self.npm_supports_allow_scripts_flag(&ctx.config).await;
+                    && self
+                        .npm_supports_allow_scripts_flag(&ctx.config, &installer)
+                        .await;
                 if allow_builds_requested && !supports_allow_scripts {
                     warn!(
                         "allow_builds for npm:{} requires npm >= {} for per-package script approvals. mise will keep {} for this install. {}",
@@ -1962,27 +2067,36 @@ impl Backend for NPMBackend {
                     NpmOptions::npm_lifecycle_script_args(allow_builds, supports_allow_scripts);
                 let skipped_lifecycle_scripts =
                     Self::effective_npm_ignore_scripts(default_ignore_scripts, &npm_args);
-                let install_env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
-                let mut cmd = self
-                    .npm_command(&ctx.config, Some(&ctx.ts), |cmd| {
-                        cmd.arg("install")
-                            .arg("-g")
-                            .arg(&package)
-                            .arg("--prefix")
-                            .arg(tv.install_path())
-                            .args(install_before_args)
-                            .with_pr(ctx.pr.as_ref())
-                            .envs(install_env)
-                            .env_values(tv.install_env())
-                    })
-                    .await
-                    .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
-                    .prepend_path(
-                        self.dependency_toolset(&ctx.config)
-                            .await?
-                            .list_paths(&ctx.config)
-                            .await,
-                    )?;
+                let install_env = self.installer_env(ctx).await?;
+                let npm = self.installer_program(ctx, &installer, "npm").await;
+                // Absolute, as a self-install runs in another directory.
+                let mut prefix = tv.install_path();
+                if self_install {
+                    prefix = std::path::absolute(prefix)?;
+                }
+                let mut cmd = Self::npm_command(npm, |cmd| {
+                    cmd.arg("install")
+                        .arg("-g")
+                        .arg(&package)
+                        .arg("--prefix")
+                        .arg(prefix)
+                        .args(install_before_args)
+                        .with_pr(ctx.pr.as_ref())
+                        .envs(install_env)
+                        .env_values(tv.install_env())
+                })
+                .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
+                .prepend_path(
+                    self.dependency_toolset(&ctx.config)
+                        .await?
+                        .list_paths(&ctx.config)
+                        .await,
+                )?;
+                cmd = self.without_own_shims(cmd)?;
+                if self_install {
+                    // Where the version of this npm, and so the flags below, came from.
+                    cmd = cmd.current_dir(Self::self_install_dir(&tv));
+                }
                 cmd = cmd.args(lifecycle_script_args);
                 if let Some(args) = &npm_args {
                     cmd = cmd.args(args);
@@ -2035,6 +2149,14 @@ impl Backend for NPMBackend {
     }
 }
 
+/// The package manager an install runs, settled once so that every step agrees on it.
+struct Installer {
+    package_manager: NpmPackageManager,
+    /// For a tool that is the configured package manager, the copy outside mise that installs it,
+    /// its own or else npm's, and that copy's version.
+    outside_mise: Option<(PathBuf, Option<String>)>,
+}
+
 impl NPMBackend {
     /// The lockfile revision that governs this tool version's dependency graph.
     ///
@@ -2049,6 +2171,7 @@ impl NPMBackend {
         }
         match Self::graph_lockfile_version(config, &tv.request)? {
             Some(revision) => Ok(Some(revision)),
+            None if crate::lockfile::is_one_off_request(tv) => Ok(None),
             None => self.bumped_lockfile_version(config, &tv.request),
         }
     }
@@ -2059,6 +2182,7 @@ impl NPMBackend {
     /// revision 2 lockfile needs the graph that revision records.
     fn check_aube_graph_requirement(
         &self,
+        config: &Config,
         tv: &ToolVersion,
         package_manager: NpmPackageManager,
         source_lockfile_version: Option<u32>,
@@ -2079,6 +2203,24 @@ impl NPMBackend {
             && tv.aube_lock.is_none()
             && source_lockfile_version.is_some_and(|v| v >= 2)
         {
+            if let Some(reason) = self
+                .lockfile_options(&tv.request, &PlatformTarget::from_current())
+                .ok()
+                .and_then(|options| {
+                    crate::lockfile::ignored_graph_reason(
+                        config,
+                        &tv.request,
+                        &tv.version,
+                        &options,
+                        "aube",
+                    )
+                })
+            {
+                eyre::bail!(
+                    "npm:{} has no embedded-aube dependency graph mise can use: {reason}",
+                    self.display_tool_name()
+                );
+            }
             eyre::bail!(
                 "npm:{} has no embedded-aube dependency graph in the revision 2 lockfile; run `mise lock` to repair it or disable locked mode",
                 self.display_tool_name()
@@ -2175,17 +2317,20 @@ impl NPMBackend {
         redact_credentials(&self.ba().full())
     }
 
-    /// Return whether automatic project-lockfile maintenance should create an
-    /// aube graph for this request. Settings are invocation-wide, but automatic
-    /// lockfile updates deliberately exclude tools owned by global configs.
-    fn aube_lock_creation_enabled(tv: &ToolVersion) -> bool {
-        !tv.resolved_from_lockfile()
+    /// Return whether automatic lockfile maintenance should create an aube
+    /// graph for this request. Settings are invocation-wide, but `lockfile =
+    /// true` deliberately excludes tools owned by global configs: their graphs
+    /// wait for a global lockfile to exist.
+    fn aube_lock_creation_enabled(config: &Config, tv: &ToolVersion) -> Result<bool> {
+        let creates_project_lockfile = !tv.resolved_from_lockfile()
             && Settings::get().lockfile_creation_enabled()
             && !tv
                 .request
                 .source()
                 .path()
                 .is_some_and(crate::config::is_global_config)
+            && !crate::lockfile::is_one_off_request(tv);
+        Ok(creates_project_lockfile || crate::lockfile::generation_will_lock_graph(config, tv)?)
     }
 
     pub(crate) fn uses_embedded_aube() -> bool {
@@ -2226,26 +2371,28 @@ impl NPMBackend {
         let archive = download_dir.join("package.tgz");
         ctx.pr
             .set_message(format!("download {}@{}", self.tool_name(), tv.version));
-        npm_registry::download_tarball(&self.tool_name(), &tv.version, &archive).await?;
+        npm_registry::download_tarball(&ctx.config, &self.tool_name(), &tv.version, &archive)
+            .await?;
         ctx.pr
             .set_message(format!("verify {}@{}", self.tool_name(), tv.version));
         crate::hash::ensure_checksum(&archive, digest, Some(ctx.pr.as_ref()), algorithm)?;
         if let Some(lock) = &tv.aube_lock {
             self.ensure_aube_lock_installs_archive(tv, lock.load()?, &archive)?;
         }
-        Ok(archive.to_string_lossy().into_owned())
+        // Absolute, as pnpm installing itself runs in another directory.
+        Ok(std::path::absolute(&archive)?
+            .to_string_lossy()
+            .into_owned())
     }
 
-    /// With a dependency graph, the install is a frozen one that fetches whatever the graph
-    /// names for the root package, not `archive`, the download the `checksum` option was
-    /// verified against. aube holds that fetch to the graph's integrity, so require the
-    /// integrity to describe `archive`.
-    fn ensure_aube_lock_installs_archive(
+    /// The integrity `lock` pins the tool's own package to, when the graph
+    /// resolves the root to `tv`'s version. A frozen install of the graph
+    /// fetches the package by it.
+    fn aube_lock_root_integrity<'a>(
         &self,
         tv: &ToolVersion,
-        lock: &crate::lockfile::AubeLock,
-        archive: &Path,
-    ) -> Result<()> {
+        lock: &'a crate::lockfile::AubeLock,
+    ) -> Option<&'a str> {
         let key = self.package_key();
         let root_version = lock
             .graph
@@ -2258,7 +2405,7 @@ impl NPMBackend {
             // a `(peer@version)` suffix follows the version when the package has peers
             .filter(|version| version.split('(').next() == Some(tv.version.as_str()));
         let packages = lock.graph.get("packages");
-        let integrity = root_version
+        root_version
             .and_then(|version| {
                 packages
                     .and_then(|p| p.get(format!("{key}@{version}")))
@@ -2266,7 +2413,51 @@ impl NPMBackend {
             })
             .and_then(|v| v.get("resolution"))
             .and_then(|v| v.get("integrity"))
-            .and_then(toml::Value::as_str);
+            .and_then(toml::Value::as_str)
+    }
+
+    /// The repository the provenance of the tool's own package shows, checked
+    /// against the integrity `lock` pins the package to, for `mise lock` to
+    /// record as an install of that graph would. `None` with provenance off,
+    /// for a source that is not a registry package (git or a tarball URL,
+    /// which an install does not verify either), for a graph that does not
+    /// resolve the root to `tv`'s version, which an install refuses, and for a
+    /// package that publishes no provenance.
+    pub(crate) async fn aube_lock_provenance(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        lock: &crate::lockfile::AubeLock,
+    ) -> Result<Option<PackageProvenance>> {
+        let name = self.tool_name();
+        if !Self::provenance_enabled() || is_git_spec(&name) || is_tarball_spec(&name) {
+            return Ok(None);
+        }
+        let Some(integrity) = self.aube_lock_root_integrity(tv, lock) else {
+            return Ok(None);
+        };
+        let repository = crate::backend::npm_provenance::verify_package(
+            config,
+            &name,
+            &tv.version,
+            Some(integrity),
+            None,
+        )
+        .await?;
+        Ok(repository.map(|repository| PackageProvenance { repository }))
+    }
+
+    /// With a dependency graph, the install is a frozen one that fetches whatever the graph
+    /// names for the root package, not `archive`, the download the `checksum` option was
+    /// verified against. aube holds that fetch to the graph's integrity, so require the
+    /// integrity to describe `archive`.
+    fn ensure_aube_lock_installs_archive(
+        &self,
+        tv: &ToolVersion,
+        lock: &crate::lockfile::AubeLock,
+        archive: &Path,
+    ) -> Result<()> {
+        let integrity = self.aube_lock_root_integrity(tv, lock);
         let verified = integrity.is_some_and(|integrity| {
             let mut hashes = integrity.split_whitespace().peekable();
             hashes.peek().is_some()
@@ -2482,11 +2673,11 @@ impl NPMBackend {
     async fn build_transitive_release_age_args(
         &self,
         config: &Arc<Config>,
-        package_manager: NpmPackageManager,
+        installer: &Installer,
         before_date: Timestamp,
     ) -> Vec<OsString> {
         let seconds = elapsed_seconds_ceil(before_date, process_now());
-        match package_manager {
+        match installer.package_manager {
             NpmPackageManager::Auto => unreachable!("auto package manager should be resolved"),
             NpmPackageManager::Aube | NpmPackageManager::AubeCli => Vec::new(),
             NpmPackageManager::Npm => {
@@ -2494,8 +2685,10 @@ impl NPMBackend {
                 // is day-granular — which is also the fallback for older npm.
                 // Short-circuiting here lets us skip the `npm --version` probe
                 // entirely when the cutoff is <24h.
-                let supports_min_release_age =
-                    seconds >= 86400 && self.npm_supports_min_release_age_flag(config).await;
+                let supports_min_release_age = seconds >= 86400
+                    && self
+                        .npm_supports_min_release_age_flag(config, installer)
+                        .await;
                 Self::build_npm_release_age_args(before_date, seconds, supports_min_release_age)
             }
             NpmPackageManager::Bun => Self::build_bun_release_age_args(seconds),
@@ -2540,18 +2733,15 @@ impl NPMBackend {
     async fn warn_if_package_manager_may_not_support_release_age(
         &self,
         ctx: &InstallContext,
-        package_manager: NpmPackageManager,
+        installer: &Installer,
     ) {
         let Some((tool, required_version, flag)) =
-            Self::release_age_package_manager_requirement(package_manager)
+            Self::release_age_package_manager_requirement(installer.package_manager)
         else {
             return;
         };
 
-        let Some(version) =
-            crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, tool)
-                .await
-        else {
+        let Some(version) = self.installer_version(ctx, installer, tool).await else {
             warn!(
                 "minimum_release_age is set for npm:{} but could not determine {} version required to verify {} support. Release-age filtering for transitive dependencies may not work as expected. See https://mise.jdx.dev/dev-tools/backends/npm.html",
                 self.display_tool_name(),
@@ -2592,14 +2782,32 @@ impl NPMBackend {
         }
     }
 
-    async fn npm_supports_allow_scripts_flag(&self, config: &Arc<Config>) -> bool {
-        self.npm_version_is_at_least(config, NPM_ALLOW_SCRIPTS_VERSION, "--allow-scripts")
-            .await
+    async fn npm_supports_allow_scripts_flag(
+        &self,
+        config: &Arc<Config>,
+        installer: &Installer,
+    ) -> bool {
+        self.npm_version_is_at_least(
+            config,
+            installer,
+            NPM_ALLOW_SCRIPTS_VERSION,
+            "--allow-scripts",
+        )
+        .await
     }
 
-    async fn npm_supports_min_release_age_flag(&self, config: &Arc<Config>) -> bool {
-        self.npm_version_is_at_least(config, NPM_MIN_RELEASE_AGE_VERSION, "--min-release-age")
-            .await
+    async fn npm_supports_min_release_age_flag(
+        &self,
+        config: &Arc<Config>,
+        installer: &Installer,
+    ) -> bool {
+        self.npm_version_is_at_least(
+            config,
+            installer,
+            NPM_MIN_RELEASE_AGE_VERSION,
+            "--min-release-age",
+        )
+        .await
     }
 
     /// Detect whether the locally installed npm supports a version-gated flag.
@@ -2610,9 +2818,17 @@ impl NPMBackend {
     async fn npm_version_is_at_least(
         &self,
         config: &Arc<Config>,
+        installer: &Installer,
         min_version: &str,
         flag: &str,
     ) -> bool {
+        // A self-install runs the npm found outside mise, not the one found below.
+        if let Some((_, version)) = &installer.outside_mise {
+            return version
+                .as_deref()
+                .is_some_and(|version| semver_is_at_least(version, min_version).unwrap_or(false));
+        }
+
         // When npm is explicitly managed by mise (e.g. `mise use npm@11.10.0`),
         // pull the resolved version from the dependency ToolSet and skip the
         // subprocess entirely.
@@ -2682,16 +2898,13 @@ impl NPMBackend {
         Ok(dir)
     }
 
-    /// Resolve npm and apply environment required by every npm subprocess.
+    /// Run `npm` with the environment required by every npm subprocess.
     /// Caller configuration runs first so its environment cannot override
     /// mise-owned npm settings.
-    async fn npm_command<'a>(
-        &self,
-        config: &Arc<Config>,
-        ts: Option<&Toolset>,
+    fn npm_command<'a>(
+        npm: OsString,
         configure: impl FnOnce(CmdLineRunner<'a>) -> CmdLineRunner<'a>,
     ) -> CmdLineRunner<'a> {
-        let npm = self.spawn_program(config, ts, "npm").await;
         configure(CmdLineRunner::new(npm)).env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
     }
 
@@ -2835,12 +3048,159 @@ impl NPMBackend {
         }
     }
 
-    async fn package_manager_for_install(
+    async fn installer_for_install(&self, ctx: &InstallContext, tv: &ToolVersion) -> Installer {
+        let mut package_manager = Self::resolved_package_manager();
+        let mut outside_mise = None;
+        if self.is_own_installer(package_manager) {
+            outside_mise = self.installer_outside_mise(ctx, tv, package_manager).await;
+            // npm installs it then. npm itself has no one else to turn to.
+            if outside_mise.is_none() && package_manager != NpmPackageManager::Npm {
+                package_manager = NpmPackageManager::Npm;
+                outside_mise = self.installer_outside_mise(ctx, tv, package_manager).await;
+            }
+        }
+        Installer {
+            package_manager,
+            outside_mise,
+        }
+    }
+
+    /// Whether this tool is the external package manager that would install it, as
+    /// `npm:pnpm` is under `npm.package_manager=pnpm`.
+    fn is_own_installer(&self, package_manager: NpmPackageManager) -> bool {
+        !matches!(
+            package_manager,
+            NpmPackageManager::Auto | NpmPackageManager::Aube
+        ) && self.tool_name() == package_manager.to_string()
+    }
+
+    /// A copy of `package_manager` that can install this tool, from the PATH the install runs
+    /// with, and its version. A mise shim does not count: it installs what it runs first, and
+    /// so can wait on the lock this install holds.
+    async fn installer_outside_mise(
         &self,
-        _config: &Arc<Config>,
-        _ts: Option<&Toolset>,
-    ) -> NpmPackageManager {
-        Self::resolved_package_manager()
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        package_manager: NpmPackageManager,
+    ) -> Option<(PathBuf, Option<String>)> {
+        let env = self.installer_env(ctx).await.ok()?;
+        let path = self.installer_path(ctx, tv, &env).await.ok()??;
+        let program = super::which::which_outside_mise(
+            &package_manager.to_string(),
+            &std::env::split_paths(&path).collect::<Vec<_>>(),
+            &tv.install_path(),
+        )?;
+        // Ask the program itself: the toolset holds the version being installed.
+        let version = CmdLineRunner::new(&program)
+            .arg("--version")
+            .envs(&env)
+            .env_values(tv.install_env())
+            // With the tools on PATH: an npm-installed pnpm or bun needs `node` to run.
+            .env(&*crate::env::PATH_KEY, path)
+            .current_dir(Self::self_install_dir(tv))
+            .read()
+            .await
+            .ok()
+            .and_then(|output| crate::backend::parse_cli_version_output(&output));
+        if package_manager == NpmPackageManager::Pnpm
+            && !version.as_deref().is_some_and(|version| {
+                semver_is_older_than(version, PNPM_SELF_ADD_REFUSED_VERSION).unwrap_or(false)
+            })
+        {
+            debug!(
+                "{} cannot install pnpm, which npm will do instead",
+                program.display()
+            );
+            return None;
+        }
+        Some((program, version))
+    }
+
+    /// Where a package manager installing itself runs, both when asked its version and when
+    /// installing. No project's `packageManager` applies there, so pnpm and Corepack give
+    /// both runs the same version.
+    fn self_install_dir(tv: &ToolVersion) -> PathBuf {
+        let install_path = tv.install_path();
+        // A relative data directory has no root to take.
+        let install_path = std::path::absolute(&install_path).unwrap_or(install_path);
+        let root = install_path.ancestors().last().unwrap_or(&install_path);
+        root.to_path_buf()
+    }
+
+    /// Takes mise's shims off the PATH of a package manager installing itself, also when
+    /// `install_env` set that PATH. It may run in another directory, so relative entries are
+    /// made absolute from this one.
+    fn without_own_shims<'a>(&self, cmd: CmdLineRunner<'a>) -> Result<CmdLineRunner<'a>> {
+        if !self.is_own_installer(Self::resolved_package_manager()) {
+            return Ok(cmd);
+        }
+        let Some(path) = cmd.get_env(&crate::env::PATH_KEY) else {
+            return Ok(cmd);
+        };
+        let path = std::env::join_paths(
+            std::env::split_paths(path)
+                .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
+                .filter(|dir| !crate::file::is_mise_dispatch_dir(dir)),
+        )?;
+        Ok(cmd.env(&*crate::env::PATH_KEY, path))
+    }
+
+    /// The PATH an external package manager's install runs with, over the PATH in `env`.
+    async fn installer_path(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Option<OsString>> {
+        let dependency_paths = self
+            .dependency_toolset(&ctx.config)
+            .await?
+            .list_paths(&ctx.config)
+            .await;
+        // Composed as the install commands compose it, and never run.
+        let cmd = CmdLineRunner::new("")
+            .envs(env)
+            .env_values(tv.install_env())
+            .prepend_path(ctx.ts.list_paths(&ctx.config).await)?
+            .prepend_path(dependency_paths)?;
+        let cmd = self.without_own_shims(cmd)?;
+        Ok(cmd.get_env(&crate::env::PATH_KEY).map(OsString::from))
+    }
+
+    /// The version of the package manager `tool` that this install runs.
+    async fn installer_version(
+        &self,
+        ctx: &InstallContext,
+        installer: &Installer,
+        tool: &str,
+    ) -> Option<String> {
+        if let Some((_, version)) = &installer.outside_mise {
+            return version.clone();
+        }
+        crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, tool).await
+    }
+
+    /// The program to run for the external package manager `bin`.
+    async fn installer_program(
+        &self,
+        ctx: &InstallContext,
+        installer: &Installer,
+        bin: &str,
+    ) -> OsString {
+        if let Some((path, _)) = &installer.outside_mise {
+            return path.clone().into_os_string();
+        }
+        self.spawn_program(&ctx.config, Some(&ctx.ts), bin).await
+    }
+
+    /// The environment an external package manager installs in. A package manager being
+    /// installed runs without mise's shims: its own shim would re-enter this install.
+    async fn installer_env(&self, ctx: &InstallContext) -> Result<BTreeMap<String, String>> {
+        let mut env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
+        if self.is_own_installer(Self::resolved_package_manager()) {
+            self.remove_dependency_shims(&mut env)?;
+        }
+        Ok(env)
     }
 
     /// The package manager an install runs, from the settings alone.
@@ -2874,9 +3234,14 @@ impl NPMBackend {
 
     /// The verifier for an install with provenance on, pinned to the
     /// repository the lockfile records for the tool.
-    fn provenance_verifier(&self, tv: &ToolVersion) -> Option<Arc<NpmProvenanceVerifier>> {
+    fn provenance_verifier(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Option<Arc<NpmProvenanceVerifier>> {
         Self::provenance_enabled().then(|| {
             NpmProvenanceVerifier::new(
+                config,
                 &self.tool_name(),
                 tv.npm_provenance.as_ref().map(|p| p.repository.as_str()),
             )
@@ -2920,7 +3285,8 @@ impl NPMBackend {
         let allow_builds = options.allow_builds()?;
         self.write_aube_embed_project(
             &install_path,
-            ctx.before_date,
+            self.dependency_before_date(ctx.before_date, tv),
+            self.exact_request_exemption(tv),
             options,
             &allow_builds,
             tv.resolved_from_lockfile(),
@@ -2953,9 +3319,12 @@ impl NPMBackend {
                 verifier,
             );
             install_options.runtime = self.aube_embed_runtime(ctx, bound_node).await;
-            let install = aube::embed::install_with_overrides(
-                install_options,
-                Self::aube_embed_install_overrides(),
+            let install = aube::embed::scope_env(
+                npm_registry::scoped_env(&ctx.config).await?,
+                aube::embed::install_with_overrides(
+                    install_options,
+                    Self::aube_embed_install_overrides(),
+                ),
             );
             tokio::pin!(install);
             let mut progress = AubeProgress::default();
@@ -3013,11 +3382,14 @@ impl NPMBackend {
         // the registry takes.
         ctx.pr.set_message("checking package".into());
         let package = package.to_string();
-        let install = aube::embed::add_with_overrides(
-            &install_path,
-            std::slice::from_ref(&package),
-            opts,
-            Self::aube_embed_install_overrides(),
+        let install = aube::embed::scope_env(
+            npm_registry::scoped_env(&ctx.config).await?,
+            aube::embed::add_with_overrides(
+                &install_path,
+                std::slice::from_ref(&package),
+                opts,
+                Self::aube_embed_install_overrides(),
+            ),
         );
         tokio::pin!(install);
         // Drain events alongside the install rather than after it: the
@@ -3075,7 +3447,8 @@ impl NPMBackend {
             .unwrap_or_else(|| AUBE_PROGRAM.into());
         self.write_aube_cli_project(
             &tv.install_path(),
-            ctx.before_date,
+            self.dependency_before_date(ctx.before_date, tv),
+            self.exact_request_exemption(tv),
             options,
             tv.resolved_from_lockfile(),
         )?;
@@ -3227,14 +3600,19 @@ impl NPMBackend {
         &self,
         install_path: &Path,
         before_date: Option<Timestamp>,
+        release_age_exempt: Option<String>,
         options: &NpmOptions,
         allow_builds: &AllowBuilds,
         resolved_from_lockfile: bool,
     ) -> Result<()> {
         // Validate the fallible options before writing anything, so a malformed
         // value fails without leaving a half-written project dir behind.
-        let mut aube_config =
-            self.aube_project_config(before_date, options, resolved_from_lockfile)?;
+        let mut aube_config = self.aube_project_config(
+            before_date,
+            release_age_exempt,
+            options,
+            resolved_from_lockfile,
+        )?;
         // mise reads and writes `aube-lock.yaml` here; a user's own
         // `defaultLockfile`/`defaultLockfileFormat` must not redirect it.
         aube_config.insert(
@@ -3346,6 +3724,7 @@ impl NPMBackend {
 
     pub(crate) async fn resolve_aube_lock(
         &self,
+        config: &Arc<Config>,
         tv: &ToolVersion,
     ) -> Result<crate::lockfile::GraphRef<crate::lockfile::AubeLock>> {
         if is_tarball_spec(&self.tool_name()) {
@@ -3367,7 +3746,14 @@ impl NPMBackend {
         let request_options = tv.request.options().literal();
         let options = NpmOptions::new(&request_options);
         let allow_builds = options.allow_builds()?;
-        self.write_aube_embed_project(temp.path(), tv.before_date, &options, &allow_builds, false)?;
+        self.write_aube_embed_project(
+            temp.path(),
+            tv.before_date,
+            self.exact_request_exemption(tv),
+            &options,
+            &allow_builds,
+            false,
+        )?;
         let requirement = self.package_requirement(tv)?;
         self.write_aube_root_dependency(temp.path(), &requirement)?;
         let mut install_options = aube::embed::InstallOptions::new(temp.path());
@@ -3378,9 +3764,15 @@ impl NPMBackend {
             .with_prompt_decision_handler(Arc::new(AubePromptHandler {
                 yes: Settings::cli_yes(),
             }));
-        aube::embed::install_with_overrides(install_options, Self::aube_embed_install_overrides())
-            .await
-            .map_err(|error| self.format_aube_install_error(error))?;
+        aube::embed::scope_env(
+            npm_registry::scoped_env(config).await?,
+            aube::embed::install_with_overrides(
+                install_options,
+                Self::aube_embed_install_overrides(),
+            ),
+        )
+        .await
+        .map_err(|error| self.format_aube_install_error(error))?;
         // aube resolved the git source by the URL of the request, and wrote it
         // into the graph and left it in the project. Both are committed beside
         // the lockfile, so they are kept without the URL's credentials; an
@@ -3409,14 +3801,19 @@ impl NPMBackend {
         &self,
         install_path: &Path,
         before_date: Option<Timestamp>,
+        release_age_exempt: Option<String>,
         options: &NpmOptions<'_>,
         resolved_from_lockfile: bool,
     ) -> Result<()> {
         let bin_dir = install_path.join("bin");
         crate::file::create_dir_all(install_path)?;
         crate::file::create_dir_all(&bin_dir)?;
-        let mut aube_config =
-            self.aube_project_config(before_date, options, resolved_from_lockfile)?;
+        let mut aube_config = self.aube_project_config(
+            before_date,
+            release_age_exempt,
+            options,
+            resolved_from_lockfile,
+        )?;
         aube_config.insert(
             "globalDir".to_string(),
             toml::Value::String(install_path.to_string_lossy().into_owned()),
@@ -3438,6 +3835,7 @@ impl NPMBackend {
     fn aube_project_config(
         &self,
         before_date: Option<Timestamp>,
+        release_age_exempt: Option<String>,
         options: &NpmOptions<'_>,
         resolved_from_lockfile: bool,
     ) -> Result<toml::Table> {
@@ -3462,7 +3860,7 @@ impl NPMBackend {
             );
         }
         // No cutoff means mise has the gate off for this install (a zero
-        // `minimum_release_age`, an excluded tool, or an exact-version request).
+        // `minimum_release_age` or an excluded tool).
         // Aube's own default is 24h, so say 0 explicitly rather than inherit it.
         let minutes = before_date.map_or(0, |before_date| {
             Self::build_aube_minimum_release_age(elapsed_seconds_ceil(before_date, process_now()))
@@ -3471,6 +3869,16 @@ impl NPMBackend {
             "minimumReleaseAge".to_string(),
             toml::Value::Integer(minutes.try_into()?),
         );
+        if minutes > 0
+            && let Some(exempt) = release_age_exempt
+        {
+            // The exact version the user asked for is theirs to choose, so only
+            // its dependencies are held to the cutoff.
+            config.insert(
+                "minimumReleaseAgeExclude".to_string(),
+                toml::Value::Array(vec![toml::Value::String(exempt)]),
+            );
+        }
         if !trust_policy_excludes.is_empty() {
             config.insert(
                 "trustPolicyExclude".to_string(),
@@ -3511,6 +3919,29 @@ impl NPMBackend {
             }
         }
         Ok(config)
+    }
+
+    /// `name@version` for the tool's own package when the request is that
+    /// exact version, which the release-age gate must not hold back.
+    fn exact_request_exemption(&self, tv: &ToolVersion) -> Option<String> {
+        match &tv.request {
+            ToolRequest::Version { version, .. }
+                if version != "latest" && *version == tv.version =>
+            {
+                Some(format!("{}@{}", self.package_key(), tv.version))
+            }
+            _ => None,
+        }
+    }
+
+    /// The cutoff for the tool's dependencies. An exact request has none for
+    /// the tool itself, but its unpinned dependencies still get the cutoff.
+    fn dependency_before_date(
+        &self,
+        before_date: Option<Timestamp>,
+        tv: &ToolVersion,
+    ) -> Option<Timestamp> {
+        before_date.or_else(|| self.exact_request_exemption(tv).and(tv.before_date))
     }
 
     fn build_aube_minimum_release_age(seconds: u64) -> u64 {
@@ -3654,14 +4085,6 @@ impl NPMBackend {
             .collect()
     }
 
-    /// Directories to expose on PATH for an installed npm tool.
-    ///
-    /// Embedded-aube installs place bin shims in `node_modules/.bin` (the
-    /// shims resolve their target relative to that location, so they can't be
-    /// moved). Other package managers — bun/pnpm/npm global installs, and
-    /// legacy `aube add --global` installs — use `bin/`. Whichever exists is
-    /// returned; the bare install path is the last-resort fallback (some npm
-    /// global layouts drop executables at the root on Windows).
     /// Whether shim generation would find anything to link in this install. An
     /// unreadable directory counts as having executables, so it cannot cause a warning.
     fn install_has_executables(install_path: &Path) -> bool {
@@ -3670,9 +4093,34 @@ impl NPMBackend {
             .any(|dir| !matches!(crate::shims::list_executables_in_dir(dir), Ok(bins) if bins.is_empty()))
     }
 
+    /// Directories to expose on PATH for an installed npm tool. mise makes a
+    /// shim for every executable in them.
+    ///
+    /// bun's global install links the package's own executables into
+    /// `<install>/bin`, and every dependency's executables (but none of the
+    /// package's own) into `node_modules/.bin`. A bun install exposes only
+    /// `bin/`, so dependencies get no shims.
+    ///
+    /// Everything else exposes whichever of `node_modules/.bin` and `bin/`
+    /// exist. npm, pnpm and `aube add --global` link the package's
+    /// executables into `bin/` and leave no `node_modules/.bin` at the
+    /// install root. The embedded aube creates no `bin/`: its isolated layout
+    /// links only the root's direct dependencies, which is the tool itself,
+    /// into `node_modules/.bin`, and those shims resolve their target relative
+    /// to that location, so they can't be moved. An install registered with
+    /// `mise link` may have either layout. The bare install path is the
+    /// last-resort fallback (npm global installs drop executables at the root
+    /// on Windows).
     fn bin_paths_for_install_path(install_path: &Path) -> Vec<std::path::PathBuf> {
-        let node_bin = install_path.join("node_modules").join(".bin");
         let bin_dir = install_path.join("bin");
+        if Self::is_bun_install(install_path) {
+            return if bin_dir.exists() {
+                vec![bin_dir]
+            } else {
+                vec![]
+            };
+        }
+        let node_bin = install_path.join("node_modules").join(".bin");
         let mut paths = Vec::new();
         if node_bin.exists() {
             paths.push(node_bin);
@@ -3684,6 +4132,37 @@ impl NPMBackend {
             paths.push(install_path.to_path_buf());
         }
         paths
+    }
+
+    /// mise marks the bun installs it makes. Older ones carry only bun's
+    /// lockfile, which `bun install --global` writes into the global
+    /// directory, the install path, unless `--no-save` is set. A project
+    /// registered with `mise link` may have a bun lockfile of its own, so the
+    /// lockfile counts only for an install that resolves into a directory
+    /// mise installs into.
+    fn is_bun_install(install_path: &Path) -> bool {
+        if bun_install_marker(install_path).exists() {
+            return true;
+        }
+        // Bun installs made before mise wrote `.mise-bun` have only the lockfile.
+        remove_by!("2027.12.0", "npm-bun-install-without-marker");
+        ["bun.lock", "bun.lockb"]
+            .iter()
+            .any(|lockfile| install_path.join(lockfile).exists())
+            && Self::is_managed_install(install_path)
+    }
+
+    /// Whether an install path resolves into a directory mise installs tools
+    /// into, rather than to a project registered with `mise link`.
+    fn is_managed_install(install_path: &Path) -> bool {
+        let install_path = crate::file::canonicalize_or_self(install_path);
+        [
+            crate::dirs::INSTALLS.to_path_buf(),
+            crate::dirs::INSTALL_STORE.to_path_buf(),
+        ]
+        .into_iter()
+        .chain(crate::env::shared_install_dirs())
+        .any(|dir| install_path.starts_with(crate::file::canonicalize_or_self(&dir)))
     }
 }
 
@@ -5864,9 +6343,75 @@ pkg@1.2.0 '1.2.0'
     }
 
     #[test]
-    fn test_bin_paths_prefers_node_modules_bin() {
-        // Embedded-aube installs put runnable shims in node_modules/.bin;
-        // that must come first on PATH.
+    fn test_bin_paths_uses_node_modules_bin_for_embedded_aube() {
+        // The embedded aube links the tool's executables into
+        // node_modules/.bin and creates no bin/.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-cowsay").join("1.6.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::write(install_path.join("aube-lock.yaml"), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("node_modules").join(".bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_of_bun_installs() {
+        // bun leaves every dependency's executables in node_modules/.bin and
+        // the package's own in bin/; only bin/ may be exposed.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(install_path.join("bin")).unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_of_bun_installs_without_lockfile() {
+        // `bun_args = "--no-save"` leaves no bun.lock; mise's marker remains.
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(install_path.join("bin")).unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&install_path),
+            vec![install_path.join("bin")]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_keep_both_dirs_of_linked_bun_projects() {
+        // A project registered with `mise link` may have its own bun.lock; it
+        // lies outside mise's installs, so it isn't taken for a bun global
+        // install.
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("my-cli");
+        std::fs::create_dir_all(project.join("node_modules").join(".bin")).unwrap();
+        std::fs::create_dir_all(project.join("bin")).unwrap();
+        std::fs::write(project.join("bun.lock"), "").unwrap();
+
+        assert_eq!(
+            NPMBackend::bin_paths_for_install_path(&project),
+            vec![
+                project.join("node_modules").join(".bin"),
+                project.join("bin")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bin_paths_keep_both_dirs_of_other_installs() {
+        // An install registered with `mise link` may keep the package's own
+        // executables in node_modules/.bin next to a bin/ directory.
         let tmp = tempfile::tempdir().unwrap();
         let install_path = tmp.path().join("npm-cowsay").join("1.6.0");
         std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
@@ -5879,6 +6424,17 @@ pkg@1.2.0 '1.2.0'
                 install_path.join("bin"),
             ]
         );
+    }
+
+    #[test]
+    fn test_bin_paths_skip_dependency_bins_for_bun_install_without_bin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_path = tmp.path().join("npm-argon2").join("0.44.0");
+        std::fs::create_dir_all(install_path.join("node_modules").join(".bin")).unwrap();
+        std::fs::write(bun_install_marker(&install_path), "").unwrap();
+
+        assert!(NPMBackend::bin_paths_for_install_path(&install_path).is_empty());
+        assert!(!NPMBackend::install_has_executables(&install_path));
     }
 
     #[test]
@@ -6212,7 +6768,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
@@ -6467,7 +7023,7 @@ pkg@1.2.0 '1.2.0'
         let options = NpmOptions::new(&raw_options);
 
         backend
-            .write_aube_cli_project(&install_path, None, &options, true)
+            .write_aube_cli_project(&install_path, None, None, &options, true)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
@@ -6507,7 +7063,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
 
         // Only the requested package is exempt — not a wildcard, so a
@@ -6540,7 +7096,7 @@ pkg@1.2.0 '1.2.0'
 
         assert!(
             backend
-                .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+                .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
                 .is_err()
         );
         // Options are validated up front, so the aborted call leaves no
@@ -6557,7 +7113,7 @@ pkg@1.2.0 '1.2.0'
         let options = NpmOptions::new(raw_options);
         let allow_builds = options.allow_builds().unwrap();
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
         toml::from_str(
             &std::fs::read_to_string(install_path.join(".config/aube/config.toml")).unwrap(),
@@ -6718,13 +7274,82 @@ pkg@1.2.0 '1.2.0'
         let request_options = ToolVersionOptions::default();
         let options = NpmOptions::new(&request_options);
         backend
-            .write_aube_embed_project(&install_path, None, &options, &AllowBuilds::None, false)
+            .write_aube_embed_project(
+                &install_path,
+                None,
+                None,
+                &options,
+                &AllowBuilds::None,
+                false,
+            )
             .unwrap();
         let config: toml::Table = toml::from_str(
             &std::fs::read_to_string(install_path.join(".config/aube/config.toml")).unwrap(),
         )
         .unwrap();
         assert_eq!(config["minimumReleaseAge"].as_integer(), Some(0));
+    }
+
+    #[test]
+    fn test_write_aube_embed_project_exempts_only_the_exact_root_from_release_age() {
+        let backend = create_npm_backend("fast-glob");
+        let temp = tempfile::tempdir().unwrap();
+        let install_path = temp.path().join("install");
+        crate::file::create_dir_all(&install_path).unwrap();
+        let request_options = ToolVersionOptions::default();
+        let options = NpmOptions::new(&request_options);
+        let before: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
+        backend
+            .write_aube_embed_project(
+                &install_path,
+                Some(before),
+                Some("fast-glob@3.3.3".to_string()),
+                &options,
+                &AllowBuilds::None,
+                false,
+            )
+            .unwrap();
+        let config: toml::Table = toml::from_str(
+            &std::fs::read_to_string(install_path.join(".config/aube/config.toml")).unwrap(),
+        )
+        .unwrap();
+        assert!(config["minimumReleaseAge"].as_integer().unwrap() > 0);
+        assert_eq!(
+            config["minimumReleaseAgeExclude"].as_array().unwrap(),
+            &vec![toml::Value::String("fast-glob@3.3.3".into())]
+        );
+    }
+
+    #[test]
+    fn test_exact_request_keeps_the_cutoff_for_dependencies() {
+        let backend = create_npm_backend("fast-glob");
+        let before: Timestamp = "2026-12-05T00:00:00Z".parse().unwrap();
+        let tv_for = |request: &str, version: &str| {
+            let request =
+                ToolRequest::new(backend.ba().clone(), request, ToolSource::Argument).unwrap();
+            let mut tv = ToolVersion::new(request, version.to_string());
+            tv.before_date = Some(before);
+            tv
+        };
+
+        // An exact request has no install cutoff, but its dependencies keep
+        // the one the tool resolved under, and the tool itself is exempt.
+        let exact = tv_for("3.3.3", "3.3.3");
+        assert_eq!(backend.dependency_before_date(None, &exact), Some(before));
+        assert_eq!(
+            backend.exact_request_exemption(&exact).as_deref(),
+            Some("fast-glob@3.3.3")
+        );
+
+        // A range already carries the install cutoff and exempts nothing.
+        let range = tv_for("3.3", "3.3.3");
+        assert_eq!(backend.dependency_before_date(None, &range), None);
+        assert_eq!(backend.exact_request_exemption(&range), None);
+
+        // A disabled cutoff stays disabled.
+        let mut disabled = tv_for("3.3.3", "3.3.3");
+        disabled.before_date = None;
+        assert_eq!(backend.dependency_before_date(None, &disabled), None);
     }
 
     #[test]
@@ -6738,7 +7363,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, false)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, false)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
@@ -6763,7 +7388,7 @@ pkg@1.2.0 '1.2.0'
         let allow_builds = options.allow_builds().unwrap();
 
         backend
-            .write_aube_embed_project(&install_path, None, &options, &allow_builds, true)
+            .write_aube_embed_project(&install_path, None, None, &options, &allow_builds, true)
             .unwrap();
 
         let config: toml::Table = toml::from_str(
@@ -6773,6 +7398,95 @@ pkg@1.2.0 '1.2.0'
         assert_eq!(
             config["allowedUnpopularPackages"],
             toml::Value::Array(vec![toml::Value::String("bibtex-tidy".to_string())])
+        );
+    }
+
+    fn bun_trusted_dependencies(allow_builds: Option<toml::Value>) -> Option<Value> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw_options = ToolVersionOptions::default();
+        if let Some(value) = allow_builds {
+            raw_options.opts.insert("allow_builds".to_string(), value);
+        }
+        let allow_builds = NpmOptions::new(&raw_options).allow_builds().unwrap();
+        write_bun_global_manifest(tmp.path(), &allow_builds).unwrap();
+        let manifest = std::fs::read_to_string(tmp.path().join("package.json")).ok()?;
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        manifest.get("trustedDependencies").cloned()
+    }
+
+    #[test]
+    fn test_bun_trusted_dependencies_follow_allow_builds() {
+        // An empty list turns off bun's built-in trusted packages too.
+        assert_eq!(bun_trusted_dependencies(None), Some(serde_json::json!([])));
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Boolean(false))),
+            Some(serde_json::json!([]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Array(vec![]))),
+            Some(serde_json::json!([]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Array(vec![
+                toml::Value::String("sharp".into()),
+                toml::Value::String("esbuild".into()),
+            ]))),
+            Some(serde_json::json!(["esbuild", "sharp"]))
+        );
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::String("argon2".into()))),
+            Some(serde_json::json!(["argon2"]))
+        );
+        // `true` is applied after the install with `bun pm trust --all`.
+        assert_eq!(
+            bun_trusted_dependencies(Some(toml::Value::Boolean(true))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_bun_has_untrusted_scripts_reads_bun_pm_untrusted() {
+        // Output of `bun pm untrusted --global` from bun 1.4.5.
+        assert!(bun_has_untrusted_scripts(
+            "./node_modules/argon2 @0.45.3\n \u{bb} [install]: cross-env ZERO_AR_DATE=1 node-gyp-build\n\n\
+             These dependencies had their lifecycle scripts blocked during install.\n"
+        ));
+        assert!(!bun_has_untrusted_scripts(
+            "Found 0 untrusted dependencies with scripts.\n\n\
+             This means all packages with scripts are in \"trustedDependencies\" or none of your dependencies have scripts.\n"
+        ));
+        // A blocked script's command is quoted in the listing; its text must
+        // not read as bun's "none found" answer.
+        assert!(bun_has_untrusted_scripts(
+            "./node_modules/evil @1.0.0\n \u{bb} [postinstall]: echo 'Found 0 untrusted dependencies'\n"
+        ));
+        // Unrecognized output runs `bun pm trust --all` rather than skip it.
+        assert!(bun_has_untrusted_scripts(""));
+    }
+
+    #[test]
+    fn test_bun_global_manifest_keeps_existing_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"dependencies":{"tiny":"^1"},"trustedDependencies":["old"]}"#,
+        )
+        .unwrap();
+        write_bun_global_manifest(
+            tmp.path(),
+            &AllowBuilds::Packages(vec!["argon2".to_string()]),
+        )
+        .unwrap();
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("package.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest,
+            serde_json::json!({
+                "dependencies": { "tiny": "^1" },
+                "trustedDependencies": ["argon2"],
+            })
         );
     }
 

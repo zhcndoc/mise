@@ -11,14 +11,14 @@ socialDescription: "为当前用户运行后台服务，或管理现有的 Linux
 
 | 需求                                                                  | 使用                                                          |
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)           |
-| Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                      |
-| Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                          |
+| Run one program in the background on Linux, macOS, and Windows        | A [user service](#user-services) (`scope = "user"`)                          |
+| Save dotfile edits or update tools in the background                  | A [built-in service](#built-in-services)                                     |
+| Start, stop, or enable a unit that a package or managed file provides | A [system service](#system-services)                                         |
 | 启动、停止或启用软件包提供的 systemd 用户级 unit | [现有用户级 unit](#existing-user-units) |
-| Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)  |
-| Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html) |
+| Use systemd features such as timers, dependencies, or hardening       | [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html)                 |
+| Use launchd features such as calendar schedules or queue directories  | [`[bootstrap.macos.launchd.agents]`](/bootstrap/launchd.html)                |
 | 在 macOS 开机时以 root 或服务账户身份运行程序 | [`[bootstrap.macos.launchd.daemons]`](/bootstrap/launchd.html#launchdaemons) |
-| Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)              |
+| Run containers                                                        | [`[bootstrap.compose]`](/bootstrap/compose.html)                             |
 | 在处理项目期间运行数据库或开发服务器 | [`[daemons]`](/daemons.html) |
 
 <a id="user-services"></a>
@@ -70,6 +70,26 @@ A leading `~/` in the program path is expanded.
 
 [搭建开发环境](/daemons/development-stack.html#keep-the-supervisor-available-at-login)提供了
 完整示例：使用用户服务在登录时启动并持续运行 Pitchfork 管理进程。
+
+### 升级后重启服务器 {#restart-after-upgrade}
+
+`mise up` 升级工具后，正在运行的进程仍使用旧版本，而工具的 `postinstall` [执行得太早，无法在此时重启进程](/hooks.html#preinstall-postinstall-hook)。如果希望只运行 `mise up`，可将服务器作为 [pitchfork](https://pitchfork.jdx.dev/) 守护进程运行，监视工具的 `latest` 目录。假设你在[全局配置](/configuration.html#global-config)中将工具声明为 `"github:acme/my-server" = "latest"`：
+
+<!-- schema: skip -->
+
+```toml [~/.config/pitchfork/config.toml]
+[daemons.my-server]
+run = "my-server serve"
+mise = true
+boot_start = true
+watch = ["~/.local/share/mise/installs/github-acme-my-server/latest"]
+```
+
+使用 `pitchfork start my-server` 启动一次，之后开机时由 `boot_start` 负责启动。
+
+`mise up` 安装完成后会将 `latest` 指向新版本，此时 pitchfork 会重启守护进程。这需要 pitchfork 2.39 或更高版本，且其监督进程必须在运行，例如作为上面的用户服务运行。
+
+监视的路径是 `installs/` 下工具目录中的 `latest`。目录名来自工具名称，但不一定完全相同，因此请列出 `~/.local/share/mise/installs/` 中的内容以查找对应目录。如果你移动了[安装目录](/directories.html#local-share-mise-installs)，请改用新路径。不要根据 [`mise where`](/cli/where.html) 构造路径，使用[按标识安装的布局](/dev-tools/install-layout.html)时，该命令可能打印其他位置的目录。若要在新进程每次就绪时运行命令，请使用 pitchfork 的 [`on_ready` 钩子](https://pitchfork.jdx.dev/guides/lifecycle-hooks#on_ready)。
 
 ### 现有用户级 unit {#existing-user-units}
 
@@ -280,6 +300,10 @@ masked = true
 如果单元缺失、systemd 不可用，或单元无法启用（例如 static 单元），mise 不会猜测该如何处理。
 状态和计划会将服务报告为 `unknown`；应用操作也会失败，而不会运行可能不安全的命令。
 
+### 根据自身条件跳过启动的单元 {#skipped-by-condition}
+
+有些单元在不适用的主机上会放弃启动。例如 smartmontools 设置了 `ConditionVirtualization=no`，因此在虚拟机上 systemd 会跳过它（“start condition unmet”），使其保持非活动状态，但不标记为失败。如果 `state = "running"` 单元上次启动时因不满足 `Condition*=` 设置或 `ExecCondition=` 命令以 1 到 254 退出而被跳过，mise 就不会再次启动它。状态会显示 `inactive; enabled; skipped by its own condition (start condition unmet)`，不视为偏差。如果还需要启用单元或解除屏蔽，mise 会在完成这些操作后启动它，因为启用时执行的 `daemon-reload` 会让 systemd 忘记曾跳过启动，再次启动可重新记录此状态，下次查看时就会显示已符合预期。通过 `notify` 通知该单元的托管文件也会再次启动它，因为更改的内容可能正是条件检查的对象。未通过 `Assert*=` 检查或因错误退出的单元仍视为有偏差，应用时会再次启动。
+
 ## 仅在安全时重启 {#restart-when}
 
 应用已更改的服务设置会重新启动其进程，中断正在进行的工作：CI 运行器会丢失作业，队列工作进程会丢失消息。`restart_when` 指定一条命令，在 mise 重启、重载或停止运行中的服务之前必须以 0 退出。mise 会重复执行检查直到通过，再应用服务设置：
@@ -323,19 +347,24 @@ mise bootstrap macos launchd-daemons apply --force-restart
 服务会按照名称在[配置层级](/configuration.html#configuration-hierarchy)中合并。更接近项目的
 配置会完整替换同名服务的声明；mise 不会合并不同文件中的键。
 
+要让继承的服务保持原样，请设置 [`skip = true`](/bootstrap.html#skip)。
+
 ## 预览并应用 {#preview-and-apply}
 
 `mise bootstrap services` 同时涵盖这两种作用范围：
 
 ```sh
-mise bootstrap services status            # 查看每项服务的状态
-mise bootstrap services status --json     # 以 JSON 格式输出相同信息
-mise bootstrap services status --missing  # 任何服务需要更改时以状态码 1 退出
-mise bootstrap services apply --dry-run   # 打印将要运行的命令
-mise bootstrap services apply             # 确认后应用
-mise bootstrap services apply --yes       # 不经确认直接应用
-mise bootstrap services remove <name>     # 移除已安装的用户服务
+mise bootstrap services status            # state of each service
+mise bootstrap services status --json     # the same, as JSON
+mise bootstrap services status --missing  # exit 1 if any service would change
+mise bootstrap services apply --dry-run   # print the commands
+mise bootstrap services apply             # apply after a confirmation prompt
+mise bootstrap services apply --yes       # apply without prompting
+mise bootstrap services apply <name>...   # apply only the named services
+mise bootstrap services remove <name>     # remove an installed user service
 ```
+
+指定服务名称后，`apply` 及其 `--dry-run` 仅处理这些条目，其余已声明的服务无论是否与配置一致都保持原样。指定 `[bootstrap.services]` 未声明的名称时，会在进行任何更改之前失败。macOS 和 Windows 不支持 systemd 单元，如果配置同时声明了 Linux 单元，可通过指定用户服务名称来应用这些服务。不带名称的 `apply` 会拒绝该配置。如果两个条目指向同一个单元（例如 `docker` 和 `docker.service`，或一个用户服务及其运行所用的 `dev.mise.<name>` 单元条目），请同时指定两者。
 
 `mise bootstrap status` 和 `mise bootstrap plan` 会以 `user-service:<name>` 的格式列出用户服务。
 `mise bootstrap status --json` 会在 `user_services` 下包含每项用户服务生成的定义，供你在应用前检查。

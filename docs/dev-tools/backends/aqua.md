@@ -56,6 +56,8 @@ aqua.registries = [
 
 每个来源可以是仓库 URL、直接指向 `registry.yaml` 或 `registry.yml` 文件的 URL、绝对 `file://` URL，或者配置文件中的普通路径（相对于该配置文件的根目录解析，如上例中的 `registry.yaml`）。通过 `MISE_AQUA_REGISTRIES` 提供的路径必须是绝对 `file://` URL。对于仓库或目录，mise 会读取其根目录下的 `registry.yaml`；如果不存在，则读取 `registry.yml`。
 
+多个配置文件中的列表会合并。优先搜索较高优先级文件中的注册表，因此项目可以添加自己的注册表，同时保留全局或系统配置中列出的注册表。
+
 远程来源会按照 [`aqua.registry_cache_ttl`](/dev-tools/backends/aqua.html#aqua.registry_cache_ttl) 设置缓存。每次 mise 加载注册表时都会重新读取本地来源，因此修改会立即生效。
 
 默认情况下 [`aqua.baked_registry`](/dev-tools/backends/aqua.html#aqua.baked_registry) 已启用；对于所有自定义注册表都未定义的软件包，会回退到内置注册表。aqua 注册表别名只在定义它的注册表内生效。若要将某个 mise 名称指向其他注册表中的软件包，请使用[工具别名](/dev-tools/aliases.html)。
@@ -82,7 +84,7 @@ mise 会自行实现校验和、GitHub 构件证明、Cosign、SLSA 和 Minisign
 
 如果 Minisign 签名的可信注释包含文件名（`file:<name>`，`minisign -S` 默认写入），该名称必须与 mise 下载的文件一致。如果各发行版的文件名包含其版本号，例如 `tool-2.0.0.tar.gz`，下载主机就无法用其他发行版的文件和签名冒充请求的版本。此检查无法区分发布同名文件的不同发行版，也会接受没有 `file:` 字段的签名。
 
-配方声明校验和文件时，如果该文件无法下载或未列出相应构件，`mise install` 会拒绝该构件。`mise lock` 也会对每个锁定平台检查，除非已验证的签名或证明覆盖该构件。设置 [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode) 后，mise 会发出警告并记录不带校验和的条目，在安装时检查校验和文件本身。
+如果配方声明了校验和文件，而该文件无法下载或没有列出相应制品，`mise install` 就会拒绝该制品。`mise lock` 对每个要锁定的平台也会做同样的检查。设置 [`lockfile_mode = "merge"`](/configuration/settings.html#lockfile_mode) 后，它会改为发出警告并记录不含校验和的条目，安装时再检查文件本身。两种模式下，如果 `mise lock` 已验证的签名或证明涵盖该制品，就会发出警告并记录制品的校验和。
 
 `aqua.*` 验证[设置](#settings)默认均已启用。部分检查还可以通过全局设置控制，例如 [`github_attestations`](/configuration/settings.html#github_attestations) 或 [`slsa`](/configuration/settings.html#slsa)。
 
@@ -113,6 +115,25 @@ To supply one, see
 注册表中的 `aws-cli` 短名称已默认启用此选项。mise 会链接配方 `files` 字段列出的可执行文件（aws-cli 对应 `aws` 和 `aws_completer`）；如果配方没有列出文件，则链接软件包的主可执行文件。
 
 在 Windows 上，`.mise-bins` 中的条目是文件副本。程序在可执行文件旁边查找 DLL 或数据时，本会到 `.mise-bins` 中查找。因此，`mise x` 和通过它运行的 shims 会启动实际安装的文件。shell 自行从 `PATH` 找到副本时（例如使用 `mise activate` 时）仍会运行副本。每个副本都会记录安装时的来源文件。如果 `mise x` 仍运行副本，请用 `mise install --force` 重新安装工具。
+
+### `platforms.<os>-<arch>.url` {#platform-url}
+
+如果某个包没有为特定平台提供构建产物，请使用此设置。mise 会像 [http 后端](/dev-tools/backends/http.html)一样下载该平台指定的 URL，并使用为该平台设置的其他 [http 选项](/dev-tools/backends/http.html#template-variables)，例如 `bin_path`：
+
+```toml
+[tools."aqua:aws/aws-cli"]
+version = "latest"
+
+[tools."aqua:aws/aws-cli".platforms.windows-x64]
+url = "https://awscli.amazonaws.com/AWSCLIV2-{{ version }}.msi"
+bin_path = "Amazon/AWSCLIV2"
+```
+
+注册表中的 `aws-cli` 简写已为 Windows 设置了这两个选项。
+
+该工具仍使用 `aqua:` 后端，因此一条 `mise.lock` 记录就能覆盖所有平台。对于该包支持的平台，URL 会被忽略。使用该 URL 时，不会应用 aqua 的校验和与来源验证，也不会应用 [`symlink_bins`](#symlink-bins)。如需限制 `PATH` 上的可执行文件，请为该平台设置 `filter_bins`。
+
+URL 中只使用 `{{ version }}`。其他模板函数（如 `arch()`）会在读取配置的机器上求值，因此在该机器上生成的锁文件可能为另一台机器记录错误的下载地址。请在各平台自己的表中指定下载地址。不支持 `avx2()`。
 
 ### `rename_exe`
 
@@ -148,7 +169,11 @@ To supply one, see
 
 ### `libc`
 
-在使用 glibc 的 Linux 上，即使配方指定了 musl 构建，mise 仍会优先安装该发行版的 glibc 构建；只有在没有发布 glibc 构建时才会使用 musl 构建。可通过 `libc` 为单个工具选择实现：
+在使用 glibc 的 Linux 上，即使配方指定了 musl 构建，mise 也会安装发行版的 glibc 构建。只有未发布 glibc 构建时才使用 musl 构建。
+
+glibc 构建可能需要比主机更新的 glibc。解包后，mise 会读取工具的二进制文件所需的 glibc 版本。如果主机版本较旧，就改为安装配方指定的资源。此行为仅发生在安装期间。`mise lock` 记录的是 glibc 构建。如果 `mise.lock` 已固定了某项资源，则保留该资源并发出警告。
+
+设置 `libc` 可为单个工具选择：
 
 ```toml
 [tools]

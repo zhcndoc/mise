@@ -753,9 +753,32 @@ fn pending_users(config: &Config) -> HashSet<String> {
         .collect()
 }
 
+/// Which `[bootstrap.ssh]` entries to read, before any is read or inspected.
+#[derive(Clone, Debug, Default)]
+pub struct SshSelection {
+    /// Only `[bootstrap.ssh.authorized_keys]`, never your `~/.ssh/config`
+    pub authorized_keys_only: bool,
+    /// Accounts whose authorized keys are left as they are
+    pub except_users: Vec<String>,
+}
+
 /// Read, check and inspect every `[bootstrap.ssh]` entry.
 pub fn requests_from_config(config: &Config) -> Result<SshRequests> {
-    let (keys, hosts) = declarations(config)?;
+    selected_requests_from_config(config, &SshSelection::default())
+}
+
+/// [`requests_from_config`] for the entries `selection` names only. The
+/// others are never read, so one that cannot be (a symlinked
+/// `~/.ssh/config`, an agent this platform lacks) does not stop the rest.
+pub fn selected_requests_from_config(
+    config: &Config,
+    selection: &SshSelection,
+) -> Result<SshRequests> {
+    let (mut keys, mut hosts) = declarations(config)?;
+    keys.retain(|user, _| !selection.except_users.contains(user));
+    if selection.authorized_keys_only {
+        hosts.clear();
+    }
     if keys.is_empty() && hosts.is_empty() {
         return Ok(SshRequests::default());
     }
@@ -774,7 +797,9 @@ pub fn requests_from_config(config: &Config) -> Result<SshRequests> {
     read_current_keys(&mut requests.authorized_keys)?;
     // Milliseconds keep two quick applies apart; apply still refuses to
     // replace a backup that exists.
-    let backup_suffix = chrono::Local::now().format("%Y%m%dT%H%M%S%.3f").to_string();
+    let backup_suffix = jiff::ZonedDateTime::now()
+        .strftime("%Y%m%dT%H%M%S%.3f")
+        .to_string();
     for request in &mut requests.authorized_keys {
         request.compute(&backup_suffix);
     }
@@ -1624,12 +1649,30 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
         );
     }
     if dry_run {
-        let mut all = own;
-        all.files.extend(others.files);
-        for directory in &others.directories {
-            all.add_directory(directory);
+        // The same two batches as apply below, so the caller's own files are
+        // never shown going through sudo with other users'.
+        if !own.files.is_empty() || others.files.is_empty() {
+            crate::managed_files::apply_labeled(
+                &own.files,
+                &own.directories,
+                "ssh",
+                &[],
+                true,
+                yes,
+                false,
+            )?;
         }
-        crate::managed_files::apply_labeled(&all.files, &all.directories, "ssh", true, yes, true)?;
+        if !others.files.is_empty() {
+            crate::managed_files::apply_labeled(
+                &others.files,
+                &others.directories,
+                "ssh",
+                &[],
+                true,
+                yes,
+                true,
+            )?;
+        }
         return Ok(());
     }
     for backup in requests
@@ -1674,6 +1717,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             &own.files,
             &own.directories,
             "ssh",
+            &[],
             false,
             true,
             false,
@@ -1684,6 +1728,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             &others.files,
             &others.directories,
             "ssh",
+            &[],
             false,
             true,
             true,

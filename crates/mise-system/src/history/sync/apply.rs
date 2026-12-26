@@ -47,6 +47,8 @@ pub struct ApplyRequest {
     /// With `dry_run`: the plan is shown before a question, so no
     /// "nothing was changed" note.
     pub plan_only: bool,
+    /// Return the plan in [`ApplyOutcome::plan`] instead of printing it.
+    pub json: bool,
 }
 
 impl ApplyRequest {
@@ -60,6 +62,7 @@ impl ApplyRequest {
             keep_local_all: false,
             automatic: true,
             plan_only: false,
+            json: false,
         }
     }
 }
@@ -73,6 +76,84 @@ pub struct ApplyOutcome {
     pub held: usize,
     /// A configuration file was written: declarations may have changed.
     pub configuration: bool,
+    /// A dry run's plan, path by path.
+    pub plan: Vec<PlanEntry>,
+}
+
+/// One path of a pull's plan: a row of the `--dry-run` table, and an
+/// element of its `--json` form.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PlanEntry {
+    #[serde(serialize_with = "serialize_path")]
+    pub path: PathBuf,
+    pub action: PlanAction,
+    /// Why the path is held or skipped.
+    pub reason: Option<String>,
+    /// The conflict that holds the path, when one does.
+    pub conflict: Option<super::reconcile::ConflictKind>,
+    /// What the path is applied together with: `configuration`, `setup`,
+    /// or its own setup-branch path.
+    pub group: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanAction {
+    Write,
+    Create,
+    Delete,
+    /// The file stays as it is here; it is saved and shared next.
+    Keep,
+    Permissions,
+    Skipped,
+    Held,
+}
+
+impl PlanAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Create => "create",
+            Self::Delete => "delete",
+            Self::Keep => "keep",
+            Self::Permissions => "permissions",
+            Self::Skipped => "skipped",
+            Self::Held => "held",
+        }
+    }
+}
+
+fn serialize_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+impl PlanEntry {
+    fn new(path: &Path, action: PlanAction, group: impl Into<String>) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            action,
+            reason: None,
+            conflict: None,
+            group: group.into(),
+        }
+    }
+
+    fn because(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+}
+
+fn plan_table(entries: &[PlanEntry]) -> MiseTable {
+    let mut table = MiseTable::new(false, &["Path", "Action", "Group"]);
+    for entry in entries {
+        let action = match &entry.reason {
+            Some(reason) => format!("{}: {reason}", entry.action.as_str()),
+            None => entry.action.as_str().to_string(),
+        };
+        table.add_row(vec![display_path(&entry.path), action, entry.group.clone()]);
+    }
+    table
 }
 
 /// Why a pending application is not written now.
@@ -92,6 +173,9 @@ struct Step {
     permissions: Option<std::fs::Permissions>,
     before_mode: Option<u32>,
     desired_mode: Option<u32>,
+    /// A fresh adoption keeps this machine's file (`--keep-local`): it is
+    /// saved on top of the adopted history instead of written.
+    keep: bool,
 }
 
 pub async fn apply(
@@ -241,6 +325,14 @@ impl Pull<'_> {
                     }
                     Err(err) => return Err(err),
                 };
+                // **A machine with no history of its own keeps its file by
+                // saving it on top of the adopted history.** There is no saved
+                // version here to publish, so the repository's history is
+                // adopted as if its version were taken, and the live file,
+                // left as it is, is saved over it and shared by the next sync.
+                let keep_live = planned_head.is_none()
+                    && status.upstream_commit.is_some()
+                    && keep_local.contains(&local);
                 // a repository choice withdraws an earlier keep-local one
                 if take_remote.contains(&local)
                     && !req.dry_run
@@ -257,6 +349,7 @@ impl Pull<'_> {
                 // there is nothing of this machine's to publish yet: hold the
                 // stream, and the next save records the live files over it.
                 if keep_local.contains(&local)
+                    && !keep_live
                     && shared_report.unheld.contains_key(&conflict.branch_path)
                 {
                     let entry = tracked.entry_for(&local).ok_or_else(|| {
@@ -292,14 +385,16 @@ impl Pull<'_> {
                     bail!("{advice}");
                 }
                 let saved = shared.get(&conflict.branch_path).cloned();
-                let saved_mode = permissions_at(
+                let saved_mode = saved_permissions(
                     repo,
                     planned_head.as_deref(),
                     &conflict.branch_path,
                     saved.as_ref(),
+                    &local,
                 )?;
                 if keep_local.contains(&local)
-                    && (live != saved || live_permissions(&local)? != saved_mode)
+                    && !keep_live
+                    && (!same_object(&live, &saved) || live_permissions(&local)? != saved_mode)
                 {
                     // Keeping the local side resolves the conflict by publishing
                     // this machine's *saved* version, so there must be one, and it
@@ -369,7 +464,8 @@ impl Pull<'_> {
                         local: saved,
                         remote,
                         live,
-                        take_remote: take_remote.contains(&local),
+                        take_remote: take_remote.contains(&local) || keep_live,
+                        keep_live,
                     },
                 );
             }
@@ -395,7 +491,8 @@ impl Pull<'_> {
             // another reason the path was no longer listed, and repeating the
             // command that decided it said it "is not a conflict".
             let decided = status.resolutions.iter().any(|(branch_path, choice)| {
-                located(branch_path) && choice.take_remote == decisions.take_remote.contains(path)
+                located(branch_path)
+                    && choice.writes_remote() == decisions.take_remote.contains(path)
             });
             if !decided
                 && !status
@@ -417,29 +514,33 @@ impl Pull<'_> {
     ) -> Result<ApplyOutcome> {
         let req = self.req;
         let roots = &self.roots;
+        let mut plan = vec![];
         if req.dry_run {
             // Preview the whole paused setup even when reconciliation
             // cannot yet produce an applicable write set.
-            let mut table = MiseTable::new(false, &["Path", "Action", "Group"]);
             for conflict in &status.conflicts {
                 if let Some(path) = roots.locate(&conflict.branch_path).path() {
-                    table.add_row(vec![
-                        display_path(path),
-                        "held: unresolved conflict".to_string(),
-                        conflict.branch_path.clone(),
-                    ]);
+                    let mut entry = PlanEntry::new(path, PlanAction::Held, &conflict.branch_path)
+                        .because("unresolved conflict");
+                    entry.conflict = Some(conflict.kind);
+                    plan.push(entry);
                 }
             }
             for pending in &status.pending_applications {
                 if let Some(path) = roots.locate(&pending.branch_path).path() {
-                    table.add_row(vec![
-                        display_path(path),
-                        "held: sharing paused for the entire setup".to_string(),
-                        pending.branch_path.clone(),
-                    ]);
+                    plan.push(
+                        PlanEntry::new(path, PlanAction::Held, &pending.branch_path)
+                            .because("sharing paused for the entire setup"),
+                    );
                 }
             }
-            table.print()?;
+            // paths sync leaves alone are listed with every plan
+            for (path, reason) in self.skipped_paths(status) {
+                plan.push(PlanEntry::new(&path, PlanAction::Skipped, "setup").because(reason));
+            }
+            if !req.json {
+                plan_table(&plan).print()?;
+            }
         }
         // A blanket choice promises to decide every conflict, so it has not
         // succeeded while one is still held -- whatever it decided alongside.
@@ -475,6 +576,7 @@ impl Pull<'_> {
         );
         Ok(ApplyOutcome {
             held: status.conflicts.len(),
+            plan,
             ..Default::default()
         })
     }
@@ -539,6 +641,10 @@ impl Pull<'_> {
                     .tracked
                     .manifest
                     .file_permissions(&pending.branch_path, pending.object.as_ref()),
+                keep: status
+                    .resolutions
+                    .get(&pending.branch_path)
+                    .is_some_and(|choice| choice.keep_live),
                 pending: pending.clone(),
                 exists: path.exists() || path.is_symlink(),
                 before: live_object(repo, &path)?,
@@ -633,33 +739,26 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    fn table(&self) -> MiseTable {
-        let mut table = MiseTable::new(false, &["Path", "Action", "Group"]);
+    fn entries(&self) -> Vec<PlanEntry> {
+        let mut entries = vec![];
         for step in self.ready {
             let action = match (&step.pending.object, step.exists) {
-                (Some(_), true) => "write",
-                (Some(_), false) => "create",
-                (None, _) => "delete",
+                _ if step.keep => PlanAction::Keep,
+                (Some(_), true) => PlanAction::Write,
+                (Some(_), false) => PlanAction::Create,
+                (None, _) => PlanAction::Delete,
             };
-            table.add_row(vec![
-                display_path(&step.path),
-                action.to_string(),
-                step.group.clone(),
-            ]);
+            entries.push(PlanEntry::new(&step.path, action, &step.group));
         }
         for directory in self.directories {
-            table.add_row(vec![
-                display_path(&directory.path),
-                "permissions".into(),
-                "setup".into(),
-            ]);
+            entries.push(PlanEntry::new(
+                &directory.path,
+                PlanAction::Permissions,
+                "setup",
+            ));
         }
         for (path, reason) in self.skipped {
-            table.add_row(vec![
-                display_path(path),
-                format!("skipped: {reason}"),
-                "setup".into(),
-            ]);
+            entries.push(PlanEntry::new(path, PlanAction::Skipped, "setup").because(reason));
         }
         for step in self.held {
             let reason = self
@@ -668,13 +767,9 @@ impl Plan<'_> {
                 .find(|hold| hold.path == step.path)
                 .map(|hold| hold.reason.clone())
                 .unwrap_or_else(|| "sharing paused for the entire setup".to_string());
-            table.add_row(vec![
-                display_path(&step.path),
-                format!("held: {reason}"),
-                step.group.clone(),
-            ]);
+            entries.push(PlanEntry::new(&step.path, PlanAction::Held, &step.group).because(reason));
         }
-        table
+        entries
     }
 }
 
@@ -693,6 +788,8 @@ struct Applying<'a> {
     reload: IndexMap<String, String>,
     held: usize,
     touched: Vec<PathBuf>,
+    /// Branch paths of the steps that kept this machine's file.
+    kept: Vec<String>,
     /// set when a fresh adoption saved the files it replaces
     protected_head: Option<String>,
     /// the repository's head, once a fresh adoption made it this machine's
@@ -881,7 +978,13 @@ impl Applying<'_> {
         for directory in self.directories.iter_mut() {
             directory.apply()?;
         }
-        for step in self.ready {
+        // links come last, so that what they point at is there to give them
+        // their kind
+        let mut ready: Vec<_> = self.ready.iter().collect();
+        ready.sort_by_key(
+            |step| matches!(&step.pending.object, Some((mode, _)) if mode == "120000"),
+        );
+        for step in ready {
             // the file may have changed since the plan was made: an edit
             // that landed meanwhile is never overwritten (undo would bring
             // back the planned version, not it)
@@ -892,6 +995,24 @@ impl Applying<'_> {
                     "{} changed while the changes were being applied; nothing more was written. Run `mise dot pull` again",
                     display_path(&step.path)
                 );
+            }
+            if step.keep {
+                // the protective checkpoint saved it on top of the adopted
+                // history; recorded as applied, it is published as this
+                // machine's change by the next sync
+                if self.protected_head.is_none() {
+                    bail!(
+                        "could not save this machine's version of {} over the adopted history; nothing more was written",
+                        display_path(&step.path)
+                    );
+                }
+                let mut next = step.pending.next.clone();
+                next.applied = step.pending.object.clone();
+                next.acknowledged = step.pending.object.clone();
+                self.sync_state
+                    .insert(step.pending.branch_path.clone(), next);
+                self.kept.push(step.pending.branch_path.clone());
+                continue;
             }
             let pending =
                 journal::begin_changes("history", &display_path(&step.path), [step.path.clone()])?;
@@ -913,6 +1034,8 @@ impl Applying<'_> {
             self.sync_state
                 .insert(step.pending.branch_path.clone(), next);
         }
+        // a link may point at another link written after it
+        replay::retype_links(&self.touched)?;
         Ok(())
     }
 
@@ -924,8 +1047,13 @@ impl Applying<'_> {
             // Verify the whole written batch again before advancing Git. A
             // concurrent edit must not become an apparently applied setup.
             for step in self.ready {
-                if live_object(repo, &step.path)? != step.pending.object
-                    || live_permissions(&step.path)? != step.desired_mode
+                let (object, mode) = if step.keep {
+                    (&step.before, step.before_mode)
+                } else {
+                    (&step.pending.object, step.desired_mode)
+                };
+                if !same_object(&live_object(repo, &step.path)?, object)
+                    || live_permissions(&step.path)? != mode
                 {
                     bail!(
                         "{} changed during setup adoption; retry pull",
@@ -1000,19 +1128,26 @@ impl Applying<'_> {
         } = self;
         let repo = pull.repo;
         let mut recovery_errors = vec![];
+        let mut restored = vec![];
         for step in ready
             .iter()
             .rev()
             .filter(|step| touched.contains(&step.path))
         {
-            if let Err(err) = recover_step(repo, step) {
-                recovery_errors.push(format!("{err:#}"));
+            match recover_step(repo, step) {
+                Ok(true) => restored.push(step.path.clone()),
+                Ok(false) => {}
+                Err(err) => recovery_errors.push(format!("{err:#}")),
             }
         }
         for directory in directories.iter().rev() {
             if let Err(err) = directory.recover() {
                 recovery_errors.push(format!("{err:#}"));
             }
+        }
+        // a link put back before what it points at was given the wrong kind
+        if let Err(err) = replay::retype_links(&restored) {
+            recovery_errors.push(format!("{err:#}"));
         }
         status.application_failure = Some(format!(
             "application failed ({:#}); {}. Sharing is paused. Inspect `mise dot history` and retry `mise dot pull`",
@@ -1091,6 +1226,7 @@ impl Applying<'_> {
             reload,
             held,
             touched,
+            kept,
             ..
         } = self;
         let repo = pull.repo;
@@ -1106,6 +1242,7 @@ impl Applying<'_> {
             .iter()
             .filter(|step| touched.contains(&step.path))
             .map(|step| step.pending.branch_path.clone())
+            .chain(kept)
             .collect();
         status
             .pending_applications
@@ -1147,6 +1284,7 @@ impl Applying<'_> {
             written,
             held,
             configuration,
+            plan: vec![],
         })
     }
 }
@@ -1218,6 +1356,12 @@ pub(crate) async fn apply_locked_with_scope(
     // application. They cannot be reduced to this machine's selected paths.
     let mut inventory_tree = run::incoming_repository_tree(repo, tracked)?;
     let mut status = run::read_status(state_dir)?;
+    // A choice to keep a live file over an adoption stands only while this
+    // machine has no history of its own: afterwards the file is a conflict
+    // again, never silently given the repository's version.
+    if planned_head.is_some() {
+        status.resolutions.retain(|_, choice| !choice.keep_live);
+    }
     refuse_untracked_choices(tracked, &status, req, &Roots::current())?;
     if req.automatic && status.application_failure.is_some() {
         return Ok(ApplyOutcome {
@@ -1273,7 +1417,15 @@ pub(crate) async fn apply_locked_with_scope(
             }
             info!("history: nothing to apply");
         }
-        return Ok(ApplyOutcome::default());
+        return Ok(ApplyOutcome {
+            plan: skipped
+                .iter()
+                .map(|(path, reason)| {
+                    PlanEntry::new(path, PlanAction::Skipped, "setup").because(reason)
+                })
+                .collect(),
+            ..Default::default()
+        });
     }
 
     let holds = pull.find_holds(&status, &steps)?;
@@ -1297,14 +1449,18 @@ pub(crate) async fn apply_locked_with_scope(
         directories: &directories,
         skipped: &skipped,
     };
-    if !req.automatic {
-        plan.table().print()?;
+    let entries = plan.entries();
+    if !req.automatic && !req.json {
+        plan_table(&entries).print()?;
     }
     if req.dry_run {
-        if !req.plan_only {
+        if !req.plan_only && !req.json {
             miseprintln!("history: dry run; nothing was changed");
         }
-        return Ok(ApplyOutcome::default());
+        return Ok(ApplyOutcome {
+            plan: entries,
+            ..Default::default()
+        });
     }
     if ready.is_empty() && !((fresh_adoption || inventory_tree.is_some()) && held.is_empty()) {
         if req.automatic {
@@ -1342,6 +1498,7 @@ pub(crate) async fn apply_locked_with_scope(
         reload,
         held: held.len(),
         touched: vec![],
+        kept: vec![],
         protected_head: None,
         adopted_head: None,
     };
@@ -1368,12 +1525,18 @@ fn audit_incoming_history(repo: &crate::history::shadow::HistoryRepo, head: &str
     super::files::audit_history(repo, head, &Default::default())
 }
 
-fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<()> {
+fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Result<bool> {
     let current = live_object(repo, &step.path)?;
-    if current == step.before && live_permissions(&step.path)? == step.before_mode {
-        return Ok(());
+    if same_object(&current, &step.before) && live_permissions(&step.path)? == step.before_mode {
+        mise_util::file::remove_staged_symlinks(&step.path);
+        return Ok(false);
     }
-    if current != step.pending.object || live_permissions(&step.path)? != step.desired_mode {
+    // replacing a link may stop with the path empty, which is not a deletion
+    let lost_link = current.is_none() && mise_util::file::symlink_was_interrupted(&step.path);
+    if !lost_link
+        && (!same_object(&current, &step.pending.object)
+            || live_permissions(&step.path)? != step.desired_mode)
+    {
         bail!(
             "{} changed during recovery; left untouched",
             display_path(&step.path)
@@ -1392,12 +1555,13 @@ fn recover_step(repo: &crate::history::shadow::HistoryRepo, step: &Step) -> Resu
         }
         None => replay::remove(&step.path)?,
     }
+    mise_util::file::remove_staged_symlinks(&step.path);
     if !step.path.is_symlink()
         && let Some(permissions) = &step.permissions
     {
         std::fs::set_permissions(&step.path, permissions.clone())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Why a step must wait: unsaved local edits, git changes in a user
@@ -1421,24 +1585,27 @@ fn hold_reason(
     // write to lose: a fresh adoption of files this machine already has,
     // or an apply interrupted after its write but before it was recorded.
     // Outside an adoption its mode must match too, or the write changes it.
-    let already_incoming = live == step.pending.object
+    let already_incoming = same_object(&live, &step.pending.object)
         && (local_head.is_none() || live_permissions(&step.path)? == step.desired_mode);
-    let expected_mode = permissions_at(
+    let expected_mode = saved_permissions(
         repo,
         local_head.as_deref(),
         &step.pending.branch_path,
         expected.as_ref(),
+        &step.path,
     )?;
     if !take_remote
-        && (live != expected || live_permissions(&step.path)? != expected_mode)
+        && (!same_object(&live, &expected) || live_permissions(&step.path)? != expected_mode)
         && !already_incoming
     {
         return Ok(Some(
             "local file changed since planning; save or resolve it first".into(),
         ));
     }
-    // an incoming configuration file must at least parse
+    // an incoming configuration file must at least parse, unless it is
+    // kept as it is here and never written
     if step.pending.configuration
+        && !step.keep
         && step.path.extension().is_some_and(|ext| ext == "toml")
         && let Some((_, oid)) = &step.pending.object
     {
@@ -1477,6 +1644,50 @@ pub(super) fn permissions_at(
         .flatten()
         .unwrap_or_default()
         .file_permissions(path, object))
+}
+
+/// The mode this machine saved for `local`.
+///
+/// A manifest records permissions only for enrolled streams. Saving an
+/// incoming file before the pull enrolls it still records the live mode on
+/// this machine, and that is the saved mode `--keep-local` compares.
+pub(super) fn saved_permissions(
+    repo: &crate::history::shadow::HistoryRepo,
+    commit: Option<&str>,
+    branch_path: &str,
+    object: Option<&Object>,
+    local: &Path,
+) -> Result<Option<u32>> {
+    let manifest = commit
+        .map(|head| crate::history::manifest::Manifest::read(repo, head))
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
+    if !cfg!(unix) || manifest.owns_stream(branch_path) {
+        return Ok(manifest.file_permissions(branch_path, object));
+    }
+    let Some(commit) = commit else {
+        return Ok(manifest.file_permissions(branch_path, object));
+    };
+    // The repository lives at `<state>/history/repo.git`.
+    let state_dir = repo
+        .dir()
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| repo.dir());
+    let display = display_path(local);
+    let index = crate::history::store::load_index_in(state_dir)?;
+    if let Some(line) = index
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.commit == commit)
+        && let Some(checkpoint) = crate::history::store::read_meta_cache_in(state_dir, &line.uuid)?
+        && let Some(bits) = checkpoint.tree.modes.get(&display)
+    {
+        return Ok(Some(*bits));
+    }
+    Ok(manifest.file_permissions(branch_path, object))
 }
 
 pub(super) fn live_permissions(path: &Path) -> Result<Option<u32>> {
@@ -1532,6 +1743,45 @@ fn stale(reason: impl Into<String>) -> eyre::Report {
 /// reason it could not decide one and by then the path is all it still has.
 fn unusable(path: &Path, what: impl std::fmt::Display) -> eyre::Report {
     eyre::Report::new(UnusableLive(format!("{} {what}", display_path(path))))
+}
+
+/// Whether a live file read stands for a recorded object. NTFS has no
+/// executable bit, so off Unix a file always reads back as `100644`: like
+/// Git's `core.fileMode = false`, the bit is ignored when comparing there.
+pub(super) fn same_object(live: &Option<Object>, recorded: &Option<Object>) -> bool {
+    same_object_with(live, recorded, cfg!(not(unix)))
+}
+
+fn same_object_with(
+    live: &Option<Object>,
+    recorded: &Option<Object>,
+    ignore_exec_bit: bool,
+) -> bool {
+    match (live, recorded) {
+        (Some((lm, lo)), Some((rm, ro))) if ignore_exec_bit => {
+            lo == ro && (lm == rm || (is_plain_file(lm) && is_plain_file(rm)))
+        }
+        _ => live == recorded,
+    }
+}
+
+#[cfg(test)]
+mod exec_bit_tests {
+    use super::same_object_with;
+
+    #[test]
+    fn exec_bit_ignored_only_when_asked() {
+        let a = Some(("100755".to_string(), "abc".to_string()));
+        let b = Some(("100644".to_string(), "abc".to_string()));
+        let c = Some(("100644".to_string(), "def".to_string()));
+        assert!(same_object_with(&a, &b, true));
+        assert!(!same_object_with(&a, &b, false));
+        assert!(!same_object_with(&a, &c, true));
+    }
+}
+
+fn is_plain_file(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755")
 }
 
 pub(crate) fn live_object(
@@ -1797,6 +2047,7 @@ mod tests {
         let step = Step {
             before_mode: live_permissions(&path)?,
             desired_mode: cfg!(unix).then_some(0o644),
+            keep: false,
             before: live_object(&repo, &path)?,
             permissions: Some(std::fs::metadata(&path)?.permissions()),
             path: path.clone(),

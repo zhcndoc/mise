@@ -37,7 +37,9 @@ mise 会将配置、已安装工具、缓存和机器本地状态分别保存在
 
 ## `~/.cache/mise` {#cache-mise}
 
-此目录存放 mise 可以重新生成的数据，例如各工具的可用版本列表和缓存的 `exec()` 输出。`mise cache clear` 会清除此目录；运行前请确保没有安装任务正在进行。只要缓存目录与数据目录分开，清除缓存就不会卸载工具。详见[缓存](/cache-behavior.html)。
+保存 mise 可以重新生成的数据，例如各工具的可用版本列表和缓存的 `exec()` 输出。运行 `mise cache clear` 可移除这些数据，请确保此时没有安装操作或 `mise lock` 正在进行。只要缓存目录和数据目录相互独立，清理缓存就不会卸载工具。参见[缓存](/cache-behavior.html)。
+
+`mise lock` 会为每个目标平台下载要计算哈希值和验证的发行制品，存入这里的 `lock-provenance`，而非临时目录，并在每项检查完成后立即删除相应制品。对于大型工具，可能同时存在多个制品。如果磁盘空间有限，请迁移 `MISE_CACHE_DIR`，`MISE_TMP_DIR` 不适用于这些文件。
 
 ## `~/.local/state/mise` {#local-state-mise}
 

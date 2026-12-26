@@ -50,15 +50,20 @@ fn trusted_tempdir() -> Result<tempfile::TempDir> {
 /// one that fails in this environment, and a test given it would fail
 /// instead of skipping.
 fn working_ruby() -> Option<PathBuf> {
-    let ruby = file::which("ruby")?;
-    std::process::Command::new(&ruby)
-        .args(["-e", "exit 0"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-        .then_some(ruby)
+    let ruby = file::which("ruby").filter(|ruby| {
+        std::process::Command::new(ruby)
+            .args(["-e", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    assert!(
+        ruby.is_some() || std::env::var_os("MISE_TEST_REQUIRE_RUBY").is_none(),
+        "MISE_TEST_REQUIRE_RUBY is set, but there is no working Ruby"
+    );
+    ruby
 }
 
 fn run_cask_shim(
@@ -104,12 +109,14 @@ fn test_cask(token: &str, version: &str) -> Cask {
         sha256: Some("no_check".to_string()),
         artifacts: Vec::new(),
         depends_on: CaskDependencies::default(),
+        container: Default::default(),
         conflicts_with: CaskConflicts::default(),
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::BrewCask,
         appdir: None,
     }
@@ -4129,6 +4136,63 @@ end
 
 #[test]
 #[cfg(unix)]
+fn cask_shim_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
+    let Some(ruby) = working_ruby() else {
+        return Ok(());
+    };
+    // The CPU the shim sees is Ruby's, which need not be this binary's: an
+    // Intel Ruby runs under Rosetta beside an ARM build.
+    let host_cpu = std::process::Command::new(&ruby)
+        .args(["-rrbconfig", "-e", r#"print RbConfig::CONFIG["host_cpu"]"#])
+        .output()?;
+    assert!(
+        host_cpu.status.success(),
+        "{}",
+        String::from_utf8_lossy(&host_cpu.stderr)
+    );
+    let host_cpu = String::from_utf8(host_cpu.stdout)?;
+    let (other, this) = if host_cpu.contains("arm") || host_cpu.contains("aarch64") {
+        ("intel", "arm")
+    } else {
+        ("arm", "intel")
+    };
+    for (stanza, expected) in [
+        (String::new(), "[]"),
+        (format!(r#"arch {other}: "-other""#), "[]"),
+        (format!(r#"arch {this}: "-this""#), "[-this]"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let shim = tmp.path().join("cask_shim.rb");
+        let cask = tmp.path().join("example.rb");
+        let result = tmp.path().join("result");
+        file::write(&shim, CASK_SHIM_RB)?;
+        file::write(
+            &cask,
+            format!(
+                r##"cask "example" do
+  version "1.0.0"
+  {stanza}
+  preflight do
+    File.write staged_path/"result", "[#{{arch}}]"
+  end
+end
+"##
+            ),
+        )?;
+
+        let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "1.0.0")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(file::read_to_string(result)?, expected, "{stanza:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn cask_shim_supports_csv_version_array_helpers() -> Result<()> {
     let Some(ruby) = working_ruby() else {
         return Ok(());
@@ -4141,23 +4205,29 @@ fn cask_shim_supports_csv_version_array_helpers() -> Result<()> {
     file::write(
         &cask,
         r#"cask "example" do
-  version "2.2.1,20628"
+  version "2.2.1-nightly42,20628"
   url "https://example.com/OrbStack_v#{version.csv.first}_#{version.csv.second}.dmg"
   auto_updates true
   preflight do
-    File.write staged_path/"result", version.csv.second
+    stripped = version.sub(/^[\d.]+-/, "")
+    captured = version.sub(/.*(nightly)(\d+).*/) { Regexp.last_match(2) }
+    modern = (MacOS.version >= :el_capitan) == OS.mac?
+    File.write staged_path/"result", [version.csv.second, stripped, captured, modern].join(" ")
   end
 end
 "#,
     )?;
 
-    let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "2.2.1,20628")?;
+    let output = run_cask_shim(&ruby, &shim, &cask, tmp.path(), "2.2.1-nightly42,20628")?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(file::read_to_string(result)?, "20628");
+    assert_eq!(
+        file::read_to_string(result)?,
+        "20628 nightly42,20628 42 true"
+    );
     Ok(())
 }
 
@@ -4192,6 +4262,12 @@ fn cask_shim_supports_completion_stanzas_and_system_command() -> Result<()> {
   end
   postflight_steps do
     raise "structured steps must run only in Rust"
+  end
+  uninstall_preflight_steps do
+    raise "mise never runs uninstall steps"
+  end
+  uninstall_postflight_steps do
+    raise "mise never runs uninstall steps"
   end
   postflight do
     kubectl_target = staged_path/"kubectl-link"
@@ -4371,6 +4447,7 @@ fn does_not_sniff_named_archives_as_dmg() -> Result<()> {
     std::fs::write(&archive, contents)?;
 
     assert!(!is_dmg_archive(&archive, "archive.zip")?);
+    assert!(is_dmg_archive(&archive, "Installer.DMG")?);
     assert_eq!(
         ExtractionFormat::detect(&archive, "archive.zip")?,
         ExtractionFormat::Zip
@@ -4409,6 +4486,142 @@ fn stages_bare_pkg_using_declared_artifact_name() -> Result<()> {
     assert_eq!(
         raw_cask_artifact_name(&cask, &archive, "cached-name")?,
         ("Cloudflare_WARP_2026.7.1343.0.pkg".to_string(), false)
+    );
+    Ok(())
+}
+
+fn test_tar_gz(path: &str, contents: &[u8]) -> Result<Vec<u8>> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut builder = jdx_tar::Builder::new(encoder);
+    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+    header.set_size(contents.len() as u64);
+    header.set_mode(0o755);
+    builder.append_data(&mut header, path, contents)?;
+    Ok(builder.into_inner()?.finish()?)
+}
+
+/// A zip behind `prefix`, the way Steam publishes its download.
+fn test_zip(prefix: &[u8], files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, contents) in files {
+        writer.start_file(*name, zip::write::SimpleFileOptions::default())?;
+        writer.write_all(contents)?;
+    }
+    let mut bytes = prefix.to_vec();
+    bytes.extend(writer.finish()?.into_inner());
+    Ok(bytes)
+}
+
+#[test]
+fn extracts_the_declared_nested_container() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    // No extension to go by, and no zip signature at the start.
+    let archive = tmp.path().join("appdmg_osx.zip.984652b88a97");
+    let inner = test_tar_gz("Steam.app/Contents/MacOS/steam", b"steam")?;
+    std::fs::write(
+        &archive,
+        test_zip(
+            &[0x99; 20],
+            &[
+                ("SteamMacBootstrapper.tar.gz", &inner),
+                ("SteamMacBootstrapper.version", b"1"),
+            ],
+        )?,
+    )?;
+    let mut cask = test_cask("steam", "6.1");
+    cask.container.kind = Some("zip".to_string());
+    cask.container.nested = Some("SteamMacBootstrapper.tar.gz".to_string());
+    let stage = tmp.path().join("stage");
+
+    extract_archive_into(&cask, &archive, &stage, None)?;
+
+    assert_eq!(
+        std::fs::read(stage.join("Steam.app/Contents/MacOS/steam"))?,
+        b"steam"
+    );
+    assert!(!stage.join("SteamMacBootstrapper.version").exists());
+    assert!(!tmp.path().join(".stage-container").exists());
+    Ok(())
+}
+
+#[test]
+fn rejects_a_nested_container_it_cannot_extract() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("widget.zip");
+    std::fs::write(&archive, test_zip(&[], &[("notes.txt", b"notes")])?)?;
+    std::fs::write(tmp.path().join("outside.tar.gz"), test_tar_gz("a", b"a")?)?;
+    let stage = tmp.path().join("stage");
+
+    for (nested, message) in [
+        ("missing.tar.gz", "was not found in the download"),
+        ("../outside.tar.gz", "must stay inside the download"),
+        ("notes.txt", "unsupported nested container"),
+    ] {
+        let mut cask = test_cask("widget", "1.0.0");
+        cask.container.nested = Some(nested.to_string());
+        let err = extract_archive_into(&cask, &archive, &stage, None).unwrap_err();
+        assert!(err.to_string().contains(message), "{nested}: {err}");
+        assert!(!tmp.path().join(".stage-container").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn honors_the_declared_container_type() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("widget.zip");
+    std::fs::write(&archive, test_zip(&[], &[("widget", b"widget")])?)?;
+    let stage = tmp.path().join("stage");
+    let mut cask = test_cask("widget", "1.0.0");
+    cask.url = "https://example.com/widget.zip".to_string();
+
+    cask.container.kind = Some("naked".to_string());
+    extract_archive_into(&cask, &archive, &stage, None)?;
+    assert!(stage.join("widget.zip").is_file());
+    assert!(!stage.join("widget").exists());
+
+    // An old-style tar has no ustar magic to identify it by.
+    let mut builder = jdx_tar::Builder::new(Vec::new());
+    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+    header.set_size(3);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, "old", &b"old"[..])?;
+    let mut tar = builder.into_inner()?;
+    // Drop the magic, then redo the header checksum, which counts its own
+    // field as spaces.
+    tar[257..265].fill(0);
+    tar[148..156].fill(b' ');
+    let checksum: u32 = tar[..512].iter().map(|byte| u32::from(*byte)).sum();
+    tar[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar)?;
+    std::fs::write(&archive, encoder.finish()?)?;
+    cask.container.kind = Some("tar".to_string());
+    extract_archive_into(&cask, &archive, &stage, None)?;
+    assert_eq!(std::fs::read(stage.join("old"))?, b"old");
+
+    cask.container.kind = Some("rar".to_string());
+    let err = extract_archive_into(&cask, &archive, &stage, None).unwrap_err();
+    assert!(err.to_string().contains("unsupported container type :rar"));
+    Ok(())
+}
+
+#[test]
+fn reads_the_container_from_api_metadata() -> Result<()> {
+    let cask = cask_from_api_json(
+        serde_json::json!({
+            "token": "steam",
+            "version": "6.1",
+            "url": "https://example.com/appdmg_osx.zip.abc",
+            "container": {"nested": "Bootstrapper.tar.gz", "type": "zip"},
+        }),
+        None,
+    )?;
+    assert_eq!(cask.container.kind.as_deref(), Some("zip"));
+    assert_eq!(
+        cask.container.nested.as_deref(),
+        Some("Bootstrapper.tar.gz")
     );
     Ok(())
 }
@@ -10036,12 +10249,14 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         sha256: Some("no_check".to_string()),
         artifacts: vec![],
         depends_on: CaskDependencies::default(),
+        container: Default::default(),
         conflicts_with: CaskConflicts::default(),
         ruby_source_path: None,
         ruby_source_checksum: None,
         tap_git_head: None,
         caveats: None,
         raw_base: None,
+        tap_name: None,
         manager: CaskManager::BrewCask,
         appdir: None,
     };
@@ -10982,7 +11197,10 @@ fn app_only_cask() -> Cask {
 
 #[test]
 fn cask_backed_app_installs_the_casks_app_as_macos_app() -> Result<()> {
-    let cask = app_cask_from_homebrew("design", app_only_cask())?;
+    let mut source = app_only_cask();
+    source.container.nested = Some("Figma.tar.gz".to_string());
+    let cask = app_cask_from_homebrew("design", source)?;
+    assert_eq!(cask.container.nested.as_deref(), Some("Figma.tar.gz"));
 
     // Recorded under the config's name and mise's own state, never the Caskroom.
     assert_eq!(cask.token, "design");
@@ -13048,4 +13266,59 @@ async fn unused_and_failed_prestages_leave_nothing_behind() -> Result<()> {
     assert!(prestage(&broken, test_report()).await.is_err());
     assert!(!cask_staging_dir(&broken, "cask-prestage").exists());
     Ok(())
+}
+
+#[test]
+fn run_steps_that_read_homebrew_library_get_the_tap() {
+    let step = |arg: &str| FlightStep::Run {
+        must_succeed: true,
+        command: FlightPath {
+            base: FlightPathBase::Literal,
+            path: "/bin/bash".to_string(),
+        },
+        args: vec!["-c".to_string(), arg.to_string()],
+        env: Default::default(),
+        sudo: false,
+        guards: vec![],
+    };
+    let mut cask = test_cask("widget", "1.0");
+    cask.raw_base = Some("https://raw.githubusercontent.com/Acme/homebrew-tools".to_string());
+    cask.tap_git_head = Some("0".repeat(40));
+    let reads = step("\"${HOMEBREW_LIBRARY:-/x}/Taps/acme/homebrew-tools/run\"");
+
+    assert!(step_tap_library(&cask, &reads).is_some());
+    assert!(step_tap_library(&cask, &step("true")).is_none());
+    let mut other_os = reads.clone();
+    if let FlightStep::Run { guards, .. } = &mut other_os {
+        guards.push(if cfg!(target_os = "macos") {
+            FlightGuard::OnLinux
+        } else {
+            FlightGuard::OnMacos
+        });
+    }
+    assert!(step_tap_library(&cask, &other_os).is_none());
+    let (mut as_root, mut own_library) = (reads.clone(), reads.clone());
+    if let FlightStep::Run { sudo, .. } = &mut as_root {
+        *sudo = true;
+    }
+    if let FlightStep::Run { env, .. } = &mut own_library {
+        env.insert("HOMEBREW_LIBRARY".to_string(), "/opt/library".to_string());
+    }
+    assert!(step_tap_library(&cask, &as_root).is_none());
+    assert!(step_tap_library(&cask, &own_library).is_none());
+    // The official tap is never checked out for this.
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
+    assert!(step_tap_library(&cask, &reads).is_none());
+}
+
+#[test]
+fn expanding_home_keeps_longer_variable_names() {
+    let home = mise_util::dirs::HOME.to_string_lossy().into_owned();
+    let value = super::flight::expand_cask_template(
+        "$HOME/a $HOMEBREW_LIBRARY/Taps $HOME",
+        Path::new("/staged"),
+        Path::new("/Applications"),
+        None,
+    );
+    assert_eq!(value, format!("{home}/a $HOMEBREW_LIBRARY/Taps {home}"));
 }

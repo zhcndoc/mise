@@ -131,7 +131,7 @@ mise run '//...:test' ::: '//...:test:**'  # test and every test:… task in eve
 
 使用 `[monorepo.path_aliases]` 为配置根目录设置较短的名称：
 
-~~~toml
+```toml
 monorepo_root = true
 
 [monorepo]
@@ -139,7 +139,7 @@ config_roots = ["foo/bar/baz/abc/123"]
 
 [monorepo.path_aliases]
 "123" = "foo/bar/baz/abc/123"
-~~~
+```
 
 此后，`mise run //123:build` 会运行 `//foo/bar/baz/abc/123:build`。该别名适用于此根目录中的所有任务，也支持 `//123:*` 这样的模式。完整路径仍是任务的规范名称，也继续有效。
 
@@ -256,13 +256,28 @@ mise tasks --all --name-only | grep '^//projects/frontend:'
 MISE_ENV=ci mise install --monorepo
 ```
 
+monorepo 根目录自身的工具也会包含在内，因此 `config_roots` 无须列出 `"."`。
+
 传入工具名称可只安装指定工具，同时保留各处配置的版本：
 
 ```sh
 mise install --monorepo node
 ```
 
-添加 `--include-task-tools` 还会安装任务在自身 `tools` 中声明的工具。`mise ls --monorepo` 会列出相同的工具并集，可用于生成 CI 缓存键，或检查哪些配置根目录声明了某个工具。
+每个项目使用自身的 [`[tool_alias]`](/dev-tools/aliases.html) 和 `[plugins]` 所选择的后端，与在该项目目录中运行 `mise install` 一样。即使指定版本（例如 `mise install --monorepo terraform@1.9.0`）也如此。如果根目录设置了 `terraform = "aqua:hashicorp/terraform"`，而 `packages/legacy` 设置了 `terraform = "asdf:mise-plugins/mise-hashicorp"`，则两者都会安装。
+
+如果两个后端会共用安装目录或锁文件，就不能在同一个名称下提供同一版本的工具。默认的[安装布局](/dev-tools/install-layout.html)会让它们共用目录，在任何布局下使用 `--shared` 或 `--system` 也一样。此时所有项目都会使用同一个后端，警告会指出哪个项目未能使用哪个后端。选择顺序为锁文件记录的后端、monorepo 根目录选择的后端、首个请求该工具的配置根目录所选的后端。安装时采用选中了该后端的项目的选项。锁文件会为各个项目的选项分别记录条目，确保在任意项目中运行 `mise install` 都能找到自己的条目。要同时使用两个后端，可选择以下方式之一：
+
+- 设置 [`install_layout = "identity"`](/dev-tools/install-layout.html)（实验性），将不同后端的安装分开，且不要在项目间[共享锁文件](#lockfiles)。
+- 在使用不同后端的项目中指定后端全名，例如在 `[tools]` 中写入 `"asdf:mise-plugins/mise-hashicorp" = "1.9.0"`。
+
+每个插件名称只会安装一次。如果两个项目在 `[plugins]` 中为同一名称声明了不同来源，所有项目都会使用同一来源，并收到警告。
+
+开启 `skills.auto_sync` 时，安装还会将各项目的代理技能链接到相应项目中，参见[保持项目链接最新](/dev-tools/skills.html#auto-sync-monorepo)。
+
+加上 `--include-task-tools` 还可安装任务在自身 `tools` 中声明的工具。`mise ls --monorepo` 会列出各配置根目录的工具，方便查看哪些配置根目录引入了某个工具。如果所有配置根目录都覆盖了根目录的版本，该版本就不会列出，但 `install` 仍会安装它，因此不要只依据此列表生成 CI 缓存键。
+
+<a id="lockfiles"></a>
 
 ## 锁文件
 

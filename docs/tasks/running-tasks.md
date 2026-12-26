@@ -56,6 +56,15 @@ mise run --multi
 mise run --no-global
 ```
 
+这些选项也适用于显式指定的任务。即使项目中有同名任务，`--global` 也会运行全局任务；如果项目中没有该名称的任务，`--no-global` 就会失败。它们决定名称指向哪个任务，任务的依赖仍按常规方式解析。Shell 补全只会提供所选范围内的任务，因此可以使用以下别名：
+
+```sh
+alias mrp='mise run --no-global' # project tasks
+alias mm='mise run --global'     # global tasks
+```
+
+请将选项放在任务名称之前。放在任务名称之后的 `--global` 会被当作任务参数。
+
 `mise tasks ls` 也接受 `--no-global` 和 `--global` 选项。若要让 `mise tasks ls` 默认不列出全局任务，请将 [`task.ls_global`](/configuration/settings.html#task.ls_global) 设为 `false`；`mise tasks ls --include-global` 可在单次运行重新列出它们。该设置仅影响命令的列表结果，任务选择和补全仍照常工作。
 
 ```toml
@@ -74,6 +83,8 @@ run = "cargo test --lib"
 ```
 
 文件任务会根据所在子目录确定组名；参阅[文件任务](/tasks/file-tasks.html#task-grouping)。
+
+<a id="wildcards"></a>
 
 ### 通配符
 
@@ -172,6 +183,8 @@ mise 会根据任务类型转发额外参数：
 | `-c`, `--continue-on-error`   | Keep running after a task fails. See [When a task fails](#when-a-task-fails).                                                                                                                                       |
 | `--skip-deps`                 | Run only the named tasks, without their dependencies.                                                                                                                                                               |
 | `--timeout <DURATION>`        | Stop the whole run after a duration such as `30s` or `5m`. Overrides the [`task.timeout`](/configuration/settings.html#task.timeout) setting.                                                                       |
+| `--shard <K/N>` | 将每个任务的 [`shard`](/tasks/task-configuration.html#shard) 文件分为 N 片，运行第 K 片。参见[将任务拆分到多个 CI 作业](#sharding)。实验性功能。 |
+| `--retry <N>` | 任务失败后重新运行命令，最多重试 N 次，覆盖各任务自身的 [`retry`](/tasks/task-configuration.html#retry)。实验性功能。 |
 | `--report-file <PATH>`        | 运行结束时将每项任务的结果写入 JSON 报告；见[运行报告](#run-report)。                                                                                                                                                |
 | `-C`, `--cd <DIR>`            | Run as if mise started in another directory.                                                                                                                                                                        |
 | `-t`, `--tool <TOOL@VERSION>` | Add a tool to the run, such as `--tool node@24`.                                                                                                                                                                    |
@@ -190,6 +203,21 @@ its commands when you pass `--timeout`.
 With `--continue-on-error`, running tasks finish and the remaining tasks still
 start, including tasks that depend on the failed one. At the end, mise lists the
 failed tasks and exits with a non-zero status.
+
+如果任务设置了 [`retry`](/tasks/task-configuration.html#retry) 或运行时使用了 `--retry`，就会在上述处理之前重新运行失败任务的命令。如果任务随后通过，它就会被视为不稳定任务。mise 会打印第几次尝试通过，并在运行结束时列出所有不稳定任务，整次运行仍算成功。
+
+```console
+$ mise run --retry 2 test
+[test] $ ./run-tests.sh
+[test] 1 test failed
+[test] WARN attempt 1 of 3 exited with status 1, retrying
+[test] $ ./run-tests.sh
+[test] all tests passed
+WARN 1 task(s) passed only on a retry (flaky):
+[test] passed on attempt 2
+```
+
+<a id="run-report"></a>
 
 ### 运行报告
 
@@ -210,7 +238,9 @@ failed tasks and exits with a non-zero status.
       "exit_code": null,
       "duration_ms": 2,
       "started_at": "2026-11-04T12:00:00.100Z",
-      "ended_at": "2026-11-04T12:00:00.102Z"
+      "ended_at": "2026-11-04T12:00:00.102Z",
+      "lock_wait_ms": 0,
+      "attempts": null
     },
     {
       "name": "test",
@@ -219,7 +249,9 @@ failed tasks and exits with a non-zero status.
       "exit_code": 3,
       "duration_ms": 1300,
       "started_at": "2026-11-04T12:00:00.110Z",
-      "ended_at": "2026-11-04T12:00:01.410Z"
+      "ended_at": "2026-11-04T12:00:01.410Z",
+      "lock_wait_ms": 0,
+      "attempts": 1
     },
     {
       "name": "deploy",
@@ -228,17 +260,26 @@ failed tasks and exits with a non-zero status.
       "exit_code": null,
       "duration_ms": null,
       "started_at": null,
-      "ended_at": null
+      "ended_at": null,
+      "lock_wait_ms": null,
+      "attempts": null
     }
   ]
 }
 ```
 
-`tasks` 会按启动顺序列出运行计划中的所有任务，包括依赖项，随后列出尚未启动的任务。任务的 `status` 为以下值之一：
+`tasks` 按启动顺序列出本次运行调度的所有任务，包括依赖任务，最后列出从未启动的任务。
+
+任务的 `duration_ms` 包含等待 [`lock`](/tasks/task-configuration.html#lock) 的时间，`lock_wait_ms` 就是这段等待时间，因此 `duration_ms - lock_wait_ms` 是任务用于其他所有操作的时间。无需等待的任务（包括未设置 `lock` 的任务）的 `lock_wait_ms` 为 `0`，从未启动的任务则为 `null`。
+
+`attempts` 表示 mise 启动任务命令的次数。如果进行了[重试](/tasks/task-configuration.html#retry)，该值就大于 `1`。如果未启动任何命令，例如任务被跳过、命中缓存或只有依赖项，则为 `null`。被 Ctrl-C 或 `--timeout` 中止的任务也会计入被中止时的那次尝试。
+
+任务的 `status` 为以下值之一：
 
 | 状态          | 含义                                                                                                       |
 | ----------- | ------------------------------------------------------------------------------------------------------------- |
 | `passed`     | 已运行并以状态码 0 退出。                                                                                  |
+| `flaky` | 首次失败，随后在[重试](/tasks/task-configuration.html#retry)时通过。 |
 | `failed`     | 已运行但未成功，或启动失败。`exit_code` 为其退出状态；没有退出状态时为 `null`。                               |
 | `cancelled`  | mise 停止了任务：因为 Ctrl-C、`--timeout` 或其他任务失败。                                                 |
 | `skipped`    | 无需运行：其[输出已是最新](#skip-tasks-that-are-up-to-date)，或满足了 `skip_if` 条件。                      |
@@ -249,12 +290,7 @@ failed tasks and exits with a non-zero status.
 
 ## Output
 
-When tasks run in parallel, mise labels each output line with the task name
-(`prefix`). When only one task can run at a time (a single task, a chain of
-dependencies, or `--jobs 1`), it prints output directly (`interleave`). Choose a
-style with `--output`, `MISE_TASK_OUTPUT`, the
-[`task.output`](/configuration/settings.html#task.output) setting, or a task's
-[`output`](/tasks/task-configuration.html#output) property:
+并行运行任务时，mise 会为每行输出标上任务名称（`prefix`）。如果一次只能运行一个任务（单个任务、一条依赖链或 `--jobs 1`），就会直接打印输出（`interleave`）。[`run` 组](#output-in-run-groups)不参与此判断。可通过 `--output`、`MISE_TASK_OUTPUT`、[`task.output`](/configuration/settings.html#task.output) 设置或任务的 [`output`](/tasks/task-configuration.html#output) 属性选择样式：
 
 | Style        | Output                                                                                                                                    |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -266,6 +302,8 @@ style with `--output`, `MISE_TASK_OUTPUT`, the
 | `timed`      | Labelled stdout lines that stay the task's latest line for at least a second; lines replaced sooner are dropped. Stderr is printed as is. |
 | `silent`     | Nothing from tasks or mise except errors.                                                                                                 |
 
+使用 `prefix`、`keep-order` 和 `summary` 时，如果 mise 的标准输出和标准错误流向同一位置（如终端或 `2>&1`），每个任务的输出行会保持写入顺序。此时，mise 会为任务的两个流提供同一条管道。如果两个流分别重定向，或在 Windows 上运行，mise 会读取两条管道，因此相近时间写入不同流的行可能交换顺序。存在需要脱敏的值，或任务输出被缓存、[记录](#read-the-output-of-the-last-run)或[导出为日志](/tasks/opentelemetry.html)时，也可能发生这种情况。
+
 Verbosity is separate from style. `--quiet` hides mise's own messages, such as
 `[build] $ cargo build`, and `--silent` also hides the tasks' output. For
 example, `mise run --output prefix --quiet test` keeps the labels and hides
@@ -273,6 +311,22 @@ mise's messages. To make every task quiet without changing other mise commands,
 set [`task.quiet`](/configuration/settings.html#task.quiet) under `[settings]`.
 A task can also set its own `quiet` or `silent` property. The `quiet` output
 style is deprecated; use `--output interleave --quiet` instead.
+
+### 并行 `run` 组 {#output-in-run-groups}
+
+每次运行时，mise 都会在所有 `run` 步骤开始前，根据你指定的任务及其依赖选择一次默认样式。通过 `{ tasks = [...] }`、`{ task = ... }` 和 `{ parallel = [...] }` 步骤启动的任务不参与选择。因此，下面的 `mise run ci` 会使用 `interleave`，即使 `lint` 和 `test` 同时运行也一样。它们的输出行没有标签，可能交错显示，除非[必须对输出脱敏](#interactive-input)，否则两者都会连接标准输入。
+
+```toml
+[tasks.ci]
+run = [{ task = "fmt" }, { tasks = ["lint", "test"] }]
+```
+
+若要为这些行添加标签，可以运行 `mise run --output prefix ci`、为项目设置 [`task.output`](/configuration/settings.html#task.output)，或在 `lint` 和 `test` 上设置 `output = "prefix"`。`ci` 上的 `output` 不适用于它启动的具名任务，但 `{ parallel = [...] }` 脚本属于 `ci` 的一部分，因此会使用该设置。
+
+```toml
+[settings]
+task.output = "prefix"
+```
 
 ### 仅显示失败内容 {#summary-output}
 
@@ -287,9 +341,11 @@ $ mise run --output summary test
 [test:lint] ERROR task failed
 ```
 
-mise 因其他任务失败而停止的任务会显示 `[name] cancelled`，试运行则会显示将要执行的命令。mise 会保留每个任务最后 64 KiB 的输出；运行被中断或达到 `--timeout` 时，会打印仍在运行任务的已保留输出。`raw` 和 `interactive` 任务仍会直接使用终端。
+只有[重试](/tasks/task-configuration.html#retry)后才通过的任务会打印全部输出，包括失败的尝试，最后显示 `[name] flaky: passed on attempt 2`。因其他任务失败而被 mise 停止的任务会打印 `[name] cancelled`，试运行则打印将要执行的命令。mise 保留每个任务最后 64 KiB 的输出，当运行被中断或达到 `--timeout` 时，会打印仍在运行的任务的这部分输出。`raw` 和 `interactive` 任务仍会获得终端。
 
 持续运行的任务（例如开发服务器或文件监视器）在 `summary` 模式下不会输出内容，直到任务退出或运行被中断。若要实时查看输出，请为其设置 `output = "interleave"`。
+
+<a id="read-the-output-of-the-last-run"></a>
 
 ### 查看最近一次运行的输出
 
@@ -316,14 +372,7 @@ mise 只会记录它读取的输出。`raw` 或 `interactive` 任务会直接使
 
 ## Interactive input
 
-Unless a task is `interactive` or `raw`, stdin is connected only with
-`interleave` output: the default for a single task, a sequential chain, or
-`--jobs 1`, or when you pass `--output interleave`. With other output styles,
-including `prefix`, the default when tasks run in parallel, stdin is not
-connected. It is also not connected when output must be redacted: when the task
-receives [secrets](/tasks/task-configuration.html#secrets), or when the config
-marks a value for [redaction](/environments/secrets/#redaction) with
-`redact = true` or `redactions`.
+除非任务设置了 `interactive` 或 `raw`，否则只有使用 `interleave` 输出时才会连接标准输入。单个任务、顺序执行的依赖链或 `--jobs 1`（包括它们的 [`run` 组](#output-in-run-groups)启动的任务）默认采用此样式，也可传入 `--output interleave`。其他输出样式均不连接标准输入，包括并行运行任务时默认使用的 `prefix`。必须对输出脱敏时也不会连接标准输入，例如任务接收[密钥](/tasks/task-configuration.html#secrets)，或配置通过 `redact = true` 或 `redactions` 将某个值标记为需要[脱敏](/environments/secrets/#redaction)时。
 
 Set `interactive = true` on a task that needs the terminal, such as one that
 prompts. It has exclusive terminal access while it runs. `raw = true` takes
@@ -383,6 +432,54 @@ mise 会跟随任务目录和任务 `sources` 各上级目录中的符号链接�
 变更过的子模块会将其发生变化的文件计入子模块路径之下，`sources` 像匹配其他目录一样匹配它们。mise 只能检查已初始化的子模块。未检出时，Git 只报告子模块路径，因此请将路径本身（例如 `sub`）加入 `sources`。mise 会比较父仓库在合并基线和头部为子模块记录的提交。只有子模块检出到头部记录的提交时，才会将其工作区纳入。即使记录的提交没有变更，该子模块中的未跟踪文件也会计入。
 
 在子模块中运行 `--affected` 时，会比较该子模块自己的历史。嵌套在项目中的独立检出目录（例如被忽略的克隆）也会计算自己的变更。
+
+## 将任务拆分到多个 CI 作业 {#sharding}
+
+<Badge type="warning" text="实验性" />
+
+如果测试套件在单个 CI 作业中运行太慢，可以将它分配到多个作业。在任务的 [`shard`](/tasks/task-configuration.html#shard) 中列出要拆分的文件，并通过 `--shard K/N` 为每个作业指定分片：
+
+```mise-toml [mise.toml]
+[settings]
+experimental = true
+
+[tasks.test]
+shard = ["tests/**/*_test.py"]
+run = "pytest $MISE_SHARD_FILES"
+```
+
+```yaml
+# .github/workflows/test.yml
+jobs:
+  test:
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v3
+      - run: mise run --shard ${{ matrix.shard }}/4 test
+```
+
+```console
+$ mise run --shard 2/4 test
+[test] shard 2/4: 12 of 47 files
+[test] $ pytest $MISE_SHARD_FILES
+```
+
+任务通过 `MISE_SHARD_FILES` 接收自己的文件列表，每行一条相对于任务目录的路径，并通过 `MISE_SHARD` 接收分片编号（`2/4`）。mise 不会查看文件内容或自行执行测试，由任务决定如何处理列表。所有分片合在一起，每个文件恰好出现一次。不加引号的 `$MISE_SHARD_FILES` 也会按空格拆分。如果路径中可能有空格，请改为按换行符拆分列表：
+
+```sh
+printf '%s\n' "$MISE_SHARD_FILES" | tr '\n' '\0' | xargs -0 pytest
+```
+
+mise 按路径对文件排序并轮流分配，使各分片的文件数量相差最多一个。所有作业都会从相同的检出内容计算出相同的分片。分片不考虑各文件的运行耗时，因为 mise 记录的是整个任务的耗时，不记录每个文件的耗时，且各作业无法获取其他作业的计时数据。增删文件会导致其他文件在分片之间移动。
+
+- 没有文件的分片会跳过任务，避免将空列表传给任务，因为很多测试运行器会将空列表理解为“运行全部测试”。如果任务的 `shard` 模式完全匹配不到文件，运行就会失败，以免模式写错导致所有作业都通过。
+- 未列出 `shard` 文件的任务（例如该任务的依赖）会在每个分片中完整运行。如果本次运行中没有任何任务列出这些文件，mise 会发出警告。
+- 分片运行不会因为[源文件已是最新](#skip-tasks-that-are-up-to-date)而跳过任务，也不会使用[制品缓存](/tasks/caching.html)。由于每个分片运行不同的文件，任务的源文件会被标记为过期，确保下次不带 `--shard` 运行时仍会运行全部文件，即使分片写出了更新的输出也一样。
+
+`--shard` 可与 [`--affected`](#affected-tasks) 组合使用。`--affected` 决定是否运行任务，`--shard` 从完整列表中选取分片。若 `test` 未受影响，`mise run --affected --shard 2/4 test` 就不运行任何内容，否则会运行其全部文件划分成四片后的第二片。
 
 ## 查看任务耗时
 
@@ -496,6 +593,7 @@ REV 中的配置属于同一项目的另一个提交，因此它与仓库主检�
 | `MISE_AFFECTED_BASE` | `--affected` 比较时使用的基准修订版。使用 `--affected` 时设置。 |
 | `MISE_AFFECTED_HEAD` | `--affected` 比较时使用的目标修订版。使用 `--affected` 时设置。 |
 | `MISE_TASK_COLOR`           | The ANSI sequence for the task's label color. Empty when colors are off, the task is quiet, or the output style shows no label (`interleave`, `silent`).                                               |
+| `MISE_TASK_MATRIX` | 任务使用的[矩阵](/tasks/matrix.html)组合，例如 `node@20 pnpm@9`。只为设有矩阵的任务设置。 |
 | `MISE_TASK_LOCKS`           | 任务持有的[锁](/tasks/task-configuration.html#lock)，以逗号分隔；也包括从父任务继承的锁。仅在任务持有或继承锁时设置。                       |
 | `MISE_ENV`                  | The active [config environments](/configuration/environments.html), comma-separated, when any are set.                                                                                                 |
 | `TRACEPARENT`, `TRACESTATE` | The task's trace context, when [OpenTelemetry](/tasks/opentelemetry.html#trace-propagation) export is on.                                                                                              |

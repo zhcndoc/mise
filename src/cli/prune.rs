@@ -8,9 +8,10 @@ use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::runtime_symlinks;
+use crate::tool_uninstall_hooks;
 use crate::toolset::{
-    NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, needed_key,
-    prunable_tools_with_sources,
+    NeededVersions, PrunableTools, PruneScope, RunningProcess, ToolVersion, keep_pythons_of_kept,
+    needed_key, prunable_tools_with_sources,
 };
 use crate::ui::install_progress::removal_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -124,10 +125,11 @@ impl Prune {
                 PruneScope::User
             };
             let PrunableTools {
-                to_delete,
+                mut to_delete,
                 needed,
                 running,
             } = scan_prunable(&config, tools, scope).await?;
+            keep_unremovable(&mut to_delete);
             explain_running(&running);
             let has_work = !to_delete.is_empty();
             if self.system && has_work {
@@ -197,7 +199,16 @@ pub(super) async fn prune_scoped(
         running,
     } = scan_prunable(config, scanned, PruneScope::User).await?;
     let selected = versions.iter().map(needed_key).collect::<BTreeSet<_>>();
-    to_delete.retain(|(_, tv)| tools.contains(&tv.ba()) || selected.contains(&needed_key(tv)));
+    let mut left_out = vec![];
+    to_delete.retain(|(_, tv)| {
+        let asked = tools.contains(&tv.ba()) || selected.contains(&needed_key(tv));
+        if !asked {
+            left_out.push(tv.clone());
+        }
+        asked
+    });
+    keep_pythons_of_kept(&left_out, &mut to_delete)?;
+    keep_unremovable(&mut to_delete);
     // A running process only matters for what this call could have removed.
     let running = running
         .into_iter()
@@ -242,6 +253,21 @@ async fn scan_prunable(
     result
 }
 
+/// Drop what this build can't remove, once the caller has narrowed the list
+/// to what it asked for and before the dry run, its exit code and the
+/// confirmations see it. Without the Nix backend that is every Nix install.
+fn keep_unremovable(to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>) {
+    #[cfg(all(nix_platform, not(nix_store)))]
+    for tv in crate::toolset::keep_nix_installs(to_delete) {
+        warn!(
+            "keeping {}: removing it requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
+            tv.style()
+        );
+    }
+    #[cfg(not(all(nix_platform, not(nix_store))))]
+    let _ = to_delete;
+}
+
 /// How a caller wants to handle a confirmation prompt that nobody can answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnavailableConfirmation {
@@ -270,7 +296,7 @@ async fn delete(
             }
             let prefix = format!("{} {} ", tv.style(), style("[dryrun]").bold());
             let pr = mpr.add(&prefix);
-            p.uninstall_version(config, &tv, pr.as_ref(), true).await?;
+            tool_uninstall_hooks::uninstall_version(&p, config, &tv, pr.as_ref(), true).await?;
             pr.finish();
         }
         hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
@@ -280,6 +306,7 @@ async fn delete(
     // Ask about everything first, then remove. A prompt in the middle of a
     // live region has to pause it, and the answers are the same either way.
     let mut confirmed = Vec::with_capacity(to_delete.len());
+    let mut declined = vec![];
     for (p, tv) in to_delete {
         if let Some(needed) = explain {
             explain_removal(&tv, needed);
@@ -290,14 +317,25 @@ async fn delete(
         }
         match prompt::confirm_with_all(format!("remove {} ?", tv))? {
             Confirmation::Yes => confirmed.push((p, tv)),
-            Confirmation::No | Confirmation::Unanswered => {}
-            Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {}
+            Confirmation::No | Confirmation::Unanswered => declined.push(tv),
+            Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {
+                declined.push(tv)
+            }
             Confirmation::Unavailable => eyre::bail!(
                 "mise prune requires confirmation but there was nobody to ask; pass --yes to prune non-interactively"
             ),
         }
     }
 
+    keep_pythons_of_kept(&declined, &mut confirmed)?;
+    // Environments go before the Pythons they run on, so a removal that fails
+    // part way does not leave one without its interpreter.
+    let python = BackendArg::from("python");
+    confirmed.sort_by_key(|(_, tv)| *tv.ba() == python);
+
+    for (backend, tv) in &confirmed {
+        backend.check_install_resources(tv)?;
+    }
     let uninstalling = confirmed
         .iter()
         .map(|(_, tv)| UninstalledToolInfo::from(tv))
@@ -323,7 +361,8 @@ async fn delete(
         };
         // Checked before removal: the helper may remove the tool directory too.
         let removed_with_sudo = crate::tool_purgatory::needs_sudo_to_remove(&tv.install_path());
-        let result = p.uninstall_version(config, &tv, pr.as_ref(), false).await;
+        let result =
+            tool_uninstall_hooks::uninstall_version(&p, config, &tv, pr.as_ref(), false).await;
         if let Some(tool) = &tool {
             tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
         }

@@ -130,6 +130,8 @@ needs passwordless sudo or root, and fails instead of waiting for a password. A
 cask that needs an artifact type or step mise does not implement fails with an
 error; mise never falls back to running `brew`.
 
+部分 tap 的 cask 在安装步骤中会使用 `HOMEBREW_LIBRARY` 定位并运行自身 tap 中的脚本。mise 会为该步骤设置此变量，并在缓存目录下将 tap 检出到 cask 对应的提交。与其他安装步骤一样，脚本以你的用户身份运行，不使用 Homebrew 的沙箱。要求 `sudo` 的步骤无法使用该检出目录。如果 mise 本身以 root 身份运行，脚本也会像其他安装步骤一样以 root 身份运行。
+
 ## 安装说明 {#caveats}
 
 安装或升级 cask 后，mise 会打印 Homebrew JSON 元数据中的安装说明（「caveats」）。若后续运行发现 cask 已安装，就不会再次打印。由 `brew` 自行生成的提示（例如 Rosetta 2 提示）以及 mise 从 Ruby 源码中读取的 tap cask 的安装说明不会显示。
@@ -174,10 +176,7 @@ Homebrew's. Casks whose Homebrew version is `latest` are skipped, and
 
 ## Prune
 
-[`mise bootstrap packages prune --manager brew-cask`](/cli/bootstrap/packages/prune.html)
-removes only casks that mise installed and that are unchanged since. It keeps
-every cask declared in the current configuration or any trusted config file
-mise tracks:
+[`mise bootstrap packages prune --manager brew-cask`](/cli/bootstrap/packages/prune.html) 只会移除由 mise 安装且自安装后未改动的 cask。当前配置或 mise 跟踪的任一可信配置文件所声明的 cask 都会保留。若跟踪的配置[无法读取](/bootstrap/packages/#import-and-prune)，清理就会失败：
 
 ```sh
 mise bootstrap packages prune --manager brew-cask --dry-run
@@ -191,7 +190,7 @@ mise bootstrap packages prune --manager brew-cask --dry-run
 mise bootstrap packages prune --manager brew-cask --force
 ```
 
-Prune 会列出因上述原因跳过、但传入 `--force` 后会移除的 cask。强制清理会移除 mise 记录安装的应用、二进制文件、字体和补全文件（但不会移除当前已指向其他位置的链接），以及 cask 的 Caskroom 目录。cask 自身安装步骤创建的内容（例如特权辅助程序或启动代理）会保留。`--force` 不会移除由 Homebrew 安装的 cask、没有 mise 收据的 cask、中断的安装，或与其他 cask 共用的文件。
+清理时如果跳过了本可用 `--force` 移除的 cask，就会列出其名称。强制清理会移除 mise 记录为已安装的应用、二进制文件、字体和补全文件（已指向其他位置的链接除外），以及 cask 的 Caskroom 目录。清理不会执行 cask 的卸载步骤，因此这些步骤原本会停止或移除的内容（如后台守护进程）将保持原样。cask 自身安装步骤创建的内容（如特权辅助程序或启动代理）也会保留。`--force` 绝不会移除由 Homebrew 安装的 cask、没有 mise 安装记录的 cask、中断的安装或与其他 cask 共享的文件。
 
 删除 `brew-cask:` 条目后，cask 仍处于安装状态。运行 prune 可移除符合条件的 cask。
 

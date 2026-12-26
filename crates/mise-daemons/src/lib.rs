@@ -14,6 +14,7 @@ pub mod providers;
 pub mod providers_nats;
 pub mod prune;
 pub mod runtime;
+mod templates;
 pub mod urls;
 
 use eyre::{Result, bail};
@@ -93,11 +94,15 @@ pub struct Daemon {
     pub host: Option<String>,
 }
 
-/// The variables a `project =` reference adds to the declaring project's
-/// environment: `<NAME>_PORT` and `<NAME>_URL`, named after the reference
-/// rather than the daemon it points at. The referenced daemon's own exports
-/// stay in its project, because they would replace this project's variables of
-/// the same name (a referenced database's `DATABASE_URL`, say).
+/// What a daemon run by another project root adds to the declaring project's
+/// environment.
+///
+/// A `project =` reference adds `<NAME>_PORT` and `<NAME>_URL`, named after the
+/// reference rather than the daemon it points at. The referenced daemon's own
+/// exports stay in its project, because they would replace this project's
+/// variables of the same name (a referenced database's `DATABASE_URL`, say).
+/// A `main_checkout` daemon is this project's own declaration, so it adds
+/// everything it would export if it ran here.
 #[derive(Debug, Clone)]
 pub struct Reference {
     /// The config file that declares the reference.
@@ -108,6 +113,8 @@ pub struct Reference {
     /// URL depends on inherited `[daemons_settings]`, so any of them can change it.
     pub inputs: Vec<PathBuf>,
     pub exports: IndexMap<String, String>,
+    /// True for a `main_checkout = true` daemon declared in a linked worktree.
+    pub main_checkout: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -116,6 +123,11 @@ pub struct DaemonSet {
     pub daemons: IndexMap<String, Daemon>,
     /// Resolved pitchfork namespace for every project root in this set.
     pub namespaces: IndexMap<PathBuf, String>,
+    /// For a project root whose namespace an ancestor's `[daemons_settings]`
+    /// declares, that ancestor. pitchfork binds a namespace to one directory, so
+    /// every root sharing it registers there. Roots absent from the map
+    /// register their own directory.
+    pub namespace_dirs: IndexMap<PathBuf, PathBuf>,
     /// (declaring root, local key) -> qualified ID for imported daemons, so a
     /// daemon renamed on the way in can still be selected by the name this
     /// project gave it.
@@ -135,6 +147,12 @@ pub struct DaemonSet {
     /// down with it. The failure is carried here and reported by `mise daemons`,
     /// which is the command that can act on it.
     pub import_errors: IndexMap<(PathBuf, String), String>,
+    /// The `import_errors` of `main_checkout` daemons. Unlike a reference to
+    /// another project, this project declares them.
+    pub shared_errors: std::collections::BTreeSet<(PathBuf, String)>,
+    /// Daemons a linked worktree nested in its main checkout would only inherit
+    /// from that checkout, by declaring root and name. They are not loaded.
+    pub skipped: std::collections::BTreeSet<(PathBuf, String)>,
     /// What each `project =` reference exports into the project that declares
     /// it, keyed by that project's root and the name it gave the reference.
     pub references: IndexMap<(PathBuf, String), Reference>,
@@ -146,6 +164,15 @@ pub struct DaemonSet {
 }
 
 impl Daemon {
+    /// Whether this daemon asks to start with the shell. One that only comes
+    /// along as a dependency of such a daemon does not.
+    pub fn auto_starts(&self) -> bool {
+        self.table
+            .get("auto")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|auto| auto.iter().any(|v| v.as_str() == Some("start")))
+    }
+
     /// Stop advertising this daemon's hostname, because the proxy will not
     /// serve it to this daemon.
     ///
@@ -297,6 +324,54 @@ fn provider_files(files: &ConfigMap, available: &ConfigMap) -> ConfigMap {
         .collect()
 }
 
+/// The templates the daemons of `files` can see. [`templates::Templates::expand`]
+/// narrows them to each daemon's own project and parents, so all of `available`
+/// goes in. A file outside `available`, such as a tracked config of another
+/// project, brings the trusted config files of its own directory and parents.
+fn templates_among(files: &ConfigMap, available: &ConfigMap) -> templates::Templates {
+    let mut templates = templates::Templates::default();
+    for cf in available.values().rev() {
+        templates.add(cf.as_ref());
+    }
+    let mut seen: std::collections::HashSet<PathBuf> = available.keys().cloned().collect();
+    for (path, cf) in files.iter().rev() {
+        if seen.contains(path) {
+            continue;
+        }
+        let extends = cf
+            .daemon_declarations()
+            .values()
+            .any(|d| matches!(d, Declaration::Definition(table) if table.contains_key("extends")));
+        if extends && !host::safe_mode() {
+            let root = cf.project_root().unwrap_or_else(|| cf.config_root());
+            let hierarchy = hierarchy_config_paths(&root).unwrap_or_else(|err| {
+                debug!("daemon templates above {}: {err:#}", root.display());
+                vec![]
+            });
+            // Lowest precedence first, so `files` keep their place among their neighbors.
+            for other in hierarchy {
+                if !seen.insert(other.clone()) {
+                    continue;
+                }
+                if let Some(cf) = files.get(&other) {
+                    templates.add(cf.as_ref());
+                } else if other.extension().is_some_and(|ext| ext == "toml")
+                    && host::is_path_trusted(&other)
+                {
+                    match host::parse_config_file(&other) {
+                        Ok(cf) => templates.add(cf.as_ref()),
+                        Err(err) => debug!("daemon templates in {}: {err:#}", other.display()),
+                    }
+                }
+            }
+        }
+        if seen.insert(path.clone()) {
+            templates.add(cf.as_ref());
+        }
+    }
+    templates
+}
+
 pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
     load_among(files, files)
 }
@@ -306,6 +381,51 @@ pub fn load(files: &ConfigMap) -> Result<DaemonSet> {
 /// is declared in global config, so the global files in `available` define the
 /// providers they select too.
 pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet> {
+    load_from(files, available, None, &Default::default())
+}
+
+/// [`load_among`] without the declarations in `excluded`, by declaring root and
+/// name. They are dropped before they are read, so an invalid one is not an error.
+pub fn load_among_excluding(
+    files: &ConfigMap,
+    available: &ConfigMap,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
+    load_from(files, available, None, excluded)
+}
+
+/// [`load`] for the whole configuration of `dir`. In a linked worktree nested
+/// inside its main checkout, that checkout's configs are ancestors of `dir`, but
+/// its daemons hold its data: only those declaring `main_checkout = true` are
+/// shared, and the rest are left out.
+pub fn load_for_dir(files: &ConfigMap, dir: &Path) -> Result<DaemonSet> {
+    load_from(files, files, Some(dir), &Default::default())
+}
+
+/// The main checkout and linked worktree of `dir`, when the worktree is inside
+/// the main checkout.
+fn nested_worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let checkout = mise_util::git::checkout_of(&dir);
+    let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    let main = canonical(checkout.repository?);
+    let worktree = canonical(checkout.worktree?);
+    (worktree != main && worktree.starts_with(&main)).then_some((main, worktree))
+}
+
+fn load_from(
+    files: &ConfigMap,
+    available: &ConfigMap,
+    dir: Option<&Path>,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
+    let provider_files = provider_files(files, available);
+    let templates = templates_among(files, available);
+    let nested = dir.and_then(nested_worktree);
+    // Names whose winning declaration `nested` does not inherit.
+    let mut private = std::collections::BTreeSet::new();
+    // Roots of the main checkout, which `nested` can only share daemons from.
+    let mut inherited_roots = std::collections::BTreeSet::new();
     let mut declarations = IndexMap::new();
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut group_declarations = IndexMap::new();
@@ -350,10 +470,44 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                     .merge(file_settings),
             }
         }
+        let inherited = !host::is_global_config(cf.get_path())
+            && nested.as_ref().is_some_and(|(main, worktree)| {
+                let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                root.starts_with(main) && !root.starts_with(worktree)
+            });
+        if inherited {
+            inherited_roots.insert(root.clone());
+        }
         for (name, declaration) in entries {
             let roots = declared_in.entry(name.clone()).or_default();
             if !roots.contains(&root) {
                 roots.push(root.clone());
+            }
+            // A `project` reference names another project, which is shared
+            // wherever it is inherited.
+            let leave_out = inherited
+                && match &declaration {
+                    // An invalid `main_checkout` is kept, to be rejected below
+                    // only if no nearer declaration replaces it.
+                    // The template it `extends` can set `main_checkout` too.
+                    Declaration::Definition(table) => {
+                        !table.contains_key("project")
+                            && matches!(
+                                templates.expand(&name, declaration.clone(), &root),
+                                Ok(Declaration::Definition(expanded)) if matches!(
+                                    expanded.get("main_checkout"),
+                                    None | Some(toml::Value::Boolean(false))
+                                )
+                            )
+                    }
+                    Declaration::Preset(_) => true,
+                };
+            // Only the winning declaration decides, so a nearer config replaces
+            // a farther one before anything is left out.
+            if leave_out {
+                private.insert(name.clone());
+            } else {
+                private.remove(&name);
             }
             declarations.insert(name, (declaration, source.clone(), root.clone()));
         }
@@ -365,6 +519,25 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             );
         }
     }
+    // Every inherited root declaring a left-out name, not only the winning one.
+    let skipped = private
+        .iter()
+        .flat_map(|name| {
+            declared_in
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|root| inherited_roots.contains(*root))
+                .map(|root| (root.clone(), name.clone()))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    private.extend(
+        declarations
+            .iter()
+            .filter(|(name, (_, _, root))| excluded.contains(&(root.clone(), (*name).clone())))
+            .map(|(name, _)| name.clone()),
+    );
+    declarations.retain(|name, _| !private.contains(name));
     let provider_names = declarations
         .values()
         .filter_map(|(decl, _, _)| match decl {
@@ -375,9 +548,10 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             Declaration::Preset(_) => None,
         })
         .collect();
-    let providers =
-        providers::load_selected(&provider_files(files, available), Some(&provider_names))?;
+    let providers = providers::load_selected(&provider_files, Some(&provider_names))?;
     let mut set = DaemonSet::default();
+    // IDs of the `main_checkout` daemons the main checkout runs for this one.
+    let mut shared = std::collections::BTreeSet::new();
     // Local name -> qualified ID, so `depends` can name an imported daemon short.
     // Keyed by the importing root: a name means an import only in the project
     // that declared it, and a daemon elsewhere may use the same word.
@@ -385,10 +559,26 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     let mut state = LoadState::default();
     for (name, (declaration, source, root)) in declarations {
         validate_name("daemon", &name)?;
-        if let Declaration::Definition(table) = &declaration
-            && table.contains_key("project")
-        {
-            let spec = parse_import(&name, table.clone())?;
+        let declaration = templates.expand(&name, declaration, &root)?;
+        let spec = match &declaration {
+            Declaration::Definition(table) if table.contains_key("project") => {
+                Some(parse_import(&name, table.clone())?)
+            }
+            // Inherited from the main checkout, so only `main_checkout = true`
+            // is left: share the daemon that checkout runs.
+            Declaration::Definition(table)
+                if inherited_roots.contains(&root) && wants_main_checkout(&name, table)? =>
+            {
+                Some(Import {
+                    project: root.to_string_lossy().into_owned(),
+                    remote_name: name.clone(),
+                    main_checkout: true,
+                })
+            }
+            Declaration::Definition(table) => main_checkout_import(&name, table, &root)?,
+            Declaration::Preset(_) => None,
+        };
+        if let Some(spec) = spec {
             let (key, daemon, inputs) = match import(
                 &name,
                 &spec,
@@ -396,10 +586,14 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                 &root,
                 &mut set.namespaces,
                 &mut state,
+                &templates,
             ) {
                 Ok(imported) => imported,
                 Err(err) => {
                     debug!("[daemons.{name}] import failed: {err:#}");
+                    if spec.main_checkout {
+                        set.shared_errors.insert((root.clone(), name.clone()));
+                    }
                     set.import_errors
                         .insert((root.clone(), name), format!("{err:#}"));
                     continue;
@@ -427,10 +621,18 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
                     // Filled in once every local daemon has claimed its names, so
                     // a reference never takes a variable from one declared later.
                     exports: IndexMap::new(),
+                    main_checkout: spec.main_checkout,
                 },
             );
             set.aliases.insert((root.clone(), name), key.clone());
-            set.daemons.insert(key, daemon);
+            // A `project` reference can name a daemon that is also shared. The
+            // shared build is the one that exports here, whichever comes first.
+            if spec.main_checkout {
+                shared.insert(key.clone());
+                set.daemons.insert(key, daemon);
+            } else if !shared.contains(&key) {
+                set.daemons.insert(key, daemon);
+            }
             continue;
         }
         if let Declaration::Definition(table) = &declaration
@@ -533,7 +735,9 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     let mut claimed: BTreeMap<String, String> = BTreeMap::new();
     let mut ambiguous_references = std::collections::BTreeSet::new();
     for ((_, name), reference) in set.references.iter_mut() {
-        if let Some(daemon) = set.daemons.get(&reference.key) {
+        if !reference.main_checkout
+            && let Some(daemon) = set.daemons.get(&reference.key)
+        {
             reference.exports = reference_exports(
                 name,
                 daemon,
@@ -558,7 +762,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             // Without a hostname the URL the daemon declares is the one that
             // serves, as it is for pitchfork. A name two daemons fold onto
             // stays unexported.
-            if !daemon.imported
+            if (!daemon.imported || shared.contains(key))
                 && let Some(base) = env_var_base(&daemon.name)
                 && state.keys.get(&base) == Some(&daemon.name)
                 && !state.ambiguous.contains(&format!("{base}_URL"))
@@ -633,10 +837,13 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     // different checks while loading, so compare the finished exports: a variable
     // two daemons would set to different ports is withheld from both.
     let mut exporters: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for daemon in set
+    // Whose exports reach this environment: its own daemons', and those of the
+    // ones it declares and the main checkout runs.
+    let here = |key: &String, d: &Daemon| !d.imported || shared.contains(key);
+    for (_, daemon) in set
         .daemons
-        .values()
-        .filter(|d| !d.imported && d.preset.is_none())
+        .iter()
+        .filter(|(key, d)| here(key, d) && d.preset.is_none())
     {
         for var in daemon.exports.keys().filter(|var| var.ends_with("_PORT")) {
             let owners = exporters.entry(var.clone()).or_default();
@@ -656,7 +863,7 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
             owners.join(", ")
         );
     }
-    for daemon in set.daemons.values_mut().filter(|d| !d.imported) {
+    for (_, daemon) in set.daemons.iter_mut().filter(|(key, d)| here(key, d)) {
         daemon.exports.retain(|var, _| !clashing.contains_key(var));
     }
     // A preset's exports are its declared interface; `<NAME>_PORT` and
@@ -670,9 +877,9 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     // that does not happen here.
     let preset_keys: std::collections::BTreeSet<String> = set
         .daemons
-        .values()
-        .filter(|d| d.preset.is_some() && !d.imported)
-        .flat_map(|d| d.exports.keys().cloned())
+        .iter()
+        .filter(|(key, d)| d.preset.is_some() && here(key, d))
+        .flat_map(|(_, d)| d.exports.keys().cloned())
         .collect();
     for daemon in set.daemons.values_mut().filter(|d| d.preset.is_none()) {
         let name = daemon.name.clone();
@@ -691,11 +898,17 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     // daemon's, so it gives way rather than replace what a daemon published.
     let local_vars: std::collections::BTreeSet<String> = set
         .daemons
-        .values()
-        .filter(|d| !d.imported)
-        .flat_map(|d| d.exports.keys().cloned())
+        .iter()
+        .filter(|(key, d)| here(key, d))
+        .flat_map(|(_, d)| d.exports.keys().cloned())
         .collect();
     for ((_, name), reference) in set.references.iter_mut() {
+        if reference.main_checkout {
+            if let Some(daemon) = set.daemons.get(&reference.key) {
+                reference.exports = daemon.exports.clone();
+            }
+            continue;
+        }
         reference.exports.retain(|var, _| {
             if local_vars.contains(var) {
                 warn_once!(
@@ -714,7 +927,19 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
         .map(|d| d.root.clone())
         .collect::<indexmap::IndexSet<_>>()
     {
-        let namespace = runtime::resolve_namespace(&root, Some(&settings_for(&settings, &root)))?;
+        let resolved = settings_for(&settings, &root);
+        let namespace = runtime::resolve_namespace(&root, Some(&resolved))?;
+        if let Some(dir) = namespace_dir(&settings, &root, &namespace) {
+            // Projects registered under one namespace have one hostname label.
+            if settings_for(&settings, &dir).label != resolved.label {
+                bail!(
+                    "{} inherits its daemon namespace from {} but has another [daemons_settings] label; declare the label beside that namespace, or give this project its own namespace",
+                    root.display(),
+                    dir.display()
+                );
+            }
+            set.namespace_dirs.insert(root.clone(), dir);
+        }
         set.namespaces.insert(root, namespace);
     }
     // An inherited namespace is shared by every project beneath the config that
@@ -740,24 +965,55 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     // project could not act on. An imported daemon's own `depends` is relative
     // to its project and is checked when that project loads.
     let failures = set.import_errors.clone();
+    // Every daemon declared here rather than imported, with its namespace.
+    let declared: Vec<(PathBuf, String, String)> = set
+        .daemons
+        .values()
+        .filter(|d| !d.imported)
+        .filter_map(|d| {
+            let namespace = set.namespaces.get(&d.root)?;
+            Some((d.root.clone(), d.name.clone(), namespace.clone()))
+        })
+        .collect();
     let mut blocked: IndexMap<String, (String, String)> = IndexMap::new();
     for (key, daemon) in set.daemons.iter_mut().filter(|(_, d)| !d.imported) {
-        // What this daemon's project reaches by name: its own imports and the
-        // ones it inherits, resolved or not. Nearest declaration wins, so a
-        // working import here is unaffected by a broken one of the same name
-        // further up, and vice versa.
+        // What this daemon's project reaches by name beyond its own namespace:
+        // its own imports, the ones it inherits, resolved or not, and the
+        // daemons it inherits from a parent config that has another namespace.
+        // Nearest declaration wins, so a working import here is unaffected by a
+        // broken one of the same name further up, and vice versa.
         let mut reach: IndexMap<String, Result<String, String>> = IndexMap::new();
         for ancestor in daemon.root.ancestors() {
+            // A nearer project's group claims the word, as in `resolve_bare`.
+            let grouped = |name: &String| {
+                daemon
+                    .root
+                    .ancestors()
+                    .take_while(|nearer| *nearer != ancestor)
+                    .any(|nearer| {
+                        group_declarations.contains_key(&(nearer.to_path_buf(), name.clone()))
+                    })
+            };
             for ((root, name), id) in &imported_ids {
-                if root.as_path() == ancestor {
+                if root.as_path() == ancestor && !grouped(name) {
                     reach.entry(name.clone()).or_insert_with(|| Ok(id.clone()));
                 }
             }
             for ((root, name), err) in &failures {
-                if root.as_path() == ancestor {
+                if root.as_path() == ancestor && !grouped(name) {
                     reach
                         .entry(name.clone())
                         .or_insert_with(|| Err(err.clone()));
+                }
+            }
+            for (root, name, namespace) in &declared {
+                if root.as_path() == ancestor
+                    && set.namespaces.get(&daemon.root) != Some(namespace)
+                    && !grouped(name)
+                {
+                    reach
+                        .entry(name.clone())
+                        .or_insert_with(|| Ok(format!("{namespace}/{name}")));
                 }
             }
         }
@@ -776,6 +1032,16 @@ pub fn load_among(files: &ConfigMap, available: &ConfigMap) -> Result<DaemonSet>
     }
     set.blocked = blocked;
     load_groups(&mut set, group_declarations, &declared_in)?;
+    // Groups still name what was left out, so drop those members, and a group
+    // that lost them all. An emptied `default` stays, or a bare `start` would
+    // take every daemon instead.
+    set.groups.retain_mut(|group| {
+        let declared = group.daemons.len();
+        // By name, since a nearer config than the group's may have won.
+        group.daemons.retain(|name| !private.contains(name));
+        group.name == "default" || !group.daemons.is_empty() || declared == 0
+    });
+    set.skipped = skipped;
     Ok(set)
 }
 
@@ -882,8 +1148,11 @@ fn build(
     } else {
         None
     };
-    // `init`, `task` and `args` are mise concepts; pitchfork never sees them.
-    let init = take_init(&mut table, name)?;
+    // `init`, `task`, `args` and `main_checkout` are mise concepts; pitchfork
+    // never sees them.
+    wants_main_checkout(name, &table)?;
+    table.remove("main_checkout");
+    let mut init = take_init(&mut table, name)?;
     let task = take_string(&mut table, "task")?;
     let args = take_args(&mut table, name)?;
     // `image` makes this a container daemon: mise writes its `run` below.
@@ -1051,8 +1320,26 @@ fn build(
             env,
             runtime_env,
             default_data_dir: state_dir(&root).join("data").join(name),
+            init: &init,
         })?;
-        container::render_probes(name, &mut table, &built.probe_vars)?;
+        // The check a templated image gets in init uses a filter only `mise x` has,
+        // and syntax Tera 1 lacks. Windows refuses such an image anyway.
+        if !cfg!(windows) && container::needs_image_guard(&init, &built.template_vars) {
+            let unsupported = if table.get("mise").and_then(toml::Value::as_bool) == Some(false) {
+                Some("mise = false")
+            } else if Settings::get().tera_v1 {
+                Some("the tera_v1 setting")
+            } else {
+                None
+            };
+            if let Some(unsupported) = unsupported {
+                bail!(
+                    "[daemons.{name}].init: {{{{ image }}}} cannot be used with a templated image and {unsupported}"
+                );
+            }
+        }
+        container::render_init(name, &mut init, &built.template_vars)?;
+        container::render_probes(name, &mut table, &built.template_vars)?;
         table.insert("run".into(), toml::Value::String(built.run));
         // pitchfork stops after 5s by default, in the middle of `<runtime> stop`.
         table
@@ -1292,6 +1579,30 @@ fn settings_for(settings: &IndexMap<PathBuf, DaemonSettings>, root: &Path) -> Da
     resolved
 }
 
+/// The ancestor of `root` that declares the namespace `root` inherits, if it
+/// does inherit one.
+///
+/// None for a root that declares its own, for a declaration above the git
+/// checkout, and for a namespace suffixed per worktree: the suffix is derived
+/// from the root, so no other root shares it.
+fn namespace_dir(
+    settings: &IndexMap<PathBuf, DaemonSettings>,
+    root: &Path,
+    namespace: &str,
+) -> Option<PathBuf> {
+    let (dir, declared) = root.ancestors().find_map(|dir| {
+        let declared = settings.get(dir)?.namespace.as_deref()?;
+        Some((dir, declared))
+    })?;
+    // A directory above the git checkout is not part of the project the proxy
+    // names, so such a registration stays with the root.
+    // A submodule is part of the repository around it, which `checkout_of` knows.
+    let checkout = mise_util::git::checkout_of(root);
+    let checkout = checkout.worktree.or(checkout.repository);
+    let inside = checkout.is_none_or(|checkout| dir.starts_with(checkout));
+    (dir != root && inside && declared == namespace).then(|| dir.to_path_buf())
+}
+
 /// Refuse to start a daemon whose `depends` named an import that could not be
 /// resolved. The dangling entry is dropped so nothing unresolvable is
 /// registered, which is exactly why starting it anyway would run it without
@@ -1365,6 +1676,58 @@ fn hierarchy_config_paths(dir: &Path) -> Result<Vec<PathBuf>> {
 struct Import {
     project: String,
     remote_name: String,
+    /// Written as `main_checkout = true` rather than `project =`.
+    main_checkout: bool,
+}
+
+impl Import {
+    /// The key that declares it, for error messages.
+    fn key(&self) -> &'static str {
+        if self.main_checkout {
+            "main_checkout"
+        } else {
+            "project"
+        }
+    }
+}
+
+/// `main_checkout = true`: in a linked Git worktree, the daemon is the one the
+/// same project declares in the repository's main checkout. None anywhere else,
+/// where the daemon runs as declared.
+fn main_checkout_import(name: &str, table: &toml::Table, root: &Path) -> Result<Option<Import>> {
+    if !wants_main_checkout(name, table)? {
+        return Ok(None);
+    }
+    if table.contains_key("provider") {
+        bail!(
+            "[daemons.{name}] cannot combine main_checkout with provider; give each checkout the same `resource` to share a database"
+        );
+    }
+    if !mise_util::git::in_linked_worktree(root) {
+        return Ok(None);
+    }
+    let checkout = mise_util::git::checkout_of(root);
+    let (Some(main), Some(worktree)) = (checkout.repository, checkout.worktree) else {
+        warn_once!(
+            "[daemons.{name}] main_checkout: {} is in a worktree of a bare repository, which has no main checkout; running it for this worktree",
+            mise_util::file::display_path(root)
+        );
+        return Ok(None);
+    };
+    let dir = main.join(root.strip_prefix(&worktree)?);
+    Ok(Some(Import {
+        project: dir.to_string_lossy().into_owned(),
+        remote_name: name.to_string(),
+        main_checkout: true,
+    }))
+}
+
+fn wants_main_checkout(name: &str, table: &toml::Table) -> Result<bool> {
+    match table.get("main_checkout") {
+        None => Ok(false),
+        Some(toml::Value::Boolean(value)) => Ok(*value),
+        Some(_) => bail!("[daemons.{name}].main_checkout must be a boolean"),
+    }
 }
 
 /// Check the declaration itself. This is this project's own configuration, so a
@@ -1383,6 +1746,7 @@ fn parse_import(local_name: &str, mut table: toml::Table) -> Result<Import> {
     Ok(Import {
         project,
         remote_name,
+        main_checkout: false,
     })
 }
 
@@ -1393,11 +1757,14 @@ fn import(
     root: &Path,
     namespaces: &mut IndexMap<PathBuf, String>,
     state: &mut LoadState,
+    templates: &templates::Templates,
 ) -> Result<(String, Daemon, Vec<PathBuf>)> {
     let Import {
         project,
         remote_name,
+        main_checkout,
     } = spec;
+    let key = spec.key();
     let remote_name = remote_name.as_str();
     let expanded = mise_util::file::replace_path(project);
     let dir = if expanded.is_absolute() {
@@ -1415,7 +1782,7 @@ fn import(
     let dir = dir.canonicalize().unwrap_or(dir);
     if !dir.is_dir() {
         bail!(
-            "[daemons.{local_name}].project expects a project directory at {}, which {}; check that project out there or point [daemons.{local_name}].project in {} at its directory",
+            "[daemons.{local_name}].{key} expects a project directory at {}, which {}; check that project out there or point [daemons.{local_name}].{key} in {} at its directory",
             dir.display(),
             if dir.exists() {
                 "is not a directory"
@@ -1429,7 +1796,7 @@ fn import(
     let is_toml = |path: &Path| path.extension().is_some_and(|ext| ext == "toml");
     if !paths.iter().any(|path| is_toml(path)) {
         bail!(
-            "[daemons.{local_name}].project expects a mise configuration in {}, which has none; add a mise.toml declaring [daemons.{remote_name}] there",
+            "[daemons.{local_name}].{key} expects a mise configuration in {}, which has none; add a mise.toml declaring [daemons.{remote_name}] there",
             dir.display()
         );
     }
@@ -1438,6 +1805,7 @@ fn import(
     // the same way here as it will when this root is prepared.
     let mut settings: IndexMap<PathBuf, DaemonSettings> = IndexMap::new();
     let mut available: Vec<String> = Vec::new();
+    let mut templates = templates.global();
     for path in &paths {
         // Require trust that already exists rather than letting the parse
         // establish it. `mise x`, `mise run`, `mise install`, `mise watch` and
@@ -1454,7 +1822,7 @@ fn import(
             // and naming its directory would send the user nowhere.
             let untrusted = host::config_trust_root(path);
             bail!(
-                "[daemons.{local_name}].project needs {}, which is not trusted; run `mise trust {}` after reviewing it",
+                "[daemons.{local_name}].{key} needs {}, which is not trusted; run `mise trust {}` after reviewing it",
                 mise_util::file::display_path(path),
                 untrusted.display()
             );
@@ -1465,6 +1833,7 @@ fn import(
             continue;
         }
         let cf = host::parse_config_file(path)?;
+        templates.add(cf.as_ref());
         // Ask the same question `load` asks. `project_root` is the config root
         // narrowed to project scope, and the walk above reaches the home
         // directory, so a global config can appear in a referenced project's
@@ -1494,7 +1863,7 @@ fn import(
     }
     let Some((declaration, remote_source, remote_root)) = found else {
         bail!(
-            "[daemons.{local_name}].project expects [daemons.{remote_name}] in {}, which declares {}",
+            "[daemons.{local_name}].{key} expects [daemons.{remote_name}] in {}, which declares {}",
             dir.display(),
             if available.is_empty() {
                 "no daemons".to_string()
@@ -1503,6 +1872,7 @@ fn import(
             }
         );
     };
+    let declaration = templates.expand(remote_name, declaration, &remote_root)?;
     if let Declaration::Definition(table) = &declaration
         && table.contains_key("project")
     {
@@ -1512,15 +1882,27 @@ fn import(
         );
     }
     let remote_settings = settings_for(&settings, &remote_root);
-    let daemon = build(
+    if *main_checkout
+        && let Declaration::Definition(table) = &declaration
+        && table.contains_key("provider")
+    {
+        bail!(
+            "[daemons.{remote_name}] in {} selects a provider, which main_checkout cannot share; give each checkout the same `resource` instead",
+            dir.display()
+        );
+    }
+    // A `main_checkout` daemon exports into this environment too, so it is built
+    // as a local one and takes part in the same collision checks.
+    let mut daemon = build(
         remote_name,
         declaration,
         remote_source,
         remote_root.clone(),
         &remote_settings,
         state,
-        true,
+        !*main_checkout,
     )?;
+    daemon.imported = true;
     let namespace = runtime::resolve_namespace(&remote_root, Some(&remote_settings))?;
     let id = format!("{namespace}/{}", daemon.name);
     namespaces.insert(remote_root, namespace);
@@ -1584,9 +1966,9 @@ fn reference_exports(
     exports
 }
 
-/// Rewrite short `depends` entries that name an imported daemon. Pitchfork
-/// resolves bare names inside one namespace, so an imported dependency only
-/// works when it is written out in full.
+/// Rewrite short `depends` entries that name a daemon in another namespace,
+/// imported or inherited. Pitchfork resolves bare names inside one namespace,
+/// so such a dependency only works when it is written out in full.
 ///
 /// A dependency on an import that could not be resolved is dropped rather than
 /// written out, because there is no ID to write. Leaving the bare name would
@@ -1795,10 +2177,9 @@ fn load_groups(
         // here would produce a group mise expands and the registered one does
         // not. Say so rather than silently dropping the member.
         let group_root = groups[&key].root.clone();
-        if let Some(member) = daemons
-            .iter()
-            .find(|member| set.imported_in(&group_root, member))
-        {
+        if let Some(member) = daemons.iter().find(|member| {
+            set.imported_in(&group_root, member) && !set.shared_in(&group_root, member)
+        }) {
             let name = &groups[&key].name;
             bail!(
                 "[daemon_groups.{name}] names {member:?}, which this project reaches with `project`; a group covers the daemons this project declares, so name the imported daemon directly or list it in `depends`"
@@ -1963,6 +2344,14 @@ impl DaemonSet {
     }
 
     pub fn for_root(&self, root: &Path) -> Self {
+        let mut groups = self.shared_groups(root);
+        let own: Vec<Group> = self
+            .groups
+            .iter()
+            .filter(|g| g.root == root && !groups.iter().any(|s| s.name == g.name))
+            .cloned()
+            .collect();
+        groups.extend(own);
         Self {
             daemons: self
                 .daemons
@@ -1976,6 +2365,12 @@ impl DaemonSet {
                 .filter(|(r, _)| r.as_path() == root)
                 .map(|(r, n)| (r.clone(), n.clone()))
                 .collect(),
+            namespace_dirs: self
+                .namespace_dirs
+                .iter()
+                .filter(|(r, _)| r.as_path() == root)
+                .map(|(r, d)| (r.clone(), d.clone()))
+                .collect(),
             aliases: self
                 .aliases
                 .iter()
@@ -1983,6 +2378,8 @@ impl DaemonSet {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             import_errors: self.import_errors.clone(),
+            shared_errors: self.shared_errors.clone(),
+            skipped: self.skipped.clone(),
             references: self
                 .references
                 .iter()
@@ -2000,13 +2397,89 @@ impl DaemonSet {
                 .filter(|(r, _)| r.as_path() == root)
                 .map(|(r, l)| (r.clone(), l.clone()))
                 .collect(),
-            groups: self
-                .groups
-                .iter()
-                .filter(|g| g.root == root)
-                .cloned()
-                .collect(),
+            groups,
         }
+    }
+
+    /// Whether the name `root` reaches is a `main_checkout` daemon.
+    fn shared_in(&self, root: &Path, name: &str) -> bool {
+        root.ancestors()
+            .find_map(|dir| self.references.get(&(dir.to_path_buf(), name.to_string())))
+            .is_some_and(|reference| reference.main_checkout)
+    }
+
+    /// Whether the main checkout runs this daemon for a linked worktree that
+    /// declares it with `main_checkout = true`.
+    pub fn is_shared(&self, daemon: &Daemon) -> bool {
+        self.references.values().any(|reference| {
+            reference.main_checkout
+                && self
+                    .daemons
+                    .get(&reference.key)
+                    .is_some_and(|d| d.name == daemon.name && d.root == daemon.root)
+        })
+    }
+
+    /// Whether `root` is a main checkout running a daemon for a linked
+    /// worktree of this set. This set's view of that root is then partial: what
+    /// the worktree redeclares for itself is missing from it.
+    pub fn runs_shared(&self, root: &Path) -> bool {
+        self.daemons
+            .values()
+            .any(|daemon| daemon.root == root && self.is_shared(daemon))
+    }
+
+    /// The groups of the worktree asking, as they apply to a main checkout it
+    /// shares daemons with. Selection is per root, so without them
+    /// `start <group>` would miss the shared members, and a bare `start` would
+    /// ignore a `default` group. A worktree nested inside its main checkout also
+    /// loads that checkout's groups, so the nearest group of a name wins.
+    fn shared_groups(&self, root: &Path) -> Vec<Group> {
+        let shared: Vec<(&Path, &str, &Daemon)> = self
+            .references
+            .iter()
+            .filter(|(_, reference)| reference.main_checkout)
+            .filter_map(|((declared_in, name), reference)| {
+                let daemon = self.daemons.get(&reference.key)?;
+                (daemon.root == root).then_some((declared_in.as_path(), name.as_str(), daemon))
+            })
+            .collect();
+        let mut nearest: IndexMap<&str, &Group> = IndexMap::new();
+        for group in &self.groups {
+            if !shared
+                .iter()
+                .any(|(declared_in, ..)| declared_in.starts_with(&group.root))
+            {
+                continue;
+            }
+            let found = nearest.entry(group.name.as_str()).or_insert(group);
+            if group.root.starts_with(&found.root) {
+                *found = group;
+            }
+        }
+        nearest
+            .into_values()
+            .map(|group| Group {
+                root: root.to_path_buf(),
+                // The shared members, and any of the main checkout's daemons
+                // that a nested worktree inherits rather than redeclares.
+                daemons: self
+                    .daemons
+                    .values()
+                    .filter(|d| d.root == root)
+                    .filter(|d| {
+                        group.daemons.iter().any(|member| {
+                            shared
+                                .iter()
+                                .any(|(_, name, daemon)| member == name && daemon.name == d.name)
+                                || (!d.imported && *member == d.name)
+                        })
+                    })
+                    .map(|d| d.name.clone())
+                    .collect(),
+                ..group.clone()
+            })
+            .collect()
     }
 
     /// The group named `name`. Call on a root-scoped set, where names are unique.
@@ -2119,8 +2592,11 @@ impl DaemonSet {
                 })
                 .collect(),
             namespaces: self.namespaces.clone(),
+            namespace_dirs: self.namespace_dirs.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
+            shared_errors: self.shared_errors.clone(),
+            skipped: self.skipped.clone(),
             references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),
@@ -2178,8 +2654,11 @@ impl DaemonSet {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             namespaces: self.namespaces.clone(),
+            namespace_dirs: self.namespace_dirs.clone(),
             aliases: self.aliases.clone(),
             import_errors: self.import_errors.clone(),
+            shared_errors: self.shared_errors.clone(),
+            skipped: self.skipped.clone(),
             references: self.references.clone(),
             blocked: self.blocked.clone(),
             labels: self.labels.clone(),
@@ -2210,12 +2689,7 @@ impl DaemonSet {
         let names: Vec<String> = self
             .daemons
             .iter()
-            .filter(|(_, d)| {
-                d.table
-                    .get("auto")
-                    .and_then(toml::Value::as_array)
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("start")))
-            })
+            .filter(|(_, d)| d.auto_starts())
             .map(|(key, _)| key.clone())
             .collect();
         self.with_dependencies(&names)
@@ -2246,6 +2720,51 @@ mod tests {
                 (path, cf)
             })
             .collect()
+    }
+
+    #[test]
+    fn scoped_loads_see_the_templates_of_their_own_project_and_parents() {
+        // A sibling config of the current project that is not itself being read.
+        let available = files(&[
+            (
+                "/project/mise.local.toml",
+                "[daemon_templates.base]\nrun = 'local'\n",
+            ),
+            ("/project/mise.toml", "[daemons.web]\nextends = 'base'\n"),
+        ]);
+        let scoped: ConfigMap = available
+            .iter()
+            .filter(|(path, _)| path.ends_with("mise.toml"))
+            .map(|(path, cf)| (path.clone(), cf.clone()))
+            .collect();
+        let set = load_among(&scoped, &available).unwrap();
+        assert!(
+            set.daemons["web"].table["run"]
+                .as_str()
+                .unwrap()
+                .contains("local")
+        );
+
+        // Another project's tracked config, read with nothing of its own loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            dir.path().join("mise.toml"),
+            "[daemon_templates.base]\nrun = 'parent'\n",
+        )
+        .unwrap();
+        let path = app.join("mise.toml");
+        let tracked = files(&[(path.to_str().unwrap(), "[daemons.web]\nextends = 'base'\n")]);
+        assert!(load_among(&tracked, &ConfigMap::new()).is_err());
+        crate::test_host::trust(dir.path());
+        let set = load_among(&tracked, &ConfigMap::new()).unwrap();
+        assert!(
+            set.daemons["web"].table["run"]
+                .as_str()
+                .unwrap()
+                .contains("parent")
+        );
     }
 
     #[test]
@@ -2613,6 +3132,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_templated_image_that_init_checks_is_the_one_run_starts() {
+        let daemon = |init: &str| {
+            let text = format!("[daemons.db]\nimage = '{{{{ vars.img }}}}'\nport = 5432\n{init}");
+            let set = load(&files(&[("/project/mise.toml", &text)])).unwrap();
+            set.daemons["db"].table["run"].as_str().unwrap().to_string()
+        };
+        let run = daemon("init = 'docker pull {{ image }}'");
+        assert!(run.contains("{{ __mise_image | quote }}"), "{run}");
+        assert!(!run.contains("'{{ vars.img }}'"), "{run}");
+        // With nothing to check, run reads the template as before.
+        let run = daemon("");
+        assert!(run.contains("'{{ vars.img }}'"), "{run}");
+
+        let text = "[daemons.db]\nimage = 'x'\nports.__mise_image = 8080\n";
+        assert!(load(&files(&[("/project/mise.toml", text)])).is_err());
+    }
+
+    #[test]
     fn container_named_ports_take_part_in_collision_checks() {
         let two = |second: &str| {
             format!(
@@ -2834,6 +3372,36 @@ mod tests {
     }
 
     #[test]
+    fn roots_that_inherit_a_namespace_register_the_directory_declaring_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        let (api, own) = (repo.join("apps/api"), repo.join("apps/own"));
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let config = files(&[
+            (
+                own.join("mise.toml").to_str().unwrap(),
+                "[daemons_settings]\nnamespace = 'own'\n[daemons.job]\nrun = 'exec job'\n",
+            ),
+            (
+                api.join("mise.toml").to_str().unwrap(),
+                "[daemons.api]\nrun = 'exec api'\n",
+            ),
+            (
+                repo.join("mise.toml").to_str().unwrap(),
+                "[daemons_settings]\nnamespace = 'shop'\n[daemons.db]\nrun = 'exec db'\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.namespace_dirs.get(&api), Some(&repo));
+        // The declaring root and a root with its own namespace register
+        // themselves.
+        assert_eq!(set.namespace_dirs.get(&repo), None);
+        assert_eq!(set.namespace_dirs.get(&own), None);
+        assert_eq!(set.for_root(&api).namespace_dirs.get(&api), Some(&repo));
+    }
+
+    #[test]
     fn referenced_projects_inherit_daemons_and_namespaces_from_parent_configs() {
         let _serial = import_lock();
         // The referenced root is reloaded through its whole hierarchy when its
@@ -2937,6 +3505,77 @@ mod tests {
         let mut names: Vec<_> = starting.daemons.values().map(|d| d.name.clone()).collect();
         names.sort();
         assert_eq!(names, ["api", "cache", "db"]);
+    }
+
+    #[test]
+    fn depends_reaches_daemons_inherited_from_a_parent_config() {
+        // Lowest precedence last, as config discovery orders them.
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db', 'cache']\n[daemons.cache]\nrun = 'exec cache'\n",
+            ),
+            (
+                "/mono/mise.toml",
+                "[daemons.db]\nrun = 'exec db'\n[daemons.web]\nrun = 'exec web'\ndepends = ['db']\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        let id = |name: &str| {
+            let root = &set.daemons[name].root;
+            format!("{}/{name}", set.namespace_for(root).unwrap())
+        };
+        let depends = set.daemons["api"].table["depends"].as_array().unwrap();
+        assert_eq!(depends[0]["id"].as_str(), Some(id("db").as_str()));
+        assert_eq!(depends[0]["as"].as_str(), Some("db"));
+        assert_eq!(depends[1].as_str(), Some("cache"));
+        // A daemon beside its dependency keeps the bare name.
+        assert_eq!(set.daemons["web"].table["depends"][0].as_str(), Some("db"));
+        let starting = set.with_dependencies(&["api".to_string()]);
+        assert!(starting.daemons.contains_key("db"));
+    }
+
+    #[test]
+    fn depends_does_not_reach_past_a_nearer_group_of_the_same_name() {
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db']\n[daemons.cache]\nrun = 'exec cache'\n[daemon_groups]\ndb = ['cache']\n",
+            ),
+            ("/mono/mise.toml", "[daemons.db]\nrun = 'exec db'\n"),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["api"].table["depends"][0].as_str(), Some("db"));
+    }
+
+    #[test]
+    fn depends_does_not_reach_past_a_nearer_group_to_an_import() {
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db']\n[daemons.cache]\nrun = 'exec cache'\n[daemon_groups]\ndb = ['cache']\n",
+            ),
+            ("/mono/mise.toml", "[daemons.db]\nproject = '/gone'\n"),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["api"].table["depends"][0].as_str(), Some("db"));
+        assert!(set.blocked.is_empty());
+    }
+
+    #[test]
+    fn depends_stays_bare_under_a_shared_namespace() {
+        let config = files(&[
+            (
+                "/mono/sub/mise.toml",
+                "[daemons.api]\nrun = 'exec api'\ndepends = ['db']\n",
+            ),
+            (
+                "/mono/mise.toml",
+                "[daemons_settings]\nnamespace = 'mono'\n[daemons.db]\nrun = 'exec db'\n",
+            ),
+        ]);
+        let set = load(&config).unwrap();
+        assert_eq!(set.daemons["api"].table["depends"][0].as_str(), Some("db"));
     }
 
     #[test]
@@ -3596,10 +4235,12 @@ mod tests {
         let mut merged = DaemonSettings {
             namespace: Some("entiredb".into()),
             namespace_per_worktree: Some(true),
+            ..Default::default()
         };
         merged.merge(DaemonSettings {
             namespace: None,
             namespace_per_worktree: Some(false),
+            ..Default::default()
         });
         assert_eq!(merged.namespace.as_deref(), Some("entiredb"));
         assert!(!merged.namespace_per_worktree());
@@ -4133,6 +4774,123 @@ three = ["two", "c"]
     }
 
     #[test]
+    fn a_nested_worktree_does_not_inherit_its_main_checkouts_daemons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let (primary, _) = checkout_pair(&tmp);
+        let nested = primary.join(".claude").join("worktrees").join("old");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                primary
+                    .join(".git")
+                    .join("worktrees")
+                    .join("pr-42")
+                    .display()
+            ),
+        )
+        .unwrap();
+        let above = tmp.join("mise.toml");
+        let main = primary.join("mise.toml");
+        let config = files(&[
+            (
+                main.to_str().unwrap(),
+                "[daemons.db]\nrun = 'db'\n[daemon_groups]\ndata = ['db']\n",
+            ),
+            (above.to_str().unwrap(), "[daemons.mail]\nrun = 'mail'\n"),
+        ]);
+
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert_eq!(set.daemons.keys().collect::<Vec<_>>(), ["mail"]);
+        assert!(set.skipped.contains(&(primary.clone(), "db".to_string())));
+        assert!(set.groups.is_empty());
+
+        // An excluded declaration is never read, so it cannot fail the load.
+        let invalid = files(&[(main.to_str().unwrap(), "[daemons.db]\nport = 1\n")]);
+        assert!(load_among(&invalid, &invalid).is_err());
+        let excluded = [(primary.clone(), "db".to_string())].into_iter().collect();
+        let set = load_among_excluding(&invalid, &invalid, &excluded).unwrap();
+        assert!(set.daemons.is_empty());
+
+        let set = load_for_dir(&config, &primary).unwrap();
+        assert_eq!(set.daemons.len(), 2);
+        assert!(set.skipped.is_empty());
+        assert_eq!(set.groups.len(), 1);
+
+        // Only the declaration that wins has its `main_checkout` checked.
+        let superseded = |nearer: &str| {
+            let base = "[daemons.db]\nrun = 'db'\nmain_checkout = 'yes'\n";
+            files(&[
+                (nested.join("mise.toml").to_str().unwrap(), nearer),
+                (main.to_str().unwrap(), base),
+            ])
+        };
+        assert!(load_for_dir(&superseded(""), &nested).is_err());
+        load_for_dir(&superseded("[daemons.db]\nrun = 'mine'\n"), &nested).unwrap();
+
+        // The nearer declaration decides, in both directions.
+        let local = primary.join("mise.local.toml");
+        let layered = |base: &str, nearer: &str| {
+            files(&[
+                (local.to_str().unwrap(), nearer),
+                (
+                    main.to_str().unwrap(),
+                    &format!("[daemons.db]\n{base}\n[daemon_groups]\ndefault = ['db']\n"),
+                ),
+                (above.to_str().unwrap(), "[daemons.mail]\nrun = 'mail'\n"),
+            ])
+        };
+        let shared = "run = 'db'\nmain_checkout = true";
+        let config = layered(shared, "[daemons.db]\nrun = 'mine'\n");
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert_eq!(set.daemons.keys().collect::<Vec<_>>(), ["mail"]);
+        // Emptied, `default` still stops a bare start from taking `mail`.
+        assert!(set.group("default").is_some_and(|g| g.daemons.is_empty()));
+
+        // A shared server is read back from the main checkout's files.
+        let _lock = crate::test_host::IMPORT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::test_host::trust(&primary);
+        std::fs::write(&main, "[daemons.db]\nrun = 'db'\n").unwrap();
+        std::fs::write(&local, format!("[daemons.db]\n{shared}\n")).unwrap();
+        let config = layered("run = 'db'", &format!("[daemons.db]\n{shared}\n"));
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.import_errors.is_empty(), "{:?}", set.import_errors);
+        assert!(set.daemons.values().any(|daemon| daemon.name == "db"));
+        assert!(set.skipped.is_empty());
+        assert_eq!(set.group("default").unwrap().daemons, ["db"]);
+
+        // A template can be what sets `main_checkout`.
+        let extends = "extends = 'shared'";
+        let template = "[daemon_templates.shared]\nrun = 'db'\nmain_checkout = true\n";
+        std::fs::write(&main, format!("{template}[daemons.db]\n{extends}\n")).unwrap();
+        let config = files(&[(
+            main.to_str().unwrap(),
+            &format!("{template}[daemons.db]\n{extends}\n"),
+        )]);
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.import_errors.is_empty(), "{:?}", set.import_errors);
+        assert!(set.daemons.values().any(|daemon| daemon.name == "db"));
+        assert!(set.skipped.is_empty());
+
+        // A group above the config that won loses the daemon too.
+        let apps = primary.join("apps").join("mise.toml");
+        let config = files(&[
+            (apps.to_str().unwrap(), "[daemons.db]\nrun = 'apps'\n"),
+            (
+                main.to_str().unwrap(),
+                "[daemons.db]\nrun = 'db'\n[daemon_groups]\ndata = ['db']\n",
+            ),
+        ]);
+        let set = load_for_dir(&config, &nested).unwrap();
+        assert!(set.groups.is_empty());
+        assert_eq!(set.skipped.len(), 2);
+    }
+
+    #[test]
     fn a_hostname_names_the_daemon_the_checkout_and_the_project() {
         let tmp = tempfile::tempdir().unwrap();
         let (primary, linked) = checkout_pair(tmp.path());
@@ -4214,6 +4972,31 @@ three = ["two", "c"]
         ] {
             assert!(load_body(invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn proxy_at_sign_takes_the_checkout_address() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary, linked) = checkout_pair(tmp.path());
+        let body = "[daemons_settings]\nnamespace = 'shop'\n\
+                    [daemons.web]\nrun = 'b'\nport = 3000\nproxy = '@'\n";
+        for (dir, host) in [
+            (&primary, "shop.localhost"),
+            (&linked, "shop-pr-42.shop.localhost"),
+        ] {
+            let set = load(&files(&[(dir.join("mise.toml").to_str().unwrap(), body)])).unwrap();
+            let web = &set.daemons["web"];
+            assert_eq!(web.host.as_deref(), Some(host));
+            assert_eq!(web.table["proxy"].as_str(), Some("@"));
+            assert!(web.exports["WEB_URL"].contains(host), "{:?}", web.exports);
+        }
+        // Only one daemon can take the address.
+        let set = load(&files(&[(
+            primary.join("mise.toml").to_str().unwrap(),
+            &format!("{body}[daemons.api]\nrun = 'a'\nport = 3001\nproxy = '@'\n"),
+        )]))
+        .unwrap();
+        assert!(set.daemons.values().all(|daemon| daemon.host.is_none()));
     }
 
     #[test]
@@ -4658,5 +5441,37 @@ three = ["two", "c"]
         // whose name mise would otherwise have generated.
         assert!(set.daemons["postgres"].exports.contains_key("DATABASE_URL"));
         assert!(set.daemons["redis"].exports["REDIS_URL"].starts_with("redis://"));
+    }
+
+    #[test]
+    fn inherited_namespace_registers_only_within_the_git_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().to_path_buf();
+        let repo = outside.join("repo");
+        let app = repo.join("app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        let declared_at = |dir: &Path| {
+            let settings = DaemonSettings {
+                namespace: Some("shop".into()),
+                ..Default::default()
+            };
+            namespace_dir(
+                &IndexMap::from([(dir.to_path_buf(), settings)]),
+                &app,
+                "shop",
+            )
+        };
+        assert_eq!(declared_at(&repo), Some(repo.clone()));
+        assert_eq!(declared_at(&outside), None);
+        assert_eq!(declared_at(&app), None);
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(repo.join(".git/modules/app")).unwrap();
+        std::fs::write(app.join(".git"), "gitdir: ../.git/modules/app\n").unwrap();
+        assert_eq!(declared_at(&repo), Some(repo.clone()));
+        // A separate git dir under some other `modules` directory is not a submodule.
+        std::fs::create_dir_all(outside.join("modules/app.git")).unwrap();
+        std::fs::write(app.join(".git"), "gitdir: ../../modules/app.git\n").unwrap();
+        assert_eq!(declared_at(&repo), None);
     }
 }

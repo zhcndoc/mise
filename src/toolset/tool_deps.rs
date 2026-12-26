@@ -1,22 +1,26 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use eyre::{Result, bail};
+use mise_util::redactions::redact_output_in_arg;
 use tokio::sync::mpsc;
 
 use crate::deps_graph::DepsGraph;
 use crate::install_context::install_dependency_declarations;
+use crate::toolset::ToolVersionOptions;
 use crate::toolset::tool_request::ToolRequest;
 
 /// Stable display and result key for an unresolved tool request.
 ///
 /// This deliberately matches the historical progress identity. A request's
 /// source controls resolution, but must not leak into user-facing progress
-/// rows or result bookkeeping.
+/// rows or result bookkeeping. Its backend is named only where the config of
+/// another project chooses it, since the same name can then be two tools.
 pub(super) type ToolKey = String;
 
 /// Creates the stable progress/result key for a ToolRequest.
-pub(crate) fn tool_key(tr: &ToolRequest) -> ToolKey {
-    format!("{}@{}", tr.ba().short, tr.version())
+pub fn tool_key(tr: &ToolRequest) -> String {
+    let ba = tr.ba();
+    format!("{}@{}{}", ba.short, tr.version(), ba.project_label())
 }
 
 /// Creates a scope-aware key for dependency scheduling and deduplication.
@@ -27,28 +31,100 @@ pub(crate) fn graph_key(tr: &ToolRequest) -> ToolKey {
     format!("{}#{}", tool_key(tr), tr.source())
 }
 
-fn install_destination_key(tr: &ToolRequest) -> String {
-    format!("{}@{}", tr.ba().short, tr.version())
-}
-
 /// Multiple option variants cannot safely share one install destination.
 /// Reject them before any install job starts instead of letting one variant
 /// silently satisfy (or race with) another.
 pub fn ensure_compatible_install_requests(requests: &[ToolRequest]) -> Result<()> {
-    let mut options_by_destination = std::collections::HashMap::new();
+    let mut seen: HashMap<String, Vec<(&ToolRequest, ToolVersionOptions)>> = HashMap::new();
     for request in requests {
-        let key = install_destination_key(request);
-        let options = request.options();
-        if let Some(existing) = options_by_destination.get(&key)
-            && existing != &options
+        let key = format!("{}@{}", request.ba().short, request.version());
+        let options = comparable_options(request);
+        let others = seen.entry(key.clone()).or_default();
+        if let Some((existing, _)) = others
+            .iter()
+            .find(|(other, existing)| existing != &options && !has_own_backend(other, request))
         {
             bail!(
-                "conflicting options for {key}: multiple requests share the same install destination"
+                "conflicting options for {key}: multiple requests share the same install destination{}",
+                describe_option_conflict(existing, request)
             );
         }
-        options_by_destination.insert(key, options);
+        others.push((request, options));
     }
     Ok(())
+}
+
+/// Whether projects of a monorepo give the tool name of these requests different
+/// backends. Two that would share a directory were settled on one before.
+fn has_own_backend(a: &ToolRequest, b: &ToolRequest) -> bool {
+    (a.ba().project().is_some() || b.ba().project().is_some())
+        && a.ba().full_without_opts() != b.ba().full_without_opts()
+}
+
+/// A request's options with different spellings of the same install made equal. `os`
+/// and `lazy` say where and when to install and not what: requests that they rule out are
+/// left out before.
+fn comparable_options(request: &ToolRequest) -> ToolVersionOptions {
+    let mut options = request.options();
+    options.os = None;
+    options.lazy = None;
+    options.lazy_bins.clear();
+    if is_core_rust(request) {
+        crate::plugins::core::rust::canonicalize_list_options(&mut options);
+    }
+    options
+}
+
+fn is_core_rust(request: &ToolRequest) -> bool {
+    request.ba().full_without_opts() == "core:rust"
+}
+
+/// Whether an error may print an option's value. Anything else can hold a
+/// credential that redaction would not recognize, so only its name is shown.
+/// Plugins give their own meaning to option names, so this covers core Rust only.
+fn is_printable_option(request: &ToolRequest, key: &str, value: &toml::Value) -> bool {
+    is_core_rust(request)
+        && matches!(key, "components" | "profile" | "targets")
+        && match value {
+            toml::Value::String(_) => true,
+            toml::Value::Array(items) => items.iter().all(toml::Value::is_str),
+            _ => false,
+        }
+}
+
+/// Lists each option the two requests disagree on and where each one is from.
+fn describe_option_conflict(first: &ToolRequest, second: &ToolRequest) -> String {
+    let (first_comparable, second_comparable) = (
+        option_table(comparable_options(first)),
+        option_table(comparable_options(second)),
+    );
+    let (first_written, second_written) = (
+        option_table(first.options()),
+        option_table(second.options()),
+    );
+    let keys: BTreeSet<&String> = first_comparable
+        .keys()
+        .chain(second_comparable.keys())
+        .filter(|key| first_comparable.get(*key) != second_comparable.get(*key))
+        .collect();
+    let mut lines = String::new();
+    for key in keys {
+        for (request, table) in [(first, &first_written), (second, &second_written)] {
+            let value = match table.get(key) {
+                Some(value) if is_printable_option(request, key, value) => {
+                    format!("{key} = {}", redact_output_in_arg(&value.to_string()))
+                }
+                Some(_) => format!("{key} is set"),
+                None => format!("{key} is not set"),
+            };
+            lines.push_str(&format!("\n  {value} ({})", request.source()));
+        }
+    }
+    lines
+}
+
+fn option_table(options: ToolVersionOptions) -> toml::Table {
+    toml::Table::try_from(options).unwrap_or_default()
 }
 
 /// Manages a dependency graph of tools for installation scheduling.
@@ -140,7 +216,7 @@ mod tests {
 
     use crate::args::BackendArg;
     use crate::config::Config;
-    use crate::toolset::{CoreToolOptions, ToolSource, ToolVersionOptions, parse_tool_options};
+    use crate::toolset::{CoreToolOptions, ToolSource, parse_tool_options};
 
     #[test]
     fn test_empty_deps() {
@@ -227,6 +303,131 @@ mod tests {
             err.to_string()
                 .contains("conflicting options for tiny@1.0.0")
         );
+    }
+
+    fn rust_request(options: &str, source: &str) -> ToolRequest {
+        let options: ToolVersionOptions = toml::from_str(options).unwrap();
+        ToolRequest::new_with_options(
+            Arc::new(BackendArg::new(
+                "rust".to_string(),
+                Some("core:rust".to_string()),
+            )),
+            "1.0.0",
+            options,
+            ToolSource::MiseToml(source.into()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rust_list_options_compare_by_content() {
+        let requests = [
+            rust_request(
+                r#"components = "rustfmt, clippy"
+                targets = "wasm32-wasip1""#,
+                "/tmp/mise.toml",
+            ),
+            rust_request(
+                r#"components = ["clippy", "rustfmt", "clippy"]
+                targets = ["wasm32-wasip1"]"#,
+                "/tmp/rust/mise.toml",
+            ),
+        ];
+
+        ensure_compatible_install_requests(&requests).unwrap();
+    }
+
+    /// How an error names a config file, which differs on Windows.
+    fn source_label(path: &str) -> String {
+        ToolSource::MiseToml(path.into()).to_string()
+    }
+
+    #[test]
+    fn option_conflict_names_the_values_and_sources() {
+        let requests = [
+            rust_request(r#"components = "clippy""#, "/tmp/first.toml"),
+            rust_request(r#"components = ["rustfmt"]"#, "/tmp/second.toml"),
+        ];
+
+        let err = ensure_compatible_install_requests(&requests)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                r#"components = "clippy" ({})"#,
+                source_label("/tmp/first.toml")
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                r#"components = ["rustfmt"] ({})"#,
+                source_label("/tmp/second.toml")
+            )),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn option_conflict_hides_values_that_may_be_secret() {
+        let requests = [
+            rust_request("install_env = { PASSWORD = 123456 }", "/tmp/first.toml"),
+            rust_request(r#"npm_args = "--_authToken=hunter2""#, "/tmp/second.toml"),
+        ];
+
+        let err = ensure_compatible_install_requests(&requests)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                "install_env is set ({})",
+                source_label("/tmp/first.toml")
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "npm_args is set ({})",
+                source_label("/tmp/second.toml")
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("123456") && !err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn option_conflict_hides_nested_and_plugin_defined_values() {
+        let plugin_request = |options: &str, source: &str| {
+            ToolRequest::new_with_options(
+                Arc::new(BackendArg::new(
+                    "tiny".to_string(),
+                    Some("asdf:tiny".to_string()),
+                )),
+                "1.0.0",
+                toml::from_str(options).unwrap(),
+                ToolSource::MiseToml(source.into()),
+            )
+            .unwrap()
+        };
+        for requests in [
+            [
+                rust_request(r#"profile = { api_token = "hunter2" }"#, "/tmp/first.toml"),
+                rust_request(r#"profile = "minimal""#, "/tmp/second.toml"),
+            ],
+            [
+                plugin_request(r#"components = "hunter2""#, "/tmp/first.toml"),
+                plugin_request(r#"components = "other""#, "/tmp/second.toml"),
+            ],
+        ] {
+            let err = ensure_compatible_install_requests(&requests)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("is set ({})", source_label("/tmp/first.toml"))),
+                "{err}"
+            );
+            assert!(!err.contains("hunter2"), "{err}");
+        }
     }
 
     #[test]

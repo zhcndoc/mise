@@ -30,6 +30,7 @@ const examples: Record<string, string> = {
   plugins: "my-plugin",
   shell_alias: "ll",
   wrappers: "cargo",
+  completions: "kubectl",
   daemons: "postgres",
   daemon_groups: "backend",
   daemon_providers: "postgres",
@@ -54,6 +55,8 @@ const examples: Record<string, string> = {
   checks: "database",
   projects: "packages/web",
   task_defaults: "build",
+  // a path for agents and daemons alike: daemons do not expand `~`
+  keep_alive_path_state: "/tmp/reply-watch/active",
 };
 
 // Example names that depend on where the placeholder is, by the path above it, for sections

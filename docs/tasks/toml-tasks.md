@@ -366,7 +366,7 @@ file = "scripts/release.sh"
 
 `file` 也可以从 URL 获取脚本。mise 会下载并运行该脚本，因此只能使用可信来源。
 
-Shell 补全不会下载尚未[信任](/cli/trust.html)的项目的远程文件，只会从这些任务的 TOML 中获取补全内容。
+Shell 补全不会下载尚未[信任](/cli/trust.html)的项目的远程文件。此类任务仅根据其 TOML 提供补全。列出或描述任务的命令（例如 `mise tasks ls` 和 `mise tasks info`）会下载这些文件。对于尚未信任的项目，mise 请求 HTTP(S) 任务文件时不会发送你的 [netrc](/configuration/settings.html#netrc) 登录信息，因为 URL 由项目选择，否则就相当于由项目决定哪台服务器接收登录信息。如果是你自己的 [URL 替换规则](/url-replacements.html)将请求发送到某台主机，该主机仍会收到相应的登录信息。`git::` 任务文件不在此范围内，因为 Git 客户端自行处理凭据。
 
 #### HTTP
 

@@ -25,11 +25,12 @@ pub(crate) mod template;
 
 pub use broker::is_resolve_failure;
 pub(crate) use broker::{Grantee, Pending, SecretBroker, SpawnRequest, TerminalAccess};
-pub use grant::{CliSecretGrant, G7_TEXT, Problem, ProblemKind, SecretsDenied, TaskSecrets};
+pub use grant::{
+    CliSecretGrant, DENIED_MARKER, G7_TEXT, Problem, ProblemKind, SecretsDenied, TaskSecrets,
+};
 pub(crate) use grant::{
-    DENIED_MARKER, EnvView, SecretGrant, Subject, age_read_problems, aggregate_error,
-    denied_from_env, effective_grant, grant_for_task, sandbox_and_collision_problems,
-    static_problems,
+    EnvView, SecretGrant, Subject, age_read_problems, aggregate_error, denied_from_env,
+    effective_grant, grant_for_task, sandbox_and_collision_problems, static_problems,
 };
 pub use name::SecretName;
 pub use source::{Catalog, CatalogEntry, InjectMode, KeyKind};
@@ -61,7 +62,8 @@ impl std::fmt::Debug for SecretValue {
 
 /// Whether fnox may prompt: a person at a terminal, not CI, not a usage completion.
 pub(crate) fn is_interactive() -> bool {
-    console::user_attended_stderr()
+    !mise_util::env::prompts_disabled()
+        && console::user_attended_stderr()
         && std::io::stdin().is_terminal()
         && !*mise_util::env::IS_CI
         && crate::env::__USAGE.is_none()

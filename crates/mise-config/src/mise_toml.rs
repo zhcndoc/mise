@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::alias::Alias;
 use crate::bootstrap::BootstrapTomlConfig;
+use crate::completions::CompletionDecl;
 use crate::daemons::{DaemonSettings, Declaration, GroupDeclaration};
 use crate::de::deserialize_arr;
 use crate::deps::DepsDecl;
@@ -27,6 +28,7 @@ use crate::skills::SkillDecl;
 use crate::task::{TaskConfig, TaskDecls, TaskTemplateDecls};
 use crate::tool_config::ToolConfig;
 use crate::tools::{ToolSpec, ToolsDecl};
+use crate::upgrade_prs::UpgradePrsConfig;
 use crate::watch_files::WatchFile;
 use crate::wrappers::CommandWrapper;
 
@@ -56,6 +58,14 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     /// commands that intercept a binary name before delegating to the active toolset
     #[serde(default)]
     pub wrappers: IndexMap<String, CommandWrapper>,
+    /// shell completions for commands that active tools provide, keyed by the command; registered while the tool is active, in shells mise is activated in
+    #[serde(
+        default,
+        deserialize_with = "crate::completions::deserialize_completions"
+    )]
+    #[schemars(transform = crate::experimental::COMPLETIONS.labels())]
+    #[schemars(extend("propertyNames" = {"pattern": crate::completions::COMMAND_NAME_PATTERN}))]
+    pub completions: IndexMap<String, CompletionDecl>,
     /// environment variables to set
     #[serde(default, deserialize_with = "deserialize_root_env")]
     #[schemars(schema_with = "env")]
@@ -106,6 +116,10 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     #[serde(default)]
     #[schemars(schema_with = "plugins")]
     pub plugins: IndexMap<String, String>,
+    /// native packages for this project, keyed by name or `provider:name` with provider-specific version requirements
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::PACKAGES.labels())]
+    pub packages: IndexMap<String, String>,
     /// configure deps providers
     #[serde(default)]
     #[schemars(transform = crate::experimental::DEPS.labels())]
@@ -144,7 +158,7 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     #[serde(default)]
     #[schemars(schema_with = "task_template_map")]
     pub task_templates: TaskTemplateDecls,
-    /// agent skills from a GitHub repository or a local directory, linked with `mise skills sync` and keyed by the name each is linked under
+    /// agent skills from a git repository, an installed npm package or a local directory, linked with `mise skills sync` and keyed by the name each is linked under
     #[serde(default, deserialize_with = "crate::skills::deserialize_skills")]
     #[schemars(transform = crate::experimental::SKILLS.labels())]
     #[schemars(extend("propertyNames" = {"pattern": crate::skills::SKILL_NAME_PATTERN}))]
@@ -165,6 +179,10 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
     #[serde(default)]
     #[schemars(schema_with = "refs::watch_files")]
     pub watch_files: Vec<WatchFile>,
+    /// groups that split `mise upgrade --pr` into one pull request each
+    #[serde(default)]
+    #[schemars(transform = crate::experimental::UPGRADE_PRS.labels())]
+    pub upgrade_prs: Option<UpgradePrsConfig>,
     // `[_]` holds the user's own data, which mise never reads.
     #[serde(default, rename = "_")]
     #[schemars(schema_with = "custom")]
@@ -183,6 +201,13 @@ pub struct MiseTomlDecl<T = ToolSpec, S = toml::Table> {
         transform = crate::experimental::DAEMONS.labels()
     )]
     pub daemon_providers: IndexMap<String, toml::Table>,
+    /// Named sets of daemon keys. A daemon inherits one with `extends` and sets only what differs.
+    #[serde(default)]
+    #[schemars(
+        schema_with = "daemon_templates",
+        transform = crate::experimental::DAEMONS.labels()
+    )]
+    pub daemon_templates: IndexMap<String, toml::Table>,
     #[serde(default)]
     pub daemons_settings: Option<DaemonSettings>,
     /// Named groups of project daemons. Members are daemon names or other group names declared in the same project.
@@ -288,6 +313,21 @@ fn dotfile_groups(generator: &mut SchemaGenerator) -> Schema {
 
 fn daemons(generator: &mut SchemaGenerator) -> Schema {
     generator.subschema_for::<IndexMap<String, crate::daemons::DaemonDecl>>()
+}
+
+fn daemon_templates(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {
+            "type": "object",
+            "not": {"anyOf": [
+                {"required": ["extends"]},
+                {"required": ["project"]},
+                {"required": ["provider"]},
+                {"required": ["resource"]}
+            ]}
+        }
+    })
 }
 
 fn daemon_providers(generator: &mut SchemaGenerator) -> Schema {

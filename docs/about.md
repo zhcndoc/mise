@@ -68,7 +68,7 @@ mise 从一个能在 shell、编辑器和 CI 中通用的 `mise.toml` 安装项�
 
 ### 贡献者
 
-请参阅[所有贡献者](https://github.com/jdx/mise/graphs/contributors)。如需帮助编写代码、文档或测试，请阅读[贡献指南](/contributing.html)。
+查看[所有贡献者](https://github.com/jdx/mise/graphs/contributors)。mise 不接受外部拉取请求。请通过[联系方式](/contact.html)报告错误或讨论想法，并阅读[贡献指南](/contributing.html)，了解如何提交议题、项目布局以及如何从源码构建。
 
 ## 支持 mise {#supporting-mise}
 

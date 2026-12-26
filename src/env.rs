@@ -1,12 +1,13 @@
 use crate::Result;
 use crate::config::miserc;
+use crate::env_diff::EnvMap;
 use crate::file;
 use crate::shell::ShellType;
 use crate::{args::ToolArg, file::display_path};
 use eyre::Context;
 use indexmap::IndexSet;
 pub use mise_util::env::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock as Lazy;
 use std::sync::RwLock;
@@ -121,6 +122,13 @@ pub(crate) fn env_conf_d_default() -> bool {
     *DEFAULT
 }
 
+/// [`env_conf_d`] as a run from `dir` would resolve it.
+pub(crate) fn env_conf_d_in(dir: &Path) -> bool {
+    MISE_ENV_CONF_D
+        .or_else(|| miserc::env_conf_d_in(dir))
+        .unwrap_or_else(env_conf_d_default)
+}
+
 /// [`env_conf_d_setting`] for the global and system config directories, which
 /// ignores project `.miserc.toml` files: those load without trust and must not
 /// change which global fragments load, such as one that turns `paranoid` on.
@@ -139,20 +147,90 @@ pub(crate) fn auto_env_default_for_version(v: &versions::Versioning) -> bool {
 }
 
 /// Platform-derived environment names, regardless of whether auto_env is enabled.
-/// Ordered least to most specific: os family ("unix"), os, "{os}-{arch}".
+/// Ordered least to most specific: os family ("unix"), os, Linux distro family,
+/// "wsl", "{os}-{arch}".
 /// On Windows the family equals the os so it dedupes to ["windows", "windows-{arch}"].
 pub(crate) fn platform_env_names() -> Vec<String> {
+    let linux = *crate::platform::OS == "linux";
+    // Other systems, such as FreeBSD, have an os-release file too.
+    let distro = linux
+        .then(crate::platform::linux_os_release)
+        .flatten()
+        .and_then(distro_family);
+    platform_env_names_for(
+        consts::FAMILY,
+        &crate::platform::OS,
+        &crate::platform::ARCH,
+        distro,
+        linux && is_wsl(Path::new("/")),
+    )
+}
+
+fn platform_env_names_for(
+    family: &str,
+    os: &str,
+    arch: &str,
+    distro: Option<&str>,
+    wsl: bool,
+) -> Vec<String> {
+    let os_arch = format!("{os}-{arch}");
     let mut names: Vec<String> = vec![];
     for name in [
-        consts::FAMILY.to_string(),
-        crate::platform::OS.to_string(),
-        format!("{}-{}", *crate::platform::OS, *crate::platform::ARCH),
-    ] {
-        if !names.contains(&name) {
-            names.push(name);
+        Some(family),
+        Some(os),
+        distro,
+        wsl.then_some("wsl"),
+        Some(os_arch.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
         }
     }
     names
+}
+
+/// The Linux distro families that are platform environments. Only these names
+/// can come out of os-release, so its contents never pick other config files.
+const DISTRO_FAMILIES: [&str; 5] = ["alpine", "arch", "debian", "fedora", "suse"];
+
+/// The family of a distro: the first of `ID` and the `ID_LIKE` entries that
+/// mise knows, so Ubuntu is `debian` and Rocky Linux is `fedora`.
+fn distro_family(release: &crate::platform::LinuxOsRelease) -> Option<&'static str> {
+    release.ids().find_map(|id| {
+        // Some derivatives name only their parent, such as `ID_LIKE=ubuntu`.
+        let id = match id {
+            "ubuntu" => "debian",
+            "centos" | "rhel" => "fedora",
+            "opensuse" => "suse",
+            id => id,
+        };
+        DISTRO_FAMILIES.into_iter().find(|family| *family == id)
+    })
+}
+
+/// Whether the filesystem at `root` is a WSL distribution. The kernel release
+/// alone is not enough: containers on Docker Desktop share the WSL kernel.
+fn is_wsl(root: &Path) -> bool {
+    let exists = |path: &str| root.join(path).exists();
+    // WSL creates this at runtime, so no image carries it. It outranks the
+    // container markers, which a distribution imported from one may keep.
+    if exists("run/WSL") {
+        return true;
+    }
+    // A privileged container can mount the kernel-wide binfmt_misc entries,
+    // and an image can carry wsl.conf.
+    if exists(".dockerenv") || exists("run/.containerenv") {
+        return false;
+    }
+    exists("proc/sys/fs/binfmt_misc/WSLInterop")
+        || exists("proc/sys/fs/binfmt_misc/WSLInterop-late")
+        // A distribution with interop turned off says so in wsl.conf.
+        || (exists("etc/wsl.conf")
+            && std::fs::read_to_string(root.join("proc/sys/kernel/osrelease"))
+                .is_ok_and(|release| release.to_ascii_lowercase().contains("microsoft")))
 }
 
 /// Platform environments active for config file discovery and lockfile selection.
@@ -182,8 +260,78 @@ pub(crate) static MISE_ENV_WITH_AUTO: Lazy<Vec<String>> = Lazy::new(|| {
         .collect()
 });
 
+/// The environments a task's `mise_env` selects, which stand in for the invocation's
+/// while mise builds that task's environment, as `-E` would.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TaskEnvironments {
+    /// The names as written in `mise_env`.
+    selected: Vec<String>,
+    /// `selected` with env sets expanded: what `MISE_ENV` holds.
+    pub(crate) names: Vec<String>,
+    /// Auto platform environments followed by `names`; see [`MISE_ENV_WITH_AUTO`].
+    pub(crate) with_auto: Vec<String>,
+}
+
+impl TaskEnvironments {
+    pub(crate) fn new(mise_env: &str) -> Self {
+        let selected = split_env_names(mise_env);
+        let names = miserc::expand_env_sets(selected.clone());
+        let auto_env =
+            auto_env_setting().unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
+        let auto = if auto_env {
+            platform_env_names()
+        } else {
+            vec![]
+        };
+        let with_auto = auto
+            .into_iter()
+            .filter(|name| !names.contains(name))
+            .chain(names.iter().cloned())
+            .collect();
+        Self {
+            selected,
+            names,
+            with_auto,
+        }
+    }
+
+    /// The auto platform environments these leave unnamed, least specific first. Not
+    /// [`AUTO_ENV_NAMES`], which leaves out what the invocation names.
+    pub(crate) fn auto_names(&self) -> &[String] {
+        &self.with_auto[..self.with_auto.len() - self.names.len()]
+    }
+
+    /// Set the `mise_env` template variable to these environments.
+    pub(crate) fn apply_to(&self, tera_ctx: &mut tera::Context) {
+        if self.names.is_empty() {
+            // as with `-E`, the variable is only defined when something is selected
+            tera_ctx.remove("mise_env");
+        } else {
+            tera_ctx.insert("mise_env", &self.names);
+        }
+    }
+
+    /// The process env as a command run with these environments would inherit it.
+    pub(crate) fn base_env(&self) -> EnvMap {
+        let mut env = PRISTINE_ENV.clone();
+        self.insert_child_vars(&mut env);
+        env
+    }
+
+    pub(crate) fn insert_child_vars(&self, env: &mut EnvMap) {
+        for (key, value) in self.env_for_child() {
+            env.insert(key.to_string(), value);
+        }
+    }
+
+    /// [`mise_env_for_child`] for a command that runs with these environments.
+    pub(crate) fn env_for_child(&self) -> Vec<(&'static str, String)> {
+        child_env_vars(&self.names, &self.selected)
+    }
+}
+
 pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| miserc::get_ignored_config_paths().map(|paths| paths.iter().cloned().collect()))
         .unwrap_or_default()
 });
@@ -191,42 +339,66 @@ pub(crate) static MISE_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
 /// over every tracked config whose result must not depend on the working directory,
 /// and for global and system config, which a project must not be able to hide.
 pub(crate) static MISE_GLOBAL_IGNORED_CONFIG_PATHS: Lazy<Vec<PathBuf>> = Lazy::new(|| {
-    env_ignored_config_paths()
+    env_ignored_config_paths(&invocation_dir())
         .or_else(|| {
             miserc::get_global_ignored_config_paths().map(|paths| paths.iter().cloned().collect())
         })
         .unwrap_or_default()
 });
-fn env_ignored_config_paths() -> Option<Vec<PathBuf>> {
-    let invocation_cwd = miserc::invocation_cwd()
+/// `ignored_config_paths` as a run from `dir` would see it.
+pub(crate) fn ignored_config_paths_in(dir: &Path) -> Vec<PathBuf> {
+    env_ignored_config_paths(dir)
+        .or_else(|| miserc::ignored_config_paths_in(dir).map(|paths| paths.into_iter().collect()))
+        .unwrap_or_default()
+}
+fn invocation_dir() -> PathBuf {
+    miserc::invocation_cwd()
         .map(Path::to_path_buf)
         .or_else(|| current_dir().ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+/// The env var's entries, relative ones resolved against `cwd`.
+fn env_ignored_config_paths(cwd: &Path) -> Option<Vec<PathBuf>> {
     var_os("MISE_IGNORED_CONFIG_PATHS").map(|v| {
         split_paths(&v)
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| miserc::resolve_ignored_config_path(p, &invocation_cwd))
+            .map(|p| miserc::resolve_ignored_config_path(p, cwd))
             .collect()
     })
 }
-pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> = Lazy::new(|| {
+pub static MISE_CEILING_PATHS: Lazy<HashSet<PathBuf>> =
+    Lazy::new(|| ceiling_paths(miserc::get_ceiling_paths(), Path::to_path_buf));
+
+/// [`MISE_CEILING_PATHS`] as a run from `dir` would resolve it.
+pub(crate) fn ceiling_paths_in(dir: &Path) -> HashSet<PathBuf> {
+    ceiling_paths(miserc::ceiling_paths_in(dir).as_ref(), |p| {
+        dir.join(file::replace_path(p))
+    })
+}
+
+/// The ceiling directories: MISE_CEILING_PATHS env var > `from_miserc`, each
+/// resolved by `from` as the run would from its working directory.
+fn ceiling_paths(
+    from_miserc: Option<&BTreeSet<PathBuf>>,
+    from: impl Fn(&Path) -> PathBuf,
+) -> HashSet<PathBuf> {
     var_os("MISE_CEILING_PATHS")
         .map(|v| {
             split_paths(&v)
                 .filter(|p| !p.as_os_str().is_empty())
-                .flat_map(|p| file::ceiling_path_forms(&p))
+                .flat_map(|p| file::ceiling_path_forms(&from(&p)))
                 .collect()
         })
         .or_else(|| {
-            miserc::get_ceiling_paths().map(|paths| {
+            from_miserc.map(|paths| {
                 paths
                     .iter()
-                    .flat_map(|p| file::ceiling_path_forms(p))
+                    .flat_map(|p| file::ceiling_path_forms(&from(p)))
                     .collect()
             })
         })
         .unwrap_or_default()
-});
+}
 
 #[cfg(feature = "self_update")]
 pub(crate) static MISE_SELF_UPDATE_AVAILABLE: Lazy<Option<bool>> =
@@ -632,16 +804,95 @@ mod tests {
         assert!(env_conf_d_default_for_version(&v("2027.8.10")));
     }
 
+    #[test]
+    fn test_platform_env_names_order() {
+        assert_eq!(
+            platform_env_names_for("unix", "linux", "x64", Some("debian"), true),
+            ["unix", "linux", "debian", "wsl", "linux-x64"]
+        );
+        assert_eq!(
+            platform_env_names_for("unix", "macos", "arm64", None, false),
+            ["unix", "macos", "macos-arm64"]
+        );
+    }
+
+    #[test]
+    fn test_distro_family() {
+        let family = |content: &str| {
+            distro_family(&crate::platform::LinuxOsRelease::parse(content).unwrap())
+        };
+        assert_eq!(family("ID=debian"), Some("debian"));
+        assert_eq!(family("ID=ubuntu\nID_LIKE=debian"), Some("debian"));
+        assert_eq!(
+            family("ID=linuxmint\nID_LIKE=\"ubuntu debian\""),
+            Some("debian")
+        );
+        assert_eq!(family("ID=arch"), Some("arch"));
+        assert_eq!(family("ID=manjaro\nID_LIKE=arch"), Some("arch"));
+        assert_eq!(family("ID=fedora"), Some("fedora"));
+        assert_eq!(
+            family("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\""),
+            Some("fedora")
+        );
+        assert_eq!(
+            family("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\""),
+            Some("suse")
+        );
+        assert_eq!(family("ID=alpine"), Some("alpine"));
+        // only the parent is named
+        assert_eq!(family("ID=elementary\nID_LIKE=ubuntu"), Some("debian"));
+        assert_eq!(family("ID=x\nID_LIKE=rhel"), Some("fedora"));
+        assert_eq!(family("ID=x\nID_LIKE=centos"), Some("fedora"));
+        assert_eq!(family("ID=x\nID_LIKE=opensuse"), Some("suse"));
+        // `ID` outranks `ID_LIKE`
+        assert_eq!(family("ID=arch\nID_LIKE=debian"), Some("arch"));
+        // names outside the list never become environments
+        assert_eq!(family("ID=nixos"), None);
+        assert_eq!(family("ID=production\nID_LIKE=\"local ci ../x\""), None);
+    }
+
+    #[test]
+    fn test_is_wsl() {
+        let root = |files: &[(&str, &str)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (path, content) in files {
+                let path = dir.path().join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            is_wsl(dir.path())
+        };
+        let kernel = (
+            "proc/sys/kernel/osrelease",
+            "6.6.87.2-microsoft-standard-WSL2",
+        );
+        assert!(!root(&[]));
+        assert!(root(&[("run/WSL/1_interop", "")]));
+        assert!(root(&[("proc/sys/fs/binfmt_misc/WSLInterop", "")]));
+        assert!(root(&[("proc/sys/fs/binfmt_misc/WSLInterop-late", "")]));
+        assert!(root(&[kernel, ("etc/wsl.conf", "")]));
+        // a container on a WSL kernel
+        assert!(!root(&[kernel]));
+        assert!(!root(&[("etc/wsl.conf", "")]));
+        // containers that see the binfmt entry or carry wsl.conf
+        for marker in [".dockerenv", "run/.containerenv"] {
+            let marker = (marker, "");
+            assert!(!root(&[marker, ("proc/sys/fs/binfmt_misc/WSLInterop", "")]));
+            assert!(!root(&[marker, kernel, ("etc/wsl.conf", "")]));
+            // a distribution imported from a container image
+            assert!(root(&[marker, ("run/WSL/1_interop", "")]));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_platform_env_names_unix() {
         let names = platform_env_names();
-        assert_eq!(names.len(), 3);
         assert_eq!(names[0], "unix");
         assert_eq!(names[1], *crate::platform::OS);
         assert_eq!(
-            names[2],
-            format!("{}-{}", *crate::platform::OS, *crate::platform::ARCH)
+            names.last().unwrap(),
+            &format!("{}-{}", *crate::platform::OS, *crate::platform::ARCH)
         );
     }
 

@@ -185,7 +185,27 @@ pub static MISE_TOOL_STUB: Lazy<bool> =
 pub static MISE_NO_CONFIG: Lazy<bool> = Lazy::new(|| var_is_true("MISE_NO_CONFIG"));
 /// Whether mise is running in CI. Decided once per process: the answer comes
 /// from about fifty variables, and several checks per command ask for it.
-pub static IS_CI: Lazy<bool> = Lazy::new(ci_info::is_ci);
+///
+/// `ci_info` takes any `CI` that is set for a yes. Here an empty one, `0` and
+/// `false` say nothing: the variable of a CI service still counts beside them,
+/// as builds there set `CI=false` for a tool that is stricter in CI.
+pub static IS_CI: Lazy<bool> = Lazy::new(|| {
+    let detected = ci_info::get();
+    if !var_os("CI").is_some_and(|value| is_ci_off(&value)) {
+        return detected.ci;
+    }
+    // Without a service, `CI` or one of these other general names matched.
+    detected.vendor.is_some()
+        || ["CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID"]
+            .iter()
+            .any(|name| var_os(name).is_some())
+});
+
+fn is_ci_off(value: &OsStr) -> bool {
+    ["", "0", "false"]
+        .iter()
+        .any(|off| value.eq_ignore_ascii_case(off))
+}
 
 pub static MISE_NO_ENV: Lazy<bool> = Lazy::new(|| var_is_true("MISE_NO_ENV"));
 
@@ -432,6 +452,19 @@ pub static MISE_SELF_UPDATE_INSTRUCTIONS: Lazy<Option<PathBuf>> = Lazy::new(|| {
 pub static MISE_LOG_HTTP: Lazy<bool> = Lazy::new(|| var_is_true("MISE_LOG_HTTP"));
 
 pub static MISE_LOG_VERBOSE_DEPS: Lazy<bool> = Lazy::new(|| var_is_true("MISE_LOG_VERBOSE_DEPS"));
+
+static PROMPTS_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records the `prompt = false` setting: mise must not ask anything, whatever the terminal is.
+pub fn set_prompts_disabled(disabled: bool) {
+    PROMPTS_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the `prompt = false` setting is on. Every place that would read an answer
+/// from a terminal checks this first.
+pub fn prompts_disabled() -> bool {
+    PROMPTS_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub static __USAGE: Lazy<Option<String>> = Lazy::new(|| var("__USAGE").ok());
 
@@ -800,6 +833,11 @@ pub static MISE_FORCE_PROGRESS: Lazy<bool> = Lazy::new(|| var_is_true("MISE_FORC
 
 /// Whether an AI coding agent is driving this process.
 pub static AI_AGENT: Lazy<bool> = Lazy::new(mise_agent_env::is_agent);
+
+/// Whether [`AI_AGENT`] depends on the variable `name`.
+pub fn is_agent_signal(name: &str) -> bool {
+    mise_agent_env::is_signal(name)
+}
 
 pub static PYENV_ROOT: Lazy<PathBuf> =
     Lazy::new(|| var_path("PYENV_ROOT").unwrap_or_else(|| HOME.join(".pyenv")));
@@ -1180,7 +1218,84 @@ fn apply_launcher_args(args: Vec<String>) -> Vec<String> {
 /// positions are preserved and a malformed argv yields a normal "unknown command"
 /// error instead of crashing.
 pub fn args_safe() -> Vec<String> {
-    apply_launcher_args(args_os().map(|a| a.to_string_lossy().to_string()).collect())
+    let args = apply_launcher_args(args_os().map(|a| a.to_string_lossy().to_string()).collect());
+    with_executed_name(args, executed_file().as_deref())
+}
+
+/// `args` with `argv[0]` replaced by `executed`, the file the kernel ran, when that file is mise
+/// and `argv[0]` names something else.
+///
+/// `argv[0]` is whatever the caller passed, and mise takes the shim to run from it. zsh passes an
+/// exported `ARGV0` as the `argv[0]` of every command it starts, and an AppImage exports its own
+/// name there. In a shell started from inside one, `mise activate zsh` reached mise as
+/// `open-pencil activate zsh`: mise ran as the `open-pencil` shim and started the AppImage again,
+/// which started another shell, without end (#16927).
+///
+/// A shim is a file named after its command, so the file the kernel ran is trusted only when it is
+/// mise itself. `exec -a node mise` still runs mise, and a shim whose caller passes another
+/// `argv[0]` still runs as the shim its caller looked up.
+///
+/// An `argv[0]` that is a path to the file the kernel ran is kept: it names a link to mise, which
+/// is a shim. Callers that resolve a shim's link, check the file and run it with the shim's path
+/// as `argv[0]` (OpenClaw does) still run the tool (#16999). A bare name is never kept, since
+/// that is what an exported `ARGV0` passes.
+fn with_executed_name(mut args: Vec<String>, executed: Option<&Path>) -> Vec<String> {
+    let Some(executed) = executed else {
+        return args;
+    };
+    let executed_is_mise = executed
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(is_mise_binary);
+    if let Some(argv0) = args.first_mut()
+        && executed_is_mise
+        && !is_mise_binary(filename(argv0))
+        && !is_path_to(argv0, executed)
+    {
+        *argv0 = executed.to_string_lossy().into_owned();
+    }
+    args
+}
+
+/// Whether `argv0` is a path, not a bare name, and leads to the same file as `executed`.
+///
+/// Compared by `stat`, which never opens either file: `argv[0]` is the caller's, and opening a
+/// FIFO with no writer would block mise's start.
+fn is_path_to(argv0: &str, executed: &Path) -> bool {
+    if !argv0.contains(std::path::MAIN_SEPARATOR) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(argv0), std::fs::metadata(executed)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    same_file::is_same_file(argv0, executed).unwrap_or(false)
+}
+
+/// The path this process was started from, as its caller passed it to `execve`: for a shim, the
+/// shim, not the mise binary it links to. None where the platform does not keep it.
+fn executed_file() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::libc;
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: getauxval only reads the auxiliary vector. AT_EXECFN, when present, points at a
+        // NUL-terminated string the kernel put on the initial stack, which outlives `main`.
+        let ptr = unsafe { libc::getauxval(libc::AT_EXECFN) } as *const libc::c_char;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: as above, a NUL-terminated string that is never freed or written to.
+        let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+        Some(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// `args` for handing on to another program, with those that end this process's command line
@@ -1265,6 +1380,10 @@ fn get_pristine_env(mise_diff: &EnvDiff, orig_env: EnvMap) -> EnvMap {
     strip_inherited_secrets(&mut env, &INHERITED_SECRET_KEYS);
     env
 }
+
+/// Set in the environment of a task under `task_config.project_tools_only`, so shims and
+/// `mise x` or `mise env` inside it leave out global and system tools too.
+pub const PROJECT_TOOLS_ONLY_ENV: &str = "__MISE_PROJECT_TOOLS_ONLY";
 
 /// Names-only marker a parent mise sets in the environment of a child that was
 /// granted secrets: a comma-separated list of variable names, never values.
@@ -1808,6 +1927,16 @@ mod launcher_args_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ci_variable_can_say_no() {
+        for off in ["", "0", "false", "False"] {
+            assert!(super::is_ci_off(off.as_ref()), "{off:?}");
+        }
+        for on in ["1", "true", "woodpecker"] {
+            assert!(!super::is_ci_off(on.as_ref()), "{on:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn args_ending_the_command_line_are_handed_on_as_given() {
@@ -1834,6 +1963,96 @@ mod tests {
         assert_eq!(
             restore_given_args(shell.clone(), &[os(b"en"), os(b"echo \xff"), os(b".")]),
             shell
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mise_started_under_another_argv0_runs_as_mise() {
+        use super::with_executed_name;
+        use std::path::Path;
+        let args = |argv: &[&str]| argv.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        // zsh with `ARGV0=open-pencil` exported by an AppImage runs `mise activate zsh` like this
+        assert_eq!(
+            with_executed_name(
+                args(&["open-pencil", "activate", "zsh"]),
+                Some(Path::new("/usr/sbin/mise"))
+            ),
+            args(&["/usr/sbin/mise", "activate", "zsh"])
+        );
+        // a shim is a file named after its command, whatever argv[0] says
+        for (argv0, executed) in [
+            ("go", "/home/me/.local/share/mise/shims/go"),
+            ("node", "/home/me/.local/share/mise/shims/go"),
+            ("node", "/dev/fd/3"),
+            ("mise", "/home/me/.local/share/mise/shims/go"),
+            ("/usr/bin/mise", "/usr/bin/mise"),
+        ] {
+            assert_eq!(
+                with_executed_name(args(&[argv0, "-v"]), Some(Path::new(executed))),
+                args(&[argv0, "-v"]),
+                "{argv0} run as {executed}"
+            );
+        }
+        assert_eq!(
+            with_executed_name(args(&["go", "-v"]), None),
+            args(&["go", "-v"])
+        );
+        assert_eq!(
+            with_executed_name(vec![], Some(Path::new("/usr/bin/mise"))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mise_run_with_a_shim_path_as_argv0_runs_as_that_shim() {
+        use super::with_executed_name;
+        let dir = tempfile::tempdir().unwrap();
+        let mise = dir.path().join("mise");
+        let other = dir.path().join("open-pencil");
+        std::fs::write(&mise, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let shims = dir.path().join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        let shim = shims.join("claude");
+        std::os::unix::fs::symlink(&mise, &shim).unwrap();
+        let to_other = shims.join("pencil");
+        std::os::unix::fs::symlink(&other, &to_other).unwrap();
+        let args = |argv0: &str| vec![argv0.to_string(), "-p".to_string()];
+        let mise_str = mise.to_str().unwrap();
+
+        // OpenClaw resolves the shim's link and runs mise with the shim's path as argv[0] (#16999)
+        let shim_str = shim.to_str().unwrap();
+        assert_eq!(
+            with_executed_name(args(shim_str), Some(&mise)),
+            args(shim_str)
+        );
+        // a bare name is what an exported ARGV0 passes, so it never chooses a shim (#16927)
+        assert_eq!(
+            with_executed_name(args("claude"), Some(&mise)),
+            args(mise_str)
+        );
+        // a path to another file is not a shim of this mise
+        for argv0 in [other.to_str().unwrap(), to_other.to_str().unwrap()] {
+            assert_eq!(
+                with_executed_name(args(argv0), Some(&mise)),
+                args(mise_str),
+                "{argv0}"
+            );
+        }
+        // nor is a path to nothing
+        let missing = shims.join("missing");
+        assert_eq!(
+            with_executed_name(args(missing.to_str().unwrap()), Some(&mise)),
+            args(mise_str)
+        );
+        // a FIFO with no writer is looked at, not opened, which would block
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(
+            with_executed_name(args(fifo.to_str().unwrap()), Some(&mise)),
+            args(mise_str)
         );
     }
 

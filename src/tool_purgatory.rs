@@ -9,7 +9,7 @@ use crate::args::BackendArg;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
-use crate::toolset::{ToolVersion, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, ToolVersion, ToolsetBuilder};
 use crate::ui::multi_progress_report::MultiProgressReport;
 
 const STATE_SCHEMA_VERSION: u8 = 1;
@@ -187,6 +187,16 @@ pub fn forget_path(path: &Path) -> Result<()> {
     save_state(&state)
 }
 
+/// Deferred pruning runs inside whatever command came next, which must not wait on the
+/// network for it. It only concerns installed versions, so it never needs to know which
+/// versions are available.
+fn offline_resolve_options() -> ResolveOptions {
+    ResolveOptions {
+        offline: true,
+        ..Default::default()
+    }
+}
+
 pub async fn auto_prune() -> Result<()> {
     if !state_path().exists() {
         return Ok(());
@@ -227,9 +237,11 @@ pub async fn auto_prune() -> Result<()> {
     // environment the command that triggered it runs in. That is not a use of the
     // project, and recording it would replace what the project's snapshots say.
     let _suspended = crate::install_layout::snapshots::suspend();
+    // The command uses this config as well, so its remote includes are refreshed as usual.
     let config = Config::get().await?;
     // The user did not ask for this, so a tracked config that cannot be loaded here
     // is summarized in one line instead of warned about file by file.
+    let offline = mise_util::network::suspend();
     let (prunable, skipped) =
         crate::config::with_quiet_tracked_config_errors(crate::toolset::prunable_tools(
             &config,
@@ -238,30 +250,97 @@ pub async fn auto_prune() -> Result<()> {
         ))
         .await;
     crate::config::warn_quiet_tracked_problems(skipped, "deferred prune");
-    let prunable = prunable?;
+    let mut prunable = match prunable {
+        Ok(prunable) => prunable,
+        Err(err) => {
+            // What failed now fails again on the next command, after the same scan.
+            finish_pass(vec![], due)?;
+            return Err(err);
+        }
+    };
+    // Only the due versions go now. An environment that stays keeps its Python.
+    let going = due
+        .iter()
+        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
+        .map(|(_, entry)| entry.install_path.clone())
+        .collect::<HashSet<_>>();
+    let staying = prunable
+        .iter()
+        .map(|(_, tv)| tv)
+        .filter(|tv| !going.contains(&tv.install_path()))
+        .cloned()
+        .collect::<Vec<_>>();
+    crate::toolset::keep_pythons_of_kept(&staying, &mut prunable)?;
     let prunable_by_path = prunable
         .into_iter()
         .map(|(backend, tv)| (tv.install_path(), (backend, tv)))
         .collect::<BTreeMap<_, _>>();
-    let installed_paths = ToolsetBuilder::new()
-        .build(&config)
-        .await?
-        .list_installed_versions(&config)
-        .await?
+    // Reported above already, for the same directory.
+    let (installed, _) = crate::config::with_quiet_tracked_config_errors(async {
+        ToolsetBuilder::new()
+            .with_resolve_options(offline_resolve_options())
+            .build(&config)
+            .await?
+            .list_installed_versions(&config)
+            .await
+    })
+    .await;
+    let installed_paths = installed?
         .into_iter()
         .map(|(_, tv)| tv.install_path())
         .collect::<HashSet<_>>();
+    // Uninstalling runs the user's hooks, which may use the network.
+    drop(offline);
 
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
 
-    // The due versions the loop below will uninstall.
-    let uninstalling = due
-        .iter()
-        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
-        .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
-        .map(|(_, tv)| UninstalledToolInfo::from(tv))
-        .collect::<Vec<_>>();
+    // Environments go before Pythons, so a failure partway leaves none of them
+    // without its interpreter.
+    let mut due = due;
+    due.sort_by_key(|(_, entry)| {
+        prunable_by_path
+            .get(&entry.install_path)
+            .is_some_and(|(_, tv)| *tv.ba() == BackendArg::from("python"))
+    });
+
+    // What each due version runs on, read while it is still whole. If it stays
+    // after all, so do those.
+    let mut runs_on = BTreeMap::new();
+    for (_, entry) in &due {
+        if let Some((_, tv)) = prunable_by_path.get(&entry.install_path) {
+            let candidates = prunable_by_path.values().map(|(_, tv)| tv);
+            runs_on.insert(
+                entry.install_path.clone(),
+                crate::toolset::pythons_run_by(tv, candidates)?,
+            );
+        }
+    }
+    let mut held = HashSet::new();
+
+    // Keep blocked versions out of both the hook batch and the removal
+    // loop, and retry their receipts on the usual recheck interval.
+    let mut uninstalling = Vec::new();
+    let (due, mut entries_to_recheck): (Vec<_>, Vec<_>) =
+        due.into_iter().partition(|(_, entry)| {
+            if !needs_sudo_to_prune(&entry.install_path)
+                && let Some((backend, tv)) = prunable_by_path.get(&entry.install_path)
+            {
+                if let Err(err) = backend.check_install_resources(tv) {
+                    warn!("failed to prune deferred {}: {err:#}", entry.display);
+                    held.extend(
+                        runs_on
+                            .get(&entry.install_path)
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                    return false;
+                }
+                uninstalling.push(UninstalledToolInfo::from(tv));
+            }
+            true
+        });
     hooks::run_uninstall_hooks(&config, Hooks::Preuninstall, &uninstalling, false).await;
     let mut uninstalled = Vec::with_capacity(uninstalling.len());
 
@@ -269,7 +348,6 @@ pub async fn auto_prune() -> Result<()> {
     let mut install_state_changed = false;
     let mut entries_awaiting_reconciliation = vec![];
     let mut entries_to_remove = vec![];
-    let mut entries_to_recheck = vec![];
     for (key, entry) in due {
         let install_path = &entry.install_path;
         let display = &entry.display;
@@ -318,15 +396,27 @@ pub async fn auto_prune() -> Result<()> {
             Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir),
             None => Ok(()),
         };
-        if let Some((backend, tv)) = prunable_by_path.get(install_path) {
+        if held.contains(install_path) {
+            debug!("keeping deferred {display} because an environment still runs on it");
+            entries_to_recheck.push((key, entry));
+        } else if let Some((backend, tv)) = prunable_by_path.get(install_path) {
             let info = UninstalledToolInfo::from(tv);
             let pr = mpr.add(&format!("uninstall {display}"));
-            match backend
-                .uninstall_version(&config, tv, pr.as_ref(), false)
-                .await
+            match crate::tool_uninstall_hooks::uninstall_version(
+                backend,
+                &config,
+                tv,
+                pr.as_ref(),
+                false,
+            )
+            .await
             {
                 Ok(()) => {
                     pr.finish();
+                    // A `postuninstall` hook can put it straight back.
+                    if !info.is_removed() {
+                        held.extend(runs_on.get(install_path).into_iter().flatten().cloned());
+                    }
                     uninstalled.push(info);
                     install_state_changed = true;
                     match remove_missing_links(&installs_dir) {
@@ -342,6 +432,8 @@ pub async fn auto_prune() -> Result<()> {
                     warn!("failed to prune deferred {display}: {err:#}");
                     if info.is_removed() {
                         uninstalled.push(info);
+                    } else {
+                        held.extend(runs_on.get(install_path).into_iter().flatten().cloned());
                     }
                 }
             }
@@ -387,19 +479,24 @@ pub async fn auto_prune() -> Result<()> {
             .map(|(_, entry)| entry.install_path.clone())
             .collect::<Vec<_>>();
         let reconcile = async {
+            // Also for the reload, which would fetch remote includes a second time. The
+            // command goes on with this config, and its copies are from the first load.
+            let _offline = mise_util::network::suspend();
             let config = Config::reset().await?;
             // Resolved here and not through `get_toolset`, which would cache a
             // toolset on the config that nothing recorded, and the rest of the
             // command would reuse it instead of resolving (and recording) its own.
             let mut ts =
                 crate::toolset::Toolset::from(config.get_tool_request_set().await?.clone());
-            ts.resolve(&config).await?;
-            crate::config::rebuild_shims_and_runtime_symlinks_after_removal(
-                &config,
-                &ts,
-                &removed_paths,
-            )
+            crate::config::with_quiet_tracked_config_errors(async {
+                ts.resolve_with_opts(&config, &offline_resolve_options())
+                    .await?;
+                // Removing a replaced version changes nothing a lockfile records.
+                crate::config::rebuild_links_and_shims(&config, &ts, &removed_paths, &removed_paths)
+                    .await
+            })
             .await
+            .0
         }
         .await;
         match reconcile {
@@ -417,13 +514,21 @@ pub async fn auto_prune() -> Result<()> {
         }
     }
     if !entries_to_remove.is_empty() || !entries_to_recheck.is_empty() {
-        let recheck_after = now_epoch_seconds()?.saturating_add(RECHECK_INTERVAL.as_secs());
-        let _lock = crate::lock_file::get(state_path(), false)?;
-        let mut state = load_state()?;
-        state.apply_prune_outcome(entries_to_remove, entries_to_recheck, recheck_after);
-        save_state(&state)?;
+        finish_pass(entries_to_remove, entries_to_recheck)?;
     }
     Ok(())
+}
+
+/// Drops the receipts in `removed` and looks at the ones in `kept` again in a day.
+fn finish_pass(
+    removed: Vec<(String, PurgatoryEntry)>,
+    kept: Vec<(String, PurgatoryEntry)>,
+) -> Result<()> {
+    let recheck_after = now_epoch_seconds()?.saturating_add(RECHECK_INTERVAL.as_secs());
+    let _lock = crate::lock_file::get(state_path(), false)?;
+    let mut state = load_state()?;
+    state.apply_prune_outcome(removed, kept, recheck_after);
+    save_state(&state)
 }
 
 #[cfg(test)]

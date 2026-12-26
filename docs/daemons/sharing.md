@@ -1,5 +1,5 @@
 ---
-description: 启动在其他仓库中定义的 daemon，或让多个检出目录共用同一个 PostgreSQL、CockroachDB 或 NATS 服务。
+description: 跨项目复用守护进程声明，启动另一个仓库中定义的守护进程，或让多个检出目录共享一个 PostgreSQL、CockroachDB 或 NATS 服务器。
 socialDescription: "使用其他仓库的守护进程，或共享数据库服务。"
 ---
 
@@ -17,6 +17,36 @@ Daemon 功能仍处于实验阶段。请在 `[settings]` 下设置 `experimental
 | 共享内容    | 整个进程及其数据                | 服务器；每个检出目录有自己的数据库或 NATS 账户                   |
 | 支持范围    | 任意 daemon                     | `postgres`、`cockroachdb` 和 `nats` 预设                        |
 | 平台        | 全部                            | Windows 除外                                                    |
+
+若要在同一仓库的多个 Git 工作树间共享一个守护进程，请改用 [`main_checkout = true`](/daemons/worktrees.html#share-one-daemon-across-worktrees)。
+
+## 跨项目复用声明 {#reuse-a-declaration-across-projects}
+
+多个项目运行同一种守护进程时，只需声明一次模板，让各项目继承即可。例如在 `~/.config/mise/config.toml` 中：
+
+```toml
+[daemon_templates.redis]
+image = "redis:7"
+command = ["redis-server", "--appendonly", "yes"]
+port = { auto = true, base = 6379 }
+container_port = 6379
+data_mount = "/data"
+proxy = false
+url = "redis://127.0.0.1:{{ port }}"
+ready_cmd = "{{ runtime }} exec {{ container }} redis-cli ping"
+```
+
+项目使用 `extends` 继承模板，并可重新设置任何键：
+
+```toml
+[daemons.redis]
+extends = "redis"
+port = { auto = true, base = 26379 }
+```
+
+守护进程归声明它的项目所有，效果与直接在该项目中写入完整配置块相同。每个项目和检出目录都有各自的进程、端口和数据目录，相对路径按该项目解析。`auto` 只对[链接工作树](/daemons/worktrees.html)的端口应用偏移，不会为不同仓库错开端口。请为同时运行的项目分配互不重叠的端口范围，并计入其工作树使用的槽位。每增加一个槽位，就在 `port.base` 的基础上加一个 `stride`（默认为 1）。两个链接工作树也可能落在同一槽位，申请相同端口。此时请在其中一个工作树的 `mise.local.toml` 中为其另设端口。
+
+守护进程上的键会替换模板中的同名键，而 `env`、`options` 和 `ports` 按名称合并。全局配置中的模板可供所有项目使用，但其他运行项目的人也需要它，因此多人使用时请将模板提交到仓库。[守护进程模板](/daemons.html#daemon-templates)介绍了模板可以设置哪些内容，以及多个模板同名时哪个生效。
 
 ## 使用其他项目的 daemon {#use-a-daemon-from-another-project}
 
@@ -149,22 +179,17 @@ PostgreSQL 和 CockroachDB resource 会导出预设通常提供的连接变量�
 
 ### 清理已删除的检出 {#clean-up-after-deleted-checkouts}
 
-用 `git worktree remove` 等方式删除检出后，[`mise daemons prune`](/daemons/data.html#clean-up-deleted-projects) 会删除 mise 按该检出命名的 PostgreSQL 或 CockroachDB 数据库和该检出的守护进程状态。预览会将每个数据库与它所属的检出并排列出：
+[`mise daemons prune`](/daemons/data.html#clean-up-deleted-projects) 会清理已删除的检出目录，同时删除 mise 以这些目录命名的 PostgreSQL 或 CockroachDB 数据库。对于共享服务器提供程序，清理时会保留：
 
-```sh
-mise daemons prune --dry-run
-```
-
-清理只删除 mise 按已删除检出命名的数据库。以下项目会保留：
-
-- 具有显式 `resource` 的数据库，其他检出可能共享它们
-- 仍然存在的检出的数据库
+- 显式指定 `resource` 的数据库（可能由其他检出目录共享），以及仍存在的检出目录对应的数据库
 - NATS 账户
-- 较旧版本的 mise 为某个检出创建的数据库，而该检出在当前版本记录该数据库前已删除
+- 在当前版本开始记录之前，旧版 mise 为已删除的检出目录创建的数据库
 
-只有提供程序处于运行状态，清理才能删除数据库。如果它已停止，或 mise 无法查询其进程管理器，清理会保留已删除检出的状态，提示要启动的提供程序，并在之后的运行中删除数据库。PostgreSQL 拒绝删除仍有客户端连接的数据库，此时清理也会保留状态：请关闭连接后再次清理。CockroachDB 即使仍有客户端连接也会删除数据库。
+各提供程序的清理规则：
 
-如果提供程序的状态目录 `$MISE_STATE_DIR/daemon-providers/<name>` 已不存在，清理会直接移除检出的状态，无需联系服务器。使用默认 `data_dir` 时，提供程序的数据已随该目录删除。如果提供程序的 `data_dir` 在目录之外，数据会留在那里，清理不再跟踪其中的数据库，请使用服务器自己的客户端删除数据库。如果只是从全局配置中移除了提供程序，它的状态和数据仍会保留。可以恢复其 `[daemon_providers]` 条目并启动它以完成清理，或在不再需要其中任何数据库后删除其状态目录。
+- 只有提供程序正在运行时，清理操作才能删除数据库。如果提供程序已停止、无法连接其监督进程，或 PostgreSQL 仍有客户端连接，清理会保留检出目录的状态，供后续运行完成清理（CockroachDB 即使有活动客户端也会删除数据库）。
+- 如果 `$MISE_STATE_DIR/daemon-providers/<name>` 已不存在，清理会直接移除检出目录的状态，不连接服务器（如果在该目录之外配置了自定义 `data_dir`，请使用服务器自带的客户端删除相应数据库）。
+- 如果你只从全局配置中移除了 `[daemon_providers]` 条目，其状态和数据仍会保留。请恢复并启动它以完成清理，或在不再需要其数据库时删除状态目录。
 
 ### 共享 NATS 服务器但隔离消息 {#share-nats-without-sharing-messages}
 

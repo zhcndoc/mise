@@ -66,6 +66,39 @@ mise bootstrap firewall apply
 
 无论 `default_incoming` 如何设置，nftables 输入链都会先于声明的规则接受已建立和相关连接、回环流量、ICMP 和 ICMPv6。mise 会在加载前检查生成的规则集；firewalld 则会在重新加载前验证其永久配置。
 
+### 开机启动单元 {#boot-units}
+
+每个后端都有一个 systemd 单元，用于在开机时加载规则：
+
+| 后端 | 开机启动单元 | 设置 `state = "disabled"` 时 | 设置 `state = "absent"` 时 |
+| ----------- | --------------------------------- | ------------------------------------------ | ---------------------------------------------------- |
+| `nftables` | `mise-bootstrap-firewall.service` | 停止并禁用单元 | 禁用并删除单元、规则文件和表 |
+| `firewalld` | `firewalld.service` | 保持原有运行状态和启用状态 | 如果是 mise 启用了开机启动，则禁用该单元 |
+| `ufw` | `ufw.service` | 保持原有运行状态和启用状态 | 如果是 mise 启用了开机启动，则禁用该单元 |
+
+应用启用防火墙的配置时，mise 会启用并启动或重新加载后端单元。因此 `systemctl is-active` 能反映规则是否已加载，重启后也会重新加载规则。启动单元时不会出现防护空档，nftables 单元在一次事务中加载同一组规则，`firewalld.service` 和 `ufw.service` 在规则已加载时不会执行任何操作。
+
+对于 nftables，mise 先准备好规则文件和单元，再加载规则或在切换后端时移除另一后端的规则。因此若磁盘已满，应用会在任何更改发生前失败。规则加载成功后才会将文件移到目标位置，确保重新加载时不会读到不完整的规则集。两个同时发起的应用操作会依次执行。
+
+如果应用时需要让 `firewalld.service` 或 `ufw.service` 随系统启动，mise 会先记录这一操作。切换到其他后端时，移除 mise 的规则后就会重新禁用原单元。成功应用其他后端的配置也会禁用上次应用中断后仍启用的单元（`status` 会报告此类偏差）。`state = "absent"` 则会禁用所有由 mise 启用的单元。
+
+#### 开机启动单元的偏差与恢复 {#boot-unit-drift-and-recovery}
+
+`mise bootstrap firewall status` 会在后端名称后显示单元状态，例如 `enabled via nftables; mise-bootstrap-firewall.service active, enabled`。以下情况视为偏差，下次应用时会修复：
+
+- 单元已停止，或开机启动状态不是 `enabled`（`enabled-runtime` 会在下次重启时失效，因此应用时会永久启用单元）
+- 单元已被屏蔽（应用会失败，不会跳过该单元，请用 `systemctl unmask` 解除屏蔽）
+- `ufw.service` 或 `firewalld.service` 缺失（开机时将没有服务加载规则）
+
+以下保护措施可避免主机只切换了一半或失去防护：
+
+- 如果 `mise-bootstrap-firewall.service` 被屏蔽，或 nftables 规则未通过 `nft -c` 检查，切换到 nftables 的操作会在移除旧后端的规则前停止。
+- 设置 `state = "absent"` 后，无论当前使用哪个后端，之前应用时遗留的 `mise-bootstrap-firewall.service`、规则文件或表都会被禁用并删除，防止开机时重新加载。
+- 如果无法删除 nftables 表，应用会在更改单元或相关文件前停止，使旧规则在当前及开机时继续生效。
+- 如果旧后端的规则已移除，但无法停止其单元，切换到其他后端时会删除单元文件和规则文件，发出警告并继续。使用 `state = "absent"` 时，无论指定哪个后端，都会报告失败。由于单元在文件删除后仍处于活动状态，下次应用时会将其停止。
+
+nftables 后端不依赖也不会启动发行版的 `nftables.service`，该服务在 Ubuntu 和 Debian 上默认禁用。如果你使用此服务，其 `/etc/nftables.conf` 通常以 `flush ruleset` 开头，因此 `mise-bootstrap-firewall.service` 会在开机时于该服务之后加载，随它停止，并在它重启或重新加载时再次加载自己的表。例外情况是在 mise 单元运行期间启动 `nftables.service`，这会移除 mise 的表，但单元仍处于活动状态。`status` 会将此报告为偏差，应用时将重新加载表。
+
 如果指定的后端命令未安装，apply 会失败，而不会回退到其他后端。`status` 和 `plan` 会显示当前使用的后端。后端发生变更时（例如从 UFW 改为 nftables），mise 会在 apply 过程中移除旧后端中的规则。
 
 ### 在同一次运行中安装后端
@@ -100,7 +133,30 @@ default_incoming = "deny"
 | `destination` | IPv4 或 IPv6 CIDR                           | 任意         | 地址族必须与 `source` 相同                                     |
 | `interface`   | 接口名称，例如 `"eth0"`                     | 任意         | 仅 nftables 和 UFW 支持                                        |
 
-在 nftables 和 UFW 中，规则会按声明顺序应用；firewalld 则会自行对策略中的规则排序。如果规则需要的功能不受所选后端支持，mise 会要求你改选其他后端，而不会应用较弱的规则。
+在 nftables 和 UFW 中，规则按声明顺序应用，以第一条匹配的规则为准。应用成功后，mise 的规则就按此顺序排列。调整声明顺序后，再次应用会移动现有规则。nftables 在一次事务中替换整张表。
+
+### UFW 规则排序与恢复 {#ufw-rule-ordering-and-recovery}
+
+UFW 分别检查入站和出站规则，因此 mise 会在 `/etc/ufw/user.rules`（IPv4）和 `user6.rules`（IPv6）中按方向分别排序。每条 mise 规则只能移到原先由 mise 规则占据的位置，因此未托管的规则保持原位，编辑后的规则也会回到原有相邻规则之间。如果 `/etc/default/ufw` 中设置了 `IPV6=no`，mise 只检查 IPv4 规则。
+
+将 mise 规则移过非托管规则可能改变任一规则允许通过的流量，因此对已存在的规则，应用会在更改前拒绝这种排序，`--dry-run` 也只显示拒绝原因。从其他后端切换到 UFW 时，会在移除旧后端的规则前执行此检查。
+
+mise 同样拒绝让规则越过应用期间新增或更改的非托管规则。请删除该规则，应用配置后再添加回来。应用期间应避免修改 UFW 规则，因为 mise 并非总能区分并发编辑和自身的更改。重写文件时，mise 会持有 UFW 自己的锁，因此并发执行的 `ufw` 命令会等待，避免更改被覆盖，但手动编辑这些文件不受该锁保护。
+
+在末尾重新添加规则并将其移回原位之前，mise 会将原位置保存到 `/var/lib/mise/bootstrap/ufw-order.json`：
+
+- 如果应用中途失败，`status` 会报告偏差，下次应用时会根据该文件恢复规则位置。
+- 应用失败后可以增删非托管规则。对于新增的规则，mise 的规则会保持在新增时所在的那一侧。
+- 如果你移动了非托管规则，mise 就无法确定它相对于自身规则的位置。请将该规则移回原处，或删除 `/var/lib/mise/bootstrap/ufw-order.json` 以保留 mise 规则的当前位置，否则 mise 会拒绝应用。
+
+mise 使用 `iptables-restore -n` 加载每个重写的文件，在一次事务中替换对应地址族的 UFW 链。所有地址族都加载成功后才会写入文件：
+
+- 如果加载或写入文件失败，mise 会为每个已更改的地址族重新加载并写回原顺序，使两个地址族的生效规则与文件重新一致（若某个文件无法写回，对应的生效规则也会保留新顺序）。
+- 如果恢复原顺序失败，或 mise 在应用过程中被终止，UFW 的生效规则可能与文件不一致。错误信息会指出这一情况，请运行 `ufw reload` 从文件加载顺序。`status` 会读取文件，并持续报告偏差，直至下次应用完成。
+
+### firewalld 的顺序和速率限制 {#firewalld-ordering-and-rate-limits}
+
+无论顺序如何，firewalld 总会先检查策略中的所有 deny 和 reject 规则，再检查 allow 规则。如果所选后端缺少某条规则需要的功能，mise 会要求你更换后端，不会降低规则的限制。
 
 `action = "limit"` 会限制每个来源地址的新建入站 TCP 连接速率。UFW 使用自身的限速机制：某地址在 30 秒内尝试连接 6 次后会被拒绝。nftables 后端允许先突发 5 次，之后会丢弃某地址每分钟超过 12 次的新连接。这两个后端的限速规则并不相同。firewalld 只能对整条规则进行限速，这会导致单个地址耗尽所有地址共享的限额，因此 mise 不接受 firewalld 上的 `limit` 规则。
 
@@ -110,24 +166,29 @@ default_incoming = "deny"
 
 ## 移除规则或防火墙 {#ownership-and-deletion}
 
-从配置中删除规则或整个配置段，都不会更改主机上的规则。mise 会保留它应用的规则，直到你显式移除。因此，不同配置文件可以分别添加规则而不会相互删除。
+从配置中删除一条规则或整个配置节，不会删除主机上的任何内容。mise 会保留已应用的规则，直到你显式移除它们，这样多个配置文件可以分别添加规则，互不删除。但规则的位置仍可能变化，详见下方列表。
 
 - 要移除一条规则，请保留其 `name` 并将 `state` 设为 `"absent"`。
+- 下次成功应用时，记录中保留的规则会移到所有已声明规则之后，彼此间的相对顺序不变。在 nftables 和 UFW 中，这能保证已无配置声明的规则不会覆盖仍有声明的规则。假设一条允许规则排在与其重叠的拒绝规则之前，删除其声明后，允许规则仍会保留，但会移到拒绝规则之后，不再放行这部分流量。
 - `state = "disabled"` 会从运行中的防火墙移除 mise 的策略，但保留规则记录。对于 UFW，此设置会禁用整台主机上的 UFW。
 - `state = "absent"` 会删除 mise 的规则及对应记录，但保留其他规则。
 - `exclusive = true` 会删除当前配置未声明的所有 mise 规则。对于 UFW，此操作会运行 `ufw reset`，同时删除并非由 mise 创建的规则。
+
+防火墙启用时，mise 有记录但配置已不再声明的规则仍然生效。因此，`status` 和 `plan` 会列出该规则，标注 `not declared, kept on record`，并给出两种移除方式。即使设置了 `state = "disabled"`，也会列出该规则，只是防火墙不会执行它。设置 `exclusive = true` 后，该规则会列为下次应用时要移除的规则。如果防火墙已禁用，则只会将其从记录中删除，已禁用的 UFW 仍会在自身规则中保留它。
+
+删除整个 `[bootstrap.linux.firewall]` 节也会保留防火墙，但 mise 失去了比较依据，状态输出无法列出规则，只会提示之前的运行应用了当前配置均未声明的防火墙。重新声明此节即可查看规则，在其中设置 `state = "absent"` 则可移除规则。如果无法查找记录，例如 root 将其写入了其他用户无权进入的目录，状态会显示防火墙情况未知。请以 root 身份查看状态。
 
 status 会通过 `coexisting` 或 `exclusive` 显示上一种选择。禁用或删除防火墙、移除规则以及使用 exclusive 模式时，确认提示会将其标记为破坏性变更。`--yes` 和非交互运行会跳过该提示，因此应用前请检查 `exclusive`。使用 UFW 时，`apply --dry-run` 预览会列出 exclusive 模式将运行的 `ufw --force reset` 和 `ufw default` 策略命令。
 
 ## 预览和应用
 
 ```sh
-mise bootstrap firewall status            # 查看后端、策略和各条规则
-mise bootstrap firewall status --json     # 以 JSON 格式输出相同信息
-mise bootstrap firewall status --missing  # 任何内容需要变更时返回 1
-mise bootstrap firewall apply --dry-run   # 显示后端命令
-mise bootstrap firewall apply             # 确认后应用
-mise bootstrap firewall apply --yes       # 无需提示直接应用
+mise bootstrap firewall status            # backend, boot unit, policy, and each rule
+mise bootstrap firewall status --json     # the same, as JSON
+mise bootstrap firewall status --missing  # exit 1 if anything would change
+mise bootstrap firewall apply --dry-run   # print the backend commands
+mise bootstrap firewall apply             # apply after a confirmation prompt
+mise bootstrap firewall apply --yes       # apply without prompting
 ```
 
 plan 描述 mise 将执行的变更，不会检查服务是否可访问。mise 的规则只过滤进出主机本身的流量。转发流量（例如连接到 Docker 为容器发布的端口）不会经过这些规则；主机上的其他防火墙工具仍可能拦截或放行流量。请从使用各服务的网络测试其可达性。
@@ -180,7 +241,9 @@ allow_signed_downloaded = false
 - `stealth_mode` 让 Mac 忽略 ping 和发往关闭端口的连接请求。
 - `apps` 中的每个键都是应用程序包或可执行文件的绝对路径；`~/` 代表你的主目录。如果应用尚未列出，`"allow"` 和 `"block"` 会将其添加到防火墙列表；`"absent"` 会移除它。
 
-mise 会从 `socketfilterfw` 读取所有已应用的设置，因此不另行记录。与 Linux 一样，声明该配置段会开启防火墙，除非设置了 `state = "disabled"`。合并后的配置如果省略其他选项或未列出某个应用，相关设置会保持原值。`state` 是例外：合并后的配置省略它时默认为 `"enabled"`，所以删除唯一的 `state = "disabled"` 会在下次应用时打开防火墙。删除本地的配置行也可能使继承的配置值重新生效。多个配置文件声明 `[bootstrap.macos.firewall]` 时，各个键采用最接近项目的值，而 `apps` 按路径合并。
+mise 从 `socketfilterfw` 读回所有信息，因此不保存应用记录。与 Linux 一样，声明此节会开启防火墙，除非你设置 `state = "disabled"`。合并后的配置未指定的其他选项和未列出的应用均保持原状。
+
+`state` 是例外。合并后的配置省略该键时，默认值为 `"enabled"`，因此删除唯一一处 `state = "disabled"` 后，下次应用会开启防火墙。删除本地配置中的一行也可能让继承的配置值重新生效。多个配置文件声明 `[bootstrap.macos.firewall]` 时，每个键都以最接近当前目录的值为准，`apps` 则按路径合并。
 
 变更顺序可以避免防火墙阻止你已允许的应用程序：mise 先添加和解除阻止应用程序，再设置选项，最后开启防火墙。若要关闭防火墙，则先执行关闭操作。
 
@@ -192,7 +255,13 @@ mise 会从 `socketfilterfw` 读取所有已应用的设置，因此不另行记
 - `allow_signed = false` 会取消对 sshd 的自动放行。
 - 在 `apps` 中阻止或移除 `/usr/sbin/sshd`、`/usr/libexec/sshd-keygen-wrapper` 或 `/usr/libexec/sshd-session`。
 
-mise 通过 SSH 运行或无法判断是否通过 SSH 运行时，会拒绝上述各项设置，除非配置了 `state = "disabled"` 或 `allow_lockout = true`。若设置了 `state = "disabled"`，但应用配置需要新启用「阻止所有传入连接」，mise 仍会拒绝 `block_all = true`，因为旧版 macOS 会因此重新开启防火墙；如果 Mac 已开启这一选项，则这项检查会通过。旧版 macOS 将「阻止所有传入连接」作为关闭防火墙时会清除的状态，因此 `block_all = true` 和 `state = "disabled"` 无法同时生效，应用时会报告。设置 `state = "disabled"` 时，应用操作会先关闭防火墙并确认已关闭，再执行其他变更。如果变更重新打开了防火墙，mise 会再次关闭它。如果防火墙处于关闭状态，mise 也会检查开启时会沿用的 Mac 设置，所以仅配置 `state = "enabled"` 也可能被拒绝，例如 Mac 已设为阻止所有传入连接。无论采用 `/usr/libexec/./sshd-keygen-wrapper` 一类的路径写法还是指向它的符号链接，mise 都能识别为 sshd 路径。如果防火墙按符号链接的目标文件列出应用，例如 Cellar 中的 Homebrew 可执行文件，则 `apps` 中的符号链接路径也会与之匹配。应用路径不能包含 `..`。mise 会通过 `SSH_CONNECTION` 或进程的祖先中存在 `sshd` 判断是否通过 SSH 运行。如果 `apps` 同时允许 `/usr/libexec/sshd-keygen-wrapper`，就可以使用 `allow_signed = false`：
+mise 根据 `SSH_CONNECTION` 或 `sshd` 父进程识别 SSH 会话。通过 SSH 运行或无法判断是否使用 SSH 时，mise 会拒绝上述三项设置中的任何一项，除非设置了 `state = "disabled"` 或 `allow_lockout = true`。防火墙当前关闭时，mise 还会检查开启后将从 Mac 继承的设置。因此，若已设置阻止全部连接，即使配置只有 `state = "enabled"` 也会被拒绝。
+
+设置 `state = "disabled"` 时，应用会先关闭防火墙并确认已关闭，再进行其他更改。如果某项更改重新开启防火墙，还会再次将其关闭。即使设置了 `state = "disabled"`，只要应用时需要开启阻止全部连接，`block_all = true` 仍会被拒绝，因为在较旧的 macOS 上，这一设置会重新开启防火墙（已经开启阻止全部连接的 Mac 可通过检查）。旧版 macOS 还会在关闭防火墙时清除阻止全部连接的设置，因此 `block_all = true` 与 `state = "disabled"` 无法同时生效，应用时会报告这一情况。
+
+无论路径写法如何，都会识别 sshd，例如 `/usr/libexec/./sshd-keygen-wrapper` 或指向它的符号链接。如果防火墙按符号链接的目标列出某个应用（例如 Cellar 中的 Homebrew 可执行文件），也能匹配 `apps` 中的符号链接路径。应用路径不能包含 `..`。
+
+当 `apps` 也允许 `/usr/libexec/sshd-keygen-wrapper` 时，可以设置 `allow_signed = false`：
 
 ```toml
 [bootstrap.macos.firewall]

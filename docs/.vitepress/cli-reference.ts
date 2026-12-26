@@ -47,6 +47,10 @@ const guides: Record<string, [string, string]> = {
   en: ["Shell 设置", "/shell-setup.html"],
   shell: ["Shell 设置", "/shell-setup.html"],
   completion: ["Shell 补全", "/shell-setup.html#autocompletion"],
+  sbom: [
+    "软件物料清单",
+    "/security.html#software-bill-of-materials",
+  ],
   "shell-alias": ["Shell 别名", "/shell-aliases.html"],
   vars: ["配置变量", "/configuration/vars.html"],
   env: ["环境变量", "/environments/"],
@@ -163,6 +167,59 @@ const guides: Record<string, [string, string]> = {
   ls: ["开发工具", "/dev-tools/"],
   "ls-remote": ["版本请求", "/dev-tools/versions.html"],
   mcp: ["AI 助手（MCP）", "/mcp.html"],
+  nix: ["Nix 后端和 flake", "/dev-tools/backends/nix.html"],
+  "nix build": [
+    "运行独立的 flake 命令",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix dev": [
+    "运行独立的 flake 命令",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix eval": [
+    "运行独立的 flake 命令",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix lock": [
+    "锁定和更新 flake 输入",
+    "/dev-tools/backends/nix.html#flake-lock",
+  ],
+  "nix run": [
+    "运行独立的 flake 命令",
+    "/dev-tools/backends/nix.html#mise-nix-commands",
+  ],
+  "nix update": [
+    "锁定和更新 flake 输入",
+    "/dev-tools/backends/nix.html#flake-lock",
+  ],
+  "nix store": [
+    "存储管理",
+    "/dev-tools/backends/nix.html#store-management",
+  ],
+  "nix store forget-receipt": [
+    "修复损坏的对象和安装记录",
+    "/dev-tools/backends/nix.html#repair",
+  ],
+  "nix store gc": [
+    "移除工具并回收空间",
+    "/dev-tools/backends/nix.html#cleanup",
+  ],
+  "nix store repair": [
+    "修复损坏的对象和安装记录",
+    "/dev-tools/backends/nix.html#repair",
+  ],
+  "nix store setup": [
+    "可选的 /nix/store（无需重定位）",
+    "/dev-tools/backends/nix.html#system-store",
+  ],
+  "nix store status": [
+    "可选的 /nix/store（无需重定位）",
+    "/dev-tools/backends/nix.html#system-store",
+  ],
+  "nix store teardown": [
+    "可选的 /nix/store（无需重定位）",
+    "/dev-tools/backends/nix.html#system-store",
+  ],
   oci: ["OCI 镜像", "/dev-tools/mise-oci.html"],
   outdated: ["升级工具", "/dev-tools/#upgrade-tools"],
   packslip: ["签名者验证", "/dev-tools/packslip-verification.html"],
@@ -175,10 +232,7 @@ const guides: Record<string, [string, string]> = {
   run: ["运行任务", "/tasks/running-tasks.html"],
   search: ["注册表和显式后端", "/registry.html"],
   "self-update": ["更新 mise", "/installing-mise.html#updating"],
-  skills: [
-    "技能和其他 Packslip 资源",
-    "/dev-tools/packslip-resources.html",
-  ],
+  skills: ["代理技能", "/dev-tools/skills.html"],
   sponsors: ["支持 mise", "/about.html#supporting-mise"],
   ssh: ["GitHub 中继", "/bootstrap/github-relay.html"],
   sync: ["开发工具", "/dev-tools/"],
@@ -223,7 +277,7 @@ const guides: Record<string, [string, string]> = {
 const categories = [
   [
     "安装和检查工具",
-    "use install install-into installs uninstall unuse upgrade outdated lock latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip",
+    "use install install-into installs uninstall unuse upgrade outdated lock sbom latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip nix",
   ],
   [
     "Shell 和环境",

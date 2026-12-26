@@ -525,6 +525,9 @@ export const commands: { [key: string]: Command } = {
       set: {
         hide: false,
       },
+      unset: {
+        hide: false,
+      },
     },
   },
   current: {
@@ -607,6 +610,9 @@ export const commands: { [key: string]: Command } = {
         hide: false,
       },
       remove: {
+        hide: false,
+      },
+      upgrade: {
         hide: false,
       },
     },
@@ -846,6 +852,52 @@ export const commands: { [key: string]: Command } = {
   mcp: {
     hide: false,
   },
+  nix: {
+    hide: false,
+    subcommands: {
+      build: {
+        hide: false,
+      },
+      dev: {
+        hide: false,
+      },
+      eval: {
+        hide: false,
+      },
+      lock: {
+        hide: false,
+      },
+      run: {
+        hide: false,
+      },
+      store: {
+        hide: false,
+        subcommands: {
+          "forget-receipt": {
+            hide: false,
+          },
+          gc: {
+            hide: false,
+          },
+          repair: {
+            hide: false,
+          },
+          setup: {
+            hide: false,
+          },
+          status: {
+            hide: false,
+          },
+          teardown: {
+            hide: false,
+          },
+        },
+      },
+      update: {
+        hide: false,
+      },
+    },
+  },
   oci: {
     hide: false,
     subcommands: {
@@ -862,6 +914,26 @@ export const commands: { [key: string]: Command } = {
   },
   outdated: {
     hide: false,
+  },
+  packages: {
+    hide: false,
+    subcommands: {
+      add: {
+        hide: false,
+      },
+      ls: {
+        hide: false,
+      },
+      remove: {
+        hide: false,
+      },
+      upgrade: {
+        hide: false,
+      },
+      why: {
+        hide: false,
+      },
+    },
   },
   packslip: {
     hide: false,
@@ -913,6 +985,9 @@ export const commands: { [key: string]: Command } = {
     hide: false,
   },
   run: {
+    hide: false,
+  },
+  sbom: {
     hide: false,
   },
   search: {
@@ -981,6 +1056,9 @@ export const commands: { [key: string]: Command } = {
       ls: {
         hide: false,
       },
+      remove: {
+        hide: false,
+      },
       sync: {
         hide: false,
       },
@@ -993,6 +1071,9 @@ export const commands: { [key: string]: Command } = {
     hide: false,
   },
   ssh: {
+    hide: false,
+  },
+  status: {
     hide: false,
   },
   sync: {
@@ -1034,6 +1115,9 @@ export const commands: { [key: string]: Command } = {
         hide: false,
       },
       ls: {
+        hide: false,
+      },
+      plan: {
         hide: false,
       },
       rm: {

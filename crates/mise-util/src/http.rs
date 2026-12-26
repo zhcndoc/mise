@@ -30,6 +30,7 @@ use crate::{env, file};
 use mise_settings::Settings;
 
 mod cas;
+pub mod decode_limit;
 
 pub static HTTP: Lazy<Client> = Lazy::new(|| {
     Client::new_shared(
@@ -635,6 +636,15 @@ pub fn release_invocation_downloads() {
     if let Some(scratch) = scratch {
         scratch.remove();
     }
+    let claimed: Vec<InvocationScratch> = CLAIMED_SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain()
+        .filter_map(|(_, scratch)| scratch)
+        .collect();
+    for scratch in claimed {
+        scratch.remove();
+    }
 }
 
 /// This process's folder under `invocation-downloads`, with the lock that marks it in use.
@@ -720,6 +730,23 @@ impl InvocationScratch {
 
 static INVOCATION_SCRATCH: Mutex<Option<InvocationScratch>> = Mutex::new(None);
 
+/// This process's folders under roots other than `invocation-downloads`, by root.
+static CLAIMED_SCRATCH: Lazy<Mutex<HashMap<PathBuf, Option<InvocationScratch>>>> =
+    Lazy::new(Default::default);
+
+/// This process's folder under `root`, claimed as the download staging folder is: held
+/// through a lock for as long as the process runs, deleted when it exits
+/// ([`release_invocation_downloads`]), and deleted by a later claim under `root` once its
+/// process is gone, however it ended. Nothing else should delete it, so `root` belongs
+/// outside cache pruning: its folders are in use for as long as their lock is held, which
+/// no file time shows.
+pub fn claimed_scratch(root: &Path) -> Result<PathBuf> {
+    let mut slots = CLAIMED_SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    scratch_in(slots.entry(root.to_path_buf()).or_default(), root)
+}
+
 /// Held while a process claims a staging folder or sweeps abandoned ones. It is not a
 /// folder and has no `.lock` extension, so sweeps pass over it.
 const CLAIMS_LOCK: &str = ".claims";
@@ -733,10 +760,18 @@ const UNLOCKED_SCRATCH_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// also deletes what dead processes left, so the sweep costs nothing for commands that
 /// download nothing.
 fn invocation_scratch() -> Result<PathBuf> {
+    scratch_in(
+        &mut INVOCATION_SCRATCH.lock().unwrap(),
+        &invocation_downloads_root(),
+    )
+}
+
+/// `MISE_CACHE_DIR/invocation-downloads`, where processes claim their download staging.
+/// Like any root of [`claimed_scratch`], it belongs outside cache pruning.
+pub fn invocation_downloads_root() -> PathBuf {
     // Not TEMP: a download under a deep TEMP passes MAX_PATH on Windows,
     // and a lockfile must not depend on where TEMP points.
-    let root = crate::dirs::CACHE.join("invocation-downloads");
-    scratch_in(&mut INVOCATION_SCRATCH.lock().unwrap(), &root)
+    crate::dirs::CACHE.join("invocation-downloads")
 }
 
 /// The staging folder `slot` holds under `root`, claimed again if something removed it.
@@ -1154,17 +1189,49 @@ fn has_unusable_entity_tag(headers: &HeaderMap) -> bool {
         .is_some_and(|value| !value.starts_with("W/") && !is_entity_tag(value))
 }
 
+/// An HTTP date (`Last-Modified`, `Date`), parsed as RFC 2822, which the
+/// IMF-fixdate HTTP sends is.
+///
+/// `None` for a leap second (`23:59:60`): jiff reads it as `23:59:59`, which
+/// would make it equal to the second before it, so it is treated as a date that
+/// cannot be ordered rather than as one that can be ordered wrongly.
+pub fn parse_http_date(raw: &str) -> Option<jiff::Timestamp> {
+    let raw = raw.trim();
+    // jiff also takes whitespace around the colons (`23:59 :60`), so look at
+    // the date with it removed. A minute of 60 is rejected by jiff anyway.
+    // jiff accepts an RFC 2822 comment such as `(note:60)` only at the end, so
+    // the time field always comes before the first `(`. Looking only at that
+    // part also sidesteps escaped parentheses inside the comment.
+    let time_part = raw.split('(').next().unwrap_or_default();
+    let compact: String = time_part
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let leap_second = compact.match_indices(":60").any(|(i, _)| {
+        !compact[i + 3..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    });
+    if leap_second {
+        return None;
+    }
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(raw)
+        .ok()
+}
+
 fn is_strong_last_modified(value: &str, response_date: &str) -> bool {
-    let Ok(last_modified) = chrono::DateTime::parse_from_rfc2822(value) else {
+    let Some(last_modified) = parse_http_date(value) else {
         return false;
     };
-    let Ok(response_date) = chrono::DateTime::parse_from_rfc2822(response_date) else {
+    let Some(response_date) = parse_http_date(response_date) else {
         return false;
     };
     // A date still ahead of this clock, sent in `If-Modified-Since`, gets a 304
     // for every file the server publishes until then.
-    last_modified <= chrono::Utc::now()
-        && response_date.signed_duration_since(last_modified) >= chrono::Duration::seconds(60)
+    last_modified <= jiff::Timestamp::now()
+        && response_date.duration_since(last_modified) >= jiff::SignedDuration::from_secs(60)
 }
 
 fn parse_content_range(value: &str) -> Option<ParsedContentRange> {
@@ -1388,8 +1455,11 @@ impl Client {
             .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
     }
 
-    /// [`Client::reqwest`] with every `Content-Encoding` decoder off.
-    fn undecoded(&self) -> Result<&reqwest::Client> {
+    /// [`Client::reqwest`] with every `Content-Encoding` decoder off: a body
+    /// is the bytes the server sent. For a request that asks for `identity`,
+    /// and for a caller that bounds what a response decompresses to by what
+    /// was received (see [`decode_limit`]).
+    pub fn undecoded(&self) -> Result<&reqwest::Client> {
         // What kept that one from being built would keep this one from it too.
         self.reqwest()?;
         self.undecoded
@@ -4107,6 +4177,30 @@ pub fn clear_cross_host_credentials(headers: &mut HeaderMap, original_url: &Url,
 /// added where netrc applies ([`replacement_netrc_credentials`]). For
 /// [`Client`] and for a library that drives a client of its own.
 pub fn with_netrc_fallback(headers: HeaderMap, original_url: &Url, url: &Url) -> Result<HeaderMap> {
+    // Another port of the same host is another server, which takes no netrc login (netrc names
+    // a host). An `http.credentials` entry can name the port, though, and one the operator
+    // wrote for this destination is the credential for it, as for a rewrite to another host.
+    if url.host() == original_url.host() && !same_server(original_url, url) {
+        // Only an entry that names this port: a bare-host entry was written for the server
+        // the request was meant for.
+        let configured = if !netrc_can_apply(&headers, original_url, url)
+            || crate::untrusted_hosts::netrc_denied(url)
+        {
+            HeaderMap::new()
+        } else {
+            let mut configured = HeaderMap::new();
+            if let Some(value) = crate::http_credentials::port_authorization(url) {
+                configured.insert(AUTHORIZATION, value);
+            }
+            configured
+        };
+        let headers = apply_netrc_credentials(headers, original_url, url, configured);
+        // It is still the host the request was for, so a rewrite from HTTPS to HTTP sends
+        // nothing in the clear, as for the same server. Another host is the way to reach a
+        // plain HTTP mirror (#7164).
+        ensure_secure_replacement_credentials(original_url, url, &headers)?;
+        return Ok(headers);
+    }
     // In safe mode a project tool gets netrc credentials only on a host that
     // an operator's replacement rule sent the request to.
     let netrc = || {
@@ -4136,6 +4230,12 @@ fn replacement_netrc_credentials(
     url: &Url,
     netrc: impl FnOnce() -> HeaderMap,
 ) -> Result<HeaderMap> {
+    // The lookup can run a credential command, so it is skipped when its result could not be
+    // applied anyway (an `Authorization` that stays, or a login in the URL).
+    let can_apply = netrc_can_apply(&final_headers, original_url, url);
+    let netrc = || {
+        if can_apply { netrc() } else { HeaderMap::new() }
+    };
     if url.host() != original_url.host() {
         return Ok(apply_netrc_credentials(
             final_headers,
@@ -4150,6 +4250,16 @@ fn replacement_netrc_credentials(
     let final_headers = apply_netrc_credentials(final_headers, original_url, url, netrc());
     ensure_secure_replacement_credentials(original_url, url, &final_headers)?;
     Ok(final_headers)
+}
+
+/// Whether [`apply_netrc_credentials`] could take a netrc credential for this request, which
+/// is when looking one up is worth doing.
+fn netrc_can_apply(final_headers: &HeaderMap, original_url: &Url, url: &Url) -> bool {
+    url.password().is_none()
+        && netrc_should_apply(
+            url.host() != original_url.host(),
+            final_headers.contains_key(AUTHORIZATION),
+        )
 }
 
 /// Merge `netrc` credentials into `final_headers`, honoring the fallback
@@ -4243,6 +4353,28 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
     apply_url_replacements(&mut mirror);
     if mirror.host() != named.host() && request.origin() == mirror.origin() {
         replacement_netrc_headers(request)
+    } else if mirror.host() == named.host()
+        && request.origin() == mirror.origin()
+        && !same_server(named, request)
+    {
+        // A rewrite to another port or scheme of the same host reaches another server, which
+        // takes no netrc login and only an `http.credentials` entry that names its port, and
+        // nothing in the clear for a request that was for HTTPS, as in the shared client.
+        let mut headers = HeaderMap::new();
+        if !(named.scheme() == "https" && request.scheme() == "http")
+            && request.password().is_none()
+            && !crate::untrusted_hosts::netrc_denied(request)
+            && let Some(value) = crate::http_credentials::port_authorization(request)
+        {
+            headers.insert(AUTHORIZATION, value);
+        }
+        headers
+    } else if mirror.scheme() == "https" && request.scheme() == "http" {
+        // A redirect from an HTTPS download to HTTP (the URL after the operator's replacements,
+        // which is the one the first request goes to): the server chose that, so no credential
+        // follows it, as the shared client refuses to send one there. Only an operator's own
+        // replacement (above) may move a request to a plain HTTP mirror.
+        HeaderMap::new()
     } else {
         netrc_headers(request)
     }
@@ -4250,6 +4382,12 @@ pub fn rewritten_request_netrc_headers(request: &Url, named: &Url) -> HeaderMap 
 
 fn netrc_credential_headers(url: &Url) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    // A host's `http.credentials` entry is the user's explicit choice for it,
+    // so it comes before whatever the netrc file holds for the same host.
+    if let Some(value) = crate::http_credentials::authorization(url) {
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+        return headers;
+    }
     if let Some(host) = url.host_str()
         && let Some((login, password)) = netrc::get_credentials(host, url.port_or_known_default())
         && let Some(value) = netrc_authorization(url, &login, &password)
@@ -4262,7 +4400,7 @@ fn netrc_credential_headers(url: &Url) -> HeaderMap {
 /// The Basic Authorization header for a netrc entry. A URL that names a user
 /// takes the entry only when its login is that user, as curl does; otherwise
 /// the URL's user would be sent with another user's password.
-fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderValue> {
+pub(crate) fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderValue> {
     // A URL with a user and a password carries the login written for this
     // request, as on the default download path: netrc does not replace it.
     if url.password().is_some() {
@@ -4276,7 +4414,10 @@ fn netrc_authorization(url: &Url, login: &str, password: &str) -> Option<HeaderV
         return None;
     }
     let credentials = BASE64_STANDARD.encode(format!("{login}:{password}"));
-    HeaderValue::from_str(&format!("Basic {credentials}")).ok()
+    let mut value = HeaderValue::from_str(&format!("Basic {credentials}")).ok()?;
+    // Debug output of the request must not show a login that base64 only encodes.
+    value.set_sensitive(true);
+    Some(value)
 }
 
 /// Resolve the `rel="next"` target of a `Link` header against the URL it came from.
@@ -4686,11 +4827,13 @@ fn display_github_rate_limit(resp: &Response) {
                 .get("x-ratelimit-reset")
                 .and_then(|h| h.to_str().ok())
                 .and_then(|s| s.parse::<i64>().ok())
-                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .and_then(|ts| jiff::Timestamp::from_second(ts).ok())
             {
                 warn!(
                     "GitHub rate limit exceeded. Resets at {}",
-                    reset_time.with_timezone(&chrono::Local)
+                    reset_time
+                        .to_zoned_datetime(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M:%S %:z")
                 );
             }
             return;

@@ -153,6 +153,8 @@ export https_proxy=http://proxy.example.com:8080
 mise install
 ```
 
+Nix flake 在求值或本地构建时下载源文件（例如 `fetchTarball` URL）也会使用相同的代理，包括 macOS 和 Windows 的系统代理设置。由于这些 URL 由 flake 选择，mise 只会直接连接公开地址，并拒绝指定私有 IP 地址或代理自身的 URL。使用代理时，由代理解析名称并决定请求的去向。无论哪种方式，mise 都会根据 flake 固定的哈希值验证每次下载。
+
 若要通过内部镜像下载，请使用 [URL 替换](/url-replacements.html)。mise 运行的包管理器和插件（例如 npm、pip、cargo 及 asdf 插件）会读取各自的代理和证书设置。
 
 ### mise 如何处理 TLS 证书？{#tls-certificates}
@@ -187,11 +189,15 @@ npm 后端除了系统证书库，也始终信任同一份内置根证书。mise
 
 <a id="how-compatible-is-mise-with-asdf"></a>
 
+<a id="how-compatible-is-mise-with-asdf"></a>
+
 mise 会读取 `.tool-versions` 文件，因此你可以先在一个项目中试用，再更改 shell 设置，团队成员也可以继续使用 asdf。[从 asdf 迁移](/dev-tools/comparison-to-asdf.html)介绍了迁移步骤、命令对照，以及如何与 asdf 用户共用 `.tool-versions`。需要先了解一个区别：`mise set` 用于设置环境变量，`mise use` 用于选择工具版本。
 
 ## 范围和相关工具
 
 ### mise 能安装系统软件包或脱离 mise 使用的工具吗？ {#mise-is-for-dev-tools-not-applications-or-system-packages}
+
+<a id="how-do-i-install-tools-other-users-can-run-without-mise"></a>
 
 <a id="how-do-i-install-tools-other-users-can-run-without-mise"></a>
 

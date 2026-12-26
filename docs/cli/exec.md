@@ -53,25 +53,44 @@ such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
 
   Blocks TCP connections to other ports and creation of other IP sockets.
   Repeat to allow multiple ports. Conflicts with --deny-net and --deny-all.
+- **`--allow-read <PATH>`** — Allow reads from PATH (implies --deny-read for everything else)
+- **`--allow-write <PATH>`** — Allow writes to PATH (implies --deny-write for everything else)
 - **`--allow-unix <PATH>`** — 允许连接 PATH 指定的 Unix socket；PATH 为目录时，允许连接其下所有 socket（其他 socket 会由隐含的 `--deny-unix` 禁止）
 
   沙箱内创建的抽象 socket 仍可访问。仅支持 Linux 7.1 或更高版本。
-- **`--allow-read <PATH>`** — Allow reads from PATH (implies --deny-read for everything else)
-- **`--allow-write <PATH>`** — Allow writes to PATH (implies --deny-write for everything else)
 - **`--deny-all`** — Block reads, writes, network, and env vars
 - **`--deny-env`** — Block env var inheritance except PATH, HOME, USER, SHELL, TERM, COLORTERM, LANG
 
   On Windows it also keeps the variables programs need to start, such as
   SystemRoot and TEMP.
 - **`--deny-net`** — Block all network access
-- **`--deny-unix`** — 禁止连接沙箱外的 Unix socket（仅支持 Linux 7.1 或更高版本）
 - **`--deny-read`** — Block filesystem reads (system libs and tool dirs still accessible)
 - **`--deny-write`** — Block filesystem writes except temporary and device paths (/tmp, /dev)
+- **`--deny-unix`** — 禁止连接沙箱外的 Unix socket（仅支持 Linux 7.1 或更高版本）
 - **`--fresh-env`** — Bypass the environment cache and recompute the environment
 - **`--no-deps`** — Skip automatic dependency preparation
 - **`--raw`** — Connect install commands directly to the terminal; implies --jobs=1
 - **`--secrets <SECRET>`** — [experimental] Give the command these secrets (comma-separated); by default it gets none
 - **`--secrets-all`** — [experimental] Give the command every secret the project can inject, except file secrets
+- **`--flake[=FLAKE]`** — [experimental] Add a local flake's development shell to the environment
+
+  FLAKE is a local directory with an optional #name, as for `mise nix
+  dev`. Without a value, the nearest flake's default shell. Its
+  stdenv setup runs once in a sandbox, and what it exports becomes the
+  top layer of the environment: its variables win over every tool,
+  [env] and task variable, and its PATH entries come first. The shell
+  hook does not run unless `mise x` is given --hook.
+- **`--no-flake`** — Run without a flake development shell
+- **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
+
+  Only `mise x` runs the hook. For tasks, use
+  `mise x --flake --hook -- mise run TASK`, which runs them
+  inside the shell, below the project's tools and [env]. The hook is
+  project code. It runs with your permissions, files and network, in
+  bash, and what it exports reaches the command. Trusting the project
+  is enough to run it, also after it changes, and `mise x` trusts the
+  project's mise config by itself. In paranoid mode's config category
+  mise asks you to approve its exact text first.
 - **`-h --help`** — Print help
 
 ## 示例

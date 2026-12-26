@@ -11,6 +11,8 @@ use aqua_registry::encode_package_rkyv;
 use aqua_registry::types::{AquaPackage, AquaPackageType, RegistryPackageRow, RegistryYaml};
 use eyre::{Result, eyre};
 
+#[path = "build/agent_docs/mod.rs"]
+mod agent_docs;
 #[path = "build/registry_url.rs"]
 mod registry_url;
 
@@ -20,15 +22,146 @@ fn main() -> Result<()> {
         macos: { target_os = "macos" },
         linux: { target_os = "linux" },
         vfox: { any(feature = "vfox", target_os = "windows") },
+        // The Nix backend (mise-pkg's store, builder and evaluator). It only
+        // runs on Linux and macOS, and builds can drop it with
+        // `--no-default-features` to save compile time and memory.
+        // Store safety checks (mounts, ownership, locks) that need no mise-pkg
+        // crates, so a build without `nix` still refuses to delete a store.
+        nix_platform: { any(target_os = "linux", target_os = "macos") },
+        nix_store: { all(feature = "nix", any(target_os = "linux", target_os = "macos")) },
     }
     built::write_built_file()?;
     link_without_pie();
+    embed_utf8_manifest();
     build_enclave_helper()?;
+
+    pack_builtin_skill()?;
 
     let aqua_registry = load_aqua_registry()?;
     codegen_registry(&aqua_registry.packages);
     codegen_aqua_standard_registry(&aqua_registry)?;
+    codegen_archive_list_hosts()?;
     Ok(())
+}
+
+/// The download hosts of the vendored aqua registry, which `mise lock` may ask
+/// mise-versions to list artifacts from (see `src/versions_host.rs`).
+fn codegen_archive_list_hosts() -> Result<()> {
+    let registry = fs::read_to_string("vendor/aqua-registry/registry.yml")?;
+    let hosts = mise_archive_list::registry_hosts(&registry);
+    if hosts.len() < 20 {
+        return Err(eyre!(
+            "vendor/aqua-registry/registry.yml names only {} download hosts",
+            hosts.len()
+        ));
+    }
+    let out = Path::new(&env::var("OUT_DIR")?).join("archive_list_hosts.rs");
+    fs::write(out, format!("&{hosts:?}"))?;
+    Ok(())
+}
+
+/// Packs mise's own skill for `src/skills/builtin.rs`: the files of
+/// `skills/mise/`, and under `docs/` every page of the documentation as
+/// Markdown (see `build/agent_docs/mod.rs`). The skill is in the binary so
+/// that what an agent reads describes the mise that is running.
+///
+/// The archive is each file's path and contents, both after their length as
+/// four little-endian bytes, compressed with gzip. `MISE_BUILTIN_SKILL_HASH`
+/// changes when any file does, which is how mise knows that a copy it wrote
+/// earlier is out of date.
+fn pack_builtin_skill() -> Result<()> {
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
+    let skill = root.join("skills/mise");
+    println!("cargo:rerun-if-changed=build/agent_docs");
+    println!("cargo:rerun-if-changed=skills/mise");
+    println!("cargo:rerun-if-changed=settings.toml");
+    println!("cargo:rerun-if-changed=docs/public");
+
+    let mut files: Vec<(String, String)> = vec![];
+    let mut dirs = vec![skill.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let name = path
+                    .strip_prefix(&skill)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((name, fs::read_to_string(&path)?.replace("\r\n", "\n")));
+            }
+        }
+    }
+    files.sort();
+
+    let pages = agent_docs::render(&root, false)
+        .map_err(|err| eyre!("docs for mise's own skill: {err}"))?;
+    // Not an error: the task that writes the index again builds mise first.
+    if let Some(stale) = agent_docs::stale_index(&pages) {
+        println!("cargo:warning={stale}");
+    }
+    // Watch each page, by the file or directory it is in below docs/. Watching
+    // docs/ itself would rebuild mise after every build of the site, which
+    // writes below docs/.vitepress. A new file or directory directly below
+    // docs/ is not among these, and the index stands in for it: it lists a
+    // page of every one of them (a test in crates/mise-agent-docs holds it to
+    // that), so adding one changes docs/public/llms.txt, which is watched.
+    let watched: std::collections::BTreeSet<&str> = pages
+        .iter()
+        .filter_map(|page| page.path.split('/').next())
+        .collect();
+    for name in watched {
+        if root.join("docs").join(name).exists() {
+            println!("cargo:rerun-if-changed=docs/{name}");
+        }
+    }
+    files.extend(
+        pages
+            .into_iter()
+            .map(|page| (format!("docs/{}", page.path), page.text)),
+    );
+
+    let mut archive = vec![];
+    for (path, text) in &files {
+        for bytes in [path.as_bytes(), text.as_bytes()] {
+            archive.extend(u32::try_from(bytes.len())?.to_le_bytes());
+            archive.extend(bytes);
+        }
+    }
+    // FNV-1a
+    let hash = archive
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    println!("cargo:rustc-env=MISE_BUILTIN_SKILL_HASH={hash:016x}");
+
+    let out = PathBuf::from(env::var("OUT_DIR")?).join("builtin_skill.gz");
+    let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
+    std::io::Write::write_all(&mut gz, &archive)?;
+    fs::write(out, gz.finish()?)?;
+    Ok(())
+}
+
+/// Make the ANSI code page of the Windows `mise.exe` UTF-8. Lua's `io.open`, `os.rename` and
+/// `require` call the ANSI file APIs, so under a non-UTF-8 code page a vfox plugin cannot open a
+/// path with non-ASCII characters, such as a data directory below `C:\\Users\\Ömer`. The linker
+/// merges this with the manifest rustc already embeds.
+fn embed_utf8_manifest() {
+    let manifest = "build/utf8.manifest";
+    println!("cargo:rerun-if-changed={manifest}");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && let Ok(root) = env::var("CARGO_MANIFEST_DIR")
+    {
+        let path = Path::new(&root).join(manifest);
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            path.display()
+        );
+    }
 }
 
 /// Release builds for Linux GNU set `MISE_NO_PIE=1` (see scripts/build-tarball.sh)
@@ -223,6 +356,102 @@ fn load_registry_tools() -> toml::map::Map<String, toml::Value> {
     tools
 }
 
+/// The `completions` of a registry entry as `RegistryCompletion` literals: for each command,
+/// the command line that prints its completion script and the shells it prints one for.
+/// The rules are those `parse_registry_completions` in `src/registry.rs` applies to a floating
+/// registry.
+fn registry_completions(short: &str, value: Option<&toml::Value>) -> Vec<String> {
+    const SHELLS: [&str; 4] = ["bash", "zsh", "fish", "powershell"];
+    let Some(value) = value else {
+        return vec![];
+    };
+    let table = value
+        .as_table()
+        .unwrap_or_else(|| panic!("[{short}] 'completions' must be a table keyed by command"));
+    table
+        .iter()
+        .map(|(command, value)| {
+            let is_command_name = command
+                .bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && command
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-.+".contains(&c));
+            assert!(
+                is_command_name,
+                "[{short}] completions.{command}: not the name of a command"
+            );
+            let (run, shells) = match value {
+                toml::Value::String(run) => (run.as_str(), vec![]),
+                toml::Value::Table(options) => {
+                    for key in options.keys() {
+                        assert!(
+                            key == "run" || key == "shells",
+                            "[{short}] completions.{command}: unknown key {key:?}"
+                        );
+                    }
+                    let run = options
+                        .get("run")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or_else(|| {
+                            panic!("[{short}] completions.{command}.run must be a string")
+                        });
+                    let shells = match options.get("shells") {
+                        None => vec![],
+                        Some(shells) => shells
+                            .as_array()
+                            .unwrap_or_else(|| {
+                                panic!("[{short}] completions.{command}.shells must be an array")
+                            })
+                            .iter()
+                            .map(|shell| {
+                                shell
+                                    .as_str()
+                                    .filter(|shell| SHELLS.contains(shell))
+                                    .unwrap_or_else(|| {
+                                        panic!(
+                                            "[{short}] completions.{command}.shells must list bash, zsh, fish or powershell"
+                                        )
+                                    })
+                            })
+                            .collect(),
+                    };
+                    assert!(
+                        options.get("shells").is_none() || !shells.is_empty(),
+                        "[{short}] completions.{command}.shells must not be empty"
+                    );
+                    assert!(
+                        shells
+                            .iter()
+                            .enumerate()
+                            .all(|(i, shell)| !shells[..i].contains(shell)),
+                        "[{short}] completions.{command}.shells must not list a shell twice"
+                    );
+                    (run, shells)
+                }
+                _ => panic!(
+                    "[{short}] completions.{command} must be a command or a table with 'run'"
+                ),
+            };
+            assert!(
+                !run.trim().is_empty(),
+                "[{short}] completions.{command}: the command must not be blank"
+            );
+            format!(
+                "RegistryCompletion{{ command: {}, run: {}, shells: &[{}] }}",
+                raw_string_literal(command),
+                raw_string_literal(run),
+                shells
+                    .iter()
+                    .map(|shell| format!("\"{shell}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect()
+}
+
 fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
     let out_dir = env::var_os("OUT_DIR").unwrap();
     let dest_path = Path::new(&out_dir).join("registry.rs");
@@ -240,6 +469,23 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
                 panic!("[{short}] 'version_order' must be explicitly set to 'source' or 'semver'")
             }
         };
+        let version_aliases = info
+            .get("version_aliases")
+            .map(|version_aliases| {
+                version_aliases
+                    .as_table()
+                    .unwrap()
+                    .iter()
+                    .map(|(from, to)| {
+                        format!(
+                            "({}, {})",
+                            raw_string_literal(from),
+                            raw_string_literal(to.as_str().unwrap())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let aliases = info
             .get("aliases")
             .cloned()
@@ -577,9 +823,12 @@ fn codegen_registry(aqua_packages: &[RegistryPackageRow]) {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let completions = registry_completions(short, info.get("completions"));
         let rt = format!(
-            r#"RegistryTool{{short: "{short}", description: {description}, url: {url}, deprecated: {deprecated}, version_order: {version_order}, backends: &[{backends}], bins: &[{bins}], aliases: &[{aliases}], test: &{test}, os: &[{os}], idiomatic_files: &[{idiomatic_files}], detect: &[{detect}], overrides: &[{overrides}]}}"#,
+            r#"RegistryTool{{short: "{short}", description: {description}, url: {url}, deprecated: {deprecated}, version_order: {version_order}, version_aliases: &[{version_aliases}], backends: &[{backends}], bins: &[{bins}], completions: &[{completions}], aliases: &[{aliases}], test: &{test}, os: &[{os}], idiomatic_files: &[{idiomatic_files}], detect: &[{detect}], overrides: &[{overrides}]}}"#,
+            completions = completions.join(", "),
             version_order = version_order,
+            version_aliases = version_aliases.join(", "),
             description = description
                 .map(|d| format!("Some({})", raw_string_literal(&d)))
                 .unwrap_or("None".to_string()),

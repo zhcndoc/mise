@@ -13,14 +13,15 @@ Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
 at the directory of the tool version that is active here, at the fetched
-copy of a skill `[skills]` declares, or at the directory of its `path:`
-source. DIR defaults to each directory of the `skills.dirs` setting, or to
-the `skills.dir` setting, under the project root: the directory of the
-nearest mise config. With both unset, that is `.agents/skills` if it
-exists, then `.claude/skills` if it exists. When neither exists, mise
-creates `.agents/skills` and a `.claude/skills` symlink to it. Run it again
-after `mise use` changes a version and the links follow, or set
-`skills.auto_sync` to have mise do that after every install and `mise use`.
+copy of a skill `[skills]` declares, or at the directory its `path:` or
+`node_modules:` source leads to. DIR defaults to each directory of the
+`skills.dirs` setting, or to the `skills.dir` setting, under the project
+root: the directory of the nearest mise config. With both unset, that is
+`.agents/skills` if it exists, then `.claude/skills` if it exists. When
+neither exists, mise creates `.agents/skills` and a `.claude/skills` symlink
+to it. Run it again after `mise use` changes a version and the links follow,
+or set `skills.auto_sync` to have mise do that after every install and
+`mise use`.
 
 mise replaces only the links it made, which it records in
 `.mise-skills.json` beside them, and removes them only with --prune or the
@@ -28,12 +29,23 @@ mise replaces only the links it made, which it records in
 A real directory or a link of your own at a skill's name is left alone and
 reported.
 
+A `[skills]` entry with `dirs` is linked only into those directories, and
+--prune removes the links mise made for it in the others that sync links
+into. --dir takes every skill.
+
+An agent that loads no skills reads `AGENTS.md` instead. --agents-md adds
+one line there that tells it the project uses mise and to run `mise status`
+first.
+
 ## Flags
 - **`--dir <DIR>`** — The directory to link skills into
 - **`-g --global`** — Link into the skill directories under your home directory instead of the project's
 
-  Those are `skills.global_dirs`, or else what a project would use.
+  Those are `skills.global_dirs`, or else what a project would use. They take the skills of the tools the global config selects and mise's own skill, `mise`.
 - **`--prune`** — Remove links mise made for skills that are no longer active
+- **`--agents-md`** — Also add a line about mise to the project's AGENTS.md
+
+  For agents that read `AGENTS.md` and load no skills. The line says the project uses mise for its tools, environment variables and tasks, and to run `mise status` before adding a version manager, an `.envrc`, or a Makefile target. It goes at the end of `AGENTS.md` in the project root, of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when neither does. A file that already mentions `mise status` is left alone, and nothing else in the file changes. A `CLAUDE.md` that links to `AGENTS.md` is written through, so the line appears once. Any other link, or a file with other hard links, is refused, and mise prints the line to add by hand.
 - **`-h --help`** — Print help
 
 ## 示例
@@ -50,10 +62,22 @@ Link into .agents/skills and remove links for skills that are no longer active
 mise skills sync --dir .agents/skills --prune
 ```
 
+Link the skills of global tools and mise's own skill under your home directory
+
+```
+mise skills sync --global
+```
+
+Also add a line pointing agents at `mise status` to the project's AGENTS.md
+
+```
+mise skills sync --agents-md
+```
+
 <!-- 生成的参考导航 -->
 
 ## 相关文档
 
-- [Skills 和其他 Packslip 资源](/dev-tools/packslip-resources.html)。
+- [Agent skills](/dev-tools/skills.html).
 - [`mise skills [SUBCOMMAND]`](/cli/skills.html)。
 - [全局标志和参数语法](/cli/#global-flags)。

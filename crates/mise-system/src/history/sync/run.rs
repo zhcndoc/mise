@@ -60,6 +60,19 @@ pub struct Resolution {
     pub local_mode: Option<u32>,
     pub remote_mode: Option<u32>,
     pub live_mode: Option<u32>,
+    /// With `take_remote`: a machine with no history of its own keeps its
+    /// live file. The repository's history is adopted as if its version
+    /// were taken, but the file is not written; it is saved on top of the
+    /// adopted history instead, so the next sync shares it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_live: bool,
+}
+
+impl Resolution {
+    /// Whether the repository's version is written to the live file.
+    pub fn writes_remote(&self) -> bool {
+        self.take_remote && !self.keep_live
+    }
 }
 
 /// Derived from the repository after every sync; rebuilt when it
@@ -848,7 +861,8 @@ fn prepare(
                 .map(|(path, object)| (path.clone(), object.clone()))
                 .collect(),
         };
-        let mut plans = reconcile::reconcile(repo, shared, &selected, &sync_state, unsaved)?;
+        let mut plans =
+            reconcile::reconcile(repo, shared, &selected, &sync_state, unsaved, &set.manifest)?;
         // Old acknowledgements are not authority to delete a path this
         // machine no longer declares or selects.
         plans.retain(|plan| {
@@ -857,10 +871,21 @@ fn prepare(
         });
         plans.retain(|plan| !uncaptured_deletion(&roots, set, &uncaptured, plan));
         for (path, object) in shared {
+            let local_mode = roots.locate(path).path().map_or_else(
+                || Ok(local_manifest.file_permissions(path, Some(object))),
+                |local| {
+                    super::apply::saved_permissions(
+                        repo,
+                        heads.local.as_deref(),
+                        path,
+                        Some(object),
+                        local,
+                    )
+                },
+            )?;
             if reconcile::is_gitlink(Some(object))
                 || !eligible(&roots, set, &exclude, path)
-                || local_manifest.file_permissions(path, Some(object))
-                    == set.manifest.file_permissions(path, Some(object))
+                || local_mode == set.manifest.file_permissions(path, Some(object))
             {
                 continue;
             }
@@ -892,11 +917,32 @@ fn prepare(
     // configuration itself is unchanged or deliberately not tracked.
     if plans.iter().any(|plan| plan.apply.is_some()) {
         let validation = (|| -> Result<()> {
-            let prospective = super::preflight::prospective(repo, state_dir, tracked, &plans)?;
+            let prospective = super::preflight::prospective(
+                repo,
+                state_dir,
+                tracked,
+                &as_written(status, &plans),
+            )?;
+            // **A machine that keeps its own configuration over an adoption
+            // still takes the repository's files.** It has no history yet,
+            // so the declarations read from that configuration are all a
+            // prospective set holds: a new machine's configuration, which
+            // usually declares no dotfiles, would select none of them. Plan
+            // with the repository's enrollment instead; the incoming
+            // configuration bodies above are still validated, and the
+            // sources the configuration as written requires are still
+            // checked below.
+            let prospective = if keeps_configuration(status) {
+                let mut selected = tracked.clone();
+                selected.required_sources = prospective.required_sources;
+                selected
+            } else {
+                prospective
+            };
             plans = reconcile_set(&prospective)?;
             apply_resolutions(repo, status, shared, upstream, &mut plans)?;
             reconcile::skip_pointer_applications(&mut plans, shared);
-            super::preflight::sources(repo, &prospective, &plans)
+            super::preflight::sources(repo, &prospective, &as_written(status, &plans))
         })();
         if let Err(error) = validation {
             status.validation_error = Some(format!("{error:#}"));
@@ -928,7 +974,8 @@ fn holds_incoming(
     let (Some(path), Some(incoming)) = (located.path(), upstream.files.get(branch_path)) else {
         return false;
     };
-    super::apply::live_object(repo, path).is_ok_and(|live| live.as_ref() == Some(incoming))
+    super::apply::live_object(repo, path)
+        .is_ok_and(|live| super::apply::same_object(&live, &Some(incoming.clone())))
 }
 
 fn repository_conflict(status: &mut SyncStatus, error: &eyre::Report) {
@@ -943,6 +990,34 @@ fn repository_conflict(status: &mut SyncStatus, error: &eyre::Report) {
     }];
 }
 
+/// The plans as they change this machine's files: a file kept over an
+/// adoption stays as it is, so the repository's version it records is
+/// never written here and is not validated as incoming.
+fn as_written(status: &SyncStatus, plans: &[PathPlan]) -> Vec<PathPlan> {
+    plans
+        .iter()
+        .cloned()
+        .map(|mut plan| {
+            if status
+                .resolutions
+                .get(&plan.branch_path)
+                .is_some_and(|choice| choice.keep_live)
+            {
+                plan.apply = None;
+            }
+            plan
+        })
+        .collect()
+}
+
+/// Whether a fresh adoption keeps a configuration file as it is here.
+fn keeps_configuration(status: &SyncStatus) -> bool {
+    status
+        .resolutions
+        .iter()
+        .any(|(path, choice)| choice.keep_live && is_configuration(path))
+}
+
 fn apply_resolutions(
     repo: &crate::history::shadow::HistoryRepo,
     status: &mut SyncStatus,
@@ -952,12 +1027,6 @@ fn apply_resolutions(
 ) -> Result<()> {
     let roots = Roots::current();
     let local_head = repo.ref_oid(crate::history::shadow::HistoryRepo::HISTORY_REF)?;
-    let saved_manifest = local_head
-        .as_deref()
-        .map(|head| crate::history::manifest::Manifest::read(repo, head))
-        .transpose()?
-        .flatten()
-        .unwrap_or_default();
     let remote_manifest = upstream
         .commit
         .as_deref()
@@ -983,7 +1052,21 @@ fn apply_resolutions(
         if shared.get(path) != choice.local.as_ref()
             || upstream.files.get(path) != choice.remote.as_ref()
             || live != choice.live
-            || saved_manifest.file_permissions(path, shared.get(path)) != choice.local_mode
+            || roots
+                .locate(path)
+                .path()
+                .map(|local| {
+                    super::apply::saved_permissions(
+                        repo,
+                        local_head.as_deref(),
+                        path,
+                        shared.get(path),
+                        local,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                != choice.local_mode
             || remote_manifest.file_permissions(path, upstream.files.get(path))
                 != choice.remote_mode
             || roots
@@ -1042,7 +1125,13 @@ fn apply_resolutions(
             continue;
         };
         let mut kind = None;
+        let kept = status
+            .resolutions
+            .get(&plan.branch_path)
+            .is_some_and(|choice| choice.keep_live);
+        // a kept file is never written, so its incoming version need not parse
         if let Some((_, oid)) = incoming
+            && !kept
             && is_configuration(&plan.branch_path)
             && path.extension().is_some_and(|ext| ext == "toml")
             && toml::from_str::<toml::Value>(&String::from_utf8_lossy(&repo.cat_object(oid)?))
@@ -1051,13 +1140,15 @@ fn apply_resolutions(
             kind = Some(reconcile::ConflictKind::InvalidIncoming);
         }
         let live = super::apply::live_object(repo, path);
-        let live_is_incoming = live.as_ref().is_ok_and(|live| live == incoming);
+        let live_is_incoming = live
+            .as_ref()
+            .is_ok_and(|live| super::apply::same_object(live, incoming));
         match live {
             // a live file that already is the incoming version loses
             // nothing to its write: a machine adopting files it already
             // has, or an apply interrupted before it was recorded
             Ok(live)
-                if live.as_ref() != shared.get(&plan.branch_path)
+                if !super::apply::same_object(&live, &shared.get(&plan.branch_path).cloned())
                     && !live_is_incoming
                     && !status
                         .resolutions
@@ -1081,7 +1172,13 @@ fn apply_resolutions(
         let mode_edited = || -> Result<bool> {
             let live_mode = super::apply::live_permissions(path)?;
             if live_mode
-                == saved_manifest.file_permissions(&plan.branch_path, shared.get(&plan.branch_path))
+                == super::apply::saved_permissions(
+                    repo,
+                    local_head.as_deref(),
+                    &plan.branch_path,
+                    shared.get(&plan.branch_path),
+                    path,
+                )?
             {
                 return Ok(false);
             }
@@ -1240,6 +1337,79 @@ pub(super) fn eligible(
     }
 }
 
+/// Files a save can record while a pull is paused on incoming enrollment.
+///
+/// Status and pull already treat those paths as tracked, but this machine's
+/// config is not updated until the pull applies. Saving has to see the same
+/// files: otherwise `mise dot save` reports that nothing changed, and
+/// `--keep-local` cannot publish a version this machine never recorded.
+///
+/// The local set stays the authority for declarations, policies, and
+/// exclusions. Incoming entries are added only when this machine does not
+/// already track the path, and only after a local checkpoint exists.
+/// A machine with no history of its own keeps a differing file by saving
+/// it on top of the adopted history; capturing it first would create an
+/// unrelated root.
+pub fn tracking_for_save(store: &Store, tracked: &TrackedSet) -> TrackedSet {
+    let Some(repo) = store.repo() else {
+        return tracked.clone();
+    };
+    let Ok(Some(_)) = repo.ref_oid(crate::history::shadow::HistoryRepo::HISTORY_REF) else {
+        return tracked.clone();
+    };
+    let Ok(incoming) = incoming_tracking(repo, tracked) else {
+        return tracked.clone();
+    };
+    let incoming_recipients = incoming.manifest.recipients.clone();
+    let mut save = tracked.clone();
+    for entry in incoming.entries {
+        // A parent added earlier in this loop must not hide a nested
+        // incoming entry. Only this machine's current set decides coverage.
+        if tracked.entry_for(&entry.path).is_some() {
+            continue;
+        }
+        // A path this machine disabled stays out even when the setup enrolls it.
+        let target = crate::history::tracked::normalize_target(&entry.path);
+        if tracked
+            .disabled
+            .iter()
+            .any(|disabled| target.starts_with(disabled))
+        {
+            continue;
+        }
+        save.save_incoming.push(entry.path.clone());
+        save.entries.push(entry);
+    }
+    if save.save_incoming.is_empty() {
+        return save;
+    }
+    save.keep_local_out();
+    // An incoming parent's walk would save a disabled descendant under the
+    // parent's policy, with or without an incoming entry naming it.
+    save.exclude_paths(&tracked.disabled);
+    save.save_incoming
+        .retain(|path| save.entries.iter().any(|entry| entry.path == *path));
+    if save.save_incoming.is_empty() {
+        return save;
+    }
+    // Local config has no recipients until the pull applies the incoming
+    // encryption setup. The save still has to encrypt those incoming files.
+    if save.manifest.recipients.is_empty()
+        && save.save_incoming.iter().any(|path| {
+            save.entries
+                .iter()
+                .any(|entry| entry.path == *path && entry.policy.encrypt)
+        })
+    {
+        save.manifest.recipients = incoming_recipients;
+    }
+    // Checkpoint creation rebuilds a set that still has local declarations
+    // from the saved history, which would drop these incoming entries.
+    // The pull that accepts them writes the enrollment.
+    save.declarations = None;
+    save
+}
+
 /// A fresh store gets its explicit inventory from the fetched ordinary branch.
 /// Do not create an unrelated local root just to discover incoming files.
 pub(super) fn incoming_tracking(
@@ -1360,7 +1530,7 @@ fn unsaved_paths(
                 continue;
             }
         };
-        if live != Some((file.mode.clone(), file.oid.clone())) {
+        if !super::apply::same_object(&live, &Some((file.mode.clone(), file.oid.clone()))) {
             debug!(
                 "history sync: {} has unsaved edits (checkpoint {})",
                 display_path(&file.local),
@@ -1490,6 +1660,7 @@ mod capture_tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         }

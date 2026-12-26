@@ -51,7 +51,6 @@ pub struct PypiIndex {
     pub url: String,
     /// only use this index for packages pinned to it in sources
     #[serde(default)]
-    #[schemars(schema_with = "refs::tool_bool")]
     pub explicit: Option<bool>,
     /// false skips the minimum_release_age cutoff for this index, which serves no upload times
     #[serde(default, rename = "exclude-newer")]
@@ -111,10 +110,14 @@ pub struct ToolOptions {
     #[serde(default)]
     #[schemars(schema_with = "tool_options_version_order")]
     pub version_order: Option<toml::Value>,
-    /// false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade
+    /// false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade, and out of the note about newer versions outside the configured ranges
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub bump: Option<bool>,
+    /// false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`
+    #[serde(default)]
+    #[schemars(schema_with = "refs::tool_bool")]
+    pub skills: Option<bool>,
     /// include pre-release versions when listing versions and resolving latest
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
@@ -150,7 +153,7 @@ pub struct ToolForgeOptions {
     /// only expose these binaries on PATH
     pub filter_bins: Option<OneOrManyStrings>,
     /// force the archive format instead of detecting it from the file name
-    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "raw"]))]
+    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "dmg", "pkg", "raw"]))]
     pub format: Option<String>,
     /// expected artifact digest as algo:hash (sha256, sha512, sha1, md5, blake3)
     pub checksum: Option<String>,
@@ -173,13 +176,22 @@ pub struct ToolForgeOptions {
 pub struct ToolGithubOptions {
     /// api base url, for github enterprise or self-hosted instances
     pub api_url: Option<String>,
+    /// file name of a github actions workflow: install the artifacts of its successful runs instead of releases
+    #[schemars(transform = crate::experimental::GITHUB_WORKFLOW_ARTIFACTS.labels())]
+    pub workflow: Option<String>,
+    /// branch whose runs of workflow are versions; the repository's default branch when unset
+    #[schemars(transform = crate::experimental::GITHUB_WORKFLOW_ARTIFACTS.labels())]
+    pub branch: Option<String>,
+    /// regex reading a run's version from its artifact names (first capture group or whole match); without it a version is the run number and commit
+    #[schemars(transform = crate::experimental::GITHUB_WORKFLOW_ARTIFACTS.labels())]
+    pub artifact_version_regex: Option<String>,
     /// verify github artifact attestations when available
     #[serde(default)]
     #[schemars(schema_with = "refs::tool_bool")]
     pub github_attestations: Option<bool>,
     /// first version that must have a verified github artifact attestation, a complete semantic version
     pub attestations_since: Option<String>,
-    /// expected fulcio certificate identity for slsa provenance, tera templated
+    /// expected fulcio certificate identity for slsa provenance, tera templated; requires slsa_signer_issuer: slsa provenance is verified only when both are set
     pub slsa_signer_identity: Option<String>,
     /// expected oidc issuer for slsa provenance; requires slsa_signer_identity
     pub slsa_signer_issuer: Option<String>,
@@ -214,7 +226,7 @@ pub struct ToolHttpOptions {
     /// expected artifact size in bytes
     pub size: Option<IntegerOrString>,
     /// force the archive format instead of detecting it from the url
-    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "raw"]))]
+    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "dmg", "pkg", "raw"]))]
     pub format: Option<String>,
     /// leading directory components to strip on extract (auto 1 for single-root archives)
     pub strip_components: Option<IntegerOrString>,
@@ -257,7 +269,7 @@ pub struct ToolS3Options {
     /// expected artifact size in bytes
     pub size: Option<IntegerOrString>,
     /// force the archive format when the object key has no usable extension
-    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "raw"]))]
+    #[schemars(extend("enum" = ["tar.gz", "tgz", "gz", "tar.xz", "txz", "xz", "tar.bz2", "tbz2", "tbz", "bz2", "tar.zst", "tzst", "zst", "tar", "zip", "vsix", "7z", "tar.br", "tbr", "br", "tar.lz4", "tlz4", "lz4", "tar.sz", "tsz", "sz", "rar", "msi", "dmg", "pkg", "raw"]))]
     pub format: Option<String>,
     /// leading directory components to strip on extract (auto 1 for single-root archives)
     pub strip_components: Option<IntegerOrString>,
@@ -377,9 +389,9 @@ pub struct ToolPypiOptions {
     pub uvx: Option<bool>,
     /// extra arguments for uv tool install (shell-split)
     pub uvx_args: Option<String>,
-    /// version-listing url containing a {} placeholder for the package name
+    /// url the tool is listed, locked and installed from, with a {} placeholder for the package name
     pub registry_url: Option<String>,
-    /// how dependency locking uses registry_url: default replaces PyPI, priority searches it before PyPI
+    /// how locking and installs use registry_url: default replaces PyPI, priority searches it before PyPI
     #[schemars(extend("enum" = ["default", "priority"]))]
     pub registry_index: Option<String>,
 }

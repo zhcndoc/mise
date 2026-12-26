@@ -81,6 +81,9 @@ pub struct DiffOpts {
     pub color: bool,
     /// Restrict the comparison to a path inside each tree.
     pub paths: Option<(String, String)>,
+    /// What the two trees are, such as `checkpoint 2`, to say which one could
+    /// not be decrypted.
+    pub sides: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -546,7 +549,10 @@ impl HistoryRepo {
                         metadata.permissions().mode() & 0o100 != 0
                     };
                     #[cfg(not(unix))]
-                    let executable = false;
+                    let executable = match in_history.get(&history_path(&root.label, &rel)?) {
+                        Some(previous) => self.previous_executable(previous)?,
+                        None => false,
+                    };
                     let bytes = mise_util::agecrypt::read_bounded(
                         std::fs::File::open(&live)?,
                         mise_util::agecrypt::MAX_PLAINTEXT_BYTES,
@@ -696,6 +702,8 @@ impl HistoryRepo {
         omitted: &mut Vec<super::store::PathReason>,
     ) -> Result<String> {
         let mut overlays = vec![];
+        #[cfg(not(unix))]
+        let head = self.ref_oid(Self::HISTORY_REF)?;
         for rel in &root.files {
             let live = root.path.join(rel);
             let captured = (|| -> Result<Overlay> {
@@ -721,7 +729,14 @@ impl HistoryRepo {
                         meta.permissions().mode() & 0o100 != 0
                     };
                     #[cfg(not(unix))]
-                    let executable = false;
+                    let executable = self.recorded_executable(
+                        head.as_deref(),
+                        &format!(
+                            "{}/{}",
+                            root.label,
+                            rel.to_string_lossy().replace('\\', "/")
+                        ),
+                    )?;
                     let bytes = mise_util::agecrypt::read_bounded(
                         std::fs::File::open(&live)?,
                         mise_util::agecrypt::MAX_PLAINTEXT_BYTES,
@@ -750,6 +765,43 @@ impl HistoryRepo {
             }
         }
         self.compose(&self.empty_object("tree")?, &overlays)
+    }
+
+    /// Whether history already records `path` as executable. NTFS has no
+    /// executable bit, so a save from there keeps the recorded mode, like
+    /// Git's `core.fileMode = false`, instead of committing the bit's removal.
+    #[cfg(any(not(unix), test))]
+    fn recorded_executable(&self, head: Option<&str>, path: &str) -> Result<bool> {
+        let Some(head) = head else {
+            return Ok(false);
+        };
+        match self.object_at(head, path)? {
+            Some(previous) => self.previous_executable(&previous),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether a previously saved object of an encrypted path was executable:
+    /// an envelope records the real mode (its tree entry is always `100644`),
+    /// while a file saved before encryption was enabled is a plain entry.
+    #[cfg(any(not(unix), test))]
+    fn previous_executable(&self, previous: &(String, String)) -> Result<bool> {
+        // a directory or symlink there holds no file mode, and its object is
+        // not a blob an envelope could be read from
+        if !matches!(previous.0.as_str(), "100644" | "100755") {
+            return Ok(false);
+        }
+        // an unparsable envelope marker is plaintext that merely starts like
+        // one, so it only falls back to the entry's own mode
+        Ok(
+            match super::sync::files::envelope_mode(self, previous)
+                .ok()
+                .flatten()
+            {
+                Some(mode) => mode == "100755",
+                None => previous.0 == "100755",
+            },
+        )
     }
 
     /// One level of tree from an `ls-tree`-style listing.
@@ -1638,8 +1690,15 @@ impl HistoryRepo {
                 || (relative.clone(), relative.clone()),
                 |(left, right)| (path(left), path(right)),
             );
-            let left = self.restored_object_at(a, &left_path)?;
-            let right = self.restored_object_at(b, &right_path)?;
+            let side = |tree: &str, path: &str, name: Option<&String>| {
+                self.restored_object_at(tree, path)
+                    .wrap_err_with(|| match name {
+                        Some(name) => format!("comparing needs the version in {name}"),
+                        None => format!("comparing needs both versions of {path}"),
+                    })
+            };
+            let left = side(a, &left_path, opts.sides.as_ref().map(|s| &s.0))?;
+            let right = side(b, &right_path, opts.sides.as_ref().map(|s| &s.1))?;
             if left == right {
                 continue;
             }
@@ -2246,7 +2305,80 @@ impl HistoryRepo {
             .filter(|path| !path.is_empty())
             .map(str::to_owned)
             .collect();
-        Ok((tree, conflicts))
+        self.merge_union_paths(local, remote, tree, conflicts)
+    }
+
+    /// Resolves the conflicts of `merge = "union"` files in a merged tree, the
+    /// same way reconciliation merges them: Git's own result holds conflict
+    /// markers, which would otherwise be adopted alongside other files.
+    fn merge_union_paths(
+        &self,
+        local: &str,
+        remote: &str,
+        tree: String,
+        conflicts: Vec<String>,
+    ) -> Result<(String, Vec<String>)> {
+        use super::manifest::Manifest;
+        if conflicts.is_empty() {
+            return Ok((tree, conflicts));
+        }
+        let bases = self.merge_bases(local, remote)?;
+        let [base] = bases.as_slice() else {
+            return Ok((tree, conflicts));
+        };
+        let (Some(before), Some(ours), Some(theirs)) = (
+            Manifest::read(self, base)?,
+            Manifest::read(self, local)?,
+            Manifest::read(self, remote)?,
+        ) else {
+            return Ok((tree, conflicts));
+        };
+        // entries that disagree about their settings are reported by the
+        // callers that merge the manifest itself
+        let Ok(manifest) = Manifest::merge(&before, &ours, &theirs) else {
+            return Ok((tree, conflicts));
+        };
+        let mut overlays = vec![];
+        let mut unresolved = vec![];
+        for path in conflicts {
+            let versions = if manifest.union_merges(&path) {
+                (
+                    self.object_at(base, &path)?,
+                    self.object_at(local, &path)?,
+                    self.object_at(remote, &path)?,
+                )
+            } else {
+                (None, None, None)
+            };
+            let (Some(b), Some(o), Some(t)) = versions else {
+                unresolved.push(path);
+                continue;
+            };
+            let regular = |mode: &str| matches!(mode, "100644" | "100755");
+            if ![&b.0, &o.0, &t.0].into_iter().all(|mode| regular(mode)) {
+                unresolved.push(path);
+                continue;
+            }
+            let merged = self.merge3(
+                &self.cat_object(&b.1)?,
+                &self.cat_object(&o.1)?,
+                &self.cat_object(&t.1)?,
+                true,
+            )?;
+            let Some(merged) = merged else {
+                unresolved.push(path);
+                continue;
+            };
+            let mode = if o.0 == b.0 { t.0 } else { o.0 };
+            overlays.push(Overlay {
+                object: Some((mode, self.hash_blob(&merged)?)),
+                path,
+            });
+        }
+        if overlays.is_empty() {
+            return Ok((tree, unresolved));
+        }
+        Ok((self.compose(&tree, &overlays)?, unresolved))
     }
 
     /// Every object, including blobs of earlier versions, reachable from `head`.
@@ -2318,6 +2450,7 @@ impl HistoryRepo {
         base: &[u8],
         ours: &[u8],
         theirs: &[u8],
+        union: bool,
     ) -> Result<Option<Vec<u8>>> {
         for content in [base, ours, theirs] {
             if content.contains(&0) {
@@ -2333,19 +2466,17 @@ impl HistoryRepo {
         std::fs::write(&b, base)?;
         std::fs::write(&o, ours)?;
         std::fs::write(&t, theirs)?;
-        let output = self.git.output_unchecked(PlumbingCall::new([
-            "merge-file",
-            "-p",
-            "-L",
-            "local",
-            "-L",
-            "base",
-            "-L",
-            "remote",
-            &o.to_string_lossy(),
-            &b.to_string_lossy(),
-            &t.to_string_lossy(),
-        ]))?;
+        let mut args = vec!["merge-file", "-p"];
+        if union {
+            args.push("--union");
+        }
+        let (o, b, t) = (
+            o.to_string_lossy(),
+            b.to_string_lossy(),
+            t.to_string_lossy(),
+        );
+        args.extend(["-L", "local", "-L", "base", "-L", "remote", &o, &b, &t]);
+        let output = self.git.output_unchecked(PlumbingCall::new(args))?;
         // exit status is the number of conflicts; negative on error
         match output.status.code() {
             Some(0) => Ok(Some(output.stdout)),
@@ -2747,6 +2878,7 @@ mod tests {
                 variants: vec![],
                 exclude: Some(vec!["sessions/**".into()]),
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -2776,6 +2908,47 @@ mod tests {
         }
     }
 
+    /// The merged repository tree is adopted alongside the files a pull
+    /// writes, so a union file must not hold conflict markers in it.
+    #[test]
+    fn merged_trees_keep_both_sides_of_union_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let manifest = super::super::manifest::Manifest {
+            enrollment: vec![super::super::manifest::Enrollment {
+                path: "home/notes".into(),
+                autosave: true,
+                encrypt: false,
+                allow_plaintext: None,
+                variants: vec![],
+                exclude: None,
+                include: None,
+                merge: Some("union".into()),
+            }],
+            ..Default::default()
+        };
+        let commit = |index: &str, plain: &str, parents: Vec<&str>| {
+            let blob = |content: &str| repo.hash_blob(content.as_bytes()).unwrap();
+            let tree = repo
+                .write_tree(&[
+                    ("100644".into(), blob(index), "home/notes/index".into()),
+                    ("100644".into(), blob(plain), "home/.plain".into()),
+                ])
+                .unwrap();
+            let tree = manifest.write(&repo, &tree).unwrap();
+            repo.commit_tree(&tree, parents, "test").unwrap()
+        };
+        let base = commit("start\n", "start\n", vec![]);
+        let local = commit("start\nlocal\n", "local\n", vec![&base]);
+        let remote = commit("start\nremote\n", "remote\n", vec![&base]);
+
+        let (tree, conflicts) = repo.merge_tree(&local, &remote).unwrap();
+
+        assert_eq!(conflicts, vec!["home/.plain".to_string()]);
+        let (_, oid) = repo.object_at(&tree, "home/notes/index").unwrap().unwrap();
+        assert_eq!(repo.cat_object(&oid).unwrap(), b"start\nlocal\nremote\n");
+    }
+
     #[test]
     fn omitted_capture_paths_survive_rebuilding_from_git() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2789,6 +2962,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -3257,6 +3431,7 @@ mod tests {
             variants,
             exclude: None,
             include: None,
+            merge: None,
         };
         let containing = outer.tree_path(&private)?;
         let permissions = std::collections::BTreeMap::from([(containing.clone(), 0o700)]);
@@ -3321,6 +3496,7 @@ mod tests {
                 variants: vec![],
                 exclude: None,
                 include: None,
+                merge: None,
             }],
             ..Default::default()
         };
@@ -3595,6 +3771,49 @@ mod tests {
             )
             .unwrap_err();
         assert!(missing.to_string().contains("not in either snapshot"));
+    }
+
+    #[test]
+    fn previous_executable_falls_back_to_a_plain_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let blob = repo.hash_blob(b"#!/bin/sh").unwrap();
+        assert!(
+            repo.previous_executable(&("100755".into(), blob.clone()))
+                .unwrap()
+        );
+        assert!(!repo.previous_executable(&("100644".into(), blob)).unwrap());
+        // plaintext that only starts like an envelope is not one
+        let marker = repo.hash_blob(b"mise-encrypted-file-v1\n").unwrap();
+        assert!(
+            repo.previous_executable(&("100755".into(), marker))
+                .unwrap()
+        );
+        let tree = repo.empty_object("tree").unwrap();
+        assert!(!repo.previous_executable(&("040000".into(), tree)).unwrap());
+    }
+
+    #[test]
+    fn recorded_executable_follows_history() {
+        if mise_util::git::plumbing_binary().is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let blob = repo.hash_blob(b"#!/bin/sh").unwrap();
+        let tree = repo
+            .write_tree(&[
+                ("100755".into(), blob.clone(), "home/run.sh".into()),
+                ("100644".into(), blob, "home/plain".into()),
+            ])
+            .unwrap();
+        assert!(
+            repo.recorded_executable(Some(&tree), "home/run.sh")
+                .unwrap()
+        );
+        assert!(!repo.recorded_executable(Some(&tree), "home/plain").unwrap());
+        assert!(!repo.recorded_executable(Some(&tree), "home/new").unwrap());
+        assert!(!repo.recorded_executable(None, "home/run.sh").unwrap());
     }
 
     #[test]

@@ -537,9 +537,210 @@ where
         .unwrap_or_else(|| eyre::eyre!("No matching release found for {version}")))
 }
 
+thread_local! {
+    /// The platform [`for_target`] lays files out for, in place of this machine's.
+    static UNPACK_TARGET: std::cell::RefCell<Option<PlatformTarget>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with the platform-specific option lookups and the `os()`/`arch()`
+/// of the templates the install helpers render answering for `target` instead
+/// of this machine.
+///
+/// `mise lock` records what an install on each platform unpacks
+/// ([`crate::install_tree`]). It runs the same unpacking code an install runs,
+/// on the artifacts it downloaded for `target`, inside this. `f` must not
+/// await: the target is kept for the current thread.
+pub(crate) fn for_target<T>(target: &PlatformTarget, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PlatformTarget>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNPACK_TARGET.with(|current| *current.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(UNPACK_TARGET.with(|current| current.replace(Some(target.clone()))));
+    READ_CONTENTS.with(|read| read.set(false));
+    FOLDED_CASE.with(|folded| folded.set(false));
+    // Every install removes AppleDouble sidecars, macOS after folding their
+    // attributes in. Here they are only removed, on every host: the digest
+    // holds no attributes, and a stand-in's are made up.
+    file::without_appledouble_merge(f)
+}
+
+/// The platform [`for_target`] is unpacking for, if any.
+pub(crate) fn unpack_target() -> Option<PlatformTarget> {
+    UNPACK_TARGET.with(|current| current.borrow().clone())
+}
+
+thread_local! {
+    /// Whether the last [`for_target`] on this thread read a file's contents
+    /// to decide how to lay the install out ([`is_executable`]).
+    static READ_CONTENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last [`for_target`] on this thread looked up a path that
+    /// this host's filesystem, unlike Windows', tells apart by case ([`exists`]).
+    static FOLDED_CASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the files being unpacked are laid out for Windows: inside
+/// [`for_target`], whether its target is Windows, and otherwise whether this
+/// machine is.
+pub(crate) fn unpacks_for_windows() -> bool {
+    unpack_target().map_or(cfg!(windows), |target| target.os_name() == "windows")
+}
+
+/// Whether the install being laid out runs `path` as a program, by the rule of
+/// the platform it is unpacked for ([`unpacks_for_windows`]): on Windows an
+/// extension `windows_executable_extensions` lists or a shebang, elsewhere an
+/// execute bit. So `mise lock` on Linux picks the same binary for `bin` or
+/// `rename_exe` that an install on Windows picks. Inside [`for_target`] the
+/// setting's default list counts, whatever this machine sets: a digest has to
+/// mean the same on every host, and one whose setting differs does not check
+/// Windows digests ([`windows_extensions_are_default`]).
+pub(crate) fn is_executable(path: &Path) -> bool {
+    if !unpacks_for_windows() {
+        return file::is_executable(path);
+    }
+    if !path.is_file() {
+        return false;
+    }
+    let known = match unpack_target() {
+        Some(_) => has_default_windows_extension(path),
+        None => file::has_known_executable_extension(path),
+    };
+    if known {
+        return true;
+    }
+    READ_CONTENTS.with(|read| read.set(true));
+    file::has_shebang(path)
+}
+
+/// The default of `windows_executable_extensions`, as written.
+static DEFAULT_WINDOWS_EXTENSIONS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
+    std::sync::LazyLock::new(|| {
+        mise_settings::load_defaults()
+            .map(|defaults| {
+                defaults
+                    .windows_executable_extensions
+                    .iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+
+/// Whether `path` has an extension the default `windows_executable_extensions`
+/// lists, matched as [`file::has_known_executable_extension`] matches the
+/// setting: the file's extension lowercased, the listed one as written.
+fn has_default_windows_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .map_or(String::new(), |ext| ext.to_string_lossy().to_lowercase());
+    DEFAULT_WINDOWS_EXTENSIONS.contains(&ext)
+}
+
+/// Whether this machine's `windows_executable_extensions` counts the same
+/// files as executable as its default, by which `mise lock` lays out every
+/// Windows install ([`is_executable`]). Compared as written, as the setting
+/// is matched: `EXE` matches no file, so it is not the default's `exe`.
+pub(crate) fn windows_extensions_are_default() -> bool {
+    let set: std::collections::BTreeSet<String> = crate::config::Settings::get()
+        .windows_executable_extensions
+        .iter()
+        .cloned()
+        .collect();
+    set == *DEFAULT_WINDOWS_EXTENSIONS
+}
+
+/// The `Contents/MacOS` directories of the macOS app bundles of an install: the
+/// one at its root, left by stripping the `.app` wrapper, or those of the
+/// `*.app` directories in it, as a disk image unpacks. None when the root holds
+/// an executable itself, which keeps the root on `PATH`.
+pub(crate) fn app_bundle_bin_paths(install_path: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(install_path) else {
+        return vec![];
+    };
+    let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    if entries.iter().any(|p| p.is_file() && is_executable(p)) {
+        return vec![];
+    }
+    let macos_dir = |bundle: &Path| {
+        let dir = bundle.join("Contents").join("MacOS");
+        (exists(&dir) && dir.is_dir()).then_some(dir)
+    };
+    if let Some(dir) = macos_dir(install_path) {
+        return vec![dir];
+    }
+    let mut paths: Vec<PathBuf> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .filter_map(|p| macos_dir(p))
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Whether `path` exists, as the install steps that pick a layout by name ask
+/// it. Windows finds a file whatever the case of its name, and Linux does not,
+/// so when laying out an install for Windows on such a host, a missing `path`
+/// with a differently cased match is noted ([`unpack_depends_on_case`]): an
+/// install on Windows would find it and lay the files out otherwise.
+pub(crate) fn exists(path: &Path) -> bool {
+    if path.exists() {
+        return true;
+    }
+    if unpacks_for_windows() && has_case_variant(path) {
+        FOLDED_CASE.with(|folded| folded.set(true));
+    }
+    false
+}
+
+/// Whether `path`, which is missing, is there when each component is matched
+/// regardless of case, as Windows matches it, Unicode case included.
+fn has_case_variant(path: &Path) -> bool {
+    let Some(missing) = path.ancestors().take_while(|p| !p.exists()).last() else {
+        return false;
+    };
+    let Some(mut found) = missing.parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    let rest = path.strip_prefix(&found).unwrap_or(path);
+    for component in rest.components() {
+        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        let entry = std::fs::read_dir(&found)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().to_lowercase() == name);
+        match entry {
+            Some(entry) => found = entry.path(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Whether the last [`for_target`] on this thread laid the install out by a
+/// name this host tells apart by case and Windows does not ([`exists`]): the
+/// files would not be the ones an install on Windows leaves.
+pub(crate) fn unpack_depends_on_case() -> bool {
+    FOLDED_CASE.with(|folded| folded.get())
+}
+
+/// Whether the last [`for_target`] on this thread chose part of the layout by
+/// a file's contents, which a stand-in for the artifact
+/// ([`mise_archive_list::stand_in`]) does not have: a digest taken from its
+/// files could differ from the real install's.
+pub(crate) fn unpack_read_contents() -> bool {
+    READ_CONTENTS.with(|read| read.get())
+}
+
 /// Returns all possible aliases for the current platform (os, arch),
 /// with the preferred spelling first (macos/x64, linux/x64, etc).
+/// Inside [`for_target`], those of its target.
 pub(crate) fn platform_aliases() -> Vec<(String, String)> {
+    if let Some(target) = unpack_target() {
+        return target_platform_aliases(&target);
+    }
     os_arch_aliases(std::env::consts::OS, std::env::consts::ARCH)
 }
 
@@ -837,7 +1038,11 @@ pub(crate) fn list_available_platforms_with_key(
 }
 
 pub(crate) fn template_string(template: &str, tv: &ToolVersion) -> String {
-    // `os()`/`arch()` resolve to the current host platform.
+    // `os()`/`arch()` resolve to the current host platform, or to the one
+    // `for_target` unpacks for.
+    if let Some(target) = unpack_target() {
+        return template_string_for_target(template, tv, &target);
+    }
     render_template(template, &tv.version, crate::tera::get_tera(None))
 }
 
@@ -962,6 +1167,35 @@ fn rewrite_legacy_placeholders(text: &str, legacy: &[(&str, String)]) -> String 
     out
 }
 
+/// [`template_string_for_target`] that is `None` where it would fall back to
+/// the template's own text because it does not render. It has no effects: a
+/// template that runs a command or reads a file or the environment does not
+/// render.
+pub(crate) fn try_template_string_for_target(
+    template: &str,
+    tv: &ToolVersion,
+    target: &PlatformTarget,
+) -> Option<String> {
+    if !crate::tera::contains_template_syntax(template) {
+        return Some(template_string_for_target(template, tv, target));
+    }
+    let mut tera = crate::tera::get_tera_for_target_without_exec(
+        None,
+        target.os_name(),
+        target.arch_name(),
+        target.qualifier(),
+    );
+    let mut ctx = crate::tera::BASE_CONTEXT.clone();
+    ctx.insert("version", &tv.version);
+    let legacy = template.contains("{version}") && !template.contains("{{version}}");
+    let source = if legacy {
+        legacy_placeholders_as_tera(template, &["version"], tera.is_v1())
+    } else {
+        template.to_string()
+    };
+    crate::tera::render_str(&mut tera, &source, &ctx).ok()
+}
+
 fn render_template(template: &str, version: &str, mut tera: crate::tera::TeraEngine) -> String {
     // Check for legacy {version} syntax and emit deprecation warning
     let legacy = template.contains("{version}") && !template.contains("{{version}}");
@@ -1007,7 +1241,9 @@ fn render_template(template: &str, version: &str, mut tera: crate::tera::TeraEng
 }
 
 pub fn get_filename_from_url(url_str: &str) -> String {
-    let filename = if let Ok(url) = url::Url::parse(url_str) {
+    let filename = if let Some(name) = super::github::workflow::artifact_name_in_url(url_str) {
+        name.to_string()
+    } else if let Ok(url) = url::Url::parse(url_str) {
         // Use proper URL parsing to get the path and extract filename
         url.path_segments()
             .and_then(|mut segments| segments.next_back())
@@ -1069,6 +1305,22 @@ pub(crate) enum ArchiveLayout {
     Guessed,
 }
 
+/// The format [`install_artifact`] reads the artifact at `file_path` as: the
+/// `format` option (options as [`ToolVersionOptions::literal`] gives them), or
+/// else what its file name says.
+pub(crate) fn artifact_format(
+    opts: &ToolVersionOptions,
+    file_path: &Path,
+) -> file::ExtractionFormat {
+    if let Some(format_opt) = lookup_with_fallback(opts, "format") {
+        file::ExtractionFormat::from_ext(&format_opt).unwrap_or(file::ExtractionFormat::Raw)
+    } else {
+        file::ExtractionFormat::from_file_name(
+            &file_path.file_name().unwrap_or_default().to_string_lossy(),
+        )
+    }
+}
+
 pub(crate) fn install_artifact(
     tv: &crate::toolset::ToolVersion,
     file_path: &Path,
@@ -1101,15 +1353,7 @@ pub(crate) fn install_artifact(
     file::remove_all(&install_path)?;
     file::create_dir_all(&install_path)?;
 
-    // Use ExtractionFormat for format detection
-    // Check for explicit format option first, then fall back to file extension
-    let format = if let Some(format_opt) = lookup_with_fallback(opts, "format") {
-        file::ExtractionFormat::from_ext(&format_opt).unwrap_or(file::ExtractionFormat::Raw)
-    } else {
-        file::ExtractionFormat::from_file_name(
-            &file_path.file_name().unwrap_or_default().to_string_lossy(),
-        )
-    };
+    let format = artifact_format(opts, file_path);
 
     // Get file extension and detect format
     let file_name = file_path.file_name().unwrap().to_string_lossy();
@@ -1245,7 +1489,7 @@ fn archive_bin_search_dir(install_path: &Path, explicit_bin_path: Option<&Path>)
         return dir.to_path_buf();
     }
     let bin_dir = install_path.join("bin");
-    if bin_dir.is_dir() {
+    if exists(&bin_dir) && bin_dir.is_dir() {
         bin_dir
     } else {
         install_path.to_path_buf()
@@ -1297,7 +1541,7 @@ fn auto_clean_single_archive_binary(dir: &Path, tool_name: &str) -> eyre::Result
         return Ok(());
     }
     let dest = dir.join(&cleaned_name);
-    if dest.exists() {
+    if exists(&dest) {
         return Ok(());
     }
     file::rename(path, &dest)?;
@@ -1309,7 +1553,7 @@ fn auto_clean_single_archive_binary(dir: &Path, tool_name: &str) -> eyre::Result
 fn make_configured_bin_executable(search_dir: &Path, bin_name: &str) -> Result<()> {
     ensure_safe_relative_bin_path("bin", bin_name)?;
     let bin_path = search_dir.join(bin_name);
-    if bin_path.is_file() {
+    if exists(&bin_path) && bin_path.is_file() {
         file::make_executable(bin_path)?;
     }
     Ok(())
@@ -1551,14 +1795,14 @@ pub(crate) fn rename_executable_in_dir(
 
     // Check if target already exists before iterating
     // (read_dir order is non-deterministic, so we must check first)
-    if target_path.is_file() && file::is_executable(&target_path) {
+    if exists(&target_path) && target_path.is_file() && is_executable(&target_path) {
         return Ok(());
     }
 
     // Check for stripped macOS .app bundle (Contents/MacOS at root level)
     // This happens when auto-strip removes the .app wrapper directory
     let contents_macos = dir.join("Contents").join("MacOS");
-    if contents_macos.is_dir() {
+    if exists(&contents_macos) && contents_macos.is_dir() {
         // Rename within Contents/MacOS instead of moving to root
         let target_in_macos = contents_macos.join(new_name);
         if rename_executable_in_app_bundle(&contents_macos, &target_in_macos, tool_name)? {
@@ -1572,7 +1816,7 @@ pub(crate) fn rename_executable_in_dir(
             let dir_name = entry.file_name().unwrap().to_string_lossy();
             if dir_name.ends_with(".app") {
                 let macos_dir = entry.join("Contents").join("MacOS");
-                if macos_dir.is_dir() {
+                if exists(&macos_dir) && macos_dir.is_dir() {
                     // Try to rename executable inside the .app bundle
                     if rename_executable_in_app_bundle(&macos_dir, &target_path, tool_name)? {
                         return Ok(());
@@ -1588,7 +1832,7 @@ pub(crate) fn rename_executable_in_dir(
     let mut substring_match: Option<PathBuf> = None;
     let mut fallback_path: Option<PathBuf> = None;
     for path in file::ls(dir)? {
-        if path.is_file() && file::is_executable(&path) {
+        if path.is_file() && is_executable(&path) {
             let file_name = path.file_name().unwrap().to_string_lossy();
             if should_skip_file(&file_name, false) {
                 continue;
@@ -1860,11 +2104,22 @@ pub(crate) fn ensure_safe_relative_bin_dir(option: &str, path: &str) -> eyre::Re
 }
 
 /// Renders the `bin_path` option, checking what it rendered to rather than the
-/// template. See [`ensure_safe_relative_bin_dir`].
+/// template. See [`ensure_safe_relative_bin_dir`]. Laying out a Windows
+/// install on another OS, a `\` separates directories as it does on Windows.
 pub(crate) fn render_bin_path(template: &str, tv: &ToolVersion) -> eyre::Result<String> {
     let bin_path = template_string(template, tv);
     ensure_safe_relative_bin_dir("bin_path", &bin_path)?;
-    Ok(bin_path)
+    Ok(windows_separators(bin_path))
+}
+
+/// `path` with each `\` written `/` when unpacking for Windows on another OS,
+/// where a `\` would be part of a name.
+fn windows_separators(path: String) -> String {
+    if !cfg!(windows) && unpacks_for_windows() {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
 }
 
 /// Renames `path` (named `file_name`) to `target` within `dir`, preserving any
@@ -1882,7 +2137,7 @@ fn finish_rename(dir: &Path, path: &Path, file_name: &str, target: &str) -> eyre
     if path == target_path {
         return Ok(());
     }
-    if target_path.exists() {
+    if exists(&target_path) {
         bail!(
             "rename_exe: cannot rename '{}' to '{}': target already exists. \
              Check for duplicate or overlapping rename_exe mappings.",
@@ -1921,7 +2176,7 @@ fn rename_executable_in_app_bundle(
 ) -> eyre::Result<bool> {
     // Find the first executable in the Contents/MacOS directory
     for path in file::ls(macos_dir)? {
-        if path.is_file() && file::is_executable(&path) {
+        if path.is_file() && is_executable(&path) {
             let file_name = path.file_name().unwrap().to_string_lossy();
             if should_skip_file(&file_name, false) {
                 continue;
@@ -1970,7 +2225,7 @@ fn keep_required_extensions(
     new_name: &str,
     target_path: PathBuf,
 ) -> PathBuf {
-    if cfg!(windows) {
+    if unpacks_for_windows() {
         return keep_extensions(
             dir,
             file_name,
@@ -2009,7 +2264,7 @@ fn name_with_kept_extension(file_name: &str, new_name: &str, exts: &[&str]) -> O
 /// On Windows, keeps the executable extension of the download so that
 /// `bin = "tool"` for `tool-windows.exe` installs `tool.exe`, which Windows can run.
 pub(crate) fn bin_name_for_download(source_name: &str, bin_name: &str) -> String {
-    if cfg!(windows)
+    if unpacks_for_windows()
         && let Some(name) =
             name_with_kept_extension(source_name, bin_name, WINDOWS_REQUIRED_EXTENSIONS)
     {
@@ -2311,6 +2566,12 @@ fn is_platform_scoped_option(key: &str) -> bool {
     })
 }
 
+/// Platform-scoped options that only choose what mise does with an install,
+/// so setting them for one platform must not move it. Other ephemeral keys
+/// already take part here, and leaving them out now would move the installs
+/// that set them.
+const PLATFORM_NON_IDENTITY_KEYS: &[&str] = &["skills"];
+
 /// The spellings of the platform-scoped options, in the order the option lookups
 /// ([`lookup_platform_value_for_aliases`]) prefer them.
 const PLATFORM_PREFIXES: [&str; 2] = ["platforms", "platform"];
@@ -2327,6 +2588,9 @@ fn current_platform_options(opts: &ToolVersionOptions) -> Vec<(String, String)> 
     };
     let mut out: Vec<(String, String)> = vec![];
     let mut push = |name: &str, value: String| {
+        if PLATFORM_NON_IDENTITY_KEYS.contains(&name) {
+            return;
+        }
         let key = format!("platforms.current.{name}");
         if !out.iter().any(|(k, _)| *k == key) {
             out.push((key, value));
@@ -2472,11 +2736,80 @@ pub(crate) fn test_link_install(installs: &Path, tool: &str, version: &str, dir:
     file::make_symlink(&Path::new("..").join(dir), &tool_dir.join(version)).unwrap();
 }
 
+/// Whether the filesystem holding `dir` tells names apart by case, for tests
+/// of what [`exists`] notices.
+#[cfg(test)]
+pub(crate) fn case_sensitive(dir: &Path) -> bool {
+    let probe = dir.join("case-probe");
+    std::fs::write(&probe, "").unwrap();
+    let sensitive = !dir.join("CASE-PROBE").exists();
+    std::fs::remove_file(probe).unwrap();
+    sensitive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::toolset::ToolVersionOptions;
     use indexmap::IndexMap;
+
+    /// A missing path is a case variant only when every component is there
+    /// regardless of case, as Windows would find it.
+    #[test]
+    fn a_case_variant_must_be_there_all_the_way_down() {
+        let dir = tempfile::tempdir().unwrap();
+        if !case_sensitive(dir.path()) {
+            // Windows and a default macOS volume find `bin` as `Bin`
+            // themselves: nothing is missing, so there is no variant.
+            return;
+        }
+        std::fs::create_dir_all(dir.path().join("Bin")).unwrap();
+        std::fs::write(dir.path().join("Bin/Ä.exe"), "x").unwrap();
+        assert!(has_case_variant(&dir.path().join("bin/ä.exe")));
+        assert!(has_case_variant(&dir.path().join("BIN")));
+        // `Bin` is there, but not the file: Windows misses it too.
+        assert!(!has_case_variant(&dir.path().join("bin/tool.exe")));
+        assert!(!has_case_variant(&dir.path().join("lib")));
+    }
+
+    /// `mise lock` picks a Windows install's programs by the default
+    /// extensions, whatever this machine's setting says.
+    #[test]
+    fn a_windows_layout_counts_the_default_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let (exe, ps1, sh, bare) = (file("t.EXE"), file("t.ps1"), file("t.sh"), file("t"));
+        let windows = PlatformTarget::new(crate::platform::Platform::parse("windows-x64").unwrap());
+        for_target(&windows, || {
+            assert!(is_executable(&exe));
+            assert!(is_executable(&ps1));
+            assert!(!is_executable(&sh));
+            assert!(!is_executable(&bare));
+            assert!(unpack_read_contents(), "the bare file's shebang was read");
+        });
+        assert!(windows_extensions_are_default());
+    }
+
+    #[test]
+    fn a_windows_bin_path_separates_with_backslashes_too() {
+        let windows = PlatformTarget::new(crate::platform::Platform::parse("windows-x64").unwrap());
+        let linux = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        let on_windows = for_target(&windows, || windows_separators(r"Bin\tools".into()));
+        let elsewhere = for_target(&linux, || windows_separators(r"Bin\tools".into()));
+        assert_eq!(
+            on_windows,
+            if cfg!(windows) {
+                r"Bin\tools"
+            } else {
+                "Bin/tools"
+            }
+        );
+        assert_eq!(elsewhere, r"Bin\tools");
+    }
 
     /// A legacy `{version}` in a URL whose text the config-load render escaped still gets the
     /// version, and the escaped text renders back to the data it was.
@@ -2700,6 +3033,24 @@ mod tests {
                 ("source".to_string(), "https://gems.example.com".to_string()),
                 ("custom".to_string(), "x".to_string()),
             ])
+        );
+    }
+
+    #[test]
+    fn test_request_identity_options_skip_a_platform_skills_option() {
+        let backend = crate::backend::gem::GemBackend::from_arg("gem:rubocop".into());
+        let platform = crate::backend::platform_target::PlatformTarget::from_current();
+        let key = format!(
+            "platforms_{}_{}_skills",
+            platform.os_name(),
+            platform.arch_name()
+        );
+        let with = test_tool_version(&backend, "1.0.0", &[(key.as_str(), "false")]);
+        let without = test_tool_version(&backend, "1.0.0", &[]);
+        assert!(!with.request.options().skills_enabled());
+        assert_eq!(
+            request_identity_options(&backend, &with),
+            request_identity_options(&backend, &without)
         );
     }
 

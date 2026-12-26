@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use dashmap::DashMap;
 use eyre::Result;
 
-use super::catalog::{Catalog, read_receipt, write_receipt};
+use super::catalog::{
+    Catalog, drop_receipt, forget_receipt, has_receipt, read_receipt, receipt_hidden,
+    remove_receipt, requested_as, void_receipt, write_receipt,
+};
 use super::identity::{Digest, InstallIdentity, Mode};
 use super::record::{IdentityRecord, RECEIPT_FILE, Receipt};
 use crate::file;
@@ -266,7 +269,7 @@ pub(crate) fn identity_of(tv: &ToolVersion) -> Option<InstallIdentity> {
 /// An option value as an identity records it: [`redact_credentials`], after
 /// the value of an npm credential setting (`--//host/:_authToken=`, `--_auth=`,
 /// `--_password=`), which is not part of a URL, is masked.
-fn identity_option_value(value: &str) -> String {
+pub(crate) fn identity_option_value(value: &str) -> String {
     redact_credentials(&crate::lockfile::strip_lock_option_credentials(value))
 }
 
@@ -942,7 +945,7 @@ pub fn installs_of(ba: &crate::args::BackendArg) -> Vec<(String, PathBuf)> {
                 let dir = catalog.install_dir(&record);
                 // The receipt's presence is what marks an installation complete; its
                 // contents were validated when the record was written.
-                if dir.join(RECEIPT_FILE).is_file()
+                if has_receipt(&dir)
                     && !out.iter().any(|(_, d)| *d == dir)
                     && belongs_to(ba, &record, &dir)
                 {
@@ -966,10 +969,7 @@ fn belongs_to(ba: &crate::args::BackendArg, record: &IdentityRecord, dir: &Path)
     if link_target(&ba.installs_path().join(&name)).is_some_and(|linked| same_path(&linked, dir)) {
         return true;
     }
-    if read_receipt(dir)
-        .and_then(|receipt| receipt.requested_as)
-        .is_some_and(|short| short == ba.short)
-    {
+    if requested_as(dir).is_some_and(|short| short == ba.short) {
         return true;
     }
     let Ok(request) = ToolRequest::new(
@@ -1090,7 +1090,12 @@ pub(crate) fn purge_installs(ba: &crate::args::BackendArg) -> Result<()> {
     }
     for (_, dir) in installs_of(ba) {
         if is_primary_install(&dir) {
+            // A reinstall under way would read the blanked receipt as its to
+            // replace, and then lose what it published.
+            let _lock = lock_install(&dir, &|_| {})?;
+            void_receipt(&dir)?;
             file::remove_all(&dir)?;
+            drop_receipt(&dir)?;
         }
     }
     reset_cache();
@@ -1528,7 +1533,7 @@ fn check_restored_artifact(
 /// incomplete again) and the version links that name it. The catalog record and
 /// the directory name stay, so a retry lands in the same place.
 pub fn unpublish(dir: &Path) {
-    if let Err(err) = file::remove_file(dir.join(RECEIPT_FILE)) {
+    if let Err(err) = remove_receipt(dir) {
         debug!("could not remove the receipt of {}: {err:#}", dir.display());
     }
     unlink_installation(dir);
@@ -1748,13 +1753,13 @@ pub fn link_target(slot: &Path) -> Option<PathBuf> {
     let target = linked_path(slot)?;
     let parent = target.parent()?;
     let is_store = stores().iter().any(|s| same_path(s, parent));
-    (is_store && target.join(RECEIPT_FILE).exists()).then_some(target)
+    (is_store && has_receipt(&target)).then_some(target)
 }
 
 /// Whether this user may not look at the receipt of what `slot` links to, so
 /// that [`link_target`] finding nothing does not mean the installation is gone.
 pub(crate) fn link_target_hidden(slot: &Path) -> bool {
-    linked_path(slot).is_some_and(|target| target.join(RECEIPT_FILE).try_exists().is_err())
+    linked_path(slot).is_some_and(|target| receipt_hidden(&target))
 }
 
 /// The absolute path the link at `slot` points to.
@@ -2052,6 +2057,11 @@ pub fn identity_scope(tv: &ToolVersion) -> Option<(String, String)> {
 /// recorded for the legacy directory is not the one the request resolves to now
 /// (so it is not what the request means, and installing would not replace it).
 pub fn migration_target(tv: &ToolVersion) -> std::result::Result<PathBuf, String> {
+    // The private prefix records its canonical owner slot. Moving the slot
+    // breaks uninstall, and replacing it strands the old prefix.
+    if tv.ba().full_without_opts().starts_with("nix:") {
+        return Err("uninstall and reinstall the Nix tool to change its layout".into());
+    }
     let mut bare = tv.clone();
     bare.install_path = None;
     if !applies_to(&bare) {
@@ -2100,6 +2110,8 @@ pub fn relocate(tv: &ToolVersion, from: &Path) -> Result<PathBuf> {
     // someone else's, and is neither written to nor recorded as ours. What a
     // failed reinstall left there is not.
     clear_leftover(&allocated.dir)?;
+    // What a removed installation left in the catalog is not this one's.
+    forget_receipt(&allocated.dir)?;
     // Recorded before anything moves, so an interrupted move is put back.
     note_writing(&allocated)?;
     file::rename(from, &allocated.dir)?;
@@ -2155,7 +2167,7 @@ pub(crate) fn adopt_unrecorded_installs(root_entries: &std::collections::BTreeSe
     };
     let unrecorded = entries.iter().any(|name| {
         has_hash_suffix(name)
-            && catalog.store().join(name).join(RECEIPT_FILE).exists()
+            && has_receipt(&catalog.store().join(name))
             && !catalog.is_reserved(name)
     });
     if unrecorded && let Err(err) = catalog.rebuild_from_receipts() {
@@ -2177,7 +2189,7 @@ pub(crate) fn is_reserved_dir(root: &Path, name: &str) -> bool {
     name.starts_with('.')
         || (has_hash_suffix(name)
             && (root.join(".mise").join("names").join(name).exists()
-                || root.join(name).join(RECEIPT_FILE).exists()))
+                || has_receipt(&root.join(name))))
 }
 
 /// Whether `path` is a directory link: a symlink, or a junction on Windows.
@@ -2541,6 +2553,14 @@ mod tests {
         // A legacy `<tool>/<version>` path is not this function's business.
         assert!(guard_removal(&fx.tool_dir.join("1.2.3")).is_ok());
         let _ = std::fs::remove_dir_all(&stranger);
+    }
+
+    #[test]
+    fn migration_preserves_the_owner_slot_of_a_nix_prefix() {
+        let ba = Arc::new(crate::args::BackendArg::from("nix:jq"));
+        let request = ToolRequest::new(ba, "1.8.2", crate::toolset::ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "1.8.2".into());
+        assert!(migration_target(&tv).unwrap_err().contains("Nix tool"));
     }
 
     #[test]

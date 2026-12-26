@@ -107,6 +107,7 @@ node = "25"
 | `[settings]`         | 按设置项合并。                                                                                                                                                                                                                                       |
 | `[tasks]`            | 按任务名称合并。较近目录中的任务会替换父目录任务。同一目录中，不含 `run`、`run_windows` 或 `file` 的配置块会补充元数据。详见[采用哪个定义](/tasks/task-discovery.html#which-definition-wins)。 |
 | `[tool_config]`      | 不会合并。仅适用于同一[配置根目录](#config-root)中声明的工具。                                                                                                                                                                                       |
+| `[completions]` | 按命令合并，以最近的文件为准。 |
 | `[secrets.*]`        | 按字段合并；采用最近项目文件中的值。全局配置会忽略此项。                                                                                                                                                                                             |
 | `[daemons]`          | 按 daemon 合并。最近的声明会整体替换该 daemon。                                                                                                                                                                                                      |
 | `[daemons_settings]` | 按键合并，并由子项目继承。全局和系统配置会忽略此项。                                                                                                                                                                                                 |
@@ -283,16 +284,13 @@ mise use --env staging node@24  # writes mise.staging.toml
 
 其他命令的写入规则不同：
 
-- [`mise config get`](/cli/config/get.html) and
-  [`mise config set`](/cli/config/set.html) use the highest-precedence loaded
-  TOML file, which can be `mise.local.toml`. They skip the
-  [override files](#override-file) unless you pass `--override`. Use `--file` to choose another
-  project file.
+- [`mise config get`](/cli/config/get.html)、[`mise config set`](/cli/config/set.html) 和 [`mise config unset`](/cli/config/unset.html) 使用已加载且优先级最高的 TOML 文件，可能是 `mise.local.toml`。除非传入 `--override`，否则它们会跳过[覆盖文件](#override-file)。使用 `--file` 可选择其他项目文件。
 - [`mise tasks set`](/cli/tasks/set.html) 和 [`mise tasks rm`](/cli/tasks/rm.html) 会使用加载到的、定义该任务的唯一配置文件；如果有多个定义则会停止。请使用 `--env`、`--global` 或 `--path` 选择文件。
 - [`mise unuse`](/cli/unuse.html) uses the first loaded config that declares a
-  requested tool, other than an [override file](#override-file). A version-qualified argument matches the configured request
-  literally: `node@20` matches `node = "20"`, not `node = "20.0.0"`. Use
-  `--path` to choose the file.
+  requested tool, other than an [override file](#override-file). A
+  version-qualified argument matches the configured request literally:
+  `node@20` matches `node = "20"`, not `node = "20.0.0"`. Use `--path` to
+  choose the file.
 
 ### 将全局配置分别写入不同文件 {#global-section-write-targets}
 
@@ -354,6 +352,8 @@ env = ["development"]
    在主目录和根目录中，只读取 `.miserc.local.toml` 与 `.miserc.toml`。
 2. 无论当前目录为何，依次读取 `~/.config/mise/miserc.local.toml` 和 `~/.config/mise/miserc.toml`。
 3. `/etc/mise/miserc.toml`。
+
+使用 `-C`、`--cd` 或 `MISE_CD` 时，指定的目录会被视为此处的当前目录，因此 `mise -C app run build` 读取的文件与在 `app` 中运行 `mise run build` 相同。
 
 A file overrides only the keys it sets; the others keep their inherited values.
 `env` 会替换继承的列表，`env = []` 会清空该列表，但有一个例外：从当前目录查找的文件无法移除 `~/.config/mise/miserc.local.toml`、`~/.config/mise/miserc.toml` 或 `/etc/mise/miserc.toml` 选择的环境。这些名称会按各自原有顺序保留在列表中，并排在项目环境之前，因此项目无法关闭从全局环境加载的基线设置，例如 `paranoid = true`。项目的 `env_conf_d` 同样只对项目目录生效：`~/.config/mise/conf.d` 和 `/etc/mise/conf.d` 中的片段仍遵循全局和系统配置。`-E` 标志以及 `MISE_ENV`、`MISE_ENV_CONF_D` 等环境变量会覆盖所有 `.miserc.toml` 文件。
@@ -439,6 +439,8 @@ _.source = "scripts/env.sh"
 | `[[watch_files]]`                   | 文件变更时运行的命令                                                    | [Hook](/hooks.html)                                                |
 | `[shell_alias]`                     | 在当前目录中生效的 Shell 别名；需要启用 shell 集成                      | [Shell 别名](/shell-aliases.html)                                   |
 | `[wrappers]`                        | 拦截指定二进制名称的命令                                                | [命令包装器](/dev-tools/shims.html#command-wrappers)                |
+| `[upgrade_prs]`（实验性） | 自动更新拉取请求的分组和设置 | [更新拉取请求](/dev-tools/upgrade-prs.html) |
+| `[completions]`（实验性） | 为已启用工具的命令提供 Shell 补全，需要激活 | [补全](/dev-tools/packslip-resources.html#declared-completions) |
 | `include`                           | 合并到当前文件的其他配置文件                                            | [`include`](#include)                                              |
 | `min_version`                       | 可使用此文件的最早 mise 版本                                            | [`min_version`](#minimum-mise-version)                             |
 | `monorepo_root`、`[monorepo]`        | `//path:task` 寻址；信任根目录即信任其下的配置                          | [Monorepo 任务](/tasks/monorepo.html)                               |

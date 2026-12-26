@@ -29,7 +29,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 ## Flags
 - **`--affected`** — 仅在 Git 变更会影响任务时运行匹配的任务
 
-  比较 base 与 head 之间的已提交变更；当 head 是当前检出的提交时，也会计算工作区中已暂存、未暂存和未跟踪的更改。在单体仓库根目录（`monorepo_root = true`）下会运行受影响项目中的任务；其他目录则会运行 `sources` 或任务定义配置文件包含变更文件的任务，以及未声明 `sources` 的任务。
+  Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects, and tasks whose `depends` or `sources` reach a change. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
 - **`--affected-base <REV>`** — Git base revision for `--affected`
 
   Defaults to `MISE_AFFECTED_BASE`, CI metadata, or `HEAD~1`.
@@ -43,35 +43,31 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--affected-json`** — Print the affected projects and tasks as JSON without running tasks
 
   Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
-- **`--at <REV>`** — 在另一个 Git 修订版中通过临时 worktree 运行任务
-
-  mise 会将 REV 检出为其临时目录下的分离 `git worktree`（包括初始化子模块），然后使用该修订版自己的配置和任务运行。完成后会删除 worktree，即使任务失败或中断也会清理。构建缓存等忽略文件不会出现在 worktree 中；可使用 `--at-setup` 准备。
-
-  只有仓库主检出目录受信任时，REV 中的配置才会被信任；它不会单独受信任，也不能通过提示或 `--yes` 绕过。
-- **`--at-setup <CMD>`** — 在运行任务前，于 `--at` worktree 中执行此 shell 命令
-
-  命令会在 worktree 中与 mise 启动目录对应的位置运行（不是任务的 `dir`），并且不使用 mise 环境。`MISE_RUN_AT_SOURCE` 会设为 worktree 所来自的仓库。`--timeout` 不会限制此命令，只会限制后续任务。
 - **`--affected-uncommitted`** — Count staged and unstaged changes to tracked files
 
   Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNCOMMITTED`.
 - **`--affected-untracked`** — Count untracked files that Git does not ignore
 
   Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNTRACKED`.
-- **`--at <REV>`** — Run the tasks at another git revision, in a temporary worktree
+- **`--at <REV>`** — 在另一个 Git 修订版中通过临时 worktree 运行任务
 
   Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
 
   REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
 
-  The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `--yes`.
-- **`--at-setup <CMD>`** — Run this shell command in the `--at` worktree before the tasks
+  只有仓库主检出目录受信任时，REV 中的配置才会被信任；它不会单独受信任，也不能通过提示或 `--yes` 绕过。
+- **`--at-setup <CMD>`** — 在运行任务前，于 `--at` worktree 中执行此 shell 命令
 
-  It runs in the worktree's copy of the directory mise was started from (not a task's `dir`), outside mise's environment, with `MISE_RUN_AT_SOURCE` set to the repository the worktree came from. `--timeout` does not limit it, only the tasks after it.
+  命令会在 worktree 中与 mise 启动目录对应的位置运行（不是任务的 `dir`），并且不使用 mise 环境。`MISE_RUN_AT_SOURCE` 会设为 worktree 所来自的仓库。`--timeout` 不会限制此命令，只会限制后续任务。
 - **`--all`** — Open the task picker with tasks from every project in the monorepo
-- **`--global`** — Open the task picker with only the global tasks
+- **`-g --global`** — Use only the global tasks
+
+  A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
   Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
-- **`--no-global`** — Open the task picker without the global tasks
+- **`--no-global`** — Leave out the global tasks
+
+  A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
   Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 - **`--multi`** — 打开任务清单，选择并运行多个任务
@@ -85,7 +81,12 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Values below 1 are treated as 1.
 
   **Environment Variable:** `MISE_JOBS`
-- **`-n --dry-run`** — Print the tasks in the order they would run, without running them
+- **`-n --dry-run`** — Print the tasks in the order they would run, without running them; deps `skip_if` checks still run
+- **`--on <HOST>`** — [experimental] Run the tasks' commands on another machine over SSH
+
+  HOST is a host of the `[bootstrap.remote.hosts]` inventory, or else an SSH destination such as `user@devbox`. This machine still schedules the run and checks which tasks are up to date. For each task that has to run, mise sends the files its `sources` select and the project's config to a temporary directory on the host, runs the task there with the project's tools, prints its output here, and brings back its declared `outputs`. Every task of the run needs `sources`.
+
+  See <https://mise.jdx.dev/tasks/remote-execution.html>
 - **`-o --output <OUTPUT>`** — How task output is displayed
 
   - `prefix` - Print stdout/stderr by line, prefixed with the task's label
@@ -106,7 +107,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Redactions are not applied, and tasks run one at a time. Set the `raw` setting to make this the default.
 - **`--report-file <PATH>`** — 在此文件中写入本次运行所有任务的 JSON 报告
 
-  运行成功、失败、按 Ctrl-C 中断或因 `--timeout` 停止时都会写入。每项任务包含状态（`passed`、`failed`、`cancelled`、`skipped`、`cached` 或 `not_run`）、退出码、耗时和时间戳。运行启动的任务不会继承 `MISE_TASK_REPORT_FILE`。
+  Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 
   **环境变量：** `MISE_TASK_REPORT_FILE`
 - **`--secrets <SECRET>`** — [experimental] Give the named tasks these secrets (comma-separated); their dependencies and subtasks do not get them
@@ -122,25 +123,29 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   **Environment Variable:** `MISE_SILENT`
 - **`-t --tool <TOOL@VERSION>`** — Extra tools to use with the tasks, e.g. node@24 python@3.13
+- **`--matrix <TOOL=VERSIONS>`** — [experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+  Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+- **`--matrix-json`** — [experimental] Print the matrix cells of the named task as JSON without running it
+
+  The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
 - **`--allow-env <VAR>`** — Allow a specific env var through (implies `--deny-env` for everything else)
 
   Supports wildcards, such as `--allow-env='MYAPP_*'`.
 - **`--allow-net <HOST>`** — Allow network access only to HOST (not supported on any platform)
 
   Per-host filtering does not work: Linux and macOS exit with an error, and Windows runs the task without network restrictions. See <https://mise.jdx.dev/sandboxing.html#access-to-particular-hosts>
-- **`--allow-unix <PATH>`** — 允许连接指定路径的 Unix socket；PATH 为目录时，允许连接其下所有 socket（其他 socket 会由 `--deny-unix` 禁止）
-
-  沙箱内创建的抽象 socket 仍可访问。仅支持 Linux 7.1 或更高版本。
 - **`--allow-read <PATH>`** — Allow reads from a specific path (implies `--deny-read` for everything else)
 - **`--allow-write <PATH>`** — Allow writes to a specific path (implies `--deny-write` for everything else)
+- **`--allow-unix <PATH>`** — 允许连接指定路径的 Unix socket；PATH 为目录时，允许连接其下所有 socket（其他 socket 会由 `--deny-unix` 禁止）
 - **`--deny-all`** — Block reads, writes, network, and env vars
 - **`--deny-env`** — Block env var inheritance except PATH, HOME, USER, SHELL, TERM, COLORTERM, and LANG
 
   On Windows it also keeps the variables programs need to start, such as `SystemRoot` and `TEMP`.
 - **`--deny-net`** — Block all network access
-- **`--deny-unix`** — 禁止连接沙箱外的 Unix socket（仅支持 Linux 7.1 或更高版本）
 - **`--deny-read`** — Block filesystem reads (system libraries and tool directories stay readable)
 - **`--deny-write`** — Block filesystem writes except temporary and device paths (/tmp, /dev)
+- **`--deny-unix`** — 禁止连接沙箱外的 Unix socket（仅支持 Linux 7.1 或更高版本）
 - **`--fresh-env`** — Bypass the environment cache and recompute the environment
 - **`--no-cache`** — Do not use the cache for remote tasks
 
@@ -155,9 +160,6 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--skip-tools`** — Do not install missing tools before running the tasks
 
   Set `task.run_auto_install = false` to make this the default.
-- **`--tag <TAG>`** — 仅运行带有此标签的匹配任务；可重复指定多个标签
-
-  未指定任务名称时，会从所有任务中筛选，效果等同于任务名称为 `**`。标签来自各任务的 `tags` 属性。依赖项仍会运行，无论它们是否带有所选标签。
 - **`--task-cache <TASK_CACHE>`** — [experimental] Set artifact cache access for this run
 
   - `read-write` - Read cached results and write new results
@@ -174,12 +176,40 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--task-cache-explain`** — [experimental] Explain the inputs that produced each task's artifact cache key
 - **`--task-cache-explain-json`** — [experimental] Print cache-key input details as JSON Lines without running tasks (requires `--dry-run`)
 - **`--task-cache-stats`** — [experimental] Report artifact cache hits, restored bytes, and time saved
+- **`--tag <TAG>`** — 仅运行带有此标签的匹配任务；可重复指定多个标签
+
+  未指定任务名称时，会从所有任务中筛选，效果等同于任务名称为 `**`。标签来自各任务的 `tags` 属性。依赖项仍会运行，无论它们是否带有所选标签。
 - **`--timeout <TIMEOUT>`** — Stop the run if it takes longer than this, e.g. 30s or 5m
 
   Overrides the `task.timeout` setting.
+- **`--shard <K/N>`** — Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+  A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
+- **`--retry <N>`** — Run a failed task's commands again, up to N more times
+
+  Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
 - **`--lock-timeout <LOCK_TIMEOUT>`** — Fail a task that waits longer than this for a lock, e.g. 30s or 5m
 
   Overrides the `task.lock_timeout` setting.
+- **`--flake[=FLAKE]`** — [experimental] Add a local flake's development shell to the environment
+
+  FLAKE is a local directory with an optional #name, as for `mise nix
+  dev`. Without a value, the nearest flake's default shell. Its
+  stdenv setup runs once in a sandbox, and what it exports becomes the
+  top layer of the environment: its variables win over every tool,
+  [env] and task variable, and its PATH entries come first. The shell
+  hook does not run unless `mise x` is given --hook.
+- **`--no-flake`** — Run without a flake development shell
+- **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
+
+  Only `mise x` runs the hook. For tasks, use
+  `mise x --flake --hook -- mise run TASK`, which runs them
+  inside the shell, below the project's tools and [env]. The hook is
+  project code. It runs with your permissions, files and network, in
+  bash, and what it exports reaches the command. Trusting the project
+  is enough to run it, also after it changes, and `mise x` trusts the
+  project's mise config by itself. In paranoid mode's config category
+  mise asks you to approve its exact text first.
 
 ## 示例
 

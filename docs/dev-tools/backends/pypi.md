@@ -71,6 +71,8 @@ PyPI 软件包使用 `pypi:black`；其 GitHub 仓库使用 `pypi:psf/black`。�
 安装。对于其他 Git URL，`latest` 会将默认分支的 HEAD 解析为提交。也可以明确指定分支、标签或
 提交。
 
+在项目配置中，如果版本可能是提交 ID 或拉取请求的引用，就需要[信任](/security.html#git-refs)，因为它可能指向从未有人在该仓库中发布的代码。
+
 ### Monorepo 子目录 {#git-subdirectory}
 
 若软件包位于 Git 仓库的子目录中，可添加与 pip 和 uv 相同的 `#subdirectory=` 片段。`.git`
@@ -148,27 +150,28 @@ wheel 平台，因此旁文件可能较大。锁定安装会复用 uv 的制品�
 
 <span id="private-indexes-and-release-age"></span>
 
-To use another index for every tool, set
-[`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url): mise lists versions from it and
-passes its simple index to uv and pip for installs. The per-tool
-[`registry_url`](#registry-url) option changes version listing and dependency
-locking for one tool; its version-only installs also need the index in
-`uvx_args` or `pipx_args`. Simple-only indexes must provide
-`data-requires-python` metadata on the selected release's wheel links. Keep
-registry credentials in the installer's environment or credential provider: a
-URL containing credentials or a query string cannot be recorded in the
-lockfile。若 `uvx_args` 或 `pipx_args` 中的 URL 带有凭据，锁文件会记录这些选项，但移除凭据。
+若要为所有工具使用其他索引，请设置 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url)。mise 会从该索引列出版本，并将其 simple 索引传给 uv 和 pip 用于安装。每个工具的 [`registry_url`](#registry-url) 选项可单独为该工具指定列出版本、锁定依赖和安装时使用的索引。仅提供 simple 接口的索引必须在所选发行版的 wheel 链接上提供 `data-requires-python` 元数据。请将注册表凭据保存在安装器环境或凭据提供程序中。包含凭据或查询字符串的 URL 无法记录到锁文件中。如果 `uvx_args` 或 `pipx_args` 中的 URL 确实包含凭据，锁文件会在移除凭据后记录这些选项。
 
-When the index authenticates through a keyring, write the URL with a username
-and no password, and set
-[`pypi.keyring_provider`](/dev-tools/backends/pypi.html#pypi.keyring_provider)
-设为 `subprocess`。这样 mise 自身在列出版本和锁定依赖时，也会像 uv 一样通过 `keyring get` 读取密码：
+如果索引通过密钥环进行身份验证，请在 URL 中填写用户名，省略密码，并将 [`pypi.keyring_provider`](/dev-tools/backends/pypi.html#pypi.keyring_provider) 设为 `subprocess`，使 mise 自己列出版本和锁定时像 uv 一样从 `keyring get` 读取密码。通过 uv 安装工具时，mise 也会启用 uv 的密钥环提供程序：
 
 ```toml
 [settings.pypi]
 keyring_provider = "subprocess"
 registry_url = "https://VssSessionToken@pkgs.dev.azure.com/org/project/_packaging/feed/pypi/simple/{}/"
 ```
+
+如果索引是每次读取都要登录的镜像，且登录信息应来自钥匙串或辅助程序而非文件，请在全局配置中为该主机添加 HTTP Basic 条目：
+
+```toml [~/.config/mise/config.toml]
+[settings.pypi]
+registry_url = "https://artifacts.example.com/api/pypi/pypi/simple/{}/"
+
+[settings.http.credentials."artifacts.example.com"]
+command = "my-token-helper"   # prints `user:password`
+scheme = "basic"
+```
+
+mise 自行列出版本时会发送这些凭据，并且在安装和运行 `mise lock` 时只在 uv 的环境中将它们作为索引 URL 的用户名和密码传给 uv。工具 [`indexes`](#indexes-and-sources) 选项中的索引则通过 `UV_INDEX_<NAME>_USERNAME` 和 `UV_INDEX_<NAME>_PASSWORD` 接收凭据。uv 只能接收 HTTP Basic 凭据，因此 `bearer` 凭据会用于 mise 自身的请求，不会传给 uv。参见 [`http.credentials`](/configuration/settings.html#http.credentials)。
 
 <a id="minimum-release-age"></a>
 
@@ -178,7 +181,11 @@ mise 解析依赖关系图时， [`minimum_release_age`](/configuration/settings
 重放已有依赖关系图时则不会筛选。对于仅锁定版本的安装，mise 会向 uv 传递 `--exclude-newer`
 （需 uv 0.2.22 或更新版本），或通过 pipx 向 pip 传递 `--uploaded-prior-to`。
 
-索引协议允许不提供上传时间，许多自托管注册表也不会发布此信息。mise 会放行无法确定日期的发布，因此当工具自身的发布缺少上传时间时，`mise lock` 会从传给 uv 的截止条件中豁免该软件包（`--exclude-newer-package <name>=false`）。有日期的发布和工具依赖仍受截止时间限制；uv 会延后没有上传时间的依赖。如果因此无法锁定依赖关系图，mise 会发出警告并保留仅包含版本的条目；将该工具的 `minimum_release_age` 设为 `"0s"` 后即可锁定依赖图。
+上传时间在索引协议中是可选项，许多自托管注册表并不提供。mise 允许使用无法确定发布日期的版本，因此如果工具自身的发行版没有上传时间，`mise lock` 会在传给 uv 的时间限制中豁免这个包（`--exclude-newer-package <name>=false`）。有日期的发行版和工具依赖仍受时间限制，uv 会排除没有上传时间的依赖。如果因此无法锁定依赖图，mise 会发出警告，仅保留版本条目。要锁定依赖图，请为工具设置 `minimum_release_age = "0s"`。使用 uv 0.9.25 或更高版本时，从工具自身的 [`registry_url`](#registry-url) 仅按版本安装也会以相同方式豁免没有日期的发行版。
+
+uv 对包的豁免不区分索引来源。因此，当某个工具获得豁免时，`mise lock` 和仅按版本安装都会先搜索工具的注册表，再搜索 `UV_INDEX`、`UV_EXTRA_INDEX_URL` 以及安装时 `uv.toml` 中的索引。如果注册表和其中某个索引都托管了该包，就会从注册表获取。
+
+豁免依据的是版本列表，而该列表不包含其他索引的信息。通过 [`sources`](#indexes-and-sources) 固定到其他索引的工具仍受时间限制。这类工具只能根据依赖图安装，无法通过仅含版本的条目安装，因此如果该索引不提供上传时间，请在索引上设置 `exclude-newer = false`。对于配置了多个版本的工具，`mise lock` 从首个条目的注册表读取列表，因此后续条目若使用不同的 `registry_url`，也仍受时间限制。
 
 ## Choosing Python
 
@@ -244,6 +251,16 @@ pipx = "latest"
 ansible = { version = "latest", uvx = false, expose = [], pipx_args = "--include-deps" }
 ```
 
+### pipx 要求的权限 {#permissions-pipx-requires}
+
+在 Linux 和 macOS 上，pipx 可能拒绝使用组或其他用户可写入的目录，包括安装目录的任一上级目录。Ubuntu 默认的 umask 值 `002` 就会创建这样的目录。mise 运行 pipx 时会将组和其他用户的写入权限位加入你的 umask，并移除工具自身安装目录上的这些写入权限。它不会修改其他工具共用的目录，因此如果 pipx 拒绝使用某个共享目录，请自行移除相应权限，例如：
+
+```bash
+chmod g-w,o-w ~/.local/share/mise ~/.local/share/mise/installs
+```
+
+安装失败时，mise 会列出组或其他用户可写入的父目录。
+
 <a id="compatibility-with-pipx"></a>
 
 ### 与 `pipx:` 的兼容性
@@ -264,7 +281,7 @@ ansible = { version = "latest", uvx = false, expose = [], pipx_args = "--include
 | 选项                     | 安装器                    |
 | ------------------------ | ------------------------- |
 | `registry_url`           | uv and pipx               |
-| `registry_index`         | 依赖关系图锁定             |
+| `registry_index` | 锁定和通过 uv 安装 |
 | `install_env`            | uv and pipx               |
 | `extras`                 | uv and pipx               |
 | `package_name`           | uv and pipx               |
@@ -280,27 +297,33 @@ ansible = { version = "latest", uvx = false, expose = [], pipx_args = "--include
 
 ### `registry_url` {#registry-url}
 
-设置用于列出该工具版本的注册表 URL。请在软件包名称的位置加入 `{}` 占位符。此设置会覆盖该工具的
-[`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url) 配置。
+设置此工具的来源注册表 URL，mise 会从中列出版本、锁定依赖并安装工具。请使用 `{}` 作为包名的占位符。此选项会覆盖该工具的 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url) 设置。
+
+为工具配置多个版本时，会从首个条目的注册表列出版本。各版本使用自身条目的 `registry_url` 锁定和安装，未设置时则使用首个条目的值。采用首个条目注册表的条目还会继承其 `registry_index`，除非自行设置。因此，如果首个条目使用 `priority`，后续两个选项都未设置的条目可能从 PyPI 获取依赖。要避免这种情况，请为其设置 `registry_index = "default"`。
 
 ```toml
 [tools]
-"pypi:my-tool" = { version = "latest", registry_url = "https://packages.example.com/pypi/{}/json" }
+"pypi:my-tool" = { version = "latest", registry_url = "https://packages.example.com/simple/{}/" }
 ```
 
-依赖关系图锁定也会根据此 URL 确定 uv 用于解析的索引；默认情况下，该索引会取代 PyPI，因此工具的所有依赖都必须来自该注册表，如同使用完整 PyPI 镜像一样。仅托管自身软件包的注册表无法满足此要求，因此请设置 [`registry_index`](#registry-index)，让其他依赖从 PyPI 获取。仅锁定版本的安装则需在 `uvx_args` 或 `pipx_args` 中单独设置安装索引。pipx 示例：
+mise 从此 URL 推导出供 uv 和 pip 解析依赖的索引。该索引默认替换 PyPI，因此工具的所有依赖都必须来自这个注册表，适合完整的 PyPI 镜像。如果注册表只托管自己的包，就无法满足这一要求。请设置 [`registry_index`](#registry-index)，让其余依赖来自 PyPI。
+
+“替换 PyPI”仅指默认索引。uv 仍会先搜索环境或 `install_env` 中 `UV_INDEX` 和 `UV_EXTRA_INDEX_URL` 指定的索引，再搜索注册表。安装时还会搜索用户级 `uv.toml` 中的索引。pip 同样仍会使用 `PIP_EXTRA_INDEX_URL` 和 `pip.conf` 中的 `extra-index-url`。如果要求所有包都来自该注册表，请移除这些设置。唯一的例外是被 mise 豁免了[时间限制](#minimum-release-age)的发行版，uv 会先搜索注册表。
+
+仅按版本安装时，只有 `uvx_args`（使用 pipx 时为 `pipx_args`）为空才会使用该注册表。如果工具指定了安装器参数，mise 会让这些参数决定注册表，并像处理其他工具一样传入 `pypi.registry_url` 索引。因此请在参数中指定注册表，对于 uv 请使用 `--index`：
 
 ```toml
 [tools."pypi:my-tool"]
 version = "latest"
-uvx = false
-registry_url = "https://packages.example.com/pypi/{}/json"
-pipx_args = "--pip-args='--index-url https://packages.example.com/pypi/simple'"
+registry_url = "https://packages.example.com/simple/{}/"
+uvx_args = "--index https://packages.example.com/simple/"
 ```
+
+指定了 `uvx_args` 或 `pipx_args` 的工具无法[连同依赖图一起锁定](#dependency-locking)，因此除非工具另有需要，否则请省略这些参数。
 
 ### `registry_index` {#registry-index}
 
-选择依赖关系图锁定时如何使用该工具的 [`registry_url`](#registry-url)。
+选择锁定依赖和通过 uv 安装时如何使用此工具的 [`registry_url`](#registry-url)。
 
 - `default`（默认值）：该注册表取代 PyPI，工具及其所有依赖都必须从中获取。适用于完整 PyPI 镜像和隔离网络环境。如果注册表缺少某个依赖，mise 不会从其他来源获取，而会发出警告，并保持该工具现有的锁条目不变，包括已有的依赖关系图。
 - `priority`：先搜索该注册表，再搜索 PyPI；适用于只托管自身软件包的注册表（Gitea、Forgejo、pypiserver 或静态索引）。
@@ -310,7 +333,7 @@ pipx_args = "--pip-args='--index-url https://packages.example.com/pypi/simple'"
 "pypi:my-tool" = { version = "latest", registry_url = "https://gitea.example/api/packages/org/pypi/simple/{}/", registry_index = "priority" }
 ```
 
-每个项目都只会从第一个托管它的索引获取。注册表托管的软件包（包括工具本身）绝不会从 PyPI 获取，即使 PyPI 中存在同名软件包，或注册表中缺少已固定的版本也是如此。只有注册表对某个项目返回 404 时，才会回退到 PyPI。这也意味着，如果注册表刻意隐藏某个软件包（例如镜像阻止了该软件包），它将不再被排除在锁文件之外；因此，只有当注册表并非唯一可信来源时才使用 `priority`。第二个搜索的索引由 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url) 指定，默认是 PyPI。以此模式锁定时，mise 会忽略环境变量和 `install_env` 中的 `UV_EXTRA_INDEX_URL` 与 `UV_INDEX_URL`，确保中间不会搜索其他索引。该选项仅影响锁定过程，不会记录在锁文件中；锁文件会为每个软件包记录其来源索引。
+每个项目只从首个托管它的索引获取。从工具本身开始，只要注册表托管了某个包，就绝不会从 PyPI 获取该包，即使 PyPI 上有同名包，或注册表没有固定的版本。只有注册表对某个项目返回 404 时，才会回退到 PyPI。这也意味着，如果注册表有意隐藏某个包（例如镜像屏蔽了它），就无法再阻止该包进入锁文件。因此，只有在注册表并非预期的唯一来源时才使用 `priority`。第二个搜索的索引是 [`pypi.registry_url`](/dev-tools/backends/pypi.html#pypi.registry_url)，未修改时即为 PyPI。此模式下，mise 会忽略环境和 `install_env` 中的 `UV_EXTRA_INDEX_URL` 与 `UV_INDEX_URL`，避免在两者之间插入其他索引。安装时仍会在两者之间搜索用户级 `uv.toml` 中的索引（`mise lock` 会忽略 `uv.toml`）。pip 无法为索引指定优先级，因此使用 pipx 安装设置了 `priority` 的工具会失败，除非设置了 `pipx_args` 或该注册表与 `pypi.registry_url` 是同一索引。从工具自有注册表安装前，mise 会先运行 `pipx upgrade-shared`，从 `pypi.registry_url` 获取 pipx 共享的 pip。如果失败，安装会继续，pipx 可能改从工具的注册表获取 pip。该选项不会写入锁文件，锁文件会将每个包固定到其来源索引。
 
 ### `install_env`
 
@@ -398,7 +421,7 @@ indexes = [{ name = "private", url = "https://pypi.example.com/simple/", explici
 sources = { my-zensical-theme = { index = "private" } }
 ```
 
-uv 从工具依赖图的项目文件中读取这些选项，因此需要 uv 和依赖图。`mise lock` 会写入依赖图，启用锁文件时 `mise install` 也会生成它。设置了这些选项的工具不能只按版本安装，也不能与 `uvx = false`、`uvx_args` 或 `pipx_args` 同用。索引 URL 会记录到锁文件，因此不得包含凭据或查询字符串。请使用 uv 的[环境变量](https://docs.astral.sh/uv/concepts/indexes/#providing-credentials)提供凭据。例如，名为 `private` 的索引可使用 `UV_INDEX_PRIVATE_USERNAME` 和 `UV_INDEX_PRIVATE_PASSWORD`，在 `install_env` 或环境中设置。
+uv 从工具依赖图的项目文件读取这些信息，因此需要 uv 和依赖图。`mise lock` 会写入依赖图，启用锁文件后 `mise install` 也会创建它。设置了这些选项的工具绝不会仅按版本安装，也不能与 `uvx = false`、`uvx_args` 或 `pipx_args` 组合使用。索引 URL 会写入锁文件，因此不能包含凭据或查询字符串。请通过 uv 的[环境变量](https://docs.astral.sh/uv/concepts/indexes/#providing-credentials)提供凭据，例如对名为 `private` 的索引，可在 `install_env` 或环境中设置 `UV_INDEX_PRIVATE_USERNAME` 和 `UV_INDEX_PRIVATE_PASSWORD`。为索引主机在 [`http.credentials`](/configuration/settings.html#http.credentials) 中配置 Basic 条目即可自动设置这些变量。
 
 mise 不会从注册表读取固定索引的 `with` 包的 Python 要求，以免将包名发给注册表。如果该包支持的 Python 范围比工具窄，请设置 [`python`](#choosing-python)，使依赖图能够为该版本解析。
 
@@ -441,6 +464,7 @@ import Settings from '/components/settings.vue';
 | `<tool> has no uv dependency graph; run mise lock`                       | 锁文件中没有该工具的依赖关系图。运行 `mise lock`，然后重新安装。                           |
 | `semantic options (with, expose, dependency_prereleases, indexes, and sources) require uv` | 将 `uv` 加入 `[tools]`，并确认没有设置 `uvx = false` 或 `pypi.uvx = false`。               |
 | `pipx is required to install <tool> but was not found`                   | 将 `pipx` 加入 `[tools]`；若工具未设置 `uvx = false`，也可以添加 `uv`。                    |
+| `Another account can change <path>` | 移除写入权限，参见 [pipx 要求的权限](#permissions-pipx-requires)。 |
 | Python 更改后工具无法运行                                                 | 重新安装工具；参阅 [Python 升级](#python-upgrades)。                                       |
 
 实现：[`src/backend/pipx.rs`](https://github.com/jdx/mise/blob/main/src/backend/pipx.rs)。

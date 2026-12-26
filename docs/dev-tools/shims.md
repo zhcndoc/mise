@@ -49,7 +49,7 @@ ls -l ~/.local/share/mise/shims/node
 
 每个工具的所有已安装版本都会共用一个 shim。每次运行 shim 时，它都会读取当前目录的配置、选择版本、设置项目的 `[env]` 变量，并运行真正的可执行文件。
 
-如果 shim 找不到配置指定的版本，只要 [`not_found_auto_install`](/configuration/settings.html#not_found_auto_install) 已启用，就会自动安装该版本。否则，它会运行 `PATH` 中下一个同名可执行文件。对于你也希望在 mise 之外使用的工具，这种回退很方便；但对于操作系统也提供的命令（例如 Debian 或 Ubuntu 上的 `python3`），shim 可能会静默运行无关的系统二进制文件。将 [`not_found_system_fallback`](/configuration/settings.html#not_found_system_fallback) 和 `not_found_auto_install` 都设为 `false`，即可让无法解析的 shim 直接失败。
+垫片找不到配置的版本时，只要开启了 [`not_found_auto_install`](/configuration/settings.html#not_found_auto_install)，就会安装该版本。否则，它会运行 `PATH` 上下一个同名可执行文件。查找该名称时，它会跳过 `PATH` 上排在 mise 垫片之前的可执行文件，只有没有其他候选项时才会运行其中一个。因此，如果 `PATH` 上较早出现的包装程序通过 exec 调用垫片，就会执行垫片之后的程序，避免再次调用自身。对于也希望在 mise 之外使用的工具，这种回退很方便，但对于操作系统自带的命令（例如 Debian 或 Ubuntu 上的 `python3`），垫片可能在没有提示的情况下运行无关的系统二进制文件。将 [`not_found_system_fallback`](/configuration/settings.html#not_found_system_fallback) 和 `not_found_auto_install` 都设为 `false`，即可在垫片无法解析命令时报错。
 
 ## 将 shims 加入 PATH {#how-to-add-mise-shims-to-path}
 
@@ -355,6 +355,19 @@ uv = "latest"
 command = "uv"
 args = ["run", "python"]
 ```
+
+包装程序也可以指定自身命令的名称，以便只在运行该命令时设置环境变量或添加参数。命令名称不变，因此 Shell 原有的补全仍然有效，变量也不会导出到你的 Shell：
+
+```toml [mise.toml]
+[tools]
+rclone = "latest"
+
+[wrappers.rclone]
+command = "rclone"
+env = { RCLONE_CONFIG = "{{ config_root }}/rclone.conf" }
+```
+
+`rclone` 启动的程序会继承这些变量。指定自身名称的包装程序需要设置 `args` 或 `env`。
 
 当 Rust 来自 rustup 或系统，而不是 mise 时，此配置会让每次 `cargo` 调用都经过 [Mr Boxington](https://mr-boxington.jdx.dev/)：
 

@@ -10,30 +10,32 @@ servers, and other commands that teammates and CI should run the same way.
 
 ## 运行你的第一个任务
 
-Add a task to `mise.toml` in a project directory:
+在项目目录的 `mise.toml` 中添加工具、环境变量和任务：
 
 ```mise-toml [mise.toml]
-[tasks.hello]
-description = "Check that task execution works"
-run = "echo hello from mise"
+[tools]
+node = "24"
+
+[env]
+APP_ENV = "development"
+
+[tasks.check-env]
+description = "Print the active Node version and APP_ENV"
+run = 'node -e "console.log(process.version, process.env.APP_ENV)"'
 ```
 
 Run it with [`mise run`](/cli/run.html):
 
 ```sh
-mise run hello
+mise run check-env
 ```
 
 ```text
-[hello] $ echo hello from mise
-hello from mise
+[check-env] $ node -e "console.log(process.version, process.env.APP_ENV)"
+v24.x.x development
 ```
 
-mise prints the command it runs, then the command's output. Shell activation is
-not required: `mise run` loads the project's configuration and, unless
-[`task.run_auto_install`](/configuration/settings.html#task.run_auto_install) is
-off, installs missing tools before the task starts. Run `mise tasks ls` to list
-tasks and `mise tasks info hello` to see where a task is defined.
+mise 会先打印要运行的命令，再打印命令的输出。无须激活 Shell，`mise run` 会加载项目配置，将 `[tools]` 和 `[env]` 注入任务环境，并在任务启动前安装缺失的工具，除非关闭了 [`task.run_auto_install`](/configuration/settings.html#task.run_auto_install)。运行 `mise tasks ls` 可列出任务，运行 `mise tasks info check-env` 可查看任务的定义位置。
 
 ## 选择任务格式
 
@@ -48,18 +50,16 @@ settings from a [task template](/tasks/templates.html).
 
 ## Write a task as a script
 
-Save a script as `mise-tasks/hello`:
+将脚本保存为 `mise-tasks/check-env`：
 
-```sh [mise-tasks/hello]
+```sh [mise-tasks/check-env]
 #!/usr/bin/env bash
-#MISE description="Check that task execution works"
-echo "hello from a file task"
+#MISE description="Print the active Node version and APP_ENV"
+set -euo pipefail
+printf 'node %s (APP_ENV=%s)\n' "$(node --version)" "$APP_ENV"
 ```
 
-On Linux and macOS, make it executable with `chmod +x mise-tasks/hello`, then
-run `mise run hello`. Define the name `hello` either in this file or in the TOML
-task above, not both. [File tasks](/tasks/file-tasks.html#windows) explains how
-Windows decides which files are tasks.
+在 Linux 和 macOS 上，先用 `chmod +x mise-tasks/check-env` 赋予它执行权限，再运行 `mise run check-env`。请只在该文件或上面的 TOML 任务中选择一处定义 `check-env`。[文件任务](/tasks/file-tasks.html#windows)介绍了 Windows 如何判断哪些文件是任务。
 
 ## Group tasks with dependencies
 
@@ -67,19 +67,22 @@ A task with only `depends` runs other tasks. The prerequisites can run in
 parallel; their order in `depends` does not set a sequence:
 
 ```mise-toml [mise.toml]
-[tasks.check]
-depends = ["format", "test"]
+[tools]
+node = "24"
 
-[tasks.format]
-run = "echo checking formatting"
+[tasks.check]
+description = "Run linting and tests"
+depends = ["lint", "test"]
+
+[tasks.lint]
+run = "npx eslint ."
 
 [tasks.test]
-run = "echo running tests"
+env = { NODE_ENV = "test" }
+run = "node --test"
 ```
 
-`mise run check` runs `format` and `test`. Replace the `echo` commands with your
-project's checks. When one step must finish before the next starts, use
-[run steps](/tasks/architecture.html#run-steps-in-order) instead.
+`mise run check` 并行运行 `lint` 和 `test`，两者的 `PATH` 上都有 Node 24，`test` 还会设置 `NODE_ENV=test`。如果必须等上一步结束才能开始下一步，请改用[运行步骤](/tasks/architecture.html#run-steps-in-order)。
 
 ## 构建任务工作流
 
@@ -94,10 +97,15 @@ project's checks. When one step must finish before the next starts, use
   tasks and which definition wins.
 - [Task templates](/tasks/templates.html): share tools, environment variables,
   and arguments across tasks.
+- [内置 Shell](/tasks/builtin-shell.html)：使用 `shell = "mise"` 在 Linux、macOS 和 Windows 上运行可移植的内联命令（实验性）。
+- [矩阵运行](/tasks/matrix.html)：按工具版本的每种组合各运行一次任务，可以在本地运行，也可以让每个单元对应一个 CI 作业（实验性）。
 - [Task caching](/tasks/caching.html): skip or restore work whose inputs have
   not changed.
+- [远程任务缓存](/tasks/remote-cache.html)：在 CI 和开发者机器之间共享制品缓存条目（实验性）。
+- [远程任务执行](/tasks/remote-execution.html)：使用 `mise run --on` 通过 SSH 在另一台机器上运行任务，并将声明的输出同步回来（实验性）。
 - [Monorepo tasks](/tasks/monorepo.html): run tasks across several project
   roots.
-- [OpenTelemetry](/tasks/opentelemetry.html)可为每次运行导出跟踪，便于识别耗时或失败的任务。
+- [工作区项目图](/tasks/workspace-graph.html)：从 Cargo、uv、Go、Gradle 和 Node.js 工作区推断项目及依赖关系，供 `--affected` 和上游任务使用。
+- [OpenTelemetry](/tasks/opentelemetry.html)：导出每次运行的跟踪数据，查看哪些任务运行缓慢或失败（实验性）。
 - [Task configuration reference](/tasks/task-configuration.html): every task
   property and `task.*` setting.

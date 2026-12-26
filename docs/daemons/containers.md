@@ -31,7 +31,7 @@ mise 会在前台运行容器并使用 `--rm`，因此容器输出就是守护�
 
 ## 配置项
 
-| Key              | Meaning                                                                                                                                                                       |
+| Key              | Meaning                                                                                                                                                                          |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `image`          | 要运行的镜像。设置此项后，守护进程即为容器类型；不能同时设置 `run`、`task` 或 `preset`。 |
 | `command`        | 容器命令及参数，会替换镜像默认命令。字符串按 Shell 文本处理，与 `run` 相同；数组则原样传递。 |
@@ -45,7 +45,7 @@ mise 会在前台运行容器并使用 `--rm`，因此容器输出就是守护�
 | `runtime` | `"auto"`（默认）、`"docker"`、`"podman"` 或 `"wslc"`。参见 [Docker 和 Podman](#docker-and-podman)及 [Windows](#windows)。 |
 | `runtime_args`   | 传给 `<runtime> run` 的额外参数，例如 `["--shm-size=1g"]`；这些参数会放在镜像名称之前。 |
 
-`init`、`depends`、`ready_port`、`ready_cmd`、`proxy` 及其他[守护进程配置项](/daemons.html#daemon-keys)的行为与自定义守护进程相同。容器启动前会先在主机上运行 `init`。与其他带端口的守护进程一样，容器也会获得[代理主机名](/daemons/worktrees.html#stable-urls-per-worktree)；对于不使用 HTTP 的数据库或消息代理，请设置 `proxy = false`。
+`init`、`depends`、`ready_port`、`ready_cmd`、`proxy` 及其他[守护进程键](/daemons.html#daemon-keys)的用法与自定义守护进程相同。`init` 在容器启动前于主机上运行，可以使用[容器变量](#variables)。与其他带端口的自定义守护进程一样，容器也会获得[代理主机名](/daemons/worktrees.html#stable-urls-per-worktree)。对于不使用 HTTP 的数据库或消息代理，请设置 `proxy = false`。
 
 ## 多个端口
 
@@ -67,16 +67,48 @@ ready_cmd = "{{ runtime }} exec {{ container }} cockroach sql --insecure -e 'sel
 
 ## 就绪检查
 
-容器一启动，发布的端口就会在主机上开启，彼时容器中的服务器可能尚未可用，所以 `ready_port` 检查可能过早通过。优先使用向服务器发出请求的 `ready_cmd`。`ready_cmd` 和 `health_cmd` 可使用以下由 mise 填充的变量，pitchfork 的 <code v-pre>{{ name }}</code> 等其他模板仍由 pitchfork 处理。`runtime` 是 Shell 表达式，请在字符串形式的命令或 `["sh", "-c", "..."]` 的脚本中使用，无需单独放在参数数组中。在 Windows 上，它会是运行时的名称，例如 `wslc`：
+容器一启动，发布的端口就会在主机上开放，此时容器内的服务器可能还无法响应，因此 `ready_port` 检查可能过早通过。建议使用向服务器发出请求的 `ready_cmd`。`ready_cmd` 和 `health_cmd` 可以使用由 mise 填充的这些变量。其他模板（例如 pitchfork 的 <code v-pre>{{ name }}</code>）则留给 pitchfork 处理。参见[变量](#variables)。
+
+## 变量 {#variables}
+
+`init`、`ready_cmd` 和 `health_cmd` 可以使用这些变量。请单独写出各变量，不要使用模板过滤器。`runtime` 是 Shell 表达式，因此在探测时请将其用于字符串形式的命令，或作为 `["sh", "-c", "..."]` 中的脚本，不能作为参数数组中的其他参数。在 Windows 上，该值是运行时的名称，例如 `wslc`：
 
 | Variable                           | Value                                                |
 | ---------------------------------- | ---------------------------------------------------- |
+| <code v-pre>{{ image }}</code> | 守护进程的 `image` |
 | <code v-pre>{{ container }}</code> | 容器名称 |
 | <code v-pre>{{ runtime }}</code>   | 守护进程解析出的运行时命令 |
 | <code v-pre>{{ port }}</code>      | `port` 对应的主机端口 |
 | <code v-pre>{{ NAME }}</code>      | `ports` 下名为 `NAME` 的端口所对应的主机端口 |
 
 例如，<code v-pre>{{ runtime }} exec {{ container }} pg_isready</code> 会查询容器内的服务器；<code v-pre>pg_isready -h 127.0.0.1 -p {{ port }}</code> 则通过映射端口查询。
+
+`image` 本身可以使用 <code v-pre>{{ vars.NAME }}</code>，便于多个守护进程共用同一镜像名。镜像名在守护进程启动时渲染，需要 pitchfork 2.30.0 或更高版本。此时 <code v-pre>{{ image }}</code> 可用于 `init`，但不能用于 `ready_cmd` 或 `health_cmd`，因为 pitchfork 渲染它们时无法使用 `[vars]`。如果渲染后的镜像名包含会被 Shell 解释为语法的字符，启动就会失败。在 Windows 上、设置了 `mise = false` 或使用 `tera_v1` 设置时，不支持对这类镜像使用 <code v-pre>{{ image }}</code>：
+
+```toml
+[vars]
+db_image = "docker.io/library/postgres:18"
+
+[daemons.db]
+image = "{{ vars.db_image }}"
+port = 5432
+proxy = false
+init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }}"
+```
+
+`init` 在容器启动前运行，因此可以准备镜像，但无法在容器内执行 `exec`。下面的示例仅在缺少镜像时拉取，并在拉取失败时提示如何处理：
+
+```toml
+[daemons.db]
+image = "registry.example.com/team/db:3"
+port = 5432
+proxy = false
+init = "{{ runtime }} image inspect {{ image }} >/dev/null 2>&1 || {{ runtime }} pull {{ image }} || { echo 'run docker login first'; exit 1; }"
+```
+
+如果 `MISE_CONTAINER_RUNTIME` 的路径可能包含空格，请给占位符加上引号，例如 <code v-pre>"{{ runtime }}" pull {{ image }}</code>。在 Unix 上，引号可避免路径被拆开。在 Windows 上，mise 会在需要时自行添加引号，不会重复添加。如果镜像使用 IPv6 注册表（例如 `[::1]:5000/db`），也请像 <code v-pre>"{{ image }}"</code> 这样加上引号，避免 Unix Shell 将方括号解释为文件匹配模式。
+
+要让多个守护进程共用这样的配置块，请使用[守护进程模板](/daemons.html#daemon-templates)。
 
 ## 保留数据
 

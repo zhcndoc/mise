@@ -1,5 +1,6 @@
 use crate::config::{self, Config, SettingsExt};
 use crate::file::display_path;
+pub use crate::task::task_load_context::GlobalTasks;
 use crate::task::{
     GetMatchingExt, Task, TaskLoadContext, extract_monorepo_path, is_workspace_project_task,
     name_from_path, resolve_task_pattern,
@@ -12,7 +13,7 @@ use demand::{DemandOption, MultiSelect, Select};
 use eyre::{Result, bail, ensure, eyre};
 use itertools::Itertools;
 use path_absolutize::Absolutize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -188,12 +189,9 @@ fn append_available_tasks(
     }
 }
 
-/// Show an error when a task is not found, with helpful suggestions
-async fn make_task_executable(
-    config: &Arc<Config>,
-    name: &str,
-    task_context: Option<&TaskLoadContext>,
-) -> Result<Option<Task>> {
+/// The first file in this directory's task folders that would be the task `name` if it were
+/// executable
+fn find_non_executable_task(config: &Arc<Config>, name: &str) -> Result<Option<PathBuf>> {
     let Some(cwd) = &*dirs::CWD else {
         return Ok(None);
     };
@@ -215,13 +213,22 @@ async fn make_task_executable(
     };
     let includes = config::task_includes_for_dir(&task_dir, &config.config_files)?;
     let excludes = config::task_excludes_for_dir(&task_dir, &config.config_files)?;
-    let Some(path) = includes.iter().find_map(|root| {
+    Ok(includes.iter().find_map(|root| {
         find_non_executable_task_files(std::slice::from_ref(root), &excludes)
             .into_iter()
             .find(|path| {
                 Task::new(path, root, &task_dir).is_ok_and(|task| task.is_match(task_name))
             })
-    }) else {
+    }))
+}
+
+/// Offer to make a non-executable file executable so it can run as the task `name`
+async fn make_task_executable(
+    config: &Arc<Config>,
+    name: &str,
+    task_context: Option<&TaskLoadContext>,
+) -> Result<Option<Task>> {
+    let Some(path) = find_non_executable_task(config, name)? else {
         return Ok(None);
     };
 
@@ -277,6 +284,76 @@ async fn make_task_executable(
     Ok(task)
 }
 
+/// The error for a lookup limited by `--global` or `--no-global`. It searches only that
+/// scope: [`err_no_task`] would suggest the very task the flag left out.
+///
+/// Unlike [`err_no_task`] it never changes a file's mode: which non-executable files belong
+/// to the scope is only settled by loading them.
+fn err_no_scoped_task(
+    config: &Arc<Config>,
+    name: &str,
+    tasks: &BTreeMap<String, Task>,
+    globals: GlobalTasks,
+) -> Result<Option<Task>> {
+    // Both of these are about project files, which `--global` does not look at.
+    let mut non_executable = None;
+    if globals == GlobalTasks::Exclude {
+        if tasks.is_empty() {
+            bail_if_untrusted_configs()?;
+        }
+        non_executable = find_non_executable_task(config, name)?;
+    }
+    let mut err_msg = format!("no {}task {} found", globals.qualifier(), style::ered(name));
+    if let Some(path) = non_executable {
+        // No command to run: for a global task file it would not help here.
+        err_msg.push_str(&format!(
+            "\n\nA non-executable file exists at {}. mise only loads project task files that are executable.",
+            display_path(&path)
+        ));
+    }
+    let similar = similar_tasks(name, tasks);
+    if !similar.is_empty() {
+        err_msg.push_str("\n\nDid you mean one of these?");
+        for task_name in similar {
+            err_msg.push_str(&format!("\n  - {task_name}"));
+        }
+    }
+    bail!(err_msg)
+}
+
+/// Fail when a config file here was left unloaded for want of trust, so that its tasks are
+/// not reported as missing
+fn bail_if_untrusted_configs() -> Result<()> {
+    use crate::config::config_file::is_path_trusted;
+    use crate::config::{config_files_in_dir, is_tool_versions_file};
+
+    let Some(cwd) = &*dirs::CWD else {
+        return Ok(());
+    };
+    // In safe mode, config is inert and trust is not required, so there
+    // are no untrusted configs to warn about.
+    let safe_mode = config::Settings::safe_mode();
+    let config_files = config_files_in_dir(cwd);
+    let untrusted_configs: Vec<_> = config_files
+        .iter()
+        .filter(|p| !safe_mode && !is_tool_versions_file(p) && !is_path_trusted(p))
+        .collect();
+
+    if !untrusted_configs.is_empty() {
+        let paths = untrusted_configs
+            .iter()
+            .map(display_path)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Config file(s) in {} are not trusted: {}\nTrust them with `mise trust`. See https://mise.jdx.dev/cli/trust.html for more information.",
+            display_path(cwd),
+            paths
+        );
+    }
+    Ok(())
+}
+
 async fn err_no_task(
     config: &Arc<Config>,
     name: &str,
@@ -287,34 +364,7 @@ async fn err_no_task(
     let (tasks_for_error, showing_all_tasks) = tasks_for_missing_task_error(config, name).await?;
 
     if tasks_for_error.is_empty() {
-        // Check if there are any untrusted config files in the current directory
-        // that might contain tasks.
-        if let Some(cwd) = &*dirs::CWD {
-            use crate::config::config_file::is_path_trusted;
-            use crate::config::{config_files_in_dir, is_tool_versions_file};
-
-            // In safe mode, config is inert and trust is not required, so there
-            // are no untrusted configs to warn about.
-            let safe_mode = config::Settings::safe_mode();
-            let config_files = config_files_in_dir(cwd);
-            let untrusted_configs: Vec<_> = config_files
-                .iter()
-                .filter(|p| !safe_mode && !is_tool_versions_file(p) && !is_path_trusted(p))
-                .collect();
-
-            if !untrusted_configs.is_empty() {
-                let paths = untrusted_configs
-                    .iter()
-                    .map(display_path)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!(
-                    "Config file(s) in {} are not trusted: {}\nTrust them with `mise trust`. See https://mise.jdx.dev/cli/trust.html for more information.",
-                    display_path(cwd),
-                    paths
-                );
-            }
-        }
+        bail_if_untrusted_configs()?;
 
         if let Some(task) = make_task_executable(config, name, task_context).await? {
             return Ok(Some(task));
@@ -390,15 +440,6 @@ async fn err_no_task(
     bail!(err_msg);
 }
 
-/// Which global tasks (from `~/.config/mise/config.toml` and the like) a task picker lists
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GlobalTasks {
-    #[default]
-    Include,
-    Only,
-    Exclude,
-}
-
 /// How `mise run` opens its task picker
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Picker {
@@ -409,32 +450,15 @@ pub struct Picker {
     pub globals: GlobalTasks,
 }
 
-/// Load the tasks a picker offers, leaving out the ones `globals` filters out
+/// Load the tasks a picker offers from the scope `globals` names
 async fn picker_tasks(config: &Arc<Config>, picker: Picker) -> Result<Arc<BTreeMap<String, Task>>> {
-    let ctx = picker.all.then(TaskLoadContext::all);
-    let tasks = config.tasks_with_context(ctx.as_ref()).await?;
-    let tasks = match picker.globals {
-        GlobalTasks::Include => tasks,
-        GlobalTasks::Only => Arc::new(
-            tasks
-                .iter()
-                .filter(|(_, t)| t.global)
-                .map(|(k, t)| (k.clone(), t.clone()))
-                .collect(),
-        ),
-        GlobalTasks::Exclude => Arc::new(
-            tasks
-                .iter()
-                .filter(|(_, t)| !t.global)
-                .map(|(k, t)| (k.clone(), t.clone()))
-                .collect(),
-        ),
+    let ctx = TaskLoadContext {
+        load_all: picker.all,
+        globals: picker.globals,
+        ..Default::default()
     };
-    let which = match picker.globals {
-        GlobalTasks::Include => "",
-        GlobalTasks::Only => "global ",
-        GlobalTasks::Exclude => "non-global ",
-    };
+    let tasks = config.tasks_with_context(Some(&ctx)).await?;
+    let which = picker.globals.qualifier();
     ensure!(
         !tasks.is_empty(),
         "no {which}tasks defined. see {url}",
@@ -450,7 +474,9 @@ async fn picker_tasks(config: &Arc<Config>, picker: Picker) -> Result<Arc<BTreeM
 /// Prompt the user to check several tasks to run, for `mise run --multi`
 async fn prompt_for_tasks(config: &Arc<Config>, picker: Picker) -> Result<Vec<Task>> {
     ensure!(
-        console::user_attended_stderr() && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        !mise_util::env::prompts_disabled()
+            && console::user_attended_stderr()
+            && std::io::IsTerminal::is_terminal(&std::io::stdin()),
         "--multi requires an interactive terminal"
     );
     let tasks = picker_tasks(config, picker).await?;
@@ -493,6 +519,10 @@ async fn prompt_for_tasks(config: &Arc<Config>, picker: Picker) -> Result<Vec<Ta
 
 /// Prompt the user to select a task interactively
 async fn prompt_for_task(config: &Arc<Config>, picker: Picker) -> Result<Task> {
+    ensure!(
+        !mise_util::env::prompts_disabled(),
+        "no task specified, and `prompt` is disabled so mise cannot ask for one"
+    );
     let tasks = picker_tasks(config, picker).await?;
     let theme = crate::ui::theme::get_theme();
     let mut s = Select::new("Tasks")
@@ -552,6 +582,7 @@ pub async fn get_task_lists(
     prompt: bool,
     only: bool,
     picker: Option<Picker>,
+    globals: GlobalTasks,
 ) -> Result<Vec<Task>> {
     if let Some(picker) = picker {
         let mut tasks = if picker.multi {
@@ -620,10 +651,6 @@ pub async fn get_task_lists(
 
     let mut tasks = vec![];
     for (t, args) in args {
-        // Expand :task pattern to match tasks in current directory's config root
-        let original_name = t.clone();
-        let t = crate::task::expand_colon_task_syntax(&t, config)?;
-
         // `mise mcp` passes a client's task name here, which must not become a script to run,
         // even if a file by that path appears after the server checked the name.
         if !*crate::env::MISE_TASK_NAMES_ONLY
@@ -641,12 +668,76 @@ pub async fn get_task_lists(
             let mut task =
                 Task::from_path(config, &abs_path, &PathBuf::new(), &config_root).await?;
             task.name = name_from_path(PathBuf::new(), &path)?;
+            // Keep the requested script, but use the package declarations
+            // and identity that discovery locked, including TOML overlays.
+            if !task.packages.is_empty()
+                || config::Settings::get()
+                    .experimental_enabled(&mise_config::experimental::PACKAGES)
+            {
+                let mut context = TaskLoadContext {
+                    globals,
+                    ..Default::default()
+                };
+                if let Some(root) = config.monorepo_root()
+                    && let Ok(relative) = abs_path.strip_prefix(root)
+                {
+                    context
+                        .path_hints
+                        .insert(relative.to_string_lossy().into_owned());
+                }
+                let tasks = match config.tasks_with_context(Some(&context)).await {
+                    Ok(tasks) => Some(tasks),
+                    Err(err)
+                        if task.packages.is_empty()
+                            && !err.is::<crate::config::TaskPackagesDiscovered>()
+                            && !crate::packages::declares_task_packages(config)
+                            && !child_config_may_declare_packages(config, &abs_path) =>
+                    {
+                        warn!("cannot check unrelated task includes for package overlays: {err:#}");
+                        None
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut scripts = tasks
+                    .iter()
+                    .flat_map(|tasks| tasks.values())
+                    .filter(|t| t.is_file_task());
+                // Prefer the named path. A symlink alias can otherwise
+                // identify a script outside the task include directory.
+                let owner = scripts
+                    .clone()
+                    .find(|t| t.file.as_deref() == Some(abs_path.as_ref()))
+                    .or_else(|| {
+                        let target = abs_path.canonicalize().ok()?;
+                        scripts.find(|t| {
+                            t.file.as_ref().is_some_and(|path| {
+                                path.canonicalize().as_ref().ok() == Some(&target)
+                            })
+                        })
+                    });
+                if let Some(owner) = owner
+                    && !owner.packages.is_empty()
+                {
+                    task.name.clone_from(&owner.name);
+                    task.config_root.clone_from(&owner.config_root);
+                    task.global = owner.global;
+                    task.packages.clone_from(&owner.packages);
+                    task.package_environment
+                        .clone_from(&owner.package_environment);
+                    task.package_overlay_path
+                        .clone_from(&owner.package_overlay_path);
+                }
+            }
             return Ok(vec![task.with_args(args)]);
         }
+        // Expand :task pattern to match tasks in current directory's config root
+        let original_name = t.clone();
+        let t = crate::task::expand_colon_task_syntax(&t, config)?;
+
         // Load tasks with the appropriate context
         // If the task was expanded to monorepo syntax (e.g., bare "build" -> "//packages/foo:build"),
         // we need to create a context from the expanded name to load tasks from that location
-        let effective_context = if task_context.is_some() {
+        let mut effective_context = if task_context.is_some() {
             task_context.clone()
         } else if t.starts_with("//") {
             // Task was expanded to monorepo syntax, create context from the expanded name
@@ -654,6 +745,10 @@ pub async fn get_task_lists(
         } else {
             None
         };
+
+        if globals != GlobalTasks::Include {
+            effective_context.get_or_insert_default().globals = globals;
+        }
 
         let all_tasks = if let Some(ref ctx) = effective_context {
             config.tasks_with_context(Some(ctx)).await?
@@ -688,13 +783,23 @@ pub async fn get_task_lists(
             let is_default_task = t == "default" || {
                 t.starts_with("//") && t.ends_with(":default") && t[2..].matches(':').count() == 1
             };
-            if (!is_default_task || !prompt || !console::user_attended_stderr())
-                && let Some(task) = err_no_task(config, &t, effective_context.as_ref()).await?
-            {
-                tasks.push(task.with_args(args));
-                continue;
+            let prompts = is_default_task && prompt && console::user_attended_stderr();
+            if !prompts {
+                let found = if globals == GlobalTasks::Include {
+                    err_no_task(config, &t, effective_context.as_ref()).await?
+                } else {
+                    err_no_scoped_task(config, &t, &all_tasks, globals)?
+                };
+                if let Some(task) = found {
+                    tasks.push(task.with_args(args));
+                    continue;
+                }
             }
-            tasks.push(prompt_for_task(config, Picker::default()).await?);
+            let picker = Picker {
+                globals,
+                ..Default::default()
+            };
+            tasks.push(prompt_for_task(config, picker).await?);
         } else {
             cur_tasks
                 .into_iter()
@@ -717,7 +822,7 @@ pub async fn get_task_lists(
 pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<Vec<Task>> {
     // Iteratively discover all path hints by loading tasks and their dependencies
     // This handles chains like: //A:B -> :C -> :D -> //E:F where we need to discover E
-    let mut all_path_hints = HashSet::new();
+    let mut all_path_hints = BTreeSet::new();
     let mut tasks_to_process: Vec<Task> = tasks.clone();
     let mut processed_tasks = HashSet::new();
 
@@ -750,8 +855,9 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
 
         // Load tasks with current path hints to discover dependencies
         let ctx = Some(TaskLoadContext {
-            path_hints: all_path_hints.iter().cloned().collect(),
+            path_hints: all_path_hints.clone(),
             load_all: false,
+            ..Default::default()
         });
 
         let loaded_tasks = config.tasks_with_context(ctx.as_ref()).await?;
@@ -767,8 +873,9 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
     // Now load all tasks with the complete set of path hints
     let ctx = if !all_path_hints.is_empty() {
         Some(TaskLoadContext {
-            path_hints: all_path_hints.into_iter().collect(),
+            path_hints: all_path_hints,
             load_all: false,
+            ..Default::default()
         })
     } else {
         None
@@ -779,11 +886,43 @@ pub async fn resolve_depends(config: &Arc<Config>, tasks: Vec<Task>) -> Result<V
     tasks
         .into_iter()
         .map(|t| {
-            let depends = t.all_depends(&all_tasks)?;
+            // As the run graph does, a dependency with a `matrix` is each of its cells.
+            let depends = crate::task::task_matrix::expand_all(t.all_depends(&all_tasks)?)?;
             Ok(once(t).chain(depends).collect::<Vec<_>>())
         })
         .flatten_ok()
         .collect()
+}
+
+/// Check whether any config file between `script` and the monorepo root (not
+/// already loaded into `config.config_files`) may declare task packages.
+/// Fails closed (returns `true`) if a candidate config cannot be read.
+fn child_config_may_declare_packages(config: &Config, script: &std::path::Path) -> bool {
+    let Some(root) = config.monorepo_root() else {
+        return false;
+    };
+    let Some(start) = script.parent() else {
+        return false;
+    };
+    if !start.starts_with(&root) {
+        return false;
+    }
+    for dir in start.ancestors().take_while(|d| d.starts_with(&root)) {
+        for cfg in crate::config::config_paths_in_dir(dir) {
+            if config.config_files.contains_key(&cfg) {
+                continue;
+            }
+            match crate::file::read_config_to_string(&cfg) {
+                Ok(content) => {
+                    if crate::task::file_may_declare_packages(&cfg, &content) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -802,9 +941,16 @@ mod tests {
     #[tokio::test]
     async fn a_missing_task_is_an_error() {
         let config = Config::get().await.unwrap();
-        let err = get_task_lists(&config, &["no-such-task".to_string()], false, false, None)
-            .await
-            .unwrap_err();
+        let err = get_task_lists(
+            &config,
+            &["no-such-task".to_string()],
+            false,
+            false,
+            None,
+            GlobalTasks::Include,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("no-such-task"), "{err}");
     }
 }

@@ -4,6 +4,7 @@
 //! project's tools are resolved and installed for its daemons, and the host entries that let the
 //! rest call back in.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,14 +17,17 @@ use crate::args::ToolArg;
 use crate::config::Config;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::env_directive::EnvDirective;
+use crate::dirs;
 use crate::task::GetMatchingExt;
-use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder};
+use crate::toolset::{
+    ProjectToolsOnly, ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBuilder,
+};
 
 pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Config>> {
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
     ensure_foreign_root_trusted(config, root, &paths)?;
     let files = crate::config::load_config_files_from_paths(&paths, &idiomatic).await?;
-    Ok(config.with_config_files(files))
+    Ok(config.with_daemons_dir(files, root).await)
 }
 
 /// A root can be one a `project =` reference named, inside this project's
@@ -68,6 +72,7 @@ fn ensure_foreign_root_trusted(config: &Config, root: &Path, paths: &[PathBuf]) 
 /// install path entirely. That path reaches code which is not `Send`, and a
 /// caller inside a spawned task would not compile if this future contained it.
 pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
+    config.prepare_tool_templates().await;
     let pitchfork: ToolArg = "pitchfork".parse()?;
     let configured = config
         .get_tool_request_set()
@@ -104,7 +109,10 @@ pub async fn toolset_resolved(config: &Arc<Config>) -> Result<Toolset> {
 /// no network round trip -- which matters when this runs on every `mise run`
 /// of a task that requires daemons.
 async fn build_offline(config: &Arc<Config>, args: &[ToolArg]) -> Result<Toolset> {
+    // Daemons are not a task's own commands: a task's `daemons` are started
+    // outside its restriction, so `mise daemons` inside one is too.
     ToolsetBuilder::new()
+        .with_project_tools_only(ProjectToolsOnly::Off)
         .with_args(args)
         .with_default_to_latest(true)
         .with_resolve_options(crate::toolset::ResolveOptions {
@@ -432,8 +440,11 @@ impl DaemonSetExt for DaemonSet {
         for daemon in self.daemons.values() {
             // An imported daemon runs out of its own project, which installs and
             // resolves its tool there. Adding it here would force an unrelated
-            // version onto this project's toolset.
-            let Some((tool, version)) = daemon.tool.as_ref().filter(|_| !daemon.imported) else {
+            // version onto this project's toolset. A `main_checkout` daemon is
+            // this project's own, so its clients belong here as they would in
+            // the main checkout.
+            let here = !daemon.imported || self.is_shared(daemon);
+            let Some((tool, version)) = daemon.tool.as_ref().filter(|_| here) else {
                 continue;
             };
             let ba = crate::args::BackendArg::from(tool.as_str());
@@ -488,13 +499,27 @@ impl DaemonSetExt for DaemonSet {
         if self.daemons.values().all(|d| d.task.is_none()) {
             return Ok(());
         }
+        // Daemons sharing a directory share its config, so its env resolves once.
+        let mut seen: HashMap<PathBuf, Arc<Config>> = HashMap::new();
         for daemon in self.daemons.values() {
             let Some(task) = &daemon.task else {
                 continue;
             };
             let dir = match daemon.table.get("dir").and_then(toml::Value::as_str) {
-                Some(dir) => daemon.root.join(dir),
+                // Resolved as the daemon's `chdir` would: `sub/..` must not read `sub`.
+                Some(dir) => {
+                    let dir = daemon.root.join(dir);
+                    dunce::canonicalize(&dir).unwrap_or(dir)
+                }
                 None => daemon.root.clone(),
+            };
+            let config = if dirs::CWD.as_deref() == Some(dir.as_path()) {
+                config
+            } else {
+                match seen.entry(dir.clone()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(config_seen_from(config, &dir).await?),
+                }
             };
             if !task_exists(config, &dir, task).await? {
                 bail!("daemon {} runs unknown task {task:?}", daemon.name);
@@ -502,6 +527,13 @@ impl DaemonSetExt for DaemonSet {
         }
         Ok(())
     }
+}
+
+/// The config of a `mise run` started in `dir`: its config hierarchy, vars and env. A daemon
+/// reached through `project =` finds its task there, not in the project that refers to it.
+async fn config_seen_from(config: &Arc<Config>, dir: &Path) -> Result<Arc<Config>> {
+    let files = config_for_root(config, dir).await?.config_files.clone();
+    config.seen_from(dir, files, true).await
 }
 
 /// Whether `mise run <task>` started in `dir`, which is how a task daemon runs, finds a task.
@@ -513,7 +545,11 @@ async fn task_exists(config: &Arc<Config>, dir: &Path, task: &str) -> Result<boo
     let ctx = name
         .starts_with("//")
         .then(|| crate::task::TaskLoadContext::from_pattern(&name));
-    let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
+    let all_tasks = if config.cwd() == Some(dir) && dirs::CWD.as_deref() != Some(dir) {
+        config.tasks_seen_from_here(ctx.as_ref()).await?
+    } else {
+        config.tasks_with_context(ctx.as_ref()).await?
+    };
     let tasks = crate::task::build_task_ref_map(all_tasks.iter());
     // Match like `mise run`, so a file task matches without its extension.
     if !tasks.get_matching(&name)?.is_empty() {
@@ -554,6 +590,9 @@ impl super::host::ConfigFileView for FileView {
     fn daemon_group_declarations(&self) -> IndexMap<String, super::GroupDeclaration> {
         self.0.daemon_group_declarations()
     }
+    fn daemon_templates(&self) -> IndexMap<String, toml::Table> {
+        self.0.daemon_templates()
+    }
     fn daemon_providers(&self) -> IndexMap<String, toml::Table> {
         self.0.daemon_providers()
     }
@@ -577,6 +616,11 @@ pub fn load(files: &crate::config::ConfigMap) -> Result<DaemonSet> {
     super::load(&view_map(files))
 }
 
+/// [`super::load_for_dir`] over mise's config files.
+pub fn load_for_dir(files: &crate::config::ConfigMap, dir: &std::path::Path) -> Result<DaemonSet> {
+    super::load_for_dir(&view_map(files), dir)
+}
+
 /// [`super::load_among`] over mise's config files.
 pub fn load_among(
     files: &crate::config::ConfigMap,
@@ -585,10 +629,20 @@ pub fn load_among(
     super::load_among(&view_map(files), &view_map(available))
 }
 
+/// [`super::load_among_excluding`] over mise's config files.
+pub fn load_among_excluding(
+    files: &crate::config::ConfigMap,
+    available: &crate::config::ConfigMap,
+    excluded: &std::collections::BTreeSet<(PathBuf, String)>,
+) -> Result<DaemonSet> {
+    super::load_among_excluding(&view_map(files), &view_map(available), excluded)
+}
+
 pub fn register() {
     use crate::config::{self, Settings, SettingsExt};
     super::host::register(super::host::Host {
         is_global_config: config::is_global_config,
+        is_override_config: config::is_override_config,
         config_dir_is_ignored: config::config_dir_is_ignored,
         config_path_is_ignored: config::config_path_is_ignored,
         config_paths_in_dir: config::config_paths_in_dir,

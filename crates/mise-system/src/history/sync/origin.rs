@@ -19,11 +19,60 @@ use crate::history::tracked::TrackedSet;
 use mise_ui::prompt;
 use mise_util::file::display_path;
 
+/// Each sync runs git from whatever directory mise is in, so a relative path
+/// to a local repository is saved as an absolute one.
+pub fn absolute_local_path(url: &str) -> Result<String> {
+    let path = std::path::Path::new(url);
+    // to git, a `:` before the first `/` makes it a URL or `host:path`, and a
+    // leading `~` is a home directory
+    let remote = url
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'));
+    if remote || url.starts_with('~') || path.is_absolute() || !path.exists() {
+        return Ok(url.to_string());
+    }
+    std::path::absolute(path)?
+        .into_os_string()
+        .into_string()
+        .map_err(|path| eyre::eyre!("the repository path is not valid UTF-8: {path:?}"))
+}
+
+/// Whether the saved origin `stored` may name `url`. An older mise saved a
+/// relative path as typed, without the directory it was typed in, so when the
+/// two differ only [`holds_synced_history`] says whether they are one
+/// repository. The deadline for reading those paths is `relative-origin-path`
+/// in mise's `src/migrate.rs`.
+pub(super) fn may_be_saved_as(stored: &str, url: &str) -> Result<bool> {
+    Ok(absolute_local_path(stored)? == url)
+}
+
+/// Whether the branch just fetched into `store` holds the upstream commit this
+/// machine last synced. The record is asked rather than [`UPSTREAM_REF`], which
+/// also moves on a fetch that nothing came of. It is read after the fetch, which
+/// may have converted the history's object format.
+pub(super) fn holds_synced_history(store: &Store) -> Result<bool> {
+    let repo = store
+        .repo()
+        .ok_or_else(|| eyre::eyre!("connecting a setup repository requires git"))?;
+    let (Some(synced), Some(fetched)) = (
+        run::read_status(store.state_dir())?.upstream_commit,
+        repo.ref_oid(UPSTREAM_REF)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(repo.rev_list(&fetched, usize::MAX)?.contains(&synced))
+}
+
 pub struct SetOptions {
     pub url: String,
     /// The branch asked for; `None` takes the repository's own default branch.
     pub branch: Option<String>,
     pub mode: SyncMode,
+    /// Whether the user chose `mode` for this connection (`--sync`, or the
+    /// prompt's answer) instead of taking the `history.sync` setting. A
+    /// chosen mode is written beside the origin whatever the setting says.
+    pub mode_chosen: bool,
 }
 
 /// The connected repository's fetched branch while another is previewed.
@@ -100,12 +149,32 @@ async fn set_inner(
     // re-running the same connection keeps the branch it already has, so an
     // unattended `origin set <url> --yes` stays idempotent when the
     // repository's default branch is not the one this machine follows
-    let connected = (!status_before.disconnected
-        && status_before.origin_url.as_deref() == Some(opts.url.as_str()))
-    .then_some(status_before.origin_branch.as_deref())
-    .flatten();
+    let exact = status_before.origin_url.as_ref() == Some(&opts.url);
+    // a path an older mise saved as relative, which may be this one
+    let relative = match &status_before.origin_url {
+        Some(stored) if !exact => may_be_saved_as(stored, &opts.url)?.then_some(stored),
+        _ => None,
+    };
+    let connected = (!status_before.disconnected && (exact || relative.is_some()))
+        .then_some(status_before.origin_branch.as_deref())
+        .flatten();
     let branch = resolve_branch(&remote, opts.branch.as_deref(), connected)?;
-    if !crate::history::convert::fetch(store, &remote, &branch, false)? {
+    let found = crate::history::convert::fetch(store, &remote, &branch, false)?;
+    // only the history can tell whether this is the connected repository, so
+    // without it neither answer may be assumed
+    let confirmed = relative.is_some() && found && holds_synced_history(store)?;
+    if let Some(stored) = relative
+        && !confirmed
+        && !status_before.disconnected
+    {
+        bail!(
+            "cannot confirm that {} is the repository connected as {stored}: its branch `{branch}` does not hold the history last synced. \
+             `mise dot origin --remove` disconnects, so that it can be connected as another repository (local checkpoints are kept)",
+            opts.url
+        );
+    }
+    let same_url = exact || confirmed;
+    if !found {
         refuse_missing_branch(&remote, &branch, &opts.url)?;
         if repo.ref_oid(UPSTREAM_REF)?.is_some() {
             repo.delete_ref(UPSTREAM_REF)?;
@@ -118,8 +187,7 @@ async fn set_inner(
     run::capture_now(store, tracked);
     let shared = share::current(repo, tracked)?;
     let connected_before = status_before.origin_url.is_some();
-    let same_origin = status_before.origin_url.as_deref() == Some(opts.url.as_str())
-        && status_before.origin_branch.as_deref() == Some(branch.as_str());
+    let same_origin = same_url && status_before.origin_branch.as_deref() == Some(branch.as_str());
     miseprintln!("Every committed tracked-file version is eligible for origin synchronization.");
     // disclosure
     miseprintln!("Setup repository: {} (branch {})", opts.url, branch);
@@ -213,10 +281,14 @@ async fn set_inner(
     let mut status = run::read_status(state_dir)?;
     *accepted = true;
 
-    // the mode is recorded only when it differs from what the settings
-    // say, so `mise settings set history.sync …` keeps working afterwards
-    let mode =
-        (opts.mode.as_str() != mise_settings::Settings::get().history.sync).then_some(opts.mode);
+    // A mode the user chose is recorded beside the origin even when the
+    // settings already say it: the file that says so may be another one (a
+    // `conf.d` drop-in, say), and removing that file later must not change
+    // the mode of this connection. `mise settings set history.sync …` writes
+    // the same file, so it keeps working afterwards. A mode taken from the
+    // settings is theirs to keep.
+    let differs = opts.mode.as_str() != mise_settings::Settings::get().history.sync;
+    let mode = (opts.mode_chosen || differs).then_some(opts.mode);
     write_config(&opts.url, &branch, mode)?;
     // another repository or branch starts from a clean slate: the previous
     // one's per-path state, pending changes, and conflicts would read its
@@ -234,9 +306,14 @@ async fn set_inner(
     status.adopted = repo_state == RepoState::Unmarked || status.adopted;
     run::write_status(state_dir, &status)?;
     info!(
-        "history: connected {} ({}); [history.origin] written to {}",
+        "history: connected {} ({}); {} written to {}",
         opts.url,
         opts.mode.as_str(),
+        if mode.is_some() {
+            "[history.origin] and history.sync"
+        } else {
+            "[history.origin]"
+        },
         display_path(origin_file()?)
     );
 
@@ -414,26 +491,57 @@ pub(super) fn write_config(url: &str, branch: &str, mode: Option<SyncMode>) -> R
         mise_util::file::write(&global, doc.to_string())?;
         return Ok(());
     };
-    let settings = doc
-        .entry("settings")
-        .or_insert(Item::Table(toml_edit::Table::new()));
-    let Some(settings) = settings.as_table_mut() else {
-        bail!("[settings] in {} is not a table", display_path(&global));
-    };
-    settings.set_implicit(true);
-    let history_settings = settings
-        .entry("history")
-        .or_insert(Item::Table(toml_edit::Table::new()));
-    let Some(history_settings) = history_settings.as_table_mut() else {
-        bail!(
-            "[settings.history] in {} is not a table",
-            display_path(&global)
-        );
-    };
-    history_settings.set_implicit(false);
-    history_settings.insert("sync", Item::Value(Value::from(mode.as_str())));
+    if let Err(table) = set_sync_mode(&mut doc, mode) {
+        bail!("{table} in {} is not a table", display_path(&global));
+    }
     mise_util::file::write(&global, doc.to_string())?;
     Ok(())
+}
+
+/// Sets `settings.history.sync` in `doc`, keeping the file's layout: a
+/// `[settings.history]` table, dotted keys, or an inline table already there
+/// is written into as it is. Fails with the name of what is not a table.
+fn set_sync_mode(
+    doc: &mut toml_edit::DocumentMut,
+    mode: SyncMode,
+) -> std::result::Result<(), &'static str> {
+    let settings = table_in(doc.as_item_mut(), "settings").ok_or("[settings]")?;
+    if let Some(settings) = settings.as_table_mut() {
+        settings.set_implicit(true);
+    }
+    let history = table_in(settings, "history").ok_or("[settings.history]")?;
+    if let Some(history) = history.as_table_mut() {
+        history.set_implicit(false);
+    }
+    let inline = history.is_inline_table();
+    let history = history.as_table_like_mut().ok_or("[settings.history]")?;
+    let added = !history.contains_key("sync");
+    history.insert("sync", Item::Value(Value::from(mode.as_str())));
+    if inline && added {
+        // a key added to an inline table takes its spacing from the rest
+        history.fmt();
+    }
+    Ok(())
+}
+
+/// The table `key` names in the table `parent` holds, added when missing:
+/// inline inside an inline table, as a `[table]` otherwise. `None` when
+/// either is not a table.
+fn table_in<'a>(parent: &'a mut Item, key: &str) -> Option<&'a mut Item> {
+    let inline = parent.is_inline_table();
+    let parent = parent.as_table_like_mut()?;
+    if !parent.contains_key(key) {
+        let table = if inline {
+            Item::Value(Value::InlineTable(toml_edit::InlineTable::new()))
+        } else {
+            Item::Table(toml_edit::Table::new())
+        };
+        parent.insert(key, table);
+        if inline {
+            parent.fmt();
+        }
+    }
+    parent.get_mut(key).filter(|item| item.is_table_like())
 }
 
 /// Offer enrollment explicitly; connecting origin must not enroll prerequisites.
@@ -535,6 +643,44 @@ fn remove_locked(state_dir: &std::path::Path, status: &mut run::SyncStatus) -> R
 mod tests {
     use super::*;
     use crate::history::shadow::HistoryRepo;
+
+    #[test]
+    fn the_sync_mode_is_written_in_the_layout_the_file_has() {
+        let written = |text: &str| {
+            let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+            set_sync_mode(&mut doc, SyncMode::Manual).map(|()| doc.to_string())
+        };
+        assert_eq!(
+            written("").unwrap(),
+            "[settings.history]\nsync = \"manual\"\n"
+        );
+        assert_eq!(
+            written("[settings.history]\nsync = \"sync\"\nlock_wait = \"5s\"\n").unwrap(),
+            "[settings.history]\nsync = \"manual\"\nlock_wait = \"5s\"\n"
+        );
+        assert_eq!(
+            written("[settings]\nhistory.sync = \"sync\"\n").unwrap(),
+            "[settings]\nhistory.sync = \"manual\"\n"
+        );
+        // an inline table stays inline, whether it sets the mode or not
+        assert_eq!(
+            written("[settings]\nhistory = { sync = \"manual\", lock_wait = \"5s\" }\n").unwrap(),
+            "[settings]\nhistory = { sync = \"manual\", lock_wait = \"5s\" }\n"
+        );
+        assert_eq!(
+            written("[settings]\nhistory = { lock_wait = \"5s\" }\n").unwrap(),
+            "[settings]\nhistory = { lock_wait = \"5s\", sync = \"manual\" }\n"
+        );
+        assert_eq!(
+            written("settings = { yes = true }\n").unwrap(),
+            "settings = { yes = true, history = { sync = \"manual\" } }\n"
+        );
+        assert_eq!(written("settings = 1\n").unwrap_err(), "[settings]");
+        assert_eq!(
+            written("[settings]\nhistory = \"on\"\n").unwrap_err(),
+            "[settings.history]"
+        );
+    }
 
     /// A bare repository whose only branch is `name`, advertised through
     /// `HEAD` the way a hosted repository advertises its default branch.

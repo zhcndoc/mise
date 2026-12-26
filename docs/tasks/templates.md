@@ -94,7 +94,7 @@ extends = "e2e"
 | `file`                                                                                        | 使用任务值；未设置时使用模板值。                                                                                                 |
 | `tools`、`env`、`vars`                                                                        | 按键合并。任务条目会追加到模板条目中，同名键以任务条目为准。                                                                      |
 | `depends`、`depends_post`、`wait_for`                                                         | 任务列表替代模板列表。                                                                                                           |
-| `alias`、`sources`、`outputs`                                                                 | 任务值替代模板值。                                                                                                               |
+| `alias`、`sources`、`outputs`、`matrix` | 任务的值替换模板的值。 |
 | `dir`                                                                                         | 依次采用任务值、模板值、`task_config.dir`，或任务的配置根目录。                                                                  |
 | `usage`                                                                                       | 两份规范都会合并，模板规范在前。                                                                                                 |
 | `deny_all`、`deny_read`、`deny_write`、`deny_net`、`deny_env`、`deny_unix`                    | 任一方设置即启用。任务不能关闭模板设置的限制。                                                                                   |
@@ -105,7 +105,7 @@ extends = "e2e"
 
 ### 空列表 {#empty-lists-and-file-tasks}
 
-任务的空列表会继承模板中的 `run`、`run_windows`、`depends`、`depends_post`、`wait_for` 和 `sources` 值，因此 `depends = []` 不会清除模板依赖项。需要移除全部依赖项的任务应使用单独的模板。`outputs = []` 则会声明任务不写入任何文件；`cache = { enabled = false }` 会关闭继承的缓存设置。
+对于 `run`、`run_windows`、`depends`、`depends_post`、`wait_for` 和 `sources`，任务中的空列表会继承模板的值，因此 `depends = []` 不会清除模板的依赖。请为无须依赖的任务使用独立模板。同理，`matrix = {}` 会保留模板的矩阵。`outputs = []` 则确实表示任务不写入任何文件，`cache = { enabled = false }` 会关闭继承的缓存。
 
 ### 示例：深度合并工具
 

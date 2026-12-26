@@ -182,8 +182,7 @@ postinstall = "echo 'installed tools'"
 - `preinstall` 使用的环境中不包含设置了 [`tools = true`](/environments/#lazy-eval) 的 `[env]` 条目，因为
   这些工具尚未安装。
 - `mise install --dry-run` 会打印将要运行的安装钩子，但不实际运行。
-- `postinstall` 可能会在启动安装的命令完成其自身操作（例如写入配置）之前运行。不要用它在
-  `mise upgrade` 后重启服务；请在升级命令完成后再执行该步骤。
+- `postinstall` 可能在发起安装的命令完成自身工作（例如写入配置）之前运行。请勿用它在 `mise upgrade` 后重启服务。应在升级命令结束后再执行该步骤，或[让 pitchfork 重启服务器](/bootstrap/services.html#restart-after-upgrade)。
 
 若要在某个特定工具安装完成后运行命令，请使用该工具的
 [`postinstall` 选项](/dev-tools/tool-options.html#tool-postinstall-commands)。该选项会在工具安装完成后立即运行，而
@@ -206,6 +205,8 @@ echo "$MISE_UNINSTALLED_TOOLS" | jq -r '.[] | "\(.name)-\(.version)"' |
 - [`mise uninstall`](/cli/uninstall.html)
 - [`mise prune`](/cli/prune.html)，以及会移除版本的 [`mise unuse`](/cli/unuse.html)
 - 移除 `mise upgrade` 替换的版本时：使用 `--prune` 会立即移除，否则在超过 [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after) 后由后续 mise 命令移除
+
+要在移除某个特定工具时运行命令，请使用该工具的 [`preuninstall` 和 `postuninstall` 选项](/dev-tools/tool-options.html#tool-uninstall-commands)。
 
 从配置中删除工具但保留已安装版本时不会运行这些钩子。通过 `mise install --force` 等方式重新安装，以及执行 `mise plugins uninstall --purge`，也不会运行它们。
 
@@ -253,6 +254,7 @@ run = '[ -n "$MISE_WATCH_FILES_GIT_REWRITTEN" ] || { IFS=:; hk fix $MISE_WATCH_F
 | 变量                             | 适用范围                                                    | 值                                                                          |
 | -------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------- |
 | `MISE_PROJECT_ROOT`              | 所有钩子和 `watch_files`                                     | 项目根目录                                                                  |
+| `MISE_ENV` | 启动的 `[hooks]` 命令、任务钩子、`watch_files` | 当前启用的[环境](/configuration/environments.html)（如果有） |
 | `MISE_CONFIG_ROOT`               | `[hooks]`                                                   | 定义该钩子的配置文件根目录                                                  |
 | `MISE_ORIGINAL_CWD`              | 所有钩子和 `watch_files`                                     | 运行 mise 时所在的目录                                                     |
 | `MISE_PREVIOUS_DIR`              | `enter`、`leave`、`cd`                                      | 切换前所在的目录                                                            |
@@ -261,6 +263,8 @@ run = '[ -n "$MISE_WATCH_FILES_GIT_REWRITTEN" ] || { IFS=:; hk fix $MISE_WATCH_F
 | `MISE_WATCH_FILES_MODIFIED`      | `watch_files`                                               | 发生变化的文件，以 `:` 分隔；名称中的 `:` 会转义为 `\:`                    |
 | `MISE_WATCH_FILES_GIT_REWRITTEN` | `watch_files`                                               | 若 git 重写了所有已更改文件则为 `1`；否则未设置                            |
 | `MISE_NO_HOOKS`                  | 新建进程运行的 `[hooks]` 命令、任务钩子、`watch_files` 任务 | 值为 `1`；钩子中运行的 `mise` 命令不会再次运行钩子                      |
+
+钩子启动的 `mise` 命令使用与运行该钩子的 mise 相同的环境，包括通过 `-E` 选择的环境。工具自身的 `postinstall`、`preuninstall` 和 `postuninstall` 命令也一样。在工具的 [`install_env`](/dev-tools/tool-options.html) 中设置的 `MISE_ENV` 仍适用于它的 `postinstall`。
 
 全局钩子的 `MISE_PROJECT_ROOT` 为当前项目根目录；若没有活动项目，则为全局配置根目录。`MISE_CONFIG_ROOT`
 始终为全局配置根目录。对于仅操作全局配置的命令（例如 `mise use --global`），两个变量都会指向全局
@@ -278,7 +282,7 @@ run = '[ -n "$MISE_WATCH_FILES_GIT_REWRITTEN" ] || { IFS=:; hk fix $MISE_WATCH_F
 
 传入 `--no-hooks`、设置 `MISE_NO_HOOKS=1` 或设置 [`no_hooks = true`](/configuration/settings.html#no_hooks)，可跳过 `[hooks]` 条目（`enter`、`leave`、`cd` 及安装和卸载钩子）和 `[[watch_files]]` 条目中的命令及任务。[安全模式](/security.html#safe-mode)（`MISE_SAFE=1`）也会跳过它们。禁用钩子期间发生的文件变更，之后也不会触发其条目。
 
-此标志、环境变量和设置不会影响工具自身的 `postinstall` 选项。
+该选项、变量和设置都不影响工具自身的 `postinstall`、`preuninstall` 和 `postuninstall` 选项。安全模式会影响它们。
 
 ## `MISE_INSTALLED_TOOLS` {#mise-installed-tools}
 

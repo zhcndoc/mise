@@ -146,10 +146,27 @@ pub fn has_previous_file(config: &Config, path: &Path) -> bool {
             .any(|(source, target)| target == path && source.exists())
 }
 
-pub fn read_previous(config: &Config, path: &Path, upgrade: bool) -> Result<Lockfile> {
+/// Tool maintenance must leave mixed legacy files for a native writer.
+/// Filter the same inputs during planning, generation and retirement.
+pub fn migration_paths(config: &Config, tools_only: bool) -> Vec<(PathBuf, PathBuf)> {
+    let mut paths = monorepo_lockfile_migration_paths(config);
+    if tools_only {
+        paths.retain(|(source, _)| {
+            !Lockfile::read(source).is_ok_and(|file| !file.native_packages.is_empty())
+        });
+    }
+    paths
+}
+
+pub fn read_previous(
+    config: &Config,
+    path: &Path,
+    upgrade: bool,
+    tools_only: bool,
+) -> Result<Lockfile> {
     let mut previous = Lockfile::read(path)?;
     let mut exists = path.exists();
-    for (source, target) in monorepo_lockfile_migration_paths(config) {
+    for (source, target) in migration_paths(config, tools_only) {
         if target != path || !source.exists() {
             continue;
         }
@@ -167,7 +184,7 @@ pub fn read_previous(config: &Config, path: &Path, upgrade: bool) -> Result<Lock
             previous.lockfile_version = previous.lockfile_version.max(legacy.lockfile_version);
         }
         let stubs = live_tool_stub_paths(&legacy, &source);
-        merge_lockfile_preserving_root(&mut previous, legacy);
+        merge_legacy_lockfile(&mut previous, legacy, &source, config)?;
         for stub in stubs {
             previous.add_tool_stub(path, &stub)?;
         }
@@ -189,8 +206,9 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
     {
         return Ok(());
     }
-    let previous = read_previous(config, &path, false)?;
-    let mut platforms = determine_target_platforms_from_lockfile(&previous.all_platform_keys())?;
+    let previous = read_previous(config, &path, false, true)?;
+    let mut platforms =
+        determine_target_platforms_from_lockfile(&path, &previous.all_platform_keys())?;
     // The installer owns the host artifact (and may fall back to a source build).
     // Start foreign artifacts first instead of contending with that download.
     platforms.retain(|platform| platform.to_key() != Platform::current().to_key());
@@ -203,7 +221,10 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 &previous,
                 &[(tv.ba().clone(), tv.clone())],
                 &platforms,
-                Retained::unselected(),
+                Retained {
+                    config: Some(config),
+                    ..Retained::unselected()
+                },
                 PlatformSelection::Default,
                 1,
                 &[],
@@ -268,7 +289,8 @@ async fn resolve(
                 )
                 .await
             {
-                resolution.4 = Err(error.to_string());
+                // With its causes, as a resolve error keeps them: a full disk is in a cause.
+                resolution.4 = Err(format!("{error:#}"));
             }
             resolution
         })
@@ -326,6 +348,11 @@ pub fn is_current(
             return Ok(false);
         }
         let backend = tv.backend()?;
+        // The signed catalog can supersede either a pin or an unsupported
+        // target. Let the async resolver check it before reusing either.
+        if backend.get_type() == BackendType::Nix {
+            return Ok(false);
+        }
         let stored_backend = ba.stored_full();
         let specifier = tv.request.version();
         let mut covered: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -370,7 +397,11 @@ pub fn is_current(
                     covered.entry(index).or_default().insert(key);
                     continue;
                 };
-                if !bindings_current || !can_reuse(info, &tv.version) {
+                if !bindings_current
+                    || !can_reuse(info, &tv.version)
+                    || !names_configured_url(backend.as_ref(), tv, &platform, info)
+                    || needs_install_tree(backend.as_ref(), tv, &platform, info)
+                {
                     return Ok(false);
                 }
                 validate_provenance_settings(ba, tv, &key, info)?;
@@ -400,6 +431,284 @@ pub fn is_current(
         }
     }
     Ok(true)
+}
+
+/// Whether `info`, the entry of `tv` on `platform`, names the URL the config
+/// sets now, and one the backend accepts for `platform`. An entry for another
+/// URL (the `url` of an `http:` tool was edited and the version kept) holds the
+/// checksum of another artifact.
+fn names_configured_url(
+    backend: &dyn crate::backend::Backend,
+    tv: &ToolVersion,
+    platform: &Platform,
+    info: &PlatformInfo,
+) -> bool {
+    let target = PlatformTarget::new(platform.clone());
+    info.url
+        .as_deref()
+        .is_none_or(|url| backend.locked_url_suits_platform(&target, url))
+        && backend.configured_lock_url(tv, &target).is_none_or(|url| {
+            crate::backend::static_helpers::is_lock_url(info.url.as_deref(), &url)
+        })
+}
+
+/// With install verification on, whether `info`, the entry of `tv` on
+/// `platform`, still needs the digest of what an install unpacks.
+fn needs_install_tree(
+    backend: &dyn crate::backend::Backend,
+    tv: &ToolVersion,
+    platform: &Platform,
+    info: &PlatformInfo,
+) -> bool {
+    let options = crate::install_tree::options_fingerprint(tv);
+    !info
+        .tree
+        .as_deref()
+        .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
+        && info.url.is_some()
+        && !crate::install_tree::built(info)
+        && crate::install_tree::enabled(false)
+        && crate::install_tree::recordable(backend, tv, &PlatformTarget::new(platform.clone()))
+}
+
+/// With install verification on, record in `info`, the entry resolved for
+/// `tv` on `platform`, the digest of what an install there unpacks: download
+/// its artifacts, unpack them as that install would and hash the result. Not
+/// when `previous`, the entry the lockfile has, holds one for the same
+/// artifacts and tool options (a packslip's is recomputed, as the statement
+/// decides it too), which the merge keeps. A failure is reported and leaves
+/// the digest out: the entry is good without it, and the tool is then not
+/// verified on that platform.
+///
+/// `resolved` says `info` was resolved in this run, so it carries the logins
+/// and headers its downloads need ([`may_ask_for_lists`]). An entry an install
+/// in this run used may have come from `mise.lock`, which records none of
+/// them, so its URLs are never sent to mise-versions.
+async fn record_install_tree(
+    tool: &crate::args::BackendArg,
+    tv: &ToolVersion,
+    platform: &Platform,
+    previous: Option<&PlatformInfo>,
+    info: &mut PlatformInfo,
+    resolved: bool,
+) {
+    let Ok(backend) = tv.backend() else {
+        return;
+    };
+    if !needs_install_tree(backend.as_ref(), tv, platform, info) {
+        return;
+    }
+    let options = crate::install_tree::options_fingerprint(tv);
+    if let Some(old) = previous
+        && old
+            .tree
+            .as_deref()
+            .is_some_and(|tree| crate::install_tree::same_options(tree, options.as_deref()))
+        && old.url == info.url
+        && !checksum_changed(old.checksum.as_deref(), info.checksum.as_deref())
+        && !additional_artifacts_changed(&old.additional_artifacts, &info.additional_artifacts)
+        // The tree also holds what the statement, not the artifact, decides:
+        // linked executables and fetched resources.
+        && backend.get_type() != crate::backend::backend_type::BackendType::Packslip
+    {
+        info.tree = old.tree.clone();
+        info.tree_source = old.tree_source;
+        return;
+    }
+    let target = PlatformTarget::new(platform.clone());
+    // The backend unpacks the entry `mise lock` just resolved. Some backends
+    // read the recorded URL back from the tool version, as an install does.
+    let mut tv = tv.clone();
+    tv.lock_platforms.insert(target.to_key(), info.clone());
+    let unpacked = async {
+        let dir = crate::install_tree::scratch_dir()?;
+        let dest = dir.path().join("install");
+        if resolved
+            && let Some(digest) = listed_install_tree(
+                backend.as_ref(),
+                &tv,
+                &target,
+                info,
+                &dir.path().join("listed"),
+                &dest,
+            )
+            .await
+        {
+            return Ok((digest, Some(ChecksumSource::VersionsHost)));
+        }
+        crate::file::remove_all(&dest)?;
+        let artifacts =
+            download_locked_artifacts(&tv.request, &target, info, &dir.path().join("artifacts"))
+                .await?;
+        backend.unpack_artifacts(&tv, &target, &artifacts, &dest)?;
+        ensure_layout_as_on_target()?;
+        let rule = crate::install_tree::Rule::for_target(&target);
+        eyre::Ok((crate::install_tree::digest(&dest, rule)?, None))
+    };
+    // It downloads the tool's artifacts, as `complete_artifact_checksums` does.
+    match crate::toolset::with_safe_mode_tool_scope(tool, unpacked).await {
+        Ok((digest, source)) => {
+            info.tree = Some(crate::install_tree::recorded_value(
+                &digest,
+                options.as_deref(),
+            ));
+            info.tree_source = source;
+        }
+        Err(err) => warn!(
+            "{}: cannot record the tree digest for {}: {err:#}",
+            tv.style(),
+            target.to_key()
+        ),
+    }
+}
+
+/// Fail when the install just laid out for a Windows target missed a file it
+/// looked for by name while one whose name differs only in case is there:
+/// Windows finds it whatever the case, so an install there would leave other
+/// files ([`crate::backend::static_helpers::exists`]).
+fn ensure_layout_as_on_target() -> eyre::Result<()> {
+    eyre::ensure!(
+        !crate::backend::static_helpers::unpack_depends_on_case(),
+        "laying the install out for Windows looks up a name by case, which Windows does not tell apart"
+    );
+    Ok(())
+}
+
+/// Whether mise-versions may be asked to list `info`'s artifacts: none is
+/// downloaded with a login, or with headers that are its own, which a
+/// private artifact needs. A forge release asset is downloaded with the
+/// forge's headers for its API URL (`url_api`): the configured token, if
+/// any, which every install of a public release sends too, so those say
+/// nothing about the artifact. An http backend's `headers` option or a vfox
+/// plugin's headers do. Whether each URL may be sent at all is
+/// [`crate::versions_host::may_list_artifact`]'s call.
+pub(crate) fn may_ask_for_lists(info: &PlatformInfo) -> bool {
+    let public = |download_url: &Option<crate::lockfile::LoginUrl>,
+                  download_url_api: &Option<crate::lockfile::LoginUrl>,
+                  headers: &Option<DownloadHeaders>,
+                  url_api: Option<&str>| {
+        download_url.is_none()
+            && download_url_api.is_none()
+            && match headers {
+                None => true,
+                Some(DownloadHeaders::Client(_)) => url_api.is_some(),
+                Some(DownloadHeaders::Plugin(_)) => false,
+            }
+    };
+    public(
+        &info.download_url,
+        &info.download_url_api,
+        &info.download_headers,
+        info.url_api.as_deref(),
+    ) && info.additional_artifacts.iter().all(|a| {
+        public(
+            &a.download_url,
+            &a.download_url_api,
+            &a.download_headers,
+            a.url_api.as_deref(),
+        )
+    })
+}
+
+/// The tree digest of `info`'s artifacts on `target`, from the lists of their
+/// entries mise-versions has ([`crate::versions_host::archive_list`]), without
+/// downloading them: each is rebuilt under `dir` with the same entries holding
+/// placeholders ([`mise_archive_list::stand_in`]), unpacked into `dest` by the
+/// backend's own install code, and hashed as the contents the lists give.
+/// `None` when mise-versions does not have every list, or may not be asked
+/// ([`may_ask_for_lists`]): an artifact with no sha256, a login, headers of
+/// its own, a URL it may not be sent
+/// ([`crate::versions_host::may_list_artifact`]), or a tool from a repository
+/// in `versions_host_exclude`, wherever its artifacts are downloaded from.
+async fn listed_install_tree(
+    backend: &dyn crate::backend::Backend,
+    tv: &ToolVersion,
+    target: &PlatformTarget,
+    info: &PlatformInfo,
+    dir: &std::path::Path,
+    dest: &std::path::Path,
+) -> Option<String> {
+    // The URL check only sees github.com downloads; a tool of an excluded
+    // repository may download from another host, and stays private there too.
+    // A packslip tool's repository is the statement's, not its name: with
+    // any exclusion set, its artifacts are downloaded, not listed.
+    let packslip_excluded = backend.get_type()
+        == crate::backend::backend_type::BackendType::Packslip
+        && !crate::config::Settings::get()
+            .versions_host_exclude
+            .is_empty();
+    // An http install may name its download after a redirect, which a list of
+    // the artifact's entries cannot say.
+    if backend.ba().backend_type() == crate::backend::backend_type::BackendType::Http
+        || packslip_excluded
+        || !backend.lists_artifacts(tv)
+        || !may_ask_for_lists(info)
+        || mise_util::versions_host::backend_excluded(&backend.ba().full_without_opts())
+    {
+        return None;
+    }
+    let mut artifacts = vec![(info.url.as_deref()?, info.checksum.as_deref()?)];
+    for artifact in &info.additional_artifacts {
+        artifacts.push((artifact.url.as_str(), artifact.checksum.as_deref()?));
+    }
+    // Named as `download_locked_artifacts` names the downloads: the install
+    // reads a format and a binary's name off the file name.
+    let paths: Vec<std::path::PathBuf> = artifacts
+        .iter()
+        .enumerate()
+        .map(|(index, (url, _))| {
+            dir.join(index.to_string())
+                .join(crate::backend::static_helpers::get_filename_from_url(url))
+        })
+        .collect();
+    if backend.needs_real_artifacts(tv, target, &paths) {
+        return None;
+    }
+    let formats = backend.artifact_formats(tv, target, &paths);
+    let mut lists = Vec::with_capacity(artifacts.len());
+    for (index, (((url, checksum), path), format)) in
+        artifacts.iter().zip(&paths).zip(formats).enumerate()
+    {
+        let sha256 = checksum.strip_prefix("sha256:")?;
+        let format = mise_archive_list::Format::from_name(&format.to_string())?;
+        let list = crate::versions_host::archive_list(sha256, format, url).await?;
+        let written = mise_archive_list::stand_in(index, &list)
+            .map_err(eyre::Report::from)
+            .and_then(|bytes| {
+                crate::file::create_dir_all(path.parent().unwrap())?;
+                crate::file::write(path, bytes)
+            });
+        if let Err(err) = written {
+            debug!("mise lock: cannot rebuild {url} from its list: {err:#}");
+            return None;
+        }
+        lists.push(list);
+    }
+    let rule = crate::install_tree::Rule::for_target(target);
+    let digest = backend
+        .unpack_artifacts(tv, target, &paths, dest)
+        .and_then(|()| {
+            // A stand-in has the entries but not their contents, so a layout
+            // chosen by what a file holds (a shebang, for a Windows target)
+            // would be another than the real install's.
+            eyre::ensure!(
+                !crate::backend::static_helpers::unpack_read_contents(),
+                "laying the install out reads file contents, which the lists do not have"
+            );
+            ensure_layout_as_on_target()?;
+            backend.digest_listed_tree(dest, &lists, rule)
+        });
+    match digest {
+        Ok(digest) => Some(digest),
+        Err(err) => {
+            debug!(
+                "mise lock: cannot take {}'s tree digest for {} from mise-versions' lists: {err:#}",
+                tv.style(),
+                target.to_key()
+            );
+            None
+        }
+    }
 }
 
 pub(super) fn has_login(url: &str) -> bool {
@@ -809,15 +1118,20 @@ pub struct Retained<'a> {
     /// Tools (by short name) an install withholds from the lockfile: their
     /// entries at versions `tools` does not lock
     pub withheld: &'a BTreeSet<String>,
-    /// Safe mode skipped a task file, so `tools` lacks what its tasks request:
-    /// every tool keeps its entries at versions `tools` does not lock, as
-    /// `prune_stale_versions` does outside generate mode
+    /// `tools` lacks some requests, because safe mode skipped a task file or a
+    /// monorepo config root is not checked out: every tool keeps its entries
+    /// at versions `tools` does not lock. The same holds below wherever a task
+    /// file is said to be skipped
     pub task_file_skipped: bool,
     /// The revision the generated lockfile is written at, when it is not the
     /// one read (`mise lock --upgrade` raises it after generating). Below
     /// revision 5 a package whose pins disagree keeps its old entries, since
     /// the conflict cannot be recorded apart from them.
     pub lockfile_version: Option<u32>,
+    /// The config the resolution runs under: its `[env]` picks the npm registry
+    /// a dependency graph is resolved against. `None` is the config of the
+    /// directory mise runs in, as `mise lock` resolves.
+    pub config: Option<&'a Arc<Config>>,
 }
 
 static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
@@ -830,6 +1144,7 @@ impl Retained<'static> {
             withheld: &NONE_WITHHELD,
             task_file_skipped: false,
             lockfile_version: None,
+            config: None,
         }
     }
 
@@ -840,6 +1155,7 @@ impl Retained<'static> {
             withheld: &NONE_WITHHELD,
             task_file_skipped: false,
             lockfile_version: None,
+            config: None,
         }
     }
 }
@@ -942,6 +1258,8 @@ pub async fn generate(
         generated_header_url: previous.generated_header_url.clone(),
         tool_stubs: previous.tool_stubs.clone(),
         skills: previous.skills.clone(),
+        bootstrap_plugins: previous.bootstrap_plugins.clone(),
+        native_packages: previous.native_packages.clone(),
         ..Default::default()
     };
     // Compared with lockfile keys, which are credential-free.
@@ -1085,7 +1403,11 @@ pub async fn generate(
                 actual.ba().full() == ba.full()
                     && actual.version == tv.version
                     && actual.request.options() == tv.request.options()
-                    && actual.request.source() == tv.request.source()
+                    // `mise install tool@version` names a configured tool as an
+                    // argument; with the same version and options it is the
+                    // same tool, and its install is the entry's.
+                    && (actual.request.source() == tv.request.source()
+                        || matches!(actual.request.source(), crate::toolset::ToolSource::Argument))
             })
             .and_then(|actual| {
                 let backend = actual.backend().ok()?;
@@ -1095,6 +1417,14 @@ pub async fn generate(
                     .flatten()
                     .filter(|info| {
                         info.url.is_some() || info.install.is_some() || info.conda_deps.is_some()
+                    })
+                    // An install that did nothing still carries the old entry, which may
+                    // hold another platform's build.
+                    .filter(|info| {
+                        info.url.as_deref().is_none_or(|url| {
+                            let target = PlatformTarget::new(platform.clone());
+                            backend.locked_url_suits_platform(&target, url)
+                        })
                     })?;
                 // The dependency packages the install downloaded, with the
                 // checksums it pinned, go in with the entry that names them.
@@ -1128,7 +1458,16 @@ pub async fn generate(
         let reusable = previous_info
             .as_ref()
             .and_then(|info| reused_resolution(info, &tv.version))
-            .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info));
+            .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info))
+            .filter(|info| {
+                // As in is_current, resolve Nix through the selected catalog.
+                // Online hosted requests must refresh even a warm shard.
+                tv.backend().is_ok_and(|backend| {
+                    backend.get_type() != BackendType::Nix
+                        && names_configured_url(backend.as_ref(), &tv, &platform, info)
+                        && !needs_install_tree(backend.as_ref(), &tv, &platform, info)
+                })
+            });
         if actual.is_none()
             && let Some(info) = reusable
         {
@@ -1152,6 +1491,7 @@ pub async fn generate(
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
             let tool = ba.clone();
+            let resolved = actual.is_none();
             let mut resolution = if let Some((info, conda)) = actual {
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
@@ -1187,6 +1527,15 @@ pub async fn generate(
                     eyre::Ok(())
                 };
                 crate::toolset::with_safe_mode_tool_scope(&tool, checksums).await?;
+                record_install_tree(
+                    &tool,
+                    &tv,
+                    &resolution.3,
+                    previous_info.as_ref(),
+                    info,
+                    resolved,
+                )
+                .await;
                 if let Some(old) = previous_info {
                     preserve_legacy_metadata(&old, info);
                 }
@@ -1334,6 +1683,7 @@ pub async fn generate(
     // task makes. These too are checked with every kept entry below.
     for short in unlocked_or_skipped(previous, &retained) {
         candidate.restore_missing_versions(previous, &short, &excluded);
+        candidate.follow_entry_order(previous, &short);
     }
     if let Err(error) = update.finish(&candidate) {
         report.abandon();
@@ -1552,7 +1902,12 @@ pub async fn generate(
             !unpinnable.iter().any(|skipped| *skipped == short)
         })
         .collect_vec();
+    let aube_config = match retained.config {
+        Some(config) => config.clone(),
+        None => crate::config::Config::get().await?,
+    };
     Box::pin(populate_aube_locks(
+        &aube_config,
         &mut candidate,
         &aube_tools,
         Some(report.as_ref()),
@@ -1576,6 +1931,7 @@ pub fn tools_on_platforms(tools: &[Tool], platforms: &[Platform]) -> Vec<Tool> {
 }
 
 pub async fn populate_aube_locks(
+    config: &Arc<crate::config::Config>,
     lockfile: &mut Lockfile,
     tools: &[Tool],
     report: Option<&dyn crate::ui::progress_report::SingleReport>,
@@ -1652,8 +2008,64 @@ pub async fn populate_aube_locks(
         if let Some(report) = report {
             report.set_message(format!("{}@{} dependencies", ba.short, tv.version));
         }
-        let graph = npm.resolve_aube_lock(tv).await?;
+        let graph = npm.resolve_aube_lock(config, tv).await?;
         lockfile.set_aube_lock(&ba.short, &tv.version, &backend_name, &options, graph)?;
+    }
+    Ok(())
+}
+
+/// Record the repository an `npm:` tool's package was built from in its
+/// entry, as an install with `npm.provenance` on does, so a lockfile written
+/// by `mise lock` is not changed by the first install. The package is checked
+/// against the integrity the entry's dependency graph pins it to, which is
+/// what an install of that graph fetches. An entry that already names a
+/// repository keeps it: an install verifies against that pin. Entries of a
+/// package whose pins disagree are left as they are, as locking leaves them.
+pub async fn record_npm_provenance(
+    config: &Arc<Config>,
+    lockfile: &mut Lockfile,
+    tools: &[Tool],
+) -> Result<()> {
+    if lockfile.lockfile_version() < super::PACKAGE_PROVENANCE_LOCKFILE_VERSION
+        || !crate::backend::npm::NPMBackend::uses_embedded_aube()
+    {
+        return Ok(());
+    }
+    for (ba, tv) in tools {
+        let backend = tv.backend()?;
+        if backend.get_type() != BackendType::Npm {
+            continue;
+        }
+        let short = crate::toolset::install_state::state_short(&ba.short).into_owned();
+        let backend_name = ba.stored_full();
+        let options = backend.lockfile_options(&tv.request, &PlatformTarget::from_current())?;
+        let package = lockfile
+            .package_entries(Some(backend_name.as_str()))
+            .unwrap_or_default();
+        if super::package_pins_disagree(&package) {
+            continue;
+        }
+        let Some(entries) = lockfile.tools_for_mut(&short) else {
+            continue;
+        };
+        let Some(entry) = entries.iter_mut().find(|entry| {
+            entry.version == tv.version
+                && entry.backend.as_deref().is_none_or(|b| b == backend_name)
+                && entry.options == options
+        }) else {
+            continue;
+        };
+        if entry.provenance.is_some() {
+            continue;
+        }
+        let Some(graph) = &entry.aube else {
+            continue;
+        };
+        let npm = crate::backend::npm::NPMBackend::from_arg(ba.clone());
+        entry.provenance = npm
+            .aube_lock_provenance(config, tv, graph.load()?)
+            .await
+            .map_err(|e| e.wrap_err(format!("{short}@{}", tv.version)))?;
     }
     Ok(())
 }
@@ -2255,8 +2667,24 @@ pub(super) async fn artifact_checksum(
             crate::hash::file_hash_sha256(&local, None)?
         ));
     }
-    let temp = tempfile::tempdir()?;
+    let temp = crate::backend::lock_scratch::download_dir()?;
     let path = temp.path().join("artifact");
+    download_artifact(url, api_url, headers, &path).await?;
+    check(&path)?;
+    Ok(format!(
+        "sha256:{}",
+        crate::hash::file_hash_sha256(&path, None)?
+    ))
+}
+
+/// Download the artifact at `url` to `path`, from `api_url` instead when that
+/// is the one reachable, as [`artifact_checksum`] fetches it.
+async fn download_artifact(
+    url: &str,
+    api_url: Option<&str>,
+    headers: Option<&DownloadHeaders>,
+    path: &std::path::Path,
+) -> Result<()> {
     let url = if let Some(api_url) = api_url {
         crate::github::pick_reachable_asset_url(url, api_url).await
     } else {
@@ -2265,12 +2693,105 @@ pub(super) async fn artifact_checksum(
     // Headers resolved for the API asset endpoint (a forge token) are only valid
     // there; the browser URL was reachable without them.
     let headers = headers.filter(|_| api_url.is_none_or(|api_url| api_url == url));
-    download_with_headers(&url, &path, headers).await?;
-    check(&path)?;
-    Ok(format!(
-        "sha256:{}",
-        crate::hash::file_hash_sha256(&path, None)?
-    ))
+    download_with_headers(&url, path, headers).await
+}
+
+/// Download the artifacts `info` records into `dir`, each named after the last
+/// part of its URL as an install names its download, and check each against
+/// its checksum. Returns the main artifact, then the additional ones in order.
+/// For `mise lock` to unpack them as an install on another platform would
+/// ([`crate::install_tree`]).
+pub(crate) async fn download_locked_artifacts(
+    tr: &crate::toolset::ToolRequest,
+    target: &PlatformTarget,
+    info: &PlatformInfo,
+    dir: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>> {
+    let main = info
+        .url
+        .as_deref()
+        .ok_or_else(|| eyre::eyre!("mise.lock records no URL"))?;
+    let mut artifacts = vec![(
+        main.to_owned(),
+        download_url(info).unwrap_or(main).to_owned(),
+        download_url_api(info).map(str::to_owned),
+        info.download_headers.as_ref(),
+        info.checksum.as_deref(),
+    )];
+    for artifact in &info.additional_artifacts {
+        let (url, url_api) = artifact_download_urls(artifact);
+        artifacts.push((
+            artifact.url.clone(),
+            url,
+            url_api,
+            artifact.download_headers.as_ref(),
+            artifact.checksum.as_deref(),
+        ));
+    }
+    let mut paths = Vec::with_capacity(artifacts.len());
+    for (index, (recorded, url, url_api, headers, checksum)) in artifacts.into_iter().enumerate() {
+        let Some((algorithm, hash)) = checksum.and_then(|c| c.split_once(':')) else {
+            bail!(
+                "mise.lock records no checksum for {}",
+                crate::backend::static_helpers::lock_url(&recorded)
+            );
+        };
+        // Each in a directory of its own, so that two artifacts of the same
+        // name do not overwrite each other.
+        let mut path = dir.join(index.to_string()).join(
+            crate::backend::static_helpers::get_filename_from_url(&recorded),
+        );
+        crate::file::create_dir_all(path.parent().unwrap())?;
+        let mut effective = None;
+        match local_artifact(Some(tr), &url)? {
+            Some(local) => crate::file::copy(&local, &path)?,
+            // An http install names its download after the URL it was
+            // redirected to, so the unpack has to as well.
+            None if tr.ba().backend_type() == crate::backend::backend_type::BackendType::Http => {
+                effective = download_with_effective_filename(&url, &path, headers).await?;
+            }
+            None => download_artifact(&url, url_api.as_deref(), headers, &path).await?,
+        }
+        crate::hash::ensure_checksum(&path, hash, None, algorithm).wrap_err_with(|| {
+            ArtifactMismatch {
+                url: crate::backend::static_helpers::lock_url(&recorded),
+                what: LOCKED_CHECKSUM.to_string(),
+            }
+        })?;
+        if let Some(name) = effective
+            .as_deref()
+            .and_then(|name| crate::backend::http::locked_artifact_name(tr, target, &path, name))
+        {
+            let renamed = path.with_file_name(name);
+            std::fs::rename(&path, &renamed)?;
+            path = renamed;
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// Download `url` to `path` as an http install does, and return the file name
+/// of the URL it ended up at after redirects.
+async fn download_with_effective_filename(
+    url: &str,
+    path: &std::path::Path,
+    headers: Option<&DownloadHeaders>,
+) -> Result<Option<String>> {
+    let metadata = match headers {
+        Some(DownloadHeaders::Client(headers)) if !headers.is_empty() => {
+            let headers = crate::http::with_host_auth(&reqwest::Url::parse(url)?, headers)?;
+            crate::http::HTTP
+                .download_file_with_headers_metadata(url, path, &headers, None)
+                .await?
+        }
+        _ => {
+            crate::http::HTTP
+                .download_file_with_metadata(url, path, None)
+                .await?
+        }
+    };
+    Ok(metadata.effective_filename)
 }
 
 /// Download `url` to `path` with `headers`, through the downloader that sends
@@ -2328,7 +2849,7 @@ async fn download_with_headers_for_verification(
     headers: Option<&DownloadHeaders>,
     checksum: &mut Option<String>,
 ) -> Result<tempfile::TempDir> {
-    let directory = tempfile::tempdir()?;
+    let directory = crate::backend::lock_scratch::download_dir()?;
     let path = directory.path().join("artifact");
     match local_artifact(tr, url)? {
         Some(local) => crate::file::copy(&local, &path)?,
@@ -2428,6 +2949,48 @@ mod tests {
         let tv = ToolVersion::new(request, "1.0".into());
         let result = resolve_tool_lock_info(ba.clone(), tv, Platform::current(), None).await;
         assert_eq!(result.2, ba.stored_full());
+    }
+
+    /// A source build leaves other files on each machine, so `mise lock`
+    /// takes no tree for it, while the prebuilt archive of the same tool gets
+    /// one. Not on Windows, where no tree is recorded.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_source_build_needs_no_install_tree() {
+        crate::backend::load_tools().await.unwrap();
+        let _guard = crate::test::SettingsGuard::lock();
+        use confique::Layer;
+        let mut settings = crate::config::settings::SettingsPartial::empty();
+        settings.experimental = Some(true);
+        settings.verify_installs = Some(true);
+        crate::config::Settings::reset(Some(settings));
+        let ba = BackendArg::from("node");
+        let request = ToolRequest::new(Arc::new(ba), "22.12.0", ToolSource::Argument).unwrap();
+        let tv = ToolVersion::new(request, "22.12.0".into());
+        let backend = tv.backend().unwrap();
+        let platform = Platform::parse("linux-x64").unwrap();
+        let prebuilt = PlatformInfo {
+            url: Some("https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.gz".into()),
+            checksum: Some("sha256:00".into()),
+            ..Default::default()
+        };
+        assert!(needs_install_tree(
+            backend.as_ref(),
+            &tv,
+            &platform,
+            &prebuilt
+        ));
+        let source = PlatformInfo {
+            install: Some("source".into()),
+            url: Some("https://nodejs.org/dist/v22.12.0/node-v22.12.0.tar.gz".into()),
+            ..prebuilt
+        };
+        assert!(!needs_install_tree(
+            backend.as_ref(),
+            &tv,
+            &platform,
+            &source
+        ));
     }
 
     #[test]
@@ -2820,6 +3383,7 @@ mod tests {
                 withheld: &BTreeSet::from(["other".to_string()]),
                 task_file_skipped: false,
                 lockfile_version: None,
+                config: None,
             },
             PlatformSelection::Default,
             1,
@@ -4371,6 +4935,7 @@ mod tests {
                     withheld: &BTreeSet::new(),
                     task_file_skipped: false,
                     lockfile_version: None,
+                    config: None,
                 },
                 selection,
                 1,

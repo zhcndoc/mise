@@ -105,11 +105,15 @@ impl TasksInfo {
             Some(crate::task::TaskDaemons::All(true)) => {
                 info::inline_section("Daemons", "all")?;
             }
-            Some(crate::task::TaskDaemons::One(name)) => {
-                info::inline_section("Daemons", name)?;
-            }
-            Some(crate::task::TaskDaemons::Names(names)) if !names.is_empty() => {
-                info::inline_section("Daemons", names.join(", "))?;
+            Some(daemons) if !daemons.entries().is_empty() => {
+                let entries = daemons.entries().iter().map(|entry| {
+                    if entry.stops_after() {
+                        format!("{} (stop after)", entry.name())
+                    } else {
+                        entry.name().to_string()
+                    }
+                });
+                info::inline_section("Daemons", entries.collect::<Vec<_>>().join(", "))?;
             }
             _ => {}
         }
@@ -122,6 +126,9 @@ impl TasksInfo {
         }
         if let Some(skip_if) = &task.skip_if {
             info::inline_section("Skip if", skip_if)?;
+        }
+        if let Some(mise_env) = task.mise_env_as_written() {
+            info::inline_section("Environment", mise_env)?;
         }
         if let Some(lock) = crate::task::task_lock::describe(task) {
             info::inline_section("Lock", lock)?;
@@ -205,7 +212,9 @@ impl TasksInfo {
             "cache": task.cache.clone().unwrap_or_default(),
             "shell": task.shell,
             "skip_if": task.skip_if,
+            "mise_env": task.mise_env_as_written(),
             "lock": task.lock,
+            "retry": task.retry,
             "quiet": task.quiet,
             "silent": task.silent,
             "tools": task.tools,

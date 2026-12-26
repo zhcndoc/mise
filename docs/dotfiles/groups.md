@@ -53,7 +53,7 @@ root = "home"
 target = "{{ env.HOME }}"
 ```
 
-模板可使用各配置文件共有的上下文（`env`、`xdg_config_home`、`config_root` 等），不支持 `exec()` 或 `vars`。它必须渲染为绝对路径或以 `~/` 开头的路径；否则 mise 会发出警告并忽略整组。条目的键不会渲染，因此使用模板目标的条目以其完整路径为键。
+模板可使用 `vars` 和每个配置文件都有的上下文（`env`、`xdg_config_home`、`config_root` 等），但不能使用 `exec()`。渲染结果必须为绝对路径或以 `~/` 开头的路径，否则 mise 会发出警告并忽略整个组。如果渲染失败的模板读取了 `vars`，且本机选中了该组，则 `apply`、`status`、`diff` 和 `unapply` 会失败，历史命令只会发出警告。组条目的 `source` 也可以是[模板](/dotfiles/managed.html#source-templates)，`root` 则不可以。条目的键不会被渲染，因此模板化目标下的条目以完整路径为键。
 
 ## Group entries {#group-entries}
 
@@ -78,10 +78,11 @@ dot_prefix = true
 
 - An entry without `source` finds it under the root, at its path inside the
   group's target: `~/.config/kitty` in the `home` group reads
-  `~/.dotfiles/home/dot-config/kitty`.
-  With `mode = "template"`, a missing file falls back to the same path plus
-  `.tera`, so `"~/.config/git/config" = { mode = "template" }` renders
-  `home/dot-config/git/config.tera` and does not also deploy it with the suffix.
+  `~/.dotfiles/home/dot-config/kitty`. With `mode = "template"`, a missing
+  file falls back to the same path plus `.tera`, so
+  `"~/.config/git/config" = { mode = "template" }` renders
+  `home/dot-config/git/config.tera` and does not also deploy it with the
+  suffix.
 - A relative `source` starts at the root. When it lies inside the root, or
   inside the tree of another entry that walks a directory, that walk skips it,
   so `git/config.tmpl` is rendered to `~/.gitconfig` and not also linked to

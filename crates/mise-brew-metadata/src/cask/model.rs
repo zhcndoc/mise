@@ -31,6 +31,9 @@ pub struct Cask {
     pub artifacts: Vec<Value>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub depends_on: CaskDependencies,
+    /// How to unpack the download, from the cask's `container` stanza.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub container: CaskContainer,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub conflicts_with: CaskConflicts,
     #[serde(default)]
@@ -45,6 +48,10 @@ pub struct Cask {
     pub caveats: Option<String>,
     #[serde(skip)]
     pub raw_base: Option<String>,
+    /// The `(owner, tap)` a third-party cask was requested from. A `tap_url`
+    /// can point it at a repository with another name.
+    #[serde(skip)]
+    pub tap_name: Option<(String, String)>,
     /// Which manager is installing this cask. Never deserialized: API and tap
     /// metadata is always `brew-cask`, and inline declarations set it directly.
     #[serde(skip)]
@@ -89,6 +96,17 @@ impl CaskManager {
     pub fn uses_homebrew_caskroom(self) -> bool {
         matches!(self, Self::BrewCask)
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CaskContainer {
+    /// Overrides what the download's name and content say it is.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    /// An archive inside the download, relative to its root, that holds the
+    /// artifacts.
+    #[serde(default)]
+    pub nested: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

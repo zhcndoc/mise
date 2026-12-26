@@ -13,6 +13,7 @@ use crate::config::project::{nearest_project_tool_requests, tool_request_set};
 use crate::config::{Config, Settings};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
+use crate::tool_uninstall_hooks;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion, Toolset, ToolsetBuilder};
 use crate::ui::install_progress::removal_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -193,6 +194,13 @@ impl Uninstall {
             }
         }
 
+        // Do not run batch teardown for a private copy we cannot remove.
+        // Removal checks again under the install lock after the hook.
+        if !self.is_dry_run() {
+            for (plugin, tv) in &to_remove {
+                plugin.check_install_resources(tv)?;
+            }
+        }
         let uninstalling = to_remove
             .iter()
             .map(|(_, tv)| UninstalledToolInfo::from(tv))
@@ -227,9 +235,14 @@ impl Uninstall {
                 Some(tool) => tool.reporter(),
                 None => mpr.add(&tv.style()),
             };
-            let result = plugin
-                .uninstall_version(&config, &tv, pr.as_ref(), self.is_dry_run())
-                .await;
+            let result = tool_uninstall_hooks::uninstall_version(
+                &plugin,
+                &config,
+                &tv,
+                pr.as_ref(),
+                self.is_dry_run(),
+            )
+            .await;
             if let Some(tool) = &tool {
                 tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
             }

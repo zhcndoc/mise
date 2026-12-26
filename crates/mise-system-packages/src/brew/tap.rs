@@ -24,6 +24,8 @@ use mise_util::sandbox::SandboxConfig;
 const METADATA_SHIM_RB: &str = include_str!("tap_formula_metadata.rb");
 const CASK_METADATA_SHIM_RB: &str = include_str!("tap_cask_metadata.rb");
 const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a `ruby` has to report its version before the next one is tried.
+const RUBY_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -55,6 +57,7 @@ pub(super) async fn formula_from_ruby(
     name: &str,
     tap_url: Option<&str>,
     provision_ruby: bool,
+    options: &[String],
 ) -> Result<Formula> {
     validate_name(name)?;
     let mut tap_source = resolve_tap_source(owner, tap, tap_url).await?;
@@ -65,10 +68,10 @@ pub(super) async fn formula_from_ruby(
             Some(tap_checkout(&tap_source.raw_base, &tap_source.commit, None).await?);
     }
     let evaluated = evaluate_formula(
-        owner,
-        tap,
+        &format!("{owner}/{tap}"),
         name,
         provision_ruby,
+        options,
         tap_source,
         source,
         source_path,
@@ -83,10 +86,10 @@ pub(super) async fn formula_from_ruby(
 }
 
 async fn evaluate_formula(
-    owner: &str,
-    tap: &str,
+    tap_name: &str,
     name: &str,
     provision_ruby: bool,
+    options: &[String],
     tap_source: TapSource,
     source: String,
     source_path: String,
@@ -95,8 +98,13 @@ async fn evaluate_formula(
     let checksum = mise_util::hash::hash_sha256_to_str(&source);
     let ruby = ruby_for_metadata(name, provision_ruby).await?;
     let mut sandbox = metadata_sandbox()?;
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(&ruby, &super::prefix::prefix()));
     if let Some(checkout) = &checkout {
         sandbox.allow_read.push(checkout.clone());
+    }
+    if !sandbox.allow_read.is_empty() {
         // Seatbelt matches real paths, so a cache reached through a symlink
         // has to be allowed by the path it resolves to.
         sandbox.resolve_paths(&[])?;
@@ -108,13 +116,15 @@ async fn evaluate_formula(
         .stdin_string(source)
         .envs([
             ("MISE_BREW_NAME", name.to_string()),
-            ("MISE_BREW_TAP", format!("{owner}/{tap}")),
+            ("MISE_BREW_TAP", tap_name.to_string()),
             ("MISE_BREW_SOURCE_PATH", source_path.clone()),
             ("MISE_BREW_SOURCE_CHECKSUM", checksum),
             ("MISE_BREW_TAP_COMMIT", tap_source.commit),
             ("MISE_BREW_MACOS_VERSION", macos_version()),
             ("MISE_BREW_OS", std::env::consts::OS.to_string()),
             ("MISE_BREW_ARCH", std::env::consts::ARCH.to_string()),
+            // class-body `build.with?` guards follow the options the config selects
+            ("MISE_BREW_OPTIONS", options.join(" ")),
         ])
         .with_timeout(METADATA_TIMEOUT)
         .with_sandbox(sandbox);
@@ -196,6 +206,13 @@ async fn evaluate_cask_source(
 ) -> Result<Cask> {
     let checksum = mise_util::hash::hash_sha256_to_str(&source);
     let ruby = ruby_for_metadata(token, provision_ruby).await?;
+    let mut sandbox = metadata_sandbox()?;
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(&ruby, &super::prefix::prefix()));
+    if !sandbox.allow_read.is_empty() {
+        sandbox.resolve_paths(&[])?;
+    }
     let mut runner = CmdLineRunner::new(&ruby)
         .arg("--disable-gems")
         .arg("-e")
@@ -211,7 +228,7 @@ async fn evaluate_cask_source(
             ("MISE_BREW_ARCH", std::env::consts::ARCH.to_string()),
         ])
         .with_timeout(METADATA_TIMEOUT)
-        .with_sandbox(metadata_sandbox()?);
+        .with_sandbox(sandbox);
     runner.apply_sandbox().await?;
     let output = runner
         .read_bounded(METADATA_MAX_OUTPUT_BYTES)
@@ -430,65 +447,222 @@ pub(super) fn remember_no_published_metadata(
     }
 }
 
-async fn usable_system_ruby() -> Option<PathBuf> {
-    let ruby = mise_util::file::which_no_shims("ruby")?;
-    ruby_is_compatible(&ruby).await.then_some(ruby)
-}
-
 pub(crate) async fn ruby_is_compatible(ruby: &Path) -> bool {
-    tokio::process::Command::new(ruby)
-        .args(["-e", "exit RUBY_VERSION.split('.').first.to_i >= 3 ? 0 : 1"])
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some()
+    ruby_is_compatible_within(ruby, RUBY_VERSION_TIMEOUT).await
 }
 
-/// A Ruby 3 or newer that is already on this machine: the one on `PATH`
-/// (never a mise shim), else mise's own.
+async fn ruby_is_compatible_within(ruby: &Path, timeout: Duration) -> bool {
+    // With no pipes to read, only the process itself is waited for, not
+    // whatever a wrapper left running.
+    let status = tokio::process::Command::new(ruby)
+        .args(["-e", "exit RUBY_VERSION.split('.').first.to_i >= 3 ? 0 : 1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(timeout, status).await {
+        Ok(status) => status.is_ok_and(|status| status.success()),
+        Err(_) => {
+            debug!(
+                "brew: not using {}, which did not report its version in time",
+                ruby.display()
+            );
+            false
+        }
+    }
+}
+
+/// A Ruby 3 or newer that is already on this machine and that the metadata
+/// sandbox can run: one on `PATH` (never a mise shim), else mise's own, else
+/// one in the Homebrew prefix. Homebrew's `ruby` is keg-only, so a Mac that has
+/// it often has no Ruby 3 on `PATH`, and a dry run, which installs nothing,
+/// would otherwise stop at the first tap definition.
 pub(super) async fn available_metadata_ruby() -> Result<Option<PathBuf>> {
-    if let Some(ruby) = usable_system_ruby().await {
+    find_metadata_ruby(&mut vec![]).await
+}
+
+/// [`available_metadata_ruby`], adding to `refused` every Ruby 3 or newer that
+/// was passed over because the sandbox cannot run it.
+async fn find_metadata_ruby(refused: &mut Vec<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(ruby) = first_usable_ruby(rubies_on_path(), refused).await? {
         return Ok(Some(ruby));
     }
-    if let Some(ruby) = crate::host::installed_ruby().await?
-        && ruby_is_compatible(&ruby).await
-    {
+    // Each of these is looked up only if the ones before it will not do.
+    if let Some(ruby) = first_usable_ruby(crate::host::installed_ruby().await?, refused).await? {
         return Ok(Some(ruby));
+    }
+    first_usable_ruby(homebrew_rubies(&super::prefix::prefix()), refused).await
+}
+
+/// Every `ruby` on `PATH` that is not a mise shim. A relative `PATH` entry is
+/// made absolute, as evaluation may run from a tap checkout instead.
+fn rubies_on_path() -> impl Iterator<Item = PathBuf> {
+    mise_util::file::which_all_no_shims("ruby")
+        .map(|ruby| std::path::absolute(&ruby).unwrap_or(ruby))
+        .enumerate()
+        .filter(|(position, ruby)| may_try_path_ruby(*position, ruby))
+        .map(|(_, ruby)| ruby)
+}
+
+/// The first `ruby` on `PATH` is the one the user's shell runs. Going past it
+/// must not run a program that another account could have replaced, wherever it
+/// is or leads (see [`super::prefix::may_run`]).
+fn may_try_path_ruby(position: usize, ruby: &Path) -> bool {
+    position == 0 || super::prefix::may_run(ruby)
+}
+
+async fn first_usable_ruby(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    refused: &mut Vec<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    for ruby in candidates {
+        if !ruby_is_compatible(&ruby).await {
+            continue;
+        }
+        if sandbox_can_run(&ruby).await? {
+            return Ok(Some(ruby));
+        }
+        if !refused.contains(&ruby) {
+            refused.push(ruby);
+        }
     }
     Ok(None)
 }
 
+/// Whether `ruby` starts and loads its standard library inside the metadata
+/// sandbox. A version manager's shim does not, as it starts other programs, and
+/// neither does a Ruby installed somewhere the sandbox cannot read, such as
+/// under the home directory. A sandbox that cannot be set up at all is an
+/// error, not a fault of this Ruby.
+async fn sandbox_can_run(ruby: &Path) -> Result<bool> {
+    let Ok(mut sandbox) = metadata_sandbox() else {
+        return Ok(true);
+    };
+    sandbox
+        .allow_read
+        .extend(ruby_read_paths(ruby, &super::prefix::prefix()));
+    // It refuses, for one, a path reached through a link in the working
+    // directory that leads out of it.
+    if !sandbox.allow_read.is_empty()
+        && let Err(err) = sandbox.resolve_paths(&[])
+    {
+        debug!("brew: not using {}: {err:#}", ruby.display());
+        return Ok(false);
+    }
+    // The shims load none of these, but a tap's Ruby may, so a Ruby that cannot
+    // read its standard library is refused here, not midway through a tap.
+    let mut runner = CmdLineRunner::new(ruby)
+        .arg("--disable-gems")
+        .arg("-e")
+        .arg(r#"require "digest/sha2"; require "fileutils"; require "pathname""#)
+        .with_timeout(METADATA_TIMEOUT)
+        // A refused Ruby is not the user's error, so its complaint is not shown.
+        .with_on_stderr(|line| debug!("brew: {line}"))
+        .with_sandbox(sandbox);
+    runner.apply_sandbox().await?;
+    match runner.read_bounded(METADATA_MAX_OUTPUT_BYTES).await {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            debug!(
+                "brew: not using {}, which the tap sandbox cannot run: {err:#}",
+                ruby.display()
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// What the metadata sandbox has to let `ruby` read beyond the paths it
+/// always reads, for a Ruby in a prefix `MISE_SYSTEM_BREW_PREFIX` moved
+/// somewhere else: the directory of `brew`'s portable Ruby, or else the
+/// formula kegs, which a formula Ruby's libraries are linked from, however
+/// `ruby` reaches it (`opt`, `bin` or `Cellar`). The rest of the prefix (its
+/// configuration and data) stays out of reach.
+fn ruby_read_paths(ruby: &Path, prefix: &Path) -> Vec<PathBuf> {
+    let resolved = ruby.canonicalize().ok();
+    let spellings = std::iter::once(ruby).chain(resolved.as_deref());
+    let mut in_prefix = false;
+    for spelling in spellings {
+        if !spelling.starts_with(prefix) {
+            continue;
+        }
+        in_prefix = true;
+        if let Some(portable) = spelling
+            .ancestors()
+            .find(|dir| dir.ends_with("portable-ruby"))
+        {
+            return vec![portable.to_path_buf()];
+        }
+    }
+    if in_prefix {
+        vec![prefix.join("opt"), prefix.join("Cellar")]
+    } else {
+        vec![]
+    }
+}
+
 async fn ruby_for_metadata(name: &str, provision_ruby: bool) -> Result<PathBuf> {
-    if let Some(ruby) = available_metadata_ruby().await? {
+    let mut refused = vec![];
+    if let Some(ruby) = find_metadata_ruby(&mut refused).await? {
         return Ok(ruby);
     }
+    // A lookup that may not provision, such as a status query, can follow one
+    // that did, so it also asks whether the Ruby mise has is one refused above.
+    let mut provisioned_refused = matches!(
+        crate::host::installed_ruby().await,
+        Ok(Some(ruby)) if refused.contains(&ruby)
+    );
     if provision_ruby {
+        // It can be a Ruby already refused above, or one the config points
+        // somewhere the sandbox cannot read.
         let ruby = crate::host::provision_ruby().await?;
-        if ruby_is_compatible(&ruby).await {
+        if let Some(ruby) = first_usable_ruby([ruby.clone()], &mut refused).await? {
             return Ok(ruby);
         }
+        provisioned_refused = refused.contains(&ruby);
     }
     Err(RubyRequired {
         name: name.to_string(),
+        refused,
+        provisioned_refused,
     }
     .into())
 }
 
-/// A tap definition could not be evaluated because no Ruby 3 or newer was
-/// available and this lookup was not allowed to provision one.
+/// A tap definition could not be evaluated because no Ruby 3 or newer that the
+/// sandbox can run was available, either because this lookup was not allowed to
+/// provision one or because the provisioned one would not do.
 #[derive(Debug)]
 pub(super) struct RubyRequired {
-    name: String,
+    pub(super) name: String,
+    /// Rubies that are new enough but that the tap sandbox cannot run.
+    pub(super) refused: Vec<PathBuf>,
+    /// The Ruby mise provisioned is one of `refused`.
+    pub(super) provisioned_refused: bool,
 }
 
 impl std::fmt::Display for RubyRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let remedy = if self.provisioned_refused {
+            "the one mise provides does not run in the tap sandbox, so install a compatible Ruby yourself"
+        } else {
+            "mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself"
+        };
         write!(
             f,
-            "evaluating the tap definition for {} requires Ruby 3 or newer; mise installs one when it applies packages (not with --dry-run), or install a compatible Ruby yourself",
+            "evaluating the tap definition for {} requires Ruby 3 or newer; {remedy}",
             self.name
-        )
+        )?;
+        if !self.refused.is_empty() {
+            let refused = self.refused.iter().map(|ruby| ruby.display().to_string());
+            write!(
+                f,
+                " (the tap sandbox cannot run {})",
+                refused.collect::<Vec<_>>().join(", ")
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -499,6 +673,145 @@ impl RubyRequired {
     pub(super) fn caused(err: &eyre::Report) -> bool {
         err.chain().any(|cause| cause.is::<Self>())
     }
+}
+
+/// The tap has no definition for the formula, which may have moved to
+/// another tap (see [`tap_migration`]).
+#[derive(Debug)]
+pub(super) struct MissingTapFormula {
+    name: String,
+    location: String,
+}
+
+impl std::fmt::Display for MissingTapFormula {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tap has no formula named '{}' in {}",
+            self.name, self.location
+        )
+    }
+}
+
+impl std::error::Error for MissingTapFormula {}
+
+impl MissingTapFormula {
+    pub(super) fn caused(err: &eyre::Report) -> bool {
+        err.chain().any(|cause| cause.is::<Self>())
+    }
+}
+
+/// Where a tap's `tap_migrations.json` says one of its formulae went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TapMigration {
+    /// `owner/repo`, as Homebrew names a tap (`homebrew/core`, `openai/tools`)
+    pub(super) tap: String,
+    pub(super) name: String,
+}
+
+impl TapMigration {
+    pub(super) fn is_core(&self) -> bool {
+        self.tap == "homebrew/core"
+    }
+
+    /// Homebrew moves a formula that became a cask to `homebrew/cask`.
+    pub(super) fn is_cask(&self) -> bool {
+        self.tap == "homebrew/cask"
+    }
+
+    pub(super) fn full_name(&self) -> String {
+        format!("{}/{}", self.tap, self.name)
+    }
+}
+
+/// Where `name` went, when the tap no longer has it and its
+/// `tap_migrations.json` names a new home, as `brew` follows it.
+///
+/// The file is read at the commit the formula lookup used, so the answer is
+/// cached like the tap's other files. A tap without the file has no
+/// migrations.
+pub(super) async fn tap_migration(
+    owner: &str,
+    tap: &str,
+    name: &str,
+    tap_url: Option<&str>,
+) -> Result<Option<TapMigration>> {
+    let tap_source = resolve_tap_source(owner, tap, tap_url).await?;
+    tap_migration_at(&tap_source.raw_base, name).await
+}
+
+/// [`tap_migration`] in the tap whose files are under `raw_base`, pinned to a
+/// commit.
+async fn tap_migration_at(raw_base: &str, name: &str) -> Result<Option<TapMigration>> {
+    let url = ruby_source_url(raw_base, "tap_migrations.json");
+    let text = match immutable_text(url).await {
+        Ok(text) => text,
+        Err(err) if api::is_not_found(&err) => return Ok(None),
+        Err(err) => return Err(err).wrap_err("failed to fetch the tap's tap_migrations.json"),
+    };
+    parse_tap_migration(&text, name)
+}
+
+/// The entry for `name` in a `tap_migrations.json`, which maps a name to the
+/// tap it moved to (`"openai/tools"`), or to the tap and its new name there
+/// (`"openai/tools/tart"`). Tap names are matched as Homebrew's `Tap.fetch`
+/// matches them: case-insensitively, with or without the repository's
+/// `homebrew-` prefix.
+fn parse_tap_migration(text: &str, name: &str) -> Result<Option<TapMigration>> {
+    let migrations: HashMap<String, String> = mise_util::http::parse_json(text.as_bytes())
+        .wrap_err("invalid tap_migrations.json in the tap")?;
+    let Some(target) = migrations.get(name) else {
+        return Ok(None);
+    };
+    let mut parts = target.splitn(3, '/');
+    let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
+        bail!("tap_migrations.json moves '{name}' to '{target}', which is not a tap");
+    };
+    let owner = owner.to_lowercase();
+    let repo = repo.to_lowercase();
+    let repo = repo.strip_prefix("homebrew-").unwrap_or(&repo).to_string();
+    if owner.is_empty() || repo.is_empty() {
+        bail!("tap_migrations.json moves '{name}' to '{target}', which is not a tap");
+    }
+    let new_name = parts.next().unwrap_or(name);
+    validate_name(new_name)
+        .wrap_err_with(|| format!("tap_migrations.json moves '{name}' to '{target}'"))?;
+    Ok(Some(TapMigration {
+        tap: format!("{owner}/{repo}"),
+        name: new_name.to_string(),
+    }))
+}
+
+/// A Ruby 3 or newer that Homebrew keeps in its prefix but not on `PATH`: the
+/// keg-only `ruby` formula (or a versioned `ruby@N`), or the portable Ruby
+/// `brew` itself runs on. Checking its version runs it, so only a Ruby that no
+/// other account can replace is listed (see [`super::prefix::may_run`]).
+fn homebrew_rubies(prefix: &Path) -> impl Iterator<Item = PathBuf> {
+    homebrew_ruby_candidates(prefix)
+        .into_iter()
+        .filter(|ruby| ruby.is_file() && super::prefix::may_run(ruby))
+}
+
+/// Every candidate is checked for a compatible version, so the order only
+/// prefers the unversioned formula, then keeps the result the same from run
+/// to run.
+fn homebrew_ruby_candidates(prefix: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![prefix.join("opt/ruby/bin/ruby")];
+    let mut versioned = std::fs::read_dir(prefix.join("opt"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("ruby@"))
+        .map(|entry| entry.path().join("bin/ruby"))
+        .collect::<Vec<_>>();
+    versioned.sort();
+    candidates.extend(versioned);
+    // `brew` keeps its repository in the prefix on macOS, and in a
+    // `Homebrew` directory under it on Linux.
+    for repository in [prefix.to_path_buf(), prefix.join("Homebrew")] {
+        candidates.push(repository.join("Library/Homebrew/vendor/portable-ruby/current/bin/ruby"));
+    }
+    candidates
 }
 
 fn github_repository<'a>(
@@ -555,7 +868,10 @@ async fn fetch_formula_source(tap_source: &TapSource, name: &str) -> Result<(Str
         } else {
             directory
         };
-        eyre::eyre!("tap has no formula named '{name}' in {location}")
+        MissingTapFormula {
+            name: name.to_string(),
+            location: location.to_string(),
+        }
     })?;
     let source = immutable_text(ruby_source_url(&tap_source.raw_base, &source_path))
         .await
@@ -602,6 +918,81 @@ pub(super) fn needs_tap_checkout(source: &str) -> bool {
     source.contains("require_relative")
 }
 
+/// `<owner>` and `<repo>` of a `raw.githubusercontent.com` base.
+fn raw_base_repository(raw_base: &str) -> Option<(&str, &str)> {
+    let mut parts = raw_base
+        .strip_prefix("https://raw.githubusercontent.com/")?
+        // `<owner>/<repo>`, optionally followed by `HEAD` or a commit.
+        .split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    [owner, repo]
+        .iter()
+        .all(|part| !part.is_empty() && !part.starts_with('.'))
+        .then_some((owner, repo))
+}
+
+/// The `HOMEBREW_LIBRARY` mise offers a tap cask's `run` steps: a directory
+/// holding only that tap, at `commit`, where Homebrew would have cloned it.
+pub(super) fn tap_library_dir(raw_base: &str, commit: &str) -> Option<PathBuf> {
+    let (owner, repo) = raw_base_repository(raw_base)?;
+    let dir = mise_util::dirs::CACHE
+        .join("system-brew")
+        .join("tap-library")
+        .join(format!("{owner}-{repo}-{commit}"));
+    // Absolute, so a script can still use it after changing directory. If that
+    // fails, keep the path: `None` would skip the checkout without a word.
+    Some(std::path::absolute(&dir).unwrap_or(dir))
+}
+
+/// Fill [`tap_library_dir`] with a checkout of the tap.
+pub(super) async fn tap_library(
+    raw_base: &str,
+    commit: &str,
+    tap_name: Option<&(String, String)>,
+    pr: Option<&dyn mise_ui::progress_report::SingleReport>,
+) -> Result<()> {
+    // A relative `MISE_CACHE_DIR` would otherwise leave links that dangle.
+    let checkout = std::path::absolute(tap_checkout(raw_base, commit, pr).await?)?;
+    let (Some(library), Some(repository)) = (
+        tap_library_dir(raw_base, commit),
+        raw_base_repository(raw_base),
+    ) else {
+        bail!("only GitHub taps can be checked out: {raw_base}");
+    };
+    for (owner, repo) in tap_library_names(repository, tap_name) {
+        let owner_dir = library.join("Taps").join(owner);
+        mise_util::file::create_dir_all(&owner_dir)?;
+        mise_util::file::make_symlink(&checkout, &owner_dir.join(repo))?;
+    }
+    Ok(())
+}
+
+/// The `Taps/<owner>/<repo>` directories a tap's scripts may look for
+/// themselves under: its repository, and the name it was requested by.
+fn tap_library_names(
+    repository: (&str, &str),
+    tap_name: Option<&(String, String)>,
+) -> Vec<(String, String)> {
+    // Homebrew's directory names are lowercase and always `homebrew-<tap>`.
+    let directory = |owner: &str, repo: &str| {
+        let repo = repo.to_lowercase();
+        let repo = if repo.starts_with("homebrew-") {
+            repo
+        } else {
+            format!("homebrew-{repo}")
+        };
+        (owner.to_lowercase(), repo)
+    };
+    let mut names = vec![directory(repository.0, repository.1)];
+    if let Some((owner, tap)) = tap_name {
+        let requested = directory(owner, tap);
+        if !names.contains(&requested) {
+            names.push(requested);
+        }
+    }
+    names
+}
+
 /// A checkout of the tap at `commit`, downloaded once and cached. Homebrew
 /// loads a formula by its path inside the tap, so a `require_relative` finds
 /// the tap's own files; mise evaluates and builds from the same layout.
@@ -618,20 +1009,8 @@ pub(super) async fn tap_checkout(
     if !is_full_sha(commit) {
         bail!("tap commit '{commit}' is not a full commit SHA");
     }
-    let repository = raw_base
-        .strip_prefix("https://raw.githubusercontent.com/")
-        .and_then(|rest| {
-            // `<owner>/<repo>`, followed by `HEAD` or a commit.
-            let mut parts = rest.split('/');
-            Some((parts.next()?, parts.next()?))
-        })
-        .filter(|(owner, repo)| {
-            [owner, repo]
-                .iter()
-                .all(|part| !part.is_empty() && !part.starts_with('.'))
-        })
+    let (owner, repo) = raw_base_repository(raw_base)
         .ok_or_else(|| eyre::eyre!("only GitHub taps can be checked out: {raw_base}"))?;
-    let (owner, repo) = repository;
     let cache = mise_util::dirs::CACHE.join("system-brew").join("tap");
     let dest = cache.join(format!("{owner}-{repo}-{commit}"));
     if dest.is_dir() {
@@ -832,13 +1211,16 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// a ruby that can run the brew shims (>= 3), for tests that execute them
+/// a ruby that can run the brew shims (>= 3), for tests that execute them.
+/// Those tests skip when there is none, unless `MISE_TEST_REQUIRE_RUBY` is set,
+/// as CI does so that they cannot pass without running.
 #[cfg(test)]
 pub(super) async fn test_ruby() -> Result<Option<PathBuf>> {
-    if let Some(ruby) = usable_system_ruby().await {
-        return Ok(Some(ruby));
+    let ruby = available_metadata_ruby().await?;
+    if ruby.is_none() && std::env::var_os("MISE_TEST_REQUIRE_RUBY").is_some() {
+        bail!("MISE_TEST_REQUIRE_RUBY is set, but the metadata sandbox can run no Ruby 3 or newer");
     }
-    crate::host::installed_ruby().await
+    Ok(ruby)
 }
 
 #[cfg(test)]
@@ -851,6 +1233,8 @@ mod tests {
     fn ruby_required_is_found_through_wrapped_errors() {
         let err = eyre::Report::from(RubyRequired {
             name: "otel-desktop-viewer".to_string(),
+            refused: vec![],
+            provisioned_refused: false,
         })
         .wrap_err("mise could not evaluate Casks/otel-desktop-viewer.rb");
         assert!(RubyRequired::caused(&err));
@@ -865,14 +1249,17 @@ mod tests {
 
         if std::env::var_os(CHILD_ENV).is_some() {
             let expected = PathBuf::from(std::env::var_os(EXPECTED_RUBY_ENV).unwrap());
-            assert_eq!(usable_system_ruby().await, Some(expected));
+            let found: Vec<_> = rubies_on_path().collect();
+            assert_eq!(found, [expected]);
             return Ok(());
         }
 
         let temp = tempfile::tempdir()?;
-        let data_dir = temp.path().join("data");
+        // Resolved, as the working directory a relative entry is joined to is.
+        let root = temp.path().canonicalize()?;
+        let data_dir = root.join("data");
         let shims_dir = data_dir.join("shims");
-        let bin_dir = temp.path().join("bin");
+        let bin_dir = root.join("bin");
         mise_util::file::create_dir_all(&shims_dir)?;
         mise_util::file::create_dir_all(&bin_dir)?;
 
@@ -883,12 +1270,13 @@ mod tests {
             mise_util::file::make_executable(ruby)?;
         }
 
-        let path = std::env::join_paths([&shims_dir, &bin_dir])?;
+        let path = std::env::join_paths([shims_dir.as_path(), Path::new("bin")])?;
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "brew::tap::tests::ignores_mise_shim_when_selecting_system_ruby",
             ])
+            .current_dir(&root)
             .env(CHILD_ENV, "1")
             .env(EXPECTED_RUBY_ENV, &system_ruby)
             .env("MISE_DATA_DIR", &data_dir)
@@ -907,6 +1295,88 @@ mod tests {
             "child test did not run:\nstdout:\n{}",
             String::from_utf8_lossy(&output.stdout)
         );
+        Ok(())
+    }
+
+    /// A version manager's shim is a script that starts other programs, which
+    /// the sandbox refuses, so the next Ruby is used instead.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn skips_a_ruby_the_sandbox_cannot_run() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let temp = tempfile::tempdir()?;
+        let shim = temp.path().join("ruby");
+        mise_util::file::write(
+            &shim,
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", ruby.display()),
+        )?;
+        mise_util::file::make_executable(&shim)?;
+        assert!(ruby_is_compatible(&shim).await);
+
+        let mut refused = vec![];
+        let found = first_usable_ruby([shim.clone(), ruby.clone()], &mut refused).await?;
+        assert_eq!(found, Some(ruby));
+        assert_eq!(refused, std::slice::from_ref(&shim));
+        let mut err = RubyRequired {
+            name: "tool".to_string(),
+            refused,
+            provisioned_refused: false,
+        };
+        let message = err.to_string();
+        assert!(
+            message.ends_with(&format!("(the tap sandbox cannot run {})", shim.display())),
+            "{message}"
+        );
+        assert!(message.contains("mise installs one"), "{message}");
+        err.provisioned_refused = true;
+        let message = err.to_string();
+        assert!(!message.contains("mise installs one"), "{message}");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn gives_up_on_a_ruby_that_does_not_answer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ruby = temp.path().join("ruby");
+        mise_util::file::write(&ruby, "#!/bin/sh\nexec sleep 30\n")?;
+        mise_util::file::make_executable(&ruby)?;
+        let started = std::time::Instant::now();
+        assert!(!ruby_is_compatible_within(&ruby, Duration::from_millis(100)).await);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passes_over_a_later_ruby_others_can_replace() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mode =
+            |dir: &Path, mode| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+        let [safe, open] = ["safe", "open"].map(|dir| root.join(dir));
+        for dir in [&safe, &open] {
+            mise_util::file::create_dir_all(dir)?;
+            mode(dir, 0o755)?;
+        }
+        mode(&root, 0o755)?;
+        let ruby = safe.join("ruby");
+        mise_util::file::write(&ruby, "#!/bin/sh\n")?;
+        mise_util::file::make_executable(&ruby)?;
+        assert!(may_try_path_ruby(1, &ruby));
+
+        // a link out of a safe directory, through one anyone can write to
+        // and back again
+        let hop = open.join("ruby");
+        std::os::unix::fs::symlink(&ruby, &hop)?;
+        let alias = safe.join("ruby-alias");
+        std::os::unix::fs::symlink(&hop, &alias)?;
+        mode(&open, 0o777)?;
+        assert!(may_try_path_ruby(0, &alias));
+        assert!(!may_try_path_ruby(1, &alias));
         Ok(())
     }
 
@@ -1254,6 +1724,7 @@ mod tests {
                 error.to_string(),
                 format!("tap has no formula named 'missing' in {location}")
             );
+            assert!(MissingTapFormula::caused(&error));
             root.assert_async().await;
             subtree.assert_async().await;
             raw.assert_async().await;
@@ -1367,6 +1838,10 @@ class Widget < Formula
   depends_on :macos
   depends_on :xcode => :build
   depends_on macos: :sequoia
+  on_macos do
+    skip_clean "libexec" if MacOS.version >= "27"
+    depends_on "current-release" if MacOS.version == "15" && OS::Mac.version == "15.0"
+  end
   on_sequoia :or_older do
     depends_on "release-boundary"
   end
@@ -1406,7 +1881,12 @@ end
         // fetch a formula called "macos" and fail the run on a 404.
         assert_eq!(
             formula.dependencies,
-            ["libfoo", "release-boundary", "system-release-boundary"]
+            [
+                "libfoo",
+                "current-release",
+                "release-boundary",
+                "system-release-boundary"
+            ]
         );
         assert_eq!(formula.build_dependencies, ["cmake", "ninja"]);
         assert!(formula.keg_only);
@@ -1422,6 +1902,18 @@ end
     /// Run the metadata shim over one formula definition and parse its JSON.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn formula_metadata(ruby: &Path, name: &str, source: &str) -> Result<Formula> {
+        formula_metadata_for(ruby, name, source, &[], "macos").await
+    }
+
+    /// The same, as `os` with `options` selected.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn formula_metadata_for(
+        ruby: &Path,
+        name: &str,
+        source: &str,
+        options: &[&str],
+        os: &str,
+    ) -> Result<Formula> {
         let mut runner = CmdLineRunner::new(ruby)
             .with_on_stderr(|line| eprintln!("{line}"))
             .arg("--disable-gems")
@@ -1434,11 +1926,41 @@ end
             .env("MISE_BREW_SOURCE_CHECKSUM", "bbbb")
             .env("MISE_BREW_TAP_COMMIT", "deadbeef")
             .env("MISE_BREW_MACOS_VERSION", "15.3")
-            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_OS", os)
             .env("MISE_BREW_ARCH", std::env::consts::ARCH)
+            .env("MISE_BREW_OPTIONS", options.join(" "))
             .with_sandbox(metadata_sandbox()?);
         runner.apply_sandbox().await?;
         Ok(serde_json::from_str(&runner.read().await?)?)
+    }
+
+    /// `option`, and the options Homebrew gives optional and recommended
+    /// dependencies, are what `[bootstrap.packages]` options are checked against.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn reads_declared_formula_options() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let formula = formula_metadata(
+            &ruby,
+            "widget",
+            r#"
+class Widget < Formula
+  url "https://example.com/widget-1.0.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  option "with-extras", "Build the extras"
+  depends_on "libfoo" => :optional
+  depends_on "acme/tools/libbar" => :recommended
+end
+"#,
+        )
+        .await?;
+        assert_eq!(
+            formula.declared_options().collect::<Vec<_>>(),
+            ["with-extras", "with-libfoo", "without-libbar"]
+        );
+        Ok(())
     }
 
     /// A tap's `bottle do` block becomes bottle files using Homebrew's URL rules.
@@ -1951,6 +2473,99 @@ end
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cask_metadata_records_symlink_steps_and_their_path_guards() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.com/widget.dmg"
+  postflight_steps do
+    run "/bin/bash", args: ["-c", "true"], writable_paths: ["~/.widget"], print_stdout: true
+    unless_path_exists "bin/widget", base: :homebrew_prefix do
+      symlink "Widget.app/Contents/MacOS/widget", "bin/widget",
+              source_base: :appdir, target_base: :homebrew_prefix, remove_on_uninstall: true
+    end
+    symlink "a", "{{appdir}}/b"
+    symlink "#{appdir}/a", "#{HOMEBREW_PREFIX}/bin/a"
+    symlink staged_path/"bin/*", "$HOME/.local/bin", source_glob: true
+    symlink "a", "$HOME"
+    on_macos do
+      run "#{HOMEBREW_PREFIX}/bin/a", guards: [{ condition: "on", value: "linux" }]
+    end
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        let steps = &metadata["artifacts"][0]["postflight_steps"][0]["steps"];
+        assert_eq!(steps[0]["print_stdout"], true);
+        assert_eq!(steps[1]["type"], "symlink");
+        assert_eq!(steps[1]["uninstall"], true);
+        assert_eq!(steps[1]["source"]["base"], "appdir");
+        assert_eq!(
+            steps[1]["guards"],
+            serde_json::json!([
+                {"base": "homebrew_prefix", "path": "bin/widget", "condition": "unless_exists"}
+            ])
+        );
+        // Guards end with their block; relative paths default to the staged files.
+        assert!(steps[2].get("guards").is_none());
+        assert_eq!(steps[2]["source"]["base"], "staged_path");
+        assert!(steps[2]["target"].get("base").is_none());
+        // Interpolated roots are not staged files.
+        assert!(steps[3]["source"].get("base").is_none());
+        assert!(steps[3]["target"].get("base").is_none());
+        assert_eq!(
+            steps[4]["source"],
+            serde_json::json!({"base": "staged_path", "path": "bin/*"})
+        );
+        assert!(steps[4]["target"].get("base").is_none());
+        assert!(steps[5]["target"].get("base").is_none());
+        assert_eq!(
+            steps[6]["command"],
+            serde_json::json!({"base": "homebrew_prefix", "path": "bin/a"})
+        );
+        // A block's guards add to the step's own.
+        assert_eq!(
+            steps[6]["guards"],
+            serde_json::json!([
+                {"condition": "on", "value": "macos"},
+                {"condition": "on", "value": "linux"}
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_tap_library_also_holds_the_requested_tap_name() {
+        let requested = ("Acme".to_string(), "tools".to_string());
+        let own = ("acme".to_string(), "homebrew-tools".to_string());
+        assert_eq!(
+            tap_library_names(("acme", "homebrew-tools"), Some(&requested)),
+            vec![own.clone()]
+        );
+        assert_eq!(
+            tap_library_names(("example", "custom"), Some(&requested)),
+            vec![("example".to_string(), "homebrew-custom".to_string()), own]
+        );
+    }
+
+    #[tokio::test]
     async fn cask_metadata_supports_csv_version_array_helpers() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
             return Ok(());
@@ -1962,8 +2577,11 @@ end
             .arg(CASK_METADATA_SHIM_RB)
             .stdin_string(
                 r##"cask "widget" do
-  version "2.2.1,20628"
-  url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}.dmg"
+  version "2.2.1-nightly42,20628"
+  captured = version.sub(/.*(nightly)(\d+).*/) { Regexp.last_match(2) }
+  matches = MacOS.version >= :tahoe && MacOS.version < :golden_gate && MacOS.version == "26.0" && "26" == MacOS.version
+  release = matches ? "tahoe" : "older"
+  url "https://example.com/Widget-#{version.csv.first}-#{version.csv.second}-#{version.sub(/^[\d.]+-/, "")}-#{captured}-#{release}.dmg"
 end"##,
             )
             .env("MISE_BREW_TOKEN", "widget")
@@ -1978,7 +2596,7 @@ end"##,
         let metadata: serde_json::Value = serde_json::from_str(&output)?;
         assert_eq!(
             metadata["url"],
-            "https://example.com/Widget-2.2.1-20628.dmg"
+            "https://example.com/Widget-2.2.1-nightly42-20628-nightly42,20628-42-tahoe.dmg"
         );
         Ok(())
     }
@@ -2006,6 +2624,7 @@ end"##,
         },
       ]
   pkg "Plain.pkg"
+  container type: :zip, nested: "Inner.tar.gz"
   uninstall pkgutil: "com.example.widget"
 end"##,
             )
@@ -2017,7 +2636,9 @@ end"##,
             .env("MISE_BREW_OS", "macos")
             .env("MISE_BREW_ARCH", "aarch64");
         let output = runner.read().await?;
-        let _: Cask = serde_json::from_str(&output)?;
+        let cask: Cask = serde_json::from_str(&output)?;
+        assert_eq!(cask.container.kind.as_deref(), Some("zip"));
+        assert_eq!(cask.container.nested.as_deref(), Some("Inner.tar.gz"));
         let metadata: serde_json::Value = serde_json::from_str(&output)?;
         assert_eq!(
             metadata["artifacts"],
@@ -2252,6 +2873,55 @@ end"##,
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn cask_metadata_records_uninstall_steps_without_evaluating_them() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        // Modeled on docker/tap/sbx: two steps under one path guard, which
+        // install steps refuse, do not matter for steps mise never runs.
+        let output = CmdLineRunner::new(ruby)
+            .with_on_stderr(|line| eprintln!("{line}"))
+            .arg("--disable-gems")
+            .arg("-e")
+            .arg(CASK_METADATA_SHIM_RB)
+            .stdin_string(
+                r##"cask "widget" do
+  version "1.0"
+  url "https://example.invalid/widget.dmg"
+  uninstall_preflight_steps do
+    if_path_exists "#{version}/Widget.app/Contents/MacOS/widget", base: :caskroom_path do
+      symlink ".", ".user-home", source_base: :home, overwrite: true
+      run "/bin/sh", args: ["-c", "true"], writable_base: :home, network_access: true
+    end
+  end
+  uninstall_postflight_steps do
+    mkdir_p "widget"
+  end
+end"##,
+            )
+            .env("MISE_BREW_TOKEN", "widget")
+            .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+            .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+            .env("MISE_BREW_TAP_COMMIT", "fixture")
+            .env("MISE_BREW_MACOS_VERSION", "26")
+            .env("MISE_BREW_OS", "macos")
+            .env("MISE_BREW_ARCH", "aarch64")
+            .read()
+            .await?;
+        let _: Cask = serde_json::from_str(&output)?;
+        let metadata: serde_json::Value = serde_json::from_str(&output)?;
+        assert_eq!(
+            metadata["artifacts"],
+            serde_json::json!([
+                {"uninstall_preflight_steps": null},
+                {"uninstall_postflight_steps": null}
+            ])
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn extracts_cask_zap_not_required_and_zap_directives() -> Result<()> {
         let Some(ruby) = test_ruby().await? else {
             return Ok(());
@@ -2357,6 +3027,57 @@ end"##,
                     {"binary": ["completions/widget.fish", {"target": "$HOMEBREW_PREFIX/share/fish/vendor_completions.d/widget.fish"}]},
                 ])
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cask_arch_is_empty_for_a_cpu_the_stanza_does_not_name() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        for (stanza, arm, intel) in [
+            ("", "", ""),
+            (r#"arch intel: "-x86_64""#, "", "-x86_64"),
+            (r#"arch arm: "-arm64""#, "-arm64", ""),
+            (
+                r#"arch arm: "-arm64", intel: "-x86_64""#,
+                "-arm64",
+                "-x86_64",
+            ),
+        ] {
+            for (cpu, suffix) in [("aarch64", arm), ("x86_64", intel)] {
+                let source = format!(
+                    r##"cask "widget" do
+  version "1.2.3"
+  {stanza}
+  url "https://example.invalid/widget-#{{version}}#{{arch}}.dmg"
+  app "Widget.app"
+end"##
+                );
+                let mut runner = CmdLineRunner::new(&ruby)
+                    .with_on_stderr(|line| eprintln!("{line}"))
+                    .arg("--disable-gems")
+                    .arg("-e")
+                    .arg(CASK_METADATA_SHIM_RB)
+                    .stdin_string(source)
+                    .env("MISE_BREW_TOKEN", "widget")
+                    .env("MISE_BREW_SOURCE_PATH", "Casks/widget.rb")
+                    .env("MISE_BREW_SOURCE_CHECKSUM", "fixture")
+                    .env("MISE_BREW_TAP_COMMIT", "fixture")
+                    .env("MISE_BREW_MACOS_VERSION", "26")
+                    .env("MISE_BREW_OS", "macos")
+                    .env("MISE_BREW_ARCH", cpu)
+                    .with_sandbox(metadata_sandbox()?);
+                runner.apply_sandbox().await?;
+                let metadata: serde_json::Value = serde_json::from_str(&runner.read().await?)?;
+                assert_eq!(
+                    metadata["url"],
+                    format!("https://example.invalid/widget-1.2.3{suffix}.dmg"),
+                    "{stanza:?} on {cpu}"
+                );
+            }
         }
         Ok(())
     }
@@ -2572,6 +3293,12 @@ end
             return Ok(());
         };
         let source = r#"
+require "language/java"
+require "language/node"
+require "language/perl"
+require "language/php"
+require "language/python"
+
 class Widget < Formula
   include Language::Python::Virtualenv
   include Language::Python::Shebang
@@ -2607,5 +3334,269 @@ end
         // what a NameError on the first `include` would have hidden.
         assert_eq!(formula.dependencies, ["python"]);
         Ok(())
+    }
+
+    /// `build.with?` is legal in a class body and follows the options the
+    /// config selects: off unless selected, except an option the formula makes
+    /// default-on with `without-<name>` or `:recommended`. Optional and
+    /// recommended dependencies are recorded the same way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn class_body_build_options_follow_the_selected_options() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let source = r#"
+class Widget < Formula
+  version "1.2.3"
+  url "https://example.com/widget-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  option "with-fancy", "Build fancy"
+  depends_on "libplain"
+  depends_on "libfancy" if build.with?("fancy")
+  depends_on "libnofancy" if build.without?("fancy")
+  depends_on "liboptional" => :optional
+  depends_on "libssl" => :recommended
+  depends_on "libssl-extra" if build.with?("libssl")
+  depends_on "libcustom" if build.with?("custom-kernel")
+  depends_on xcode: :build if build.with?("custom-kernel")
+end
+"#;
+        for (options, expected) in [
+            (
+                &[][..],
+                &["libplain", "libnofancy", "libssl", "libssl-extra"][..],
+            ),
+            (
+                &["with-fancy", "with-liboptional"][..],
+                &[
+                    "libplain",
+                    "libfancy",
+                    "liboptional",
+                    "libssl",
+                    "libssl-extra",
+                ][..],
+            ),
+            (&["without-libssl"][..], &["libplain", "libnofancy"][..]),
+        ] {
+            let formula = formula_metadata_for(&ruby, "widget", source, options, "macos").await?;
+            assert_eq!(formula.dependencies, expected, "options: {options:?}");
+        }
+        Ok(())
+    }
+
+    /// On Linux `uses_from_macos` is a dependency, and its optional and
+    /// recommended tags follow the selected options too, in either spelling.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn uses_from_macos_follows_the_selected_options_on_linux() -> Result<()> {
+        let Some(ruby) = test_ruby().await? else {
+            return Ok(());
+        };
+        let source = r#"
+class Widget < Formula
+  version "1.2.3"
+  url "https://example.com/widget-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  uses_from_macos "zlib" => :recommended
+  uses_from_macos "bzip2" => :optional
+  uses_from_macos({ "libffi" => :optional })
+  uses_from_macos "expat", since: :catalina
+  uses_from_macos "ncurses", { since: :catalina }
+  depends_on "helper" if build.with?("zlib")
+end
+"#;
+        let cases: [(&[&str], &str, &[&str]); 5] = [
+            (&[], "macos", &[]),
+            (&[], "linux", &["zlib", "expat", "ncurses", "helper"]),
+            (
+                &["with-bzip2", "with-libffi"],
+                "linux",
+                &["zlib", "bzip2", "libffi", "expat", "ncurses", "helper"],
+            ),
+            (&["without-zlib"], "linux", &["expat", "ncurses"]),
+            (&["with-bzip2"], "macos", &[]),
+        ];
+        for (options, os, expected) in cases {
+            let formula = formula_metadata_for(&ruby, "widget", source, options, os).await?;
+            let mut got = formula.dependencies.clone();
+            got.sort();
+            let mut want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+            want.sort();
+            assert_eq!(got, want, "{os} with {options:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_where_tap_migrations_move_a_formula() -> Result<()> {
+        let migrations = r#"{
+            "tart": "openai/tools",
+            "orchard": "OpenAI/homebrew-tools/orchard-cli",
+            "gone": "homebrew/core",
+            "app": "homebrew/cask"
+        }"#;
+        let moved = |tap: &str, name: &str| {
+            Some(TapMigration {
+                tap: tap.to_string(),
+                name: name.to_string(),
+            })
+        };
+        assert_eq!(
+            parse_tap_migration(migrations, "tart")?,
+            moved("openai/tools", "tart")
+        );
+        // a new name, and the tap spelled as its repository, in any case
+        assert_eq!(
+            parse_tap_migration(migrations, "orchard")?,
+            moved("openai/tools", "orchard-cli")
+        );
+        let core = parse_tap_migration(migrations, "gone")?.unwrap();
+        assert!(core.is_core() && !core.is_cask());
+        assert!(parse_tap_migration(migrations, "app")?.unwrap().is_cask());
+        assert_eq!(parse_tap_migration(migrations, "softnet")?, None);
+
+        for invalid in [
+            r#"{"tart": "openai"}"#,
+            r#"{"tart": "/tools"}"#,
+            r#"{"tart": "openai/tools/../tart"}"#,
+            r#"{"tart": ["openai/tools"]}"#,
+            "not json",
+        ] {
+            assert!(
+                parse_tap_migration(invalid, "tart").is_err(),
+                "{invalid} was accepted"
+            );
+        }
+        Ok(())
+    }
+
+    /// A tap's `tap_migrations.json` is read at the commit the formula
+    /// lookup used, and a tap without one has no migrations.
+    #[tokio::test]
+    async fn reads_tap_migrations_from_a_synthetic_tap() -> Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        // A port reused from an earlier run must not answer from its cache.
+        let commit = format!(
+            "{:x}{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let moved = server
+            .mock(
+                "GET",
+                format!("/cirruslabs/homebrew-cli/{commit}/tap_migrations.json").as_str(),
+            )
+            .with_body(r#"{"tart": "openai/tools", "softnet": "openai/tools"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let plain = server
+            .mock(
+                "GET",
+                format!("/acme/homebrew-tools/{commit}/tap_migrations.json").as_str(),
+            )
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let cirruslabs = format!("{}/cirruslabs/homebrew-cli/{commit}", server.url());
+        assert_eq!(
+            tap_migration_at(&cirruslabs, "tart").await?,
+            Some(TapMigration {
+                tap: "openai/tools".to_string(),
+                name: "tart".to_string(),
+            })
+        );
+        // the second name is read from the cached file
+        assert_eq!(
+            tap_migration_at(&cirruslabs, "softnet")
+                .await?
+                .map(|migration| migration.full_name()),
+            Some("openai/tools/softnet".to_string())
+        );
+        assert_eq!(tap_migration_at(&cirruslabs, "cirrus").await?, None);
+        let acme = format!("{}/acme/homebrew-tools/{commit}", server.url());
+        assert_eq!(tap_migration_at(&acme, "widget").await?, None);
+        moved.assert_async().await;
+        plain.assert_async().await;
+        forget_immutable(&ruby_source_url(&cirruslabs, "tap_migrations.json"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn first_compatible(prefix: &Path) -> Option<PathBuf> {
+        for ruby in homebrew_rubies(prefix) {
+            if ruby_is_compatible(&ruby).await {
+                return Some(ruby);
+            }
+        }
+        None
+    }
+
+    /// Homebrew's `ruby` is keg-only, so it is found in the prefix rather
+    /// than on `PATH`, and only a Ruby 3 or newer is taken.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finds_a_ruby_homebrew_keeps_off_path() -> Result<()> {
+        let prefix = tempfile::tempdir()?;
+        let prefix = prefix.path();
+        // exits 0 for the version check when `compatible`
+        let ruby = |path: &str, compatible: bool| -> Result<PathBuf> {
+            let path = prefix.join(path);
+            mise_util::file::create_dir_all(path.parent().unwrap())?;
+            let status = if compatible { 0 } else { 1 };
+            mise_util::file::write(&path, format!("#!/bin/sh\nexit {status}\n"))?;
+            mise_util::file::make_executable(&path)?;
+            Ok(path)
+        };
+        assert_eq!(first_compatible(prefix).await, None);
+
+        ruby("opt/ruby/bin/ruby", false)?;
+        ruby("opt/ruby@2.7/bin/ruby", false)?;
+        assert_eq!(first_compatible(prefix).await, None);
+        let portable = ruby(
+            "Homebrew/Library/Homebrew/vendor/portable-ruby/current/bin/ruby",
+            true,
+        )?;
+        assert_eq!(first_compatible(prefix).await, Some(portable));
+        let versioned = ruby("opt/ruby@3.4/bin/ruby", true)?;
+        assert_eq!(first_compatible(prefix).await, Some(versioned.clone()));
+        let keg = ruby("opt/ruby/bin/ruby", true)?;
+        assert_eq!(first_compatible(prefix).await, Some(keg.clone()));
+        assert_eq!(homebrew_ruby_candidates(prefix)[0], keg);
+        // a Ruby any account could replace is not run
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = prefix.join("opt/ruby/bin");
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777))?;
+            assert_eq!(first_compatible(prefix).await, Some(versioned));
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_sandbox_reads_only_what_a_prefix_ruby_needs() {
+        let prefix = Path::new("/srv/brew");
+        assert_eq!(
+            ruby_read_paths(&prefix.join("opt/ruby/bin/ruby"), prefix),
+            [prefix.join("opt"), prefix.join("Cellar")]
+        );
+        let portable = prefix.join("Homebrew/Library/Homebrew/vendor/portable-ruby");
+        assert_eq!(
+            ruby_read_paths(&portable.join("current/bin/ruby"), prefix),
+            [portable]
+        );
+        for ruby in ["bin/ruby", "Cellar/ruby/3.4.1/bin/ruby"] {
+            assert_eq!(
+                ruby_read_paths(&prefix.join(ruby), prefix),
+                [prefix.join("opt"), prefix.join("Cellar")],
+                "{ruby}"
+            );
+        }
+        assert!(ruby_read_paths(Path::new("/usr/bin/ruby"), prefix).is_empty());
     }
 }

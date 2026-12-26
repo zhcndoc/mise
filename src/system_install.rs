@@ -152,13 +152,21 @@ pub(crate) async fn install<B: Backend + ?Sized>(
             .join(tv.tv_pathname()),
     );
     let replace = ctx.force;
-    let mut installed = backend.install_version(ctx, staged).await?;
+    let config = ctx.config.clone();
+    let staging = staged.install_path();
+    let result = backend.install_version(ctx, staged).await;
+    // Whether or not it succeeded: nothing stays at the staging path.
+    crate::tool_uninstall_hooks::discard(&staging);
+    let mut installed = result?;
     let manifest_path = stage.path().join(".mise-installs.toml");
     install_state::write_backend_meta_to(tv.ba(), &manifest_path)?;
+    let (tool, version) = (tv.ba().tool_dir_name(), tv.tv_pathname());
+    // Where the helper writes, which an exact `destination` need not be.
+    let published = directory.join(&tool).join(&version);
     let request = Request::Install {
         directory,
-        tool: tv.ba().tool_dir_name(),
-        version: tv.tv_pathname(),
+        tool,
+        version,
         manifest: fs::read_to_string(manifest_path)?,
         replace,
     };
@@ -168,8 +176,17 @@ pub(crate) async fn install<B: Backend + ?Sized>(
     archive(&installed.install_path(), &mut input)?;
     input.rewind()?;
     publish(input)?;
+    // The install above cleared the staging path; the deadline to drop is the
+    // one on the copy just replaced.
+    if let Err(err) = crate::tool_purgatory::forget_path(&published) {
+        warn!(
+            "failed to clear the scheduled prune of {}: {err:#}",
+            installed.style()
+        );
+    }
     installed.install_path = Some(destination.clone());
     install_state::add_tool_version(installed.ba(), &destination, &installed.tv_pathname());
+    crate::tool_uninstall_hooks::record_installed(&config, &installed).await;
     Ok(installed)
 }
 

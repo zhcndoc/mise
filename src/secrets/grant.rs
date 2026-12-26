@@ -15,16 +15,20 @@ pub enum SecretsDenied {
     Hook,
     /// A hook that runs in the user's own shell (`shell = ...`).
     ShellHook,
+    /// A flake development shell's hook, run by `mise x --flake --hook`
+    /// before its command. The command itself is not marked.
+    FlakeHook,
     WatchFiles,
     PitchforkDaemon,
     Bootstrap,
 }
 
 impl SecretsDenied {
-    pub(crate) fn marker(self) -> &'static str {
+    pub fn marker(self) -> &'static str {
         match self {
             Self::Hook => "hook",
             Self::ShellHook => "shell_hook",
+            Self::FlakeHook => "flake_hook",
             Self::WatchFiles => "watch_files",
             Self::PitchforkDaemon => "pitchfork_daemon",
             Self::Bootstrap => "bootstrap",
@@ -35,6 +39,7 @@ impl SecretsDenied {
         match self {
             Self::Hook => "a mise hook",
             Self::ShellHook => "a mise shell hook",
+            Self::FlakeHook => "a flake shell's hook",
             Self::WatchFiles => "watch_files",
             Self::PitchforkDaemon => "a pitchfork daemon",
             Self::Bootstrap => "mise bootstrap",
@@ -46,6 +51,7 @@ impl SecretsDenied {
         match value {
             "" => None,
             "shell_hook" => Some(Self::ShellHook),
+            "flake_hook" => Some(Self::FlakeHook),
             "watch_files" => Some(Self::WatchFiles),
             "pitchfork_daemon" => Some(Self::PitchforkDaemon),
             "bootstrap" => Some(Self::Bootstrap),
@@ -54,7 +60,7 @@ impl SecretsDenied {
     }
 }
 
-pub(crate) const DENIED_MARKER: &str = "__MISE_SECRETS_DENIED";
+pub const DENIED_MARKER: &str = "__MISE_SECRETS_DENIED";
 
 /// `__MISE_SECRETS_DENIED` first (an unknown value fails closed), then the pitchfork daemon
 /// marker.
@@ -1053,19 +1059,28 @@ impl EnvView {
         task: &Task,
         skip_scripts: bool,
     ) -> Self {
-        let Some(task_cf) = task.cf.as_ref().filter(|_| !task.is_remote()) else {
+        let task_cf = task.cf.as_ref().filter(|_| !task.is_remote());
+        if task_cf.is_none() && task.mise_env().is_none() {
             return self.clone();
-        };
-        let overlay = async {
-            let ts = ctx
-                .build_toolset_for_task(config, task, Some(task_cf), &[])
-                .await?;
-            ctx.config_env_for_source(config, task, &ts, skip_scripts)
+        }
+        // boxed: a task run's future is close to what a worker's stack holds
+        let overlay = Box::pin(async {
+            let (all, own) = ctx.source_toolsets(config, task, task_cf).await?;
+            ctx.config_env_for_source(config, task, &all, &own, skip_scripts)
                 .await
-        };
+        });
         match overlay.await {
             Ok(Some(env)) => {
-                let mut view = self.with_config_env(env.values, env.unset);
+                // `mise_env` replaces the invocation's config, so what only that declares
+                // is not set for this task
+                let mut view = match task.mise_env() {
+                    Some(_) => Self {
+                        base: crate::env::PRISTINE_ENV.clone().into_iter().collect(),
+                        ..Self::default()
+                    }
+                    .with_config_env(env.values, env.unset),
+                    None => self.with_config_env(env.values, env.unset),
+                };
                 view.defer_defaults = env.skipped_scripts;
                 view
             }
@@ -1656,6 +1671,7 @@ mod tests {
         for d in [
             SecretsDenied::Hook,
             SecretsDenied::ShellHook,
+            SecretsDenied::FlakeHook,
             SecretsDenied::WatchFiles,
             SecretsDenied::PitchforkDaemon,
             SecretsDenied::Bootstrap,

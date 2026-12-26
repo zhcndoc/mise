@@ -31,6 +31,8 @@ mise exec -- node --version
 
 使用 `mise ls-remote node` 列出所有可用版本，或使用 `mise ls-remote node 26` 查看某个主版本系列。完整语法请参阅[版本请求](/dev-tools/versions.html)。
 
+版本发布后，mise 会等待 24 小时才允许 `latest` 或版本前缀选中它。关于如何更改这一时长以及 mise 如何确定 Node.js 版本的发布日期，请参见[最短发布时间](/security.html#minimum-release-age)。
+
 ## 版本文件 {#nvmrc-node-version-and-package-json-support}
 
 启用 Node.js 的相应设置后，mise 才会读取 `.nvmrc`、`.node-version` 或 `package.json`：
@@ -104,21 +106,21 @@ idiomatic_version_file_enable_tools = ["npm", "pnpm", "yarn"]
 
 mise 会优先读取匹配的 `devEngines.packageManager` 声明，然后读取顶层 `packageManager` 字段。声明中的名称必须与已启用的工具一致：
 
-~~~json [package.json]
+```json [package.json]
 {
   "packageManager": "pnpm@10.15.0"
 }
-~~~
+```
 
 此配置会选择 pnpm 10.15.0。对应的 `devEngines` 声明如下：
 
-~~~json [package.json]
+```json [package.json]
 {
   "devEngines": {
     "packageManager": { "name": "pnpm", "version": "10.15.0" }
   }
 }
-~~~
+```
 
 `devEngines.packageManager` 也可以是数组；mise 会读取第一项。Bun 运行时和软件包管理器的优先级规则请参阅 [Bun 版本文件](/lang/bun.html#version-files)。
 

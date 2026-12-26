@@ -138,6 +138,8 @@ env_files = ["{{ config_root }}/compose/.env"]
 
 不同配置文件中的项目会按名称合并，并遵循[配置层级](/configuration.html#configuration-hierarchy)。更靠近当前目录的配置会整体替换同名项目声明；mise 不会跨文件合并字段。
 
+要让继承的项目保持原样，请设置 [`skip = true`](/bootstrap.html#skip)。
+
 ## 移除项目
 
 删除声明不会改变项目状态。若要停止并移除项目，请将 `state` 设为 `"absent"` 并应用更改，然后再删除该条目：

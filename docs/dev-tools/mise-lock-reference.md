@@ -65,17 +65,22 @@ url = "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"
 顶层可包含以下内容：
 
 | 键                            | 含义                                                                                                                               |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `lockfile_version`            | [格式版本](#format-versions)；版本 0 文件中没有此字段                                                                              |
 | `tool-stubs`                  | [工具桩](/dev-tools/tool-stubs.html#locked-tool-stub)，锁文件通过相对路径记录其条目                                                 |
 | `[conda-packages.<platform>]` | 按频道区分键的 Conda 依赖包，每项包含 `url` 和 `checksum`。平台条目通过 `conda_deps` 引用它们 |
+| `[native-packages.<platform>.<scope>]` | 按平台锁定 `project` 或 `task:<name>` 作用域中的原生包，属于实验性功能，使用版本 7 写入 |
 | `[package-pins]` | 按后端为键，记录 npm 包在各条目都未指定仓库后仍固定的[源仓库](#npm-package-provenance) |
+| `[package-pin-conflicts]` | 同一包的各个条目固定到不同仓库时记录的冲突[源仓库](#npm-package-provenance)，以后端为键 |
 | `[[tools.<name>]]`            | 某个工具锁定的一个版本                                                                                                              |
-| `[[skills.<name>]]` | [已声明技能](/dev-tools/packslip-resources.html#locking-declared-skills)锁定的提交和内容 |
+| `[[skills.<name>]]` | [已声明技能](/dev-tools/skills.html#locking-declared-skills)锁定的提交和内容 |
+| `[[bootstrap-plugins.<name>]]` | [初始化插件](#bootstrap-plugins)锁定的提交 |
 
 `[conda-packages]` 的键由不带扩展名的软件包文件名、`@` 和提供该包的频道子目录的哈希构成，例如 `zlib-1.3.1-hb9d3cd8_2@<hash>`。文件名只在同一频道内唯一，来自不同频道的工具共享这一节。只有工具所属频道中的软件包才会读取仅使用文件名的键。如果条目的 URL 位于工具所属频道之外，或键指定的频道与 URL 不一致，mise 会拒绝该条目，`mise lock` 会重新解析此类工具。
 
 软件包的 `checksum` 是频道公布的 sha256。频道没有公布 sha256 时使用 md5。mise 会据此验证每次下载。使用 `--locked` 时，mise 会拒绝这一节缺失的依赖，开启 [`locked_require_checksum`](/configuration/settings.html#locked_require_checksum) 后也会拒绝缺少校验和的依赖。如果工具的任何依赖没有校验和，`mise lock` 会重新解析该工具。
+
+<a id="format-versions"></a>
 
 ## 格式版本
 
@@ -88,21 +93,29 @@ url = "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"
 | 4                  | `provenance`：npm 工具的[来源仓库](#npm-package-provenance) |
 | 5 | `[package-pins]`，在 npm 包中带固定来源的条目被移除后保留固定来源 |
 | 6 | `[[skills.<name>]]`，用于固定[已声明技能](#declared-skills) |
+| 7 | `[native-packages]`，按平台锁定原生包的实验性功能 |
+| 8 | `[[bootstrap-plugins.<name>]]`，[初始化插件](#bootstrap-plugins)的固定版本 |
 
-新锁文件使用版本 5。仅记录了[已声明技能](#declared-skills)的锁文件才使用版本 6：记录一项技能时会将版本 5 升为 6，移除最后一项时会降回 5。日常更新时，其余锁文件会保留现有版本，以便使用较旧 mise 的同事仍能读取。早于版本 3 的锁文件不含 packslip 仓库 ID，早于版本 4 的不含 npm 源仓库，早于版本 5 的锁文件在清理已固定条目时会丢失 npm 包的固定信息；发行版提供这些信息时，mise 会发出警告。早于锁文件格式的 mise 会拒绝读取该文件。
+新锁文件使用版本 5。只有版本 5 的锁文件记录相应配置节时才会写为版本 6、7 或 8，这样无法识别它们的旧版 mise 会拒绝重写文件，避免丢失这些配置节：
+
+- 锁文件记录了已锁定的[初始化插件](#bootstrap-plugins)时写为版本 8（即使还记录了原生包或已声明技能）。
+- 锁文件记录了 `[native-packages]` 且没有初始化插件时写为版本 7。要在低于版本 5 的锁文件中锁定原生包，必须先运行 `mise lock --upgrade`，否则会失败。
+- 锁文件记录了[已声明技能](#declared-skills)，且没有初始化插件和原生包时写为版本 6。
+
+从这些配置节移除最后一个条目后，文件会降至剩余功能所需的最高版本。如果都不再需要，则回到版本 5。除此以外，mise 在常规更新时会保留已有锁文件的版本，方便使用旧版 mise 的团队成员继续读取。低于版本 3 的锁文件省略 packslip 仓库 ID，低于版本 4 的省略 npm 源仓库，低于版本 5 的在清理 npm 包已固定的条目时会丢弃该包的固定信息，还会省略已锁定的技能或初始化插件。发行版提供这些内容时，mise 会发出警告。mise 会拒绝读取超出其支持范围的新版锁文件格式。
 
 运行 `mise lock --upgrade` 将锁文件迁移到最新格式。它会处理配置中的全部工具，不能同时传入工具参数。使用旧格式时，`mise lock` 会发出警告。其他支持锁文件的命令会在新格式发布六个月后开始提示。版本 0 为 2027 年 2 月 23 日后，版本 1 为 2027 年 3 月 13 日后，版本 2 为 2027 年 3 月 27 日后，版本 3 为 2027 年 5 月 3 日后，版本 4 为 2027 年 5 月 28 日后。
 
 ## Entry fields {#tool-entry-fields}
 
-| Field        | Version | Meaning                                                                                                                  |
+| Field                   | Version | Meaning                                                                                                                  |
 | ----------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `version`    | 0       | The resolved version. mise compares it as an opaque string.                                                              |
-| `backend`    | 0       | The backend that installs it, such as `core:node` or `aqua:jqlang/jq`                                                    |
-| `options`    | 0       | Backend options that select the artifact, such as `{ swift_platform = "ubuntu24.04" }`; entries match on options exactly |
-| `specifiers` | 1       | The requests that resolve to this version and option variant                                                             |
-| `aube`       | 2       | `{ path, digest }` of an npm tool's embedded-aube [sidecar](#native-dependency-sidecars)                                 |
-| `uv`         | 2       | `{ path, digest }` of a PyPI tool's uv [sidecar](#native-dependency-sidecars)                                            |
+| `version`               | 0       | The resolved version. mise compares it as an opaque string.                                                              |
+| `backend`               | 0       | The backend that installs it, such as `core:node` or `aqua:jqlang/jq`                                                    |
+| `options`               | 0       | Backend options that select the artifact, such as `{ swift_platform = "ubuntu24.04" }`; entries match on options exactly |
+| `specifiers`            | 1       | The requests that resolve to this version and option variant                                                             |
+| `aube`                  | 2       | `{ path, digest }` of an npm tool's embedded-aube [sidecar](#native-dependency-sidecars)                                 |
+| `uv`                    | 2       | `{ path, digest }` of a PyPI tool's uv [sidecar](#native-dependency-sidecars)                                            |
 | `provenance` | 4       | `{ repository }`：npm 工具的软件包来源仓库，由其[来源证明](#npm-package-provenance)显示 |
 | `unsupported_platforms` | 任意 | `mise lock` 尝试过但后端没有此版本构建的平台，例如 `["windows-x64"]` |
 
@@ -113,19 +126,21 @@ url = "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"
 
 ### 平台字段 {#platform-information}
 
-| Field                  | Meaning                                                                                                                                                                                                   |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `url`                  | Download URL of the artifact                                                                                                                                                                              |
-| `url_api`              | API URL of the same asset, for sources that need an authenticated API request to download it                                                                                                              |
-| `checksum`             | `<algorithm>:<hex>`, usually `sha256:`; `blake3:` when mise hashes the download itself, or the algorithm the aqua registry declares, such as `sha512:`                                                    |
+| Field                  | Meaning                                                                                                                                                                                                                        |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `url`                  | Download URL of the artifact                                                                                                                                                                                                   |
+| `url_api`              | API URL of the same asset, for sources that need an authenticated API request to download it                                                                                                                                   |
+| `checksum`             | `<algorithm>:<hex>`, usually `sha256:`; `blake3:` when mise hashes the download itself, or the algorithm the aqua registry declares, such as `sha512:`                                                                         |
 | `checksum_source`      | 若 `mise lock` 未下载制品，而是从 mise-versions 获取校验和，则为 `"mise-versions"`；下载后会进行比较，但不会复用已有缓存（[详情](/dev-tools/mise-lock.html#checksums)） |
-| `provenance`           | The verification mise used: `slsa`, `cosign`, `minisign` or `github-attestations`; SLSA can carry its file URL as `{ slsa = { url = "…" } }`                                                              |
-| `install`              | `"source"` when the entry describes a source build (Node.js, Erlang)                                                                                                                                      |
-| `additional_artifacts` | Further release assets extracted into the same installation, from [`additional_asset_patterns`](/dev-tools/backends/github.html#additional-asset-patterns), each with its own `url` and `checksum`        |
+| `provenance`           | The verification mise used: `slsa`, `cosign`, `minisign` or `github-attestations`; SLSA can carry its file URL as `{ slsa = { url = "…" } }`                                                                                   |
+| `install`              | `"source"` when the entry describes a source build (Node.js, Erlang)                                                                                                                                                           |
+| `additional_artifacts` | Further release assets extracted into the same installation, from [`additional_asset_patterns`](/dev-tools/backends/github.html#additional-asset-patterns), each with its own `url` and `checksum`                             |
 | `conda_deps` | 工具依赖的软件包在 `[conda-packages]` 中的键 |
-| `signer`               | packslip: the signer the project committed to, as `scheme:identity`                                                                                                                                       |
-| `attested_by`          | packslip: `"repackager"` when a repackager signed the packslip instead of the vendor                                                                                                                      |
-| `repository_ids`       | packslip, version 3: the forge's repository ID from the signing certificate, such as `{ repository = "922514152" }`; see [renamed repositories](/dev-tools/backends/packslip.html#renamed-repositories)   |
+| `signer`               | packslip: the signer the project committed to, as `scheme:identity`                                                                                                                                                            |
+| `attested_by`          | packslip: `"repackager"` when a repackager signed the packslip instead of the vendor                                                                                                                                           |
+| `repository_ids`       | packslip, version 3: the forge's repository ID from the signing certificate, such as `{ repository = "922514152" }`; see [renamed repositories](/dev-tools/backends/packslip.html#renamed-repositories)                        |
+| `tree` | 实验性功能，在 `postinstall` 之前对解包后的安装文件计算的摘要，启用 [`verify_installs`](/configuration/settings.html#verify_installs) 时记录（[详情](/dev-tools/mise-lock.html#verifying-installed-tools)） |
+| `tree_source` | 如果 `tree` 根据 mise-versions 文件列表计算，而非在本地解包得到，则为 `"mise-versions"`。非锁定安装会确认或替换摘要并清除此字段（`--locked` 不会改动它） |
 
 mise still reads some fields that it no longer writes. `size` is ignored.
 `provenance_verified` is kept unchanged on unchanged artifacts but no longer
@@ -182,7 +197,14 @@ backend = "npm:@sigstore/bundle"
 provenance = { repository = "github.com/sigstore/sigstore-js" }
 ```
 
-`repository` 采用 `github.com/owner/repo` 或 `gitlab.com/group/project` 格式。后续安装必须提供来自这个仓库的来源证明，其他仓库发布的发行版无法安装。软件包停止发布来源证明时，安装也会失败。固定来源同样适用于锁文件尚无条目的版本，例如 `mise upgrade` 选中的版本。它必须证明来自软件包已锁定版本指定的仓库，新条目也会保留该仓库。锁定时没有固定仓库的版本仍不固定仓库。要跟随已迁移至其他仓库的软件包，或切换到尚未发布来源证明而且未锁定的旧版本，请先编辑或移除该包每个条目的 `provenance` 行及其 `[package-pins]` 或 `[package-pin-conflicts]` 记录。如果条目指定不同仓库，尚无条目的版本就没有可用于核对的仓库，因而无法安装。该条目由 `mise install` 记录，需要启用 `npm.provenance` 或偏执模式的 `provenance` 类别。已安装的版本不会重新验证，如需按该条目检查，需重新安装。若要给现有的版本 3 锁文件添加固定来源，请先运行 `mise lock --upgrade`，再运行 `mise install --force`。
+`repository` 是 `github.com/owner/repo` 或 `gitlab.com/group/project`。后续安装必须出示来自该仓库的来源证明，因此从其他仓库发布的版本将无法安装。若某个包停止发布来源证明，安装会失败，不会跳过检查。
+
+- 固定的仓库也适用于锁文件尚未记录的版本，例如 `mise upgrade` 升级到的版本。它必须出示该包已锁定版本所固定的仓库，新条目也会保留这一限制。此前锁定时未固定仓库的版本仍不固定仓库。
+- 只有启用 `npm.provenance` 或严格模式的 `provenance` 类别时，`mise install` 和 `mise lock` 才会记录该条目。`mise lock` 会根据依赖图固定的完整性信息检查软件包，因此它写入的锁文件在首次安装时不会发生变化。
+- 现有条目和安装不会自动重新验证。`mise lock` 不会复查条目中已指定仓库的版本，`mise install` 也不会重新验证已安装的版本（要对照条目验证，请重新安装）。
+- 要为现有版本 3 的锁文件添加仓库固定信息，请运行 `mise lock --upgrade`。
+
+要跟随迁往其他仓库的软件包，或切换到尚未发布来源证明时的未锁定版本，请先编辑或移除该包各条目中的 `provenance` 行及其 `[package-pins]` 或 `[package-pin-conflicts]` 记录。如果同一个包的条目固定到不同仓库，没有条目的版本就没有唯一的仓库可供核对，因此安装会失败。
 
 将软件包重新锁定到尚未发布来源证明的旧发行版时，会清理原先指定其仓库的条目。版本 5 锁文件会独立保存该仓库，因此下次升级时仍可据此检查：
 
@@ -214,9 +236,9 @@ backend = "npm:example"
 
 ## 已声明技能 {#declared-skills}
 
-每个 `[[skills.<name>]]` 条目固定一项[已声明技能](/dev-tools/packslip-resources.html#locking-declared-skills)：
+每个 `[[skills.<name>]]` 条目固定一个[已声明技能](/dev-tools/skills.html#locking-declared-skills)：
 
-| Field                  | Meaning                                                                                                                                                                                                   |
+| Field      | Meaning                                                      |
 | ---------- | ------------------------------------------------------------ |
 | `source` | 配置中指定的仓库 |
 | `path` | 仓库中的技能目录 |
@@ -227,6 +249,20 @@ backend = "npm:example"
 | `checksum` | mise 获取的文件名及内容的摘要 |
 
 只有声明的 `source`、`path`、`ref` 和 `version` 与条目一致时，才会读取该条目。如果[单体仓库](/dev-tools/mise-lock.html#monorepos)的子项目对同一名称有不同声明，该名称可以有多个条目。
+
+## 初始化插件 {#bootstrap-plugins}
+
+每个 `[[bootstrap-plugins.<name>]]` 条目固定一个指定了标签或包含 [`version`](/bootstrap/packages/plugins.html#versioned-plugins) 的 [`[bootstrap.plugins]` 条目](/bootstrap/packages/plugins.html#locked-tags)：
+
+| Field            | Meaning                                                |
+| ---------------- | ------------------------------------------------------ |
+| `url` | 配置中的来源，不含凭据 |
+| `version` | 配置中的 `version`（如果有） |
+| `version_prefix` | 配置中的 `version_prefix`（如果有） |
+| `tag` | `version` 选中的标签，仅适用于含 `version` 的条目 |
+| `commit` | mise 要安装的提交 |
+
+只有声明中的 `url`、`version` 和 `version_prefix` 均与条目中的值相同时，才会读取该条目。
 
 ## Platform keys
 
@@ -289,10 +325,12 @@ uv = { path = ".mise/locks/pypi-black/24.10.0", digest = "sha256:…" }
 `mise.local.lock`，也应忽略 `.mise/locks/mise.local/`。在根目录存放锁文件的单体仓库中，
 旁文件会跟随根目录的锁文件。
 
+上表列出新锁文件使用的目录。锁文件一旦将附属文件记录在其中一个目录中，mise 就会继续使用该目录。存放在点文件仓库中的全局配置通常作为项目在仓库中锁定，因此附属文件位于 `.mise/locks/`。当部署后的副本作为 `~/.config/mise` 使用时，附属文件仍留在 `.mise/locks/` 中，不会迁移到 `locks/`。反过来也一样。
+
 如果 `mise.lock` 是符号链接，mise 会相对于链接目标解析旁文件路径，并将新旁文件写在目标旁边。
 因此，逐个链接文件的 dotfiles 仓库可直接在仓库中保存新旁文件，不需要额外创建符号链接。
 
-mise 不会跟随锁文件目录下的符号链接来读取 sidecar。sidecar 文件本身是链接，或位于链接目录中时，都会视为不可读；通过此类链接写入 sidecar 会失败；链接指向的 `.mise` 或 `.mise/locks` 目录也不会被清理。因此，检出目录无法让 `mise lock` 将你的文件复制进仓库，也无法删除仓库外的目录。
+在锁文件所在目录之下，mise 不会跟随指向附属文件的符号链接。附属文件本身是链接或位于链接目录中时，会被视为不可读。通过此类链接写入附属文件会失败，链接形式的 `.mise` 或 `.mise/locks` 目录也绝不会被清理。如果到达已记录目录的路径经过此类链接，mise 也不会沿用该目录，而会使用表中指定的目录。因此，检出的仓库无法让 `mise lock` 将你的文件复制进仓库或删除仓库之外的目录。
 
 ### Listing sidecars
 
@@ -340,7 +378,7 @@ lockfile_mode = "merge"
 ```
 
 ::: warning `merge` 模式已弃用
-mise 将从 2027.4.0 开始对 `lockfile_mode = "merge"` 发出警告，并在 2027.10.0 中移除此模式。删除此设置即可使用默认的 `generate` 模式。
+mise 从 2027.4.0 起会对 `lockfile_mode = "merge"` 发出警告，并在 2027.10.0 中移除它。删除此设置即可使用默认的 `generate` 模式。
 :::
 
 `lockfile_mode` does not turn on lockfile creation: run `mise lock` first, or

@@ -102,9 +102,7 @@ const showIntro = computed(() =>
     分组：
     <template v-for="(group, i) in groups" :key="group.key"
       ><template v-if="i > 0">、</template
-      ><a :href="`#${group.key}`"
-        ><code>{{ group.key }}</code></a
-      ></template
+      ><a :href="`#${group.key}`"><code>{{ group.key }}</code></a></template
     >
   </p>
 

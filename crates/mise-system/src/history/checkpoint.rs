@@ -166,10 +166,21 @@ pub struct Store {
     repo: Option<HistoryRepo>,
     unavailable: Option<String>,
     machine: Machine,
+    durability: store::Durability,
 }
 
 impl Store {
     pub(crate) fn open_in(state_dir: &Path) -> Result<Self> {
+        Self::open_with(state_dir, store::Durability::Durable)
+    }
+
+    /// Opens a store in a temporary directory that is deleted with it. Its
+    /// index rebuilds sync nothing: no one reads this store after a crash.
+    pub(crate) fn open_scratch_in(state_dir: &Path) -> Result<Self> {
+        Self::open_with(state_dir, store::Durability::Scratch)
+    }
+
+    fn open_with(state_dir: &Path, durability: store::Durability) -> Result<Self> {
         store::ensure_store_dir_in(state_dir)?;
         let machine = store::machine();
         // A repository is created only under the store lock: a missing one
@@ -192,6 +203,7 @@ impl Store {
             repo,
             unavailable,
             machine,
+            durability,
         };
         super::purge::recover_interrupted(&store)?;
         super::convert::recover_interrupted(&store)?;
@@ -1059,7 +1071,7 @@ impl Store {
             .next()
             .and_then(|seconds| seconds.parse().ok())
             .unwrap_or(0);
-        let age = chrono::Utc::now().timestamp().saturating_sub(started);
+        let age = jiff::Timestamp::now().as_second().saturating_sub(started);
         if age < 0 || age as u64 > window.as_secs() {
             return Ok(None);
         }
@@ -1159,7 +1171,11 @@ impl Store {
             // derived before the record is replaced, while the coverage
             // entries that decide a path's stream are still here
             let skipped = skipped_as_rebuilt(&checkpoint, &nested);
+            // the manifest can record a mode only for an enrolled stream;
+            // a save of an incoming file happens before the pull enrolls it
+            let captured_modes = checkpoint.tree.modes.clone();
             checkpoint = repo.read_meta(&commit)?;
+            retain_unenrolled_modes(&mut checkpoint, &captured_modes, repo, &commit)?;
             // The trailer carried each of them as an ordinary omission,
             // which is how another machine learns about the skip at all.
             // On this one the better answer has just come back, so the
@@ -1345,7 +1361,7 @@ impl Store {
             }
         }
         let gix = repo.gix()?;
-        let mut caches = store::CacheBatch::new(&self.state_dir);
+        let mut caches = store::CacheBatch::new(&self.state_dir, self.durability);
         for (commit, annotation) in commits {
             // Annotation commits remain in Git ancestry, but are not new file
             // checkpoints and must not move `latest` in the history browser.
@@ -1360,6 +1376,11 @@ impl Store {
                     checkpoint
                 }
             };
+            // the commit cache is derived from Git, which cannot hold a mode
+            // the manifest does not enroll; the local record still can
+            if let Some(previous) = store::read_meta_cache_in(&self.state_dir, &checkpoint.uuid)? {
+                retain_unenrolled_modes(&mut checkpoint, &previous.tree.modes, repo, &commit)?;
+            }
             if let Some(annotations) = annotations.get(&commit) {
                 for annotation in annotations {
                     annotation.apply_to(&mut checkpoint);
@@ -1369,7 +1390,6 @@ impl Store {
             let id = existing.by_uuid(&commit).map(|entry| entry.id);
             entries.push((id, checkpoint, commit));
         }
-        caches.finish()?;
         let mut next_id = existing.next_id.max(1);
         let mut index = Index {
             next_id,
@@ -1390,9 +1410,43 @@ impl Store {
             });
         }
         index.next_id = next_id.max(index.entries.iter().map(|e| e.id + 1).max().unwrap_or(1));
-        store::write_index_in(&self.state_dir, &index)?;
+        caches.finish(&index)?;
         Ok(index)
     }
+}
+
+/// Modes a capture observed for paths the saved manifest does not enroll.
+///
+/// Permission records are published only for enrolled streams. A paused pull
+/// can still save an incoming file, and `--keep-local` has to see the mode
+/// that save recorded. Those modes stay in this machine's checkpoint cache
+/// until the pull enrolls the path and a later save writes them to the
+/// manifest.
+fn retain_unenrolled_modes(
+    checkpoint: &mut Checkpoint,
+    captured: &BTreeMap<String, u32>,
+    repo: &HistoryRepo,
+    commit: &str,
+) -> Result<()> {
+    let Some(manifest) = super::manifest::Manifest::read(repo, commit)? else {
+        return Ok(());
+    };
+    let enrolled = manifest.saved_tracking()?;
+    for (display, bits) in captured {
+        if checkpoint.tree.modes.contains_key(display) {
+            continue;
+        }
+        let local = mise_util::file::replace_path(display);
+        if enrolled.entry_for(&local).is_some() {
+            continue;
+        }
+        let portable = super::tracked::display_to_tree_path(display);
+        if manifest.owns_stream(&portable) {
+            continue;
+        }
+        checkpoint.tree.modes.insert(display.clone(), *bits);
+    }
+    Ok(())
 }
 
 /// Append annotation metadata to ordinary history and rebuild its derived view.
@@ -2651,6 +2705,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 }],
                 ..Default::default()
             },
@@ -2719,6 +2774,7 @@ mod tests {
                     variants: vec![],
                     exclude: None,
                     include: None,
+                    merge: None,
                 }],
                 ..Default::default()
             },

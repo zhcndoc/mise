@@ -26,7 +26,9 @@ impl Task {
     ///
     /// Merge semantics:
     /// - run, run_windows: Local overrides completely (if non-empty)
-    /// - tools: Deep merge (local tools added/override template)
+    /// - tools, packages: Deep merge (local entries added/override template)
+    /// - enable_tools: Local overrides completely (if set)
+    /// - matrix: Local overrides completely (if non-empty)
     /// - env: Deep merge (template first, then local overrides)
     /// - tags: Union (template first, then local)
     /// - vars: Deep merge (template first, then local overrides)
@@ -76,6 +78,25 @@ impl Task {
             merged_tools.insert(tool.clone(), version.clone());
         }
         self.tools = merged_tools;
+
+        if !template.packages.is_empty() {
+            let local = std::mem::replace(&mut self.packages, template.packages.clone());
+            let explicit = local.len();
+            self.merge_packages(local);
+            if usage_merge == UsageMerge::FillOnly {
+                self.default_package_count = self.packages.len() - explicit;
+            }
+        }
+
+        // enable_tools: local overrides completely if set
+        if self.enable_tools.is_none() {
+            self.enable_tools = template.enable_tools.clone();
+        }
+
+        // matrix: only use template if local is empty
+        if self.matrix.is_empty() {
+            self.matrix = template.matrix.clone();
+        }
 
         // env: deep merge (template first, then local overrides)
         let mut merged_env = template.env.clone();
@@ -134,6 +155,11 @@ impl Task {
         // confirm: use template only if local not set
         if self.confirm.is_none() {
             self.confirm = template.confirm.clone();
+        }
+
+        // shard: local overrides completely if non-empty
+        if self.shard.is_empty() && !template.shard.is_empty() {
+            self.shard = template.shard.clone();
         }
 
         // sources: local overrides completely if non-empty
@@ -205,6 +231,11 @@ impl Task {
             self.timeout = template.timeout.clone();
         }
 
+        // retry: use template only if local not set
+        if self.retry.is_none() {
+            self.retry = template.retry;
+        }
+
         // lock: use template only if local not set
         if self.lock.is_none() {
             self.lock = template.lock.clone();
@@ -213,6 +244,11 @@ impl Task {
         // skip_if: use template only if local not set
         if self.skip_if.is_none() {
             self.skip_if = template.skip_if.clone();
+        }
+
+        // mise_env: use template only if local not set
+        if self.mise_env_as_written().is_none() {
+            self.set_mise_env(template.mise_env.clone());
         }
 
         // file: use template only if local not set
@@ -409,7 +445,7 @@ mod tests {
         task.merge_extended_template(&template);
         assert_eq!(
             task.daemons,
-            Some(TaskDaemons::Names(vec!["postgres".to_string()]))
+            Some(TaskDaemons::Names(vec!["postgres".into()]))
         );
         // A local declaration wins, including one that asks for nothing.
         let mut task = Task {
@@ -496,6 +532,45 @@ mod tests {
             task.tools.get("python"),
             Some(&TaskToolValue::String("3.12".to_string()))
         );
+    }
+
+    #[test]
+    fn description_overlay_does_not_reapply_workspace_packages() {
+        let defaults: TaskTemplate =
+            toml::from_str(r#"packages = { zlib = "*", sqlite = "*" }"#).unwrap();
+        let mut script =
+            Task::from_decl(toml::from_str(r#"packages = { "conda:zlib" = ">=1" }"#).unwrap());
+        let mut overlay = Task::from_decl(toml::from_str(r#"description = "test""#).unwrap());
+        script.merge_template(&defaults);
+        overlay.merge_template(&defaults);
+        script.merge_toml_overlay(overlay);
+        assert_eq!(script.packages["conda:zlib"], ">=1");
+        assert_eq!(script.packages["sqlite"], "*");
+        assert_eq!(script.packages.len(), 2);
+    }
+
+    #[test]
+    fn task_packages_override_individual_template_requirements() {
+        let mut task = Task::from_decl(
+            toml::from_str(
+                r#"[packages]
+            "conda:openssl" = ">=3"
+            sqlite = "*""#,
+            )
+            .unwrap(),
+        );
+        let template: TaskTemplate = toml::from_str(
+            r#"[packages]
+            openssl = "*"
+            zlib = "1.3.*""#,
+        )
+        .unwrap();
+        task.merge_extended_template(&template);
+        assert_eq!(task.packages.len(), 3);
+        assert_eq!(task.packages["conda:openssl"], ">=3");
+        assert_eq!(task.packages["sqlite"], "*");
+        assert_eq!(task.packages["zlib"], "1.3.*");
+        assert!(task.tools.is_empty());
     }
 
     #[test]

@@ -64,6 +64,8 @@ local platform = {
 
 mise 会结合当前环境和项目的 `[env]` 值，为每个钩子构建环境。安装期间会加入工具的 `install_env` 值，以及插件[依赖项](/tool-plugin-development.html#depends)的 `PATH` 条目。安装、卸载和环境钩子还会将每个[工具选项](#tool-options)作为 `MISE_TOOL_OPTS__<KEY>` 变量加入环境；这些变量不会传递到用户的 Shell。`Available` 和 `BackendListVersions` 钩子不会收到这些变量。在工具和后端钩子中，mise 会从 `PATH` 中移除自己的 shims 目录，避免钩子通过 shim 调用其他工具。软件包管理器插件钩子会保留该目录；参见[软件包管理器插件](/package-plugin-development.html#mise-plugin-toml)。
 
+包管理器和设置插件的钩子为 `mise bootstrap` 而非某个工具运行，因此环境有所不同，参见[这两类插件的钩子环境](/package-plugin-development.html#hook-environment)。
+
 `os.getenv`、`os.execute`、`io.popen`、`cmd.exec` 和 `cmd.stream` 都使用此环境。传给 `cmd.exec` 或 `cmd.stream` 的 `env` 选项会合并到该环境，且优先使用传入的值。
 
 `ParseLegacyFile`、`BackendListTools` 和 `BackendSearchTools` 不会获得钩子环境：在这些钩子中，`os.getenv` 和命令读取的是 mise 进程环境，包括通过 [`env.setenv`](#environment-module) 设置的值。
@@ -123,18 +125,18 @@ mise 根据这些文件判断插件类型。只要有 `hooks/backend_install.lua
 
 | 模块                           | 函数                                                                         |
 | ------------------------------ | ------------------------------------------------------------------------------------------- |
-| [`http`](#http-module)         | `get`, `head`, `download_file`, `try_get`, `try_head`, `try_download_file`    |
-| [`json`](#json-module)         | `encode`, `decode`                                                            |
+| [`http`](#http-module)         | `get`, `head`, `download_file`, `try_get`, `try_head`, `try_download_file`                  |
+| [`json`](#json-module)         | `encode`, `decode`                                                                          |
 | [`file`](#file-module)         | `read`, `exists`, `stat`, `list`, `glob`, `join_path`, `move`, `symlink`, `mkdir`, `remove` |
 | [`checksum`](#checksum-module) | `digest`, `verify`                                                                          |
-| [`archiver`](#archiver-module) | `decompress`                                                                  |
-| [`cmd`](#command-module)       | `exec`, `stream`                                                              |
-| [`strings`](#strings-module)   | `split`, `join`, `trim`, `trim_space`, `has_prefix`, `has_suffix`, `contains` |
-| [`semver`](#semver-module)     | `compare`, `parse`, `sort`, `sort_by`                                         |
-| [`html`](#html-module)         | `parse`                                                                       |
-| [`env`](#environment-module)   | `setenv`                                                                      |
+| [`archiver`](#archiver-module) | `decompress`                                                                                |
+| [`cmd`](#command-module)       | `exec`, `stream`                                                                            |
+| [`strings`](#strings-module)   | `split`, `join`, `trim`, `trim_space`, `has_prefix`, `has_suffix`, `contains`               |
+| [`semver`](#semver-module)     | `compare`, `parse`, `sort`, `sort_by`                                                       |
+| [`html`](#html-module)         | `parse`                                                                                     |
+| [`env`](#environment-module)   | `setenv`                                                                                    |
 | [`mise.cache`](#cache-module)  | `watch_files`、`disable`                                                      |
-| [`log`](#log-module)           | `trace`, `debug`, `info`, `warn`, `error`                                     |
+| [`log`](#log-module)           | `trace`, `debug`, `info`, `warn`, `error`                                                   |
 
 ## 错误处理
 
@@ -188,7 +190,7 @@ if err ~= nil then
 end
 ```
 
-请求遇到连接错误、超时或 HTTP 408、429 和 5xx 响应等临时故障时，最多重试 `MISE_HTTP_RETRIES` 次，默认为 3 次。插件的 HTTP 客户端只读取这个环境变量，不读取配置文件中的 [`http_retries`](/configuration/settings.html#http_retries)。请求遵循 mise 的 [`url_replacements`](/url-replacements.html)，并带上 [`netrc`](/configuration/settings.html#netrc) 中属于目标主机的凭据。替换规则将请求指向其他源时，mise 会移除传入的凭据头，并保留其余请求头。它能识别 `Authorization`、`Cookie`，以及由 `auth`、`api-key`、`token`、`secret`、`credential` 或 `session-id` 等词构成的名称，例如 `X-Api-Key` 和 `X-Auth-Token`。`X-Password` 等命名的值仍会转发，请使用 mise 能识别的请求头传递密钥。发送到 `api.github.com` 或 GitHub Enterprise Cloud 的 `api.*.ghe.com` 主机的请求如果没有 `Authorization` 头，会附加 mise 为 `github.com` 解析的 [GitHub 令牌](/dev-tools/github-tokens.html)（`ghe.com` 主机也采用这一令牌）和 `X-GitHub-Api-Version` 头。如果 GitHub Enterprise Cloud 主机需要自己的令牌，请自行设置 `Authorization`。调用 `api.github.com` 的插件无需自行处理令牌，任何插件都无需编写重试循环。请勿向 `github.com` 的发行版下载 URL 附加 GitHub 令牌，因为 GitHub 会将请求重定向到拒绝它的主机。
+遇到暂时性故障（连接错误、超时以及 HTTP 408、429 和 5xx 响应）时，请求最多重试 `MISE_HTTP_RETRIES` 次，默认为 3 次。插件 HTTP 客户端只读取此环境变量，不读取配置文件中的 [`http_retries`](/configuration/settings.html#http_retries) 值。请求会遵循 mise 的 [`url_replacements`](/url-replacements.html)，并为目标主机添加来自 [`netrc`](/configuration/settings.html#netrc) 的凭据。如果替换规则将请求发往其他来源，mise 会丢弃你传入的名称表明其包含凭据的请求头，保留其他请求头。它能识别 `Authorization`、`Cookie` 以及由 `auth`、`api-key`、`token`、`secret`、`credential`、`session-id` 等词组成的名称，例如 `X-Api-Key` 和 `X-Auth-Token`。以其他名称（如 `X-Password`）传入的密钥会被转发，因此请通过 mise 能识别的请求头发送密钥。对于发往 `api.github.com` 或 GitHub Enterprise Cloud 的 `api.*.ghe.com` 主机且没有 `Authorization` 请求头的请求，mise 会添加它为该主机（`github.com` 或 `<name>.ghe.com`）解析出的 [GitHub 令牌](/dev-tools/github-tokens.html)及 `X-GitHub-Api-Version` 请求头。mise 为某台主机保存的令牌（例如原生 OAuth 令牌或 `github_tokens.toml` 条目）不会发送给其他主机。你自行设置的令牌变量（例如 `GITHUB_TOKEN`）则适用于所有主机。因此，调用 `api.github.com` 的插件无须自行处理令牌，任何插件也都无须自行实现重试循环。请勿向 `github.com` 的发行版下载 URL 附加 GitHub 令牌，否则 GitHub 会将请求重定向到拒绝该请求的主机。
 
 `download_file` 不验证下载内容。工具插件可以在 `PreInstall` 返回 `sha256` 或 `sha512`，由 mise 负责下载、验证和解包。在 `BackendInstall` 中下载的后端插件必须通过 [`checksum.verify`](#checksum-module) 自行核对摘要。
 
@@ -290,10 +292,7 @@ local digest = checksum.digest(archive, "sha512") -- for example, to record it
 
 ## `archiver` {#archiver-module}
 
-`archiver.decompress(archive, destination[, options])` extracts an archive. It
-picks the format from the file name: `.tar.gz`, `.tar.xz`, `.tar.bz2` or
-`.zip`. Any other name, including `.tgz`, raises an error. It does not download
-也不会验证归档。如果目标目录中的符号链接指向目录之外，会报错。
+`archiver.decompress(archive, destination[, options])` 用于解压归档文件。它根据文件名识别格式，支持 `.tar.gz`、`.tar.xz`、`.tar.bz2` 和 `.zip`。其他名称（包括 `.tgz`）都会报错。该函数不会下载或验证归档文件。如果解压后目标目录下有符号链接指向目录外，或解压大小超过 [`extract_max_ratio`](/configuration/settings.html#extract_max_ratio) 设置允许的上限，就会报错。如果没有使用 `strip_components`，tar 归档在出错之前解压出的内容会保留在目标目录中。
 
 ```lua
 local archiver = require("archiver")

@@ -20,6 +20,8 @@ mise bootstrap packages apply --manager brew
 
 试运行会列出即将安装的每个 formula（依赖项优先），以及创建前缀目录所需的 sudo 命令。mise 会同时安装每个 formula 的运行时依赖项。
 
+Homebrew 可以在不发布新版本的情况下更改 formula 的依赖。对于已安装的核心 formula，mise 与 Homebrew 一样遵循安装记录中的依赖，因此新增的依赖会在下次升级该 formula 时安装。
+
 ## 支持的平台
 
 | 平台                    | 前缀目录                       |
@@ -32,9 +34,7 @@ mise bootstrap packages apply --manager brew
 
 ## 前缀目录与 PATH {#the-prefix}
 
-如果前缀目录不存在，mise 会按 Homebrew 的标准目录结构创建它，并使用 sudo 创建目录、将其所有权交给当前用户。之后 mise 会以该用户身份安装 formula，因此请使用应拥有此前缀目录的用户运行 mise。
-
-以 root 运行时，如果前缀、任何上级目录或其标准目录属于其他用户，mise 会拒绝在前缀内安装或修改内容，以免该用户重定向 root 的写入。如果标准目录是符号链接（例如 Cellar 位于其他磁盘），也会检查该链接及其指向路径上的目录。运行 `sudo mise` 的用户是这一检查的例外。以普通用户运行时，mise 会在通过 sudo 创建前缀或更改所有者之前执行同样的检查，并信任当前用户。这样会失败的设置会在创建任何内容之前被拒绝。同理，如果任一相关目录对所有用户开放写权限（`chmod o+w`）且没有设置粘滞位，mise 也会拒绝该前缀。例如，`/tmp` 设置了粘滞位，只有条目的所有者才能重命名或删除该条目。粘滞位无法保护尚不存在的名称，例如 mise 准备创建的 `/tmp/brew` 前缀。另一个用户可能抢先创建同名符号链接。因此，mise 创建缺失的前缀和标准目录后，还会在更改所有者或写入文件前再次检查，拒绝这段时间内出现的链接或目录。如果 sudo 创建目录后的第二次检查失败，错误会列出原先不存在的路径，便于检查后移除。Homebrew 的常见布局允许管理员组写入，因此允许组可写的目录。mise 将该组成员视为与所有者同等可信。检查只读取所有者和模式位，不读取给其他用户或组授予写权限的访问控制列表（ACL）。请自行从这些目录移除这类 ACL 条目。前缀被拒绝后，mise 不会修改其中的任何内容，包括平时会清理的锁文件。
+如果前缀目录不存在，mise 会按 Homebrew 的标准布局创建它，通过 sudo 创建目录并将所有权交给你的用户。随后它会以该用户的身份安装 formula，因此请使用应拥有该前缀目录的用户运行 mise。以 root 身份运行时或使用 sudo 之前，mise 会检查前缀目录及各级父目录的所有权、符号链接和权限，参见[前缀目录的所有权与安全性](#prefix-ownership-and-security)。
 
 链接的命令会放在 `<prefix>/bin` 中。这些包不会生成 mise shim，而且 mise 不会修改当前 shell 的 `PATH`，因此请在 shell 启动文件中添加该目录：
 
@@ -73,7 +73,9 @@ Homebrew 只为 formula 的当前版本发布瓶装包，因此 mise 无法安�
 
 ### 旧版本 {#old-versions}
 
-和 `brew upgrade` 一样，mise 会在新版安装并链接后移除被替换的版本。`apply` 升级过时的依赖项时也会这样做。先前由 mise 安装的同一 formula 的更早版本也会同时被移除。mise 会保留已固定或已链接的 keg、包含非空 `.keepme` 文件的 keg、`HEAD` keg、正在运行的 `mise` 所属的 keg，以及 Homebrew 安装的更早版本 keg（刚被替换的版本除外）。如果本次运行中有任意 formula 失败，mise 不会移除任何旧版本；被替换的版本会在下次安装该 formula 的更新版本时移除。formula 的别名与旧名称的 `opt` 链接会指向新版。
+与 `brew upgrade` 一样，mise 在安装并链接新版本后会移除被替换的版本。`apply` 升级过时依赖时也是如此。mise 之前安装的该 formula 的更旧版本也会一并移除，formula 的别名和旧名称对应的 `opt` 链接会改为指向新版本。
+
+mise 会保留已固定或已链接的 keg、含非空 `.keepme` 文件的 keg、`HEAD` keg、当前运行的 `mise` 所属的 keg，以及由 Homebrew 安装的旧 keg（刚被替换的版本除外）。如果本次运行中有任何 formula 失败，mise 就不会移除任何内容。被替换的版本会在 mise 下次为相应 formula 安装更新版本时移除。
 
 要保留旧版本，请将环境变量 `HOMEBREW_NO_INSTALL_CLEANUP=1` 设好，或在 `HOMEBREW_NO_CLEANUP_FORMULAE` 中以逗号分隔列出各 formula。
 
@@ -87,6 +89,14 @@ Homebrew 只为 formula 的当前版本发布瓶装包，因此 mise 无法安�
 ```
 
 如果 tap 提供已发布的 API 元数据，mise 会读取这些数据；否则会直接读取 tap 中的 Ruby 定义，并[从源码构建](#source-formulae)相应的 formula。对于不提供 API 元数据的 tap，mise 也会以相同方式读取其中的 cask 定义，然后按常规方式安装。如果定义使用了 mise 尚未实现的 Homebrew 功能，安装会失败，并在错误信息中指出该功能。
+
+读取 Ruby 定义需要 Ruby 3 或更高版本。mise 会依次查找 `PATH` 上的 Ruby、自己安装的 Ruby，以及 Homebrew 前缀目录中的 Ruby，例如仅限 keg 的 `ruby` formula。定义在沙箱中运行，不能启动其他程序或读取你的主目录，因此 mise 会跳过无法在其中运行的 Ruby，例如 rbenv 垫片或安装在 `~` 下的 Ruby。
+
+仅当 Ruby 及其各级上级目录归 root 或你所有（使用 `sudo mise` 时也允许归你所有），且其他用户均无权写入时，才会使用前缀目录中的 Ruby，以免其他账户替换 mise 要运行的程序。只允许 root 所属组拥有组写入权限，在 macOS 上还允许 Homebrew 安装器为前缀目录指定的 `admin` 组。如果都不可用，应用时会通过 mise 安装 Ruby。`--dry-run` 不安装任何内容，因此会对无法生成计划的每个 formula 发出警告，并为其余项生成计划。
+
+如果 tap 中已无某个 formula，且其 `tap_migrations.json` 指出了迁往的 tap，mise 会像 `brew` 一样从新 tap 安装。例如，`brew:cirruslabs/cli/tart` 会安装 `openai/tools/tart`。试运行会显示迁移信息（`moved from cirruslabs/cli/tart`），应用时会持续警告，直到配置改用新 tap。`mise bootstrap status` 则会将已安装的 formula 列为 `brew:cirruslabs/cli/tart (openai/tools/tart)`。
+
+状态检查根据配置中的名称查找 formula，因此如果迁移时还改了名，在配置改用新名称之前就会显示缺失，与别名的情况相同。旧 tap 已安装的相同版本会保留，无须重新安装，状态会显示其来源 tap。配置中仍使用旧 tap 名称时，`prune` 会保留它。
 
 mise 会在 `https://github.com/<owner>/homebrew-<tap>.git` 查找 tap。如果 tap 位于名称不同的仓库中，请在 `[bootstrap.brew.taps]` 下添加它的 URL。目前只支持 GitHub 上的 tap。
 
@@ -153,7 +163,7 @@ mise 不会覆盖它未创建的前缀目录文件。遇到链接冲突时，操
 
 其他 tap 中的 formula 会以完整名称写入，mise 也会为每个 tap 添加 `[bootstrap.brew.taps]` 条目。它会使用配置中已有的 URL；如果没有，则使用 `https://github.com/<owner>/homebrew-<tap>.git`。
 
-[`mise bootstrap packages prune --manager brew`](/cli/bootstrap/packages/prune.html) 用于显式清理，类似于 `brew bundle cleanup`。它会移除当前配置或 mise 跟踪的任何可信配置文件中未声明、且并非已声明 formula 或 cask 所依赖的已链接 formula，其中也包括由 Homebrew 安装的 formula。对于每个移除项，它都会删除 keg、`opt` 链接以及前缀目录中的链接：
+[`mise bootstrap packages prune --manager brew`](/cli/bootstrap/packages/prune.html) 用于显式清理，类似于 `brew bundle cleanup`。它会移除已链接、但在当前配置或 mise 跟踪的任何可信配置文件中都未声明，且已声明的 formula 或 cask 也不需要的 formula，包括 Homebrew 安装的 formula。对于每个待移除项，都会删除 keg、对应的 `opt` 链接和前缀目录内的链接。若跟踪的配置[无法读取](/bootstrap/packages/#import-and-prune)，清理就会失败：
 
 ```sh
 mise bootstrap packages prune --manager brew --dry-run
@@ -166,13 +176,42 @@ mise bootstrap packages prune --manager brew
 
 如果当前平台没有可用的瓶装包，mise 会从源码构建 formula。它会通过 mise 安装 Ruby（或使用你配置的版本）来解析 formula，根据 Homebrew API 中的校验和下载 formula 定义及源码归档，将构建依赖作为瓶装包安装，然后在前缀目录中执行 formula 的安装步骤。最终会像瓶装包一样生成兼容 Homebrew 的收据。
 
-从源码构建需要在 macOS 上安装 Xcode Command Line Tools，或在 Linux 上安装 gcc 和 make。请在 `[bootstrap.macos]` 中设置 [`command_line_tools = true`](/bootstrap/command-line-tools.html)，让 `mise bootstrap` 提前安装这些工具。mise 实现了 Homebrew formula 语言中常用的部分，包括 configure、CMake 和 Meson 构建、资源以及补丁。如果 formula 使用 `virtualenv_install_with_resources` 或通过版本控制系统下载等其他功能，会提示 `formula uses ...` 并停止，避免得到错误的构建结果。
+在 macOS 上从源码构建需要 Xcode 命令行工具，在 Linux 上则需要 gcc 和 make。在 `[bootstrap.macos]` 中设置 [`command_line_tools = true`](/bootstrap/command-line-tools.html)，可让 `mise bootstrap` 先安装这些工具。mise 实现了 Homebrew 配方语言的常用功能，包括 configure、CMake 和 Meson 构建、资源、补丁，以及 `write_exec_script` 等包装脚本。如果 formula 使用了其他功能，例如为资源打补丁或从版本控制系统下载，构建会报 `formula uses ...` 错误并停止，以免产生错误的构建结果。
+
+某些 formula 会在构建过程中提问，例如要求 `y/N` 确认。mise 在终端中运行时，读取标准输入的 formula 会接入该终端，其构建输出也会完整打印到终端，不作脱敏处理。没有终端时（例如在 CI 中），formula 读不到回答，通常会取消构建。`--yes` 不会代答 formula 的问题。
+
+### Formula 选项 {#formula-options}
+
+部分 tap 的 formula 声明了构建选项，Homebrew 通过 `brew install --with-*` 和 `--without-*` 接收这些选项。请将选项列在 `options` 中，省略开头的连字符：
+
+```toml
+[bootstrap.packages]
+"brew:acme/tools/widget" = { options = ["with-extras"] }
+```
+
+指定选项的条目始终从源码构建，因为 bottle 使用 formula 的默认选项构建。选项适用于条目指定的 formula，即使它是作为其他 formula 的依赖安装的。选项不会继续传递给该 formula 自身的依赖。使用 formula 未声明的选项会报错。
+
+这些选项会写入 keg 的安装记录。如果已安装的 formula 使用了不同的选项，`status` 会显示 `options mismatch`，而 `apply` 会重新构建，若构建失败则保留已安装的 keg。`upgrade` 会使用相同选项构建新版本。从条目中移除 `options` 后，已安装的 keg 会保持原样，直到下次升级安装默认构建版本。
 
 ## mise 如何安装 formula {#how-pouring-works}
 
-mise 先处理依赖，再为每个 formula 从 ghcr.io 下载 bottle，按 Homebrew API 验证 sha256，然后将其解包到 Cellar、改写 Homebrew 占位路径、在 macOS 上重新签名已修改的二进制文件、写入与 Homebrew 兼容的安装记录，并将 keg 链接到前缀。keg-only formula 只创建 `opt` 链接。整个过程不调用 `brew`。bottle 可以包含指向同一 keg 或前缀内其他位置的符号链接，例如 `../../../opt/<dependency>/lib`。如果链接指向前缀之外，或目标路径的某个名称之后出现 `..`（例如 `dep/x/../..`），mise 会拒绝安装该 bottle，因为安装或升级另一 formula 可能改变链接的实际指向。
+mise 先处理依赖项，再依次为每个 formula 从 ghcr.io 下载 bottle，对照 Homebrew API 校验 sha256，解压到 Cellar，重写 Homebrew 的占位路径，在 macOS 上为修改过的二进制文件重新签名，写入与 Homebrew 兼容的安装记录，最后将 keg 链接到前缀目录。仅限 keg 的 formula 只创建 `opt` 链接。mise 从不运行 `brew`。
 
-与 `brew install` 一样，mise 会将 bottle 随附的 `etc` 和 `var` 文件复制到前缀。若同名文件已存在，bottle 中的副本会写到旁边的 `<file>.default`。如果 `<file>.default` 是符号链接，则跳过。mise 在 `etc` 或 `var` 下不会通过符号链接复制文件，也不会安装指向前缀之外或目标路径中名称之后带有 `..` 的符号链接。跳过时会分别发出警告。随后，mise 会执行 Homebrew API 中 formula 的声明式 `post_install_steps`。例如，`ca-certificates` 会据此生成 `etc/ca-certificates/cert.pem`，`openssl@4` 则会将自己的 `cert.pem` 链接到该文件。mise 实现了通用步骤类型（`symlink`、`copy`、`move`、`remove`、`mkdir_p`、`touch`、`write`、`set_permissions` 和 `run`）。遇到 `compile_gsettings_schemas` 等特定工具的步骤时会发出警告并跳过。若已安装 Homebrew 且 formula 需要该步骤，可运行 `brew postinstall <formula>`。与 Homebrew 一样，单个步骤失败只会发出警告，安装仍可完成。
+bottle 可能包含指向其 keg 内部或前缀目录中的符号链接，例如 `../../../opt/<dependency>/lib`。如果某个链接指向前缀目录之外，或目标中某个名称之后出现 `..`（例如 `dep/x/../..`），mise 就会拒绝安装该 bottle，因为安装或升级其他 formula 可能改变链接实际指向的位置。
+
+与 `brew install` 一样，mise 会将 bottle 附带的 `etc` 和 `var` 文件复制到前缀目录。已有文件绝不会被覆盖，bottle 中的副本会以 `<file>.default` 的名称写到旁边，除非 `<file>.default` 是符号链接，此时 mise 会保留该链接。mise 不会通过 `etc` 或 `var` 下的符号链接复制文件，也不会安装其中指向前缀目录以外或目标中名称后带 `..` 的符号链接。每次跳过时都会发出警告。
+
+随后，mise 会运行 Homebrew API 中该 formula 声明的 `post_install_steps`。例如，`ca-certificates` 通过这些步骤生成 `etc/ca-certificates/cert.pem`，`openssl@4` 则将自己的 `cert.pem` 链接到该文件。mise 实现了通用步骤类型（`symlink`、`copy`、`move`、`remove`、`mkdir_p`、`touch`、`write`、`set_permissions`、`terminate_process` 和 `run`）。遇到 `compile_gsettings_schemas` 等工具专用步骤时，会发出警告并跳过。如果你安装了 Homebrew 且 formula 需要这些步骤，请运行 `brew postinstall <formula>`。与 Homebrew 一样，步骤失败只会发出警告，不会导致安装失败。
+
+## 前缀目录的所有权与安全性 {#prefix-ownership-and-security}
+
+以 root 身份运行时，如果前缀目录、其上级目录或其中任一标准目录归其他用户所有，mise 会拒绝安装到该前缀或修改它，以免该用户重定向 root 的写入操作。若标准目录是符号链接（例如位于另一块磁盘上的 Cellar），还会检查链接指向的各级目录。唯一的例外是运行 `sudo mise` 的用户。以你自己的用户身份运行时，mise 在通过 sudo 创建前缀或更改其所有者之前也会执行相同检查，此时信任的是你，而非执行 `sudo mise` 的用户，因此在创建任何内容前就能拒绝不安全的配置。
+
+同理，如果上述任一目录允许所有用户写入（`chmod o+w`）却未设置粘滞位，mise 会拒绝使用该前缀。粘滞位（例如 `/tmp` 上的粘滞位）可以阻止其他用户重命名或移除现有条目，却无法保护尚不存在的名称。例如，另一用户可能抢在 mise 创建 `/tmp/brew` 前缀目录之前，将其创建为符号链接。
+
+创建缺失的前缀目录和标准目录后，在更改其所有者或写入任何文件之前，mise 会再次检查，拒绝在此期间出现的任何链接或目录。如果 sudo 已创建目录而第二次检查未通过，错误信息会列出之前不存在的路径，以便你检查并移除。
+
+允许组写入的目录可以使用，因为 Homebrew 的标准布局会为管理员组授予写入权限，mise 对组成员和所有者的信任程度相同。此检查仅读取所有者和权限位，不检查向其他用户或组授予写入权限的访问控制列表（ACL），请自行移除这类条目。对于拒绝使用的前缀，mise 不会更改任何内容，连通常会清理的锁文件也会保留。
 
 ## 故障排查
 
@@ -181,6 +220,7 @@ mise 先处理依赖，再为每个 formula 从 ghcr.io 下载 bottle，按 Home
 | 链接冲突                                   | 移动或删除列出的文件前，请先确认每个文件由哪个程序管理。再次运行 `apply` 不会覆盖这些文件。                                    |
 | `formula uses ...` 或不支持的功能          | mise 无法构建此 formula。请使用 Homebrew 安装，或移除此条目。                                                              |
 | 已安装，但找不到命令                      | 确认 `<prefix>/bin` 已加入 `PATH`，并检查该 formula 是否为[仅 keg](#keg-only-formulae)。                                    |
+| 状态显示 `options mismatch` | 运行 `mise bootstrap packages apply` [使用配置的选项重新构建](#formula-options)。 |
 | 状态显示 `needs repair`                   | 运行 `mise bootstrap packages apply` 恢复 formula 的链接。                                                               |
 
 mise 尚未实现 `brew services`。

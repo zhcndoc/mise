@@ -1,5 +1,875 @@
 # Changelog
 
+## [2026.12.17](https://github.com/jdx/mise/releases/tag/v2026.12.17) - 2026-12-24
+
+### 🚀 Features
+
+- **(backend)** unpack .dmg and .pkg files in every backend by @jdx in [#17472](https://github.com/jdx/mise/pull/17472)
+- **(bootstrap)** follow tagged releases of bootstrap plugins with a version by @jdx in [#17410](https://github.com/jdx/mise/pull/17410)
+- **(daemons)** accept proxy = "@" for a checkout's own address by @jdx in [#17436](https://github.com/jdx/mise/pull/17436)
+- **(daemons)** share a hostname between projects with [daemons_settings] label by @jdx in [#17471](https://github.com/jdx/mise/pull/17471)
+- **(dotfiles)** accept OWNER/REPO in mise dot origin set by @jdx in [#17434](https://github.com/jdx/mise/pull/17434)
+- **(github)** install builds from GitHub Actions workflow artifacts by @jdx in [#17473](https://github.com/jdx/mise/pull/17473)
+- **(search)** search conda packages and show tool aliases by @jdx in [#17461](https://github.com/jdx/mise/pull/17461)
+- **(skills)** link skills from npm packages in node_modules by @jdx in [#17485](https://github.com/jdx/mise/pull/17485)
+- **(task)** add mise_env to select a task's config environment by @jdx in [#17378](https://github.com/jdx/mise/pull/17378)
+
+### 🐛 Bug Fixes
+
+- **(backend)** stop mise install hanging when npm.package_manager installs itself by @jdx in [#17404](https://github.com/jdx/mise/pull/17404)
+- **(bootstrap)** stop hanging when several tap formulae need Ruby by @jdx in [#17484](https://github.com/jdx/mise/pull/17484)
+- **(bootstrap)** honor cask container type and nested archive in brew-cask by @jdx in [#17486](https://github.com/jdx/mise/pull/17486)
+- **(config)** treat an empty CI, CI=0 and CI=false as not running in CI by @jdx in [#17453](https://github.com/jdx/mise/pull/17453)
+- **(config)** ask before a script or make trusts a project by @jdx in [#17457](https://github.com/jdx/mise/pull/17457)
+- **(core)** tolerate cache files removed by another mise process by @jdx in [#17430](https://github.com/jdx/mise/pull/17430)
+- **(daemons)** allow {{ image }} in init when image is a template by @jdx in [#17488](https://github.com/jdx/mise/pull/17488)
+- **(env)** keep -E for mise commands started by hooks by @jdx in [#17440](https://github.com/jdx/mise/pull/17440)
+- **(env)** give package and settings plugin hooks the project's [env] by @jdx in [#17433](https://github.com/jdx/mise/pull/17433)
+- **(exec)** run a trusted flake's shellHook without a second approval by @jdx in [#17445](https://github.com/jdx/mise/pull/17445)
+- **(exec)** reject a flake reference after --flake and a space by @jdx in [#17495](https://github.com/jdx/mise/pull/17495)
+- **(install)** stop failing with "Text file busy" when running a just-installed binary by @jdx in [#17403](https://github.com/jdx/mise/pull/17403)
+- **(install)** stop parallel dotnet installs failing with "Permission denied" by @jdx in [#17462](https://github.com/jdx/mise/pull/17462)
+- **(lock)** update the lockfile of a config edited from another directory by @jdx in [#17435](https://github.com/jdx/mise/pull/17435)
+- **(nix)** update jdix to 1.4.0 for more flakes and faster builds by @jdx in [#17480](https://github.com/jdx/mise/pull/17480)
+- **(plugins)** keep a plugin that another mise process just installed by @jdx in [#17416](https://github.com/jdx/mise/pull/17416)
+- **(prune)** stop deferred pruning from looking up tool versions online by @jdx in [#17463](https://github.com/jdx/mise/pull/17463)
+- **(pypi)** install from the same index as locking for a JSON registry_url by @jdx in [#17460](https://github.com/jdx/mise/pull/17460)
+- **(pypi)** install a tool from its own registry_url without a lockfile by @jdx in [#17448](https://github.com/jdx/mise/pull/17448)
+- **(pypi)** keep extra indexes when priority has no registry, and match respelled registries by @jdx in [#17466](https://github.com/jdx/mise/pull/17466)
+- **(pypi)** keep the release-age cutoff for a tool pinned to another index by @jdx in [#17470](https://github.com/jdx/mise/pull/17470)
+- **(shim)** run Windows symlink and hardlink shims started by bare name by @jdx in [#17431](https://github.com/jdx/mise/pull/17431)
+- **(task)** stop reloading the monorepo task list for every task in a run by @jdx in [#17438](https://github.com/jdx/mise/pull/17438)
+- **(task)** keep output lines of parallel tasks from breaking each other up by @jdx in [#17425](https://github.com/jdx/mise/pull/17425)
+- **(task)** select tasks when a deleted ignored file was tracked by @jdx in [#17491](https://github.com/jdx/mise/pull/17491)
+
+### 📚 Documentation
+
+- **(backend)** show how to set a cargo registry index URL in mise.toml by @jdx in [#17444](https://github.com/jdx/mise/pull/17444)
+- **(nix)** explain nix tools and using a project's flake by @jdx in [#17492](https://github.com/jdx/mise/pull/17492)
+- **(task)** fix uv workspace sources that rerun or skip tests wrongly by @jdx in [#17452](https://github.com/jdx/mise/pull/17452)
+- make inline code stand out in table headers and striped rows by @jdx in [#17479](https://github.com/jdx/mise/pull/17479)
+- fix the dev server failing to load any page by @jdx in [#17481](https://github.com/jdx/mise/pull/17481)
+- tell agents to end fix replies with a 👍 request by @jdx in [#17497](https://github.com/jdx/mise/pull/17497)
+
+### ⚡ Performance
+
+- **(nix)** evaluate nixpkgs tools in parallel by @jdx in [#17398](https://github.com/jdx/mise/pull/17398)
+- **(nix)** download and install store objects concurrently by @jdx in [#17408](https://github.com/jdx/mise/pull/17408)
+- **(release)** make PGO apply again and train it on Nix evaluation by @jdx in [#17412](https://github.com/jdx/mise/pull/17412)
+- **(rust)** check installed toolchains without starting rustup by @jdx in [#17437](https://github.com/jdx/mise/pull/17437)
+
+### 🧪 Testing
+
+- **(backend)** stop a flaky Nix interrupt test on loaded runners by @jdx in [#17446](https://github.com/jdx/mise/pull/17446)
+- **(bootstrap)** give the launchd e2e agent a unique name per run by @jdx in [#17442](https://github.com/jdx/mise/pull/17442)
+- **(daemons)** fix daemon tests for pitchfork 2.39.0 by @jdx in [#17439](https://github.com/jdx/mise/pull/17439)
+- **(nix)** stop Nix backend tests from timing out on the Mac mini runners by @jdx in [#17443](https://github.com/jdx/mise/pull/17443)
+- **(nix)** stop Nix package tests from timing out on the macOS runners by @jdx in [#17427](https://github.com/jdx/mise/pull/17427)
+
+### 📦️ Dependency Updates
+
+- keep Cargo.lock when cargo update moves no package by @jdx in [#17459](https://github.com/jdx/mise/pull/17459)
+- upgrade aube tools and dependencies by @jdx-aube-lock[bot] in [#17478](https://github.com/jdx/mise/pull/17478)
+- update cargo-jdx dependencies by @jdx-aube-lock[bot] in [#17429](https://github.com/jdx/mise/pull/17429)
+
+### 📦 Registry
+
+- start arbitre at 3.0.0 to stop a jactionlint signer warning by @jdx in [#17432](https://github.com/jdx/mise/pull/17432)
+- add blood by @jdx in [#17487](https://github.com/jdx/mise/pull/17487)
+
+### Ci
+
+- **(deps)** use the mise release that comments the rebase box by @jdx in [#17454](https://github.com/jdx/mise/pull/17454)
+- **(release)** build the Windows release check on GitHub-hosted runners by @jdx in [#17465](https://github.com/jdx/mise/pull/17465)
+- run cargo tests on Linux by @jdx in [#17384](https://github.com/jdx/mise/pull/17384)
+- trust Alpine GitLab's new SSH host key so package bumps publish again by @jdx in [#17451](https://github.com/jdx/mise/pull/17451)
+- open Alpine merge requests from the renamed jdx/aports fork by @jdx in [#17464](https://github.com/jdx/mise/pull/17464)
+
+### Security
+
+- **(config)** require trust for commit IDs and pull request refs of Git-installed tools by @jdx in [#17407](https://github.com/jdx/mise/pull/17407)
+- **(node)** stop trusting the revoked Node.js release key CC68F5A3 by @jdx in [#17424](https://github.com/jdx/mise/pull/17424)
+
+### 📦 Aqua Registry Updates
+
+#### Updated Packages (1)
+
+- [`neilotoole/sq`](https://github.com/neilotoole/sq)
+
+## [2026.12.16](https://github.com/jdx/mise/releases/tag/v2026.12.16) - 2026-12-23
+
+### 🚀 Features
+
+- **(bootstrap)** add opt-in full -Syu upgrades for pacman and AUR helpers by @jdx in [#17314](https://github.com/jdx/mise/pull/17314)
+- **(bootstrap)** run on_change commands after a bootstrap file changes by @jdx in [#17319](https://github.com/jdx/mise/pull/17319)
+- **(bootstrap)** add skip = true to leave out an inherited entry by @jdx in [#17320](https://github.com/jdx/mise/pull/17320)
+- **(bootstrap)** lock tag-pinned plugins to a commit in mise.lock by @jdx in [#17361](https://github.com/jdx/mise/pull/17361)
+- **(config)** add `config unset` to remove a key from a mise TOML file by @jdx in [#17367](https://github.com/jdx/mise/pull/17367)
+- **(daemons)** add daemon templates and container variables in init by @jdx in [#17317](https://github.com/jdx/mise/pull/17317)
+- **(deps)** add deps.auto setting to skip automatic providers by @jdx in [#17362](https://github.com/jdx/mise/pull/17362)
+- **(dotfiles)** keep what apply --force replaces in the state directory by @jdx in [#17322](https://github.com/jdx/mise/pull/17322)
+- **(dotfiles)** read vars in source and target templates by @jdx in [#17323](https://github.com/jdx/mise/pull/17323)
+- **(env)** load distro and WSL config files with auto_env by @jdx in [#17313](https://github.com/jdx/mise/pull/17313)
+- **(nix)** remove unused mise nix build outputs automatically by @jdx in [#17336](https://github.com/jdx/mise/pull/17336)
+- **(skills)** warn when upstream changes a frontmatter key that an entry overrides by @jdx in [#17316](https://github.com/jdx/mise/pull/17316)
+- **(task)** stop daemons a task started when the run ends by @jdx in [#17376](https://github.com/jdx/mise/pull/17376)
+- **(task)** add task_config.project_tools_only to keep global tools out of tasks by @jdx in [#17365](https://github.com/jdx/mise/pull/17365)
+- **(templates)** add worktree_slot filter by @jdx in [#17311](https://github.com/jdx/mise/pull/17311)
+- **(upgrade)** write conventional commit messages for upgrade groups, set by commit_message by @jdx in [#17244](https://github.com/jdx/mise/pull/17244)
+- **(upgrade)** list lockfile version changes in pull request descriptions by @jdx in [#17327](https://github.com/jdx/mise/pull/17327)
+- **(upgrade)** turn on auto-merge for every upgrade PR group at once by @jdx in [#17374](https://github.com/jdx/mise/pull/17374)
+
+### 🐛 Bug Fixes
+
+- **(activate)** stop deprecation warnings on Nushell 0.118 by @jdx in [#17329](https://github.com/jdx/mise/pull/17329)
+- **(backend)** apply tool_alias options to tools named on the command line by @jdx in [#17375](https://github.com/jdx/mise/pull/17375)
+- **(bootstrap)** install tap casks that name an arch suffix for only one CPU by @jdx in [#17302](https://github.com/jdx/mise/pull/17302)
+- **(bootstrap)** reinstall plugins whose [bootstrap.plugins] entry changed by @jdx in [#17337](https://github.com/jdx/mise/pull/17337)
+- **(bootstrap)** install emacs-plus and similar tap casks by @jdx in [#17326](https://github.com/jdx/mise/pull/17326)
+- **(bootstrap)** install cask apps on macOS when the user is in more than 16 groups by @jdx in [#17325](https://github.com/jdx/mise/pull/17325)
+- **(bootstrap)** don't pour brew dependencies an installed keg was built without by @jdx in [#17359](https://github.com/jdx/mise/pull/17359)
+- **(bootstrap)** install brew casks that declare uninstall steps by @jdx in [#17360](https://github.com/jdx/mise/pull/17360)
+- **(bootstrap)** load tap formulae that require "language/node" by @jdx in [#17371](https://github.com/jdx/mise/pull/17371)
+- **(bootstrap)** evaluate third-party Homebrew taps on Linux instead of failing with EACCES by @jdx in [#17370](https://github.com/jdx/mise/pull/17370)
+- **(bootstrap)** show git's error when a setup repository cannot be fetched by @jdx in [#17381](https://github.com/jdx/mise/pull/17381)
+- **(bootstrap)** skip a Ruby the tap sandbox cannot run by @jdx in [#17391](https://github.com/jdx/mise/pull/17391)
+- **(completion)** say when a registry completion needs experimental by @jdx in [#17335](https://github.com/jdx/mise/pull/17335)
+- **(completion)** keep zsh's own functions on the first Tab of a tool completion by @jdx in [#17386](https://github.com/jdx/mise/pull/17386)
+- **(completions)** restore zsh completions whose names start with a dash by @jdx in [#17330](https://github.com/jdx/mise/pull/17330)
+- **(config)** combine idiomatic_version_file_enable_tools across config files by @jdx in [#17387](https://github.com/jdx/mise/pull/17387)
+- **(core)** keep progress off the sudo password prompt when mise logs a line by @jdx in [#17385](https://github.com/jdx/mise/pull/17385)
+- **(daemons)** resolve depends on daemons inherited from a parent config by @jdx in [#17334](https://github.com/jdx/mise/pull/17334)
+- **(daemons)** do not share the main checkout's daemons with nested worktrees by @jdx in [#17318](https://github.com/jdx/mise/pull/17318)
+- **(daemons)** let projects sharing an inherited namespace all start and answer by @jdx in [#17308](https://github.com/jdx/mise/pull/17308)
+- **(doctor)** report config load errors in --json output by @jdx in [#17315](https://github.com/jdx/mise/pull/17315)
+- **(dotfiles)** restore tracked symlinks as symlinks on Windows by @jdx in [#17389](https://github.com/jdx/mise/pull/17389)
+- **(install)** keep identity-layout receipts out of installation directories by @jdx in [#17321](https://github.com/jdx/mise/pull/17321)
+- **(install)** accept rust components written as a string in one config and a list in another by @jdx in [#17369](https://github.com/jdx/mise/pull/17369)
+- **(lock)** check task tools from cached remote task includes by @jdx in [#17377](https://github.com/jdx/mise/pull/17377)
+- **(nix)** reuse locally built outputs on macOS by @jdx in [#17363](https://github.com/jdx/mise/pull/17363)
+- **(prune)** remove pipx/pypi environments replaced by a newer one of the same version by @jdx in [#17332](https://github.com/jdx/mise/pull/17332)
+- **(python)** lock the build for the os setting's platform by @jdx in [#17383](https://github.com/jdx/mise/pull/17383)
+- **(shim)** publish remaining shims when a running shim is locked on Windows by @jdx in [#17312](https://github.com/jdx/mise/pull/17312)
+- **(task)** pass -- only to npm in imported node scripts by @jdx in [#17310](https://github.com/jdx/mise/pull/17310)
+- **(task)** find a referenced daemon's task in its own project by @jdx in [#17307](https://github.com/jdx/mise/pull/17307)
+- **(task)** render monorepo task templates with daemon ports by @jdx in [#17366](https://github.com/jdx/mise/pull/17366)
+- **(task)** keep a task's stdout and stderr lines in order by @jdx in [#17373](https://github.com/jdx/mise/pull/17373)
+- **(task)** pass the hierarchy directory when building template env by @jdx in [#17396](https://github.com/jdx/mise/pull/17396)
+- **(task)** keep root file sources from matching nested files in --affected by @jdx in [#17372](https://github.com/jdx/mise/pull/17372)
+- **(trust)** say when a config needs no trust in trust --show by @jdx in [#17306](https://github.com/jdx/mise/pull/17306)
+- **(upgrade)** make the rebase box work on pull requests with conflicts by @jdx in [#17338](https://github.com/jdx/mise/pull/17338)
+- **(upgrade)** limit the rebase box to pull requests to the default branch by @jdx in [#17382](https://github.com/jdx/mise/pull/17382)
+- **(upgrade)** keep the prune timer of replaced versions with --inactive by @jdx in [#17388](https://github.com/jdx/mise/pull/17388)
+
+### 📚 Documentation
+
+- **(daemons)** show how to run a command when a daemon is ready by @jdx in [#17304](https://github.com/jdx/mise/pull/17304)
+- **(daemons)** explain how to share a daemon template across projects by @jdx in [#17331](https://github.com/jdx/mise/pull/17331)
+- show how to restart a server after mise up upgrades it by @jdx in [#17301](https://github.com/jdx/mise/pull/17301)
+- ask for a 👍 instead of a comment on other people's reports by @jdx in [#17399](https://github.com/jdx/mise/pull/17399)
+
+### 🧪 Testing
+
+- **(backend)** stop a hard link test from stalling macOS unit tests by @jdx in [#17390](https://github.com/jdx/mise/pull/17390)
+- **(nix)** support the default macOS temp directory in unit tests by @jdx in [#17303](https://github.com/jdx/mise/pull/17303)
+
+### 📦️ Dependency Updates
+
+- fix CI after the gix update by @jdx in [#17409](https://github.com/jdx/mise/pull/17409)
+
+### 📦 Registry
+
+- update jdix description by @jdx in [#17333](https://github.com/jdx/mise/pull/17333)
+
+### Chore
+
+- **(ci)** allow the union merge strategy in the settings schema by @jdx in [#17395](https://github.com/jdx/mise/pull/17395)
+
+### Ci
+
+- **(deps)** give gh-actions-lock a token in the dependency updates workflow by @jdx in [#17368](https://github.com/jdx/mise/pull/17368)
+- **(deps)** hold breaking rattler updates until the MSRV can move by @jdx in [#17393](https://github.com/jdx/mise/pull/17393)
+- **(release)** keep waiting for Windows signing through GitHub API errors by @jdx in [#17288](https://github.com/jdx/mise/pull/17288)
+- merge dependency upgrade pull requests automatically by @jdx in [#17364](https://github.com/jdx/mise/pull/17364)
+- ask for a 👍 instead of a write-up in fix comments by @jdx in [#17394](https://github.com/jdx/mise/pull/17394)
+
+### Security
+
+- **(deps)** update gix to 0.91 to fix GHSA-q54r-jf2p-rfr2 by @jdx in [#17401](https://github.com/jdx/mise/pull/17401)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (6)
+
+- [`fxrdhan/lez`](https://github.com/fxrdhan/lez)
+- [`kundan121/minutelint`](https://github.com/kundan121/minutelint)
+- [`patrickdevivo/askgit`](https://github.com/patrickdevivo/askgit)
+- [`slsa-framework/verifier`](https://github.com/slsa-framework/verifier)
+- [`snowops-oss/snowopslabs`](https://github.com/snowops-oss/snowopslabs)
+- [`tedilabs/terrafin`](https://github.com/tedilabs/terrafin)
+
+## [2026.12.15](https://github.com/jdx/mise/releases/tag/v2026.12.15) - 2026-12-21
+
+### 🚀 Features
+
+- **(bootstrap)** hand a root-only host over to its inventory user with --initial-user by @jdx in [#17201](https://github.com/jdx/mise/pull/17201)
+- **(bootstrap)** declare sub-UID and sub-GID ranges for users by @jdx in [#17229](https://github.com/jdx/mise/pull/17229)
+- **(bootstrap)** set the hostname and timezone from [bootstrap.settings.host] by @jdx in [#17203](https://github.com/jdx/mise/pull/17203)
+- **(nix)** native Nix backend, local dev/store, flake layer, and mise nix CLI by @jdx in [#17267](https://github.com/jdx/mise/pull/17267)
+- **(upgrade)** let upgrade PR groups turn on GitHub auto-merge by @jdx in [#17237](https://github.com/jdx/mise/pull/17237)
+- **(upgrade)** let CI fixup commits on upgrade PR branches keep them updating by @jdx in [#17242](https://github.com/jdx/mise/pull/17242)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** evaluate build.with? in a tap formula's class body by @jdx in [#17193](https://github.com/jdx/mise/pull/17193)
+- **(bootstrap)** evaluate tap formulae with the options the config selects by @jdx in [#17196](https://github.com/jdx/mise/pull/17196)
+- **(bootstrap)** write files the user already owns without sudo by @jdx in [#17231](https://github.com/jdx/mise/pull/17231)
+- **(bootstrap)** keep a file's service reload when the run stops before the services step by @jdx in [#17235](https://github.com/jdx/mise/pull/17235)
+- **(bootstrap)** remove apt packages and apt sources declared absent by @jdx in [#17232](https://github.com/jdx/mise/pull/17232)
+- **(bootstrap)** don't report a service its own condition skipped as drift by @jdx in [#17230](https://github.com/jdx/mise/pull/17230)
+- **(bootstrap)** keep declared firewall rules ahead of rules kept on record by @jdx in [#17200](https://github.com/jdx/mise/pull/17200)
+- **(bootstrap)** list firewall rules kept on record that no config declares by @jdx in [#17199](https://github.com/jdx/mise/pull/17199)
+- **(bootstrap)** keep the firewall's boot unit active after an apply by @jdx in [#17198](https://github.com/jdx/mise/pull/17198)
+- **(bootstrap)** check for leftover first-run sudo grants quietly without prompting by @jdx in [#17260](https://github.com/jdx/mise/pull/17260)
+- **(brew)** follow tap migrations, and plan tap formulae without Ruby on PATH by @jdx in [#17228](https://github.com/jdx/mise/pull/17228)
+- **(registry)** mention mise packslip forget in jactionlint deprecation by @jdx in [#17261](https://github.com/jdx/mise/pull/17261)
+- **(upgrade)** don't move a locked tool back to an older release under minimum_release_age by @jdx in [#17227](https://github.com/jdx/mise/pull/17227)
+- **(upgrade)** let --group take a comma-separated list, as generated workflows pass it by @jdx in [#17240](https://github.com/jdx/mise/pull/17240)
+
+### 🧪 Testing
+
+- **(aqua)** stop hard-coding aqua registry data that moves upstream by @jdx in [#17274](https://github.com/jdx/mise/pull/17274)
+- **(dotfiles)** let the watcher e2e tests wait out late FSEvents by @jdx in [#17270](https://github.com/jdx/mise/pull/17270)
+- **(dotfiles)** harden test_dotfiles_watch_throttle timing against macOS FSEvents load by @jdx in [#17271](https://github.com/jdx/mise/pull/17271)
+- **(oci)** lower streaming upload threshold under cfg(test) by @jdx in [#17282](https://github.com/jdx/mise/pull/17282)
+- stop CLI spec and cmd drain unit tests from timing out on macOS CI by @jdx in [#17273](https://github.com/jdx/mise/pull/17273)
+
+### 📦️ Dependency Updates
+
+- update aube to 2.13.0, so npm updates keep versions a release age would roll back by @jdx in [#17241](https://github.com/jdx/mise/pull/17241)
+- update pgp to 0.23 so mise no longer ships rsa 0.9 or crypto-bigint 0.5 by @jdx in [#17276](https://github.com/jdx/mise/pull/17276)
+
+### 📦 Registry
+
+- add jdix by @jdx in [#17268](https://github.com/jdx/mise/pull/17268)
+
+### Chore
+
+- **(release)** disable LTO during PGO phase 1 instrumentation by @jdx in [#17281](https://github.com/jdx/mise/pull/17281)
+
+### Ci
+
+- **(deps)** require mise 2026.12.14 in dependency-updates by @jdx in [#17206](https://github.com/jdx/mise/pull/17206)
+- **(deps)** let a manual dependency-updates run pick its groups, and fix the daily run by @jdx in [#17238](https://github.com/jdx/mise/pull/17238)
+- **(deps)** fold the upgrade groups into fewer pull requests by @jdx in [#17234](https://github.com/jdx/mise/pull/17234)
+- pull the bootstrap smoke test's busybox from the ECR mirror by @jdx in [#17202](https://github.com/jdx/mise/pull/17202)
+
+### New Contributors
+
+- @jdx-aube-lock[bot] made their first contribution in [#17224](https://github.com/jdx/mise/pull/17224)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (5)
+
+- [`docker/docker-agent`](https://github.com/docker/docker-agent)
+- [`glossia/glossia`](https://github.com/glossia/glossia)
+- [`jdx/arbitre`](https://github.com/jdx/arbitre)
+- [`nika-open/nika`](https://github.com/nika-open/nika)
+- [`samvallad33/vestige`](https://github.com/samvallad33/vestige)
+
+#### Updated Packages (56)
+
+- [`AlexNabokikh/tfsort`](https://github.com/AlexNabokikh/tfsort)
+- [`Boeing/config-file-validator`](https://github.com/Boeing/config-file-validator)
+- [`EmbarkStudios/cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)
+- [`FairwindsOps/gonogo`](https://github.com/FairwindsOps/gonogo)
+- [`FairwindsOps/pluto`](https://github.com/FairwindsOps/pluto)
+- [`FairwindsOps/rbac-lookup`](https://github.com/FairwindsOps/rbac-lookup)
+- [`KeisukeYamashita/commitlint-rs`](https://github.com/KeisukeYamashita/commitlint-rs)
+- [`Nukesor/pueue/pueue`](https://github.com/Nukesor/pueue)
+- [`Nukesor/pueue/pueued`](https://github.com/Nukesor/pueue)
+- [`OpenRouterLabs/ori-releases`](https://github.com/OpenRouterLabs/ori-releases)
+- [`PSU3D0/agent-spreadsheet`](https://github.com/PSU3D0/agent-spreadsheet)
+- [`ProtonDriveApps/sdk/cli`](https://github.com/ProtonDriveApps/sdk)
+- [`WebAssembly/wabt`](https://github.com/WebAssembly/wabt)
+- [`andreybleme/lazycontainer`](https://github.com/andreybleme/lazycontainer)
+- [`asciidoctor/asciidoctor-reveal.js`](https://github.com/asciidoctor/asciidoctor-reveal.js)
+- [`babarot/gist`](https://github.com/babarot/gist)
+- [`cdxgen/cdxgen`](https://github.com/cdxgen/cdxgen)
+- [`crate-ci/committed`](https://github.com/crate-ci/committed)
+- [`fastfetch-cli/fastfetch`](https://github.com/fastfetch-cli/fastfetch)
+- [`folbricht/desync`](https://github.com/folbricht/desync)
+- [`go-delve/delve`](https://github.com/go-delve/delve)
+- [`gohugoio/hugo/hugo-extended`](https://github.com/gohugoio/hugo)
+- [`gohugoio/hugo/hugo-extended-withdeploy`](https://github.com/gohugoio/hugo)
+- [`helm/chart-releaser`](https://github.com/helm/chart-releaser)
+- [`helm/chart-testing`](https://github.com/helm/chart-testing)
+- [`ipinfo/cli`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/cidr2ip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/cidr2range`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/grepip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/prips`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/randip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/range2cidr`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/range2ip`](https://github.com/ipinfo/cli)
+- [`ipinfo/cli/splitcidr`](https://github.com/ipinfo/cli)
+- [`jreleaser/jreleaser`](https://github.com/jreleaser/jreleaser)
+- [`kcl-lang/kcl`](https://github.com/kcl-lang/kcl)
+- [`ko-build/ko`](https://github.com/ko-build/ko)
+- [`loft-sh/vcluster`](https://github.com/loft-sh/vcluster)
+- [`muquit/mailsend-go`](https://github.com/muquit/mailsend-go)
+- [`muvon/octomind`](https://github.com/muvon/octomind)
+- [`mxschmitt/playwright-go`](https://github.com/mxschmitt/playwright-go)
+- [`open-policy-agent/regal`](https://github.com/open-policy-agent/regal)
+- [`opengrep/opengrep`](https://github.com/opengrep/opengrep)
+- [`openshift/rosa`](https://github.com/openshift/rosa)
+- [`ouch-org/ouch`](https://github.com/ouch-org/ouch)
+- [`pluveto/upgit`](https://github.com/pluveto/upgit)
+- [`redhat-et/ripwire`](https://github.com/redhat-et/ripwire)
+- [`tailscale/tailscale`](https://github.com/tailscale/tailscale)
+- [`tamasfe/taplo/full`](https://github.com/tamasfe/taplo)
+- [`timmo001/kestrel`](https://github.com/timmo001/kestrel)
+- [`trailbaseio/trailbase`](https://github.com/trailbaseio/trailbase)
+- [`ubugeeei-prod/vize`](https://github.com/ubugeeei-prod/vize)
+- [`veeso/termscp`](https://github.com/veeso/termscp)
+- [`wakatara/harsh`](https://github.com/wakatara/harsh)
+- [`xo/dbtpl`](https://github.com/xo/dbtpl)
+- [`yashikota/exiftool-go`](https://github.com/yashikota/exiftool-go)
+
+## [2026.12.14](https://github.com/jdx/mise/releases/tag/v2026.12.14) - 2026-12-19
+
+### 🚀 Features
+
+- **(cli)** add -g shorthand for --global on upgrade, outdated and run by @jdx in [#17187](https://github.com/jdx/mise/pull/17187)
+- **(pypi)** give uv the http.credentials login for its package index by @jdx in [#17171](https://github.com/jdx/mise/pull/17171)
+- **(upgrade)** let an upgrade group raise a tool's requirement while another updates it by @jdx in [#17160](https://github.com/jdx/mise/pull/17160)
+- **(upgrade)** leave named actions and images out of an upgrade group by @jdx in [#17162](https://github.com/jdx/mise/pull/17162)
+- **(upgrade)** let an upgrade group take cargo packages by source repository by @jdx in [#17166](https://github.com/jdx/mise/pull/17166)
+
+### 🐛 Bug Fixes
+
+- **(bootstrap)** drop the prune journal when removal fails before touching anything by @jdx in [#17185](https://github.com/jdx/mise/pull/17185)
+- **(github)** stop a mise credential-helper shim from deadlocking on its own install by @jdx in [#17184](https://github.com/jdx/mise/pull/17184)
+- **(macos-app)** keep compressed files when extracting an HFS+ DMG by @jdx in [#17189](https://github.com/jdx/mise/pull/17189)
+- **(upgrade)** prune replaced versions when a lockfile is shared with other configs by @jdx in [#17186](https://github.com/jdx/mise/pull/17186)
+- **(upgrade)** let a tool's own minimum_release_age win over its upgrade group's by @jdx in [#17173](https://github.com/jdx/mise/pull/17173)
+- **(upgrade)** refresh the crates a cargo bump group takes within their requirements by @jdx in [#17168](https://github.com/jdx/mise/pull/17168)
+
+### 📚 Documentation
+
+- add an update pull requests page that replaces Renovate and Dependabot by @jdx in [#17167](https://github.com/jdx/mise/pull/17167)
+
+### Ci
+
+- replace the dependency-updates pipeline with mise upgrade pull requests by @jdx in [#17164](https://github.com/jdx/mise/pull/17164)
+
+## [2026.12.13](https://github.com/jdx/mise/releases/tag/v2026.12.13) - 2026-12-19
+
+### 🚀 Features
+
+- **(bootstrap)** run the terminate_process post-install step for brew formulae by @jdx in [#17130](https://github.com/jdx/mise/pull/17130)
+- **(config)** add prompt setting to fail instead of asking by @jdx in [#17104](https://github.com/jdx/mise/pull/17104)
+- **(deps)** open a pull request for any dependency upgrade provider by @jdx in [#17062](https://github.com/jdx/mise/pull/17062)
+- **(upgrade)** close stale upgrade pull requests and keep human commits by @jdx in [#17076](https://github.com/jdx/mise/pull/17076)
+- **(upgrade)** group upgrade pull requests in mise.toml by @jdx in [#17133](https://github.com/jdx/mise/pull/17133)
+- **(upgrade)** add a rebase box to upgrade pull requests and a group-aware workflow by @jdx in [#17154](https://github.com/jdx/mise/pull/17154)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** publish a templated path under a *_key name by @jdx in [#17129](https://github.com/jdx/mise/pull/17129)
+- **(install)** keep the receipt off PATH for single-binary installs in the identity layout by @jdx in [#17153](https://github.com/jdx/mise/pull/17153)
+- **(registry)** stop latest at a backend's max_version, cap jactionlint at 2.x by @jdx in [#17151](https://github.com/jdx/mise/pull/17151)
+- **(registry)** keep gh's credential helper path stable across upgrades by @jdx in [#17156](https://github.com/jdx/mise/pull/17156)
+- **(registry)** match betterleaks --version output without the "betterleaks version" prefix by @jdx in [#17157](https://github.com/jdx/mise/pull/17157)
+- **(self-update)** retry connection resets while downloading the release archive by @jdx in [#17131](https://github.com/jdx/mise/pull/17131)
+- **(skills)** list .github on api.github.com when mise-versions refuses it by @jdx in [#17102](https://github.com/jdx/mise/pull/17102)
+
+### 📚 Documentation
+
+- **(shell-setup)** use CurrentUserAllHosts for the PowerShell profile by @jdx in [#17128](https://github.com/jdx/mise/pull/17128)
+
+### ⚡ Performance
+
+- **(task)** walk the tree once for all of a task's source globs by @jdx in [#17134](https://github.com/jdx/mise/pull/17134)
+
+### 📦 Registry
+
+- add a Windows backend for perl by @jdx in [#17103](https://github.com/jdx/mise/pull/17103)
+- put only 7zip and upx binaries on PATH by @jdx in [#17139](https://github.com/jdx/mise/pull/17139)
+
+### Chore
+
+- replace jactionlint with arbitre by @jdx in [#17140](https://github.com/jdx/mise/pull/17140)
+- use the hk arbitre builtin by @jdx in [#17163](https://github.com/jdx/mise/pull/17163)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (2)
+
+- [`MustacheCase/zanadir`](https://github.com/MustacheCase/zanadir)
+- [`dspv/caprock`](https://github.com/dspv/caprock)
+
+## [2026.12.12](https://github.com/jdx/mise/releases/tag/v2026.12.12) - 2026-12-18
+
+### 🚀 Features
+
+- **(deps)** update GitHub Actions with arbitre by @jdx in [#17059](https://github.com/jdx/mise/pull/17059)
+- **(doctor)** report installed tools that differ from mise.lock by @jdx in [#17010](https://github.com/jdx/mise/pull/17010)
+- **(lock)** record windows install trees for every backend by @jdx in [#17029](https://github.com/jdx/mise/pull/17029)
+- **(skills)** bump [skills] versions with --bump by @jdx in [#17052](https://github.com/jdx/mise/pull/17052)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** keep the recorded executable bit when saving on Windows by @jdx in [#17028](https://github.com/jdx/mise/pull/17028)
+- **(dotfiles)** ignore stale permissions in ancestor manifests when adopting by @jdx in [#17027](https://github.com/jdx/mise/pull/17027)
+- **(github)** ask api.github.com when a firewall blocks mise-versions with an HTML 403 by @jdx in [#17037](https://github.com/jdx/mise/pull/17037)
+- **(lock)** confirm tree digests on tool@version installs by @jdx in [#17031](https://github.com/jdx/mise/pull/17031)
+- **(lock)** refresh an http tool's lockfile entry when its url changes by @jdx in [#17045](https://github.com/jdx/mise/pull/17045)
+- **(vfox)** use a UTF-8 code page on Windows so plugins can open non-ASCII paths by @jdx in [#17058](https://github.com/jdx/mise/pull/17058)
+
+### 🎨 Styling
+
+- format the arbitre deprecation test by @jdx in [#17036](https://github.com/jdx/mise/pull/17036)
+
+### 🧪 Testing
+
+- **(upgrade)** use hk in the registry-options bump e2e test by @jdx in [#17033](https://github.com/jdx/mise/pull/17033)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (4)
+
+- [`grafana-cold-storage/grafanactl`](https://github.com/grafana-cold-storage/grafanactl)
+- [`robosled/robosled`](https://github.com/robosled/robosled)
+- [`shuntman/shuntman`](https://github.com/shuntman/shuntman)
+- [`valkey-io/valkey`](https://github.com/valkey-io/valkey)
+
+## [2026.12.11](https://github.com/jdx/mise/releases/tag/v2026.12.11) - 2026-12-17
+
+### 🚀 Features
+
+- **(bootstrap)** run launchd jobs while a file exists with keep_alive_path_state by @jdx in [#16947](https://github.com/jdx/mise/pull/16947)
+- **(deps)** refresh Cargo, npm and uv lockfiles with mise deps upgrade by @jdx in [#16921](https://github.com/jdx/mise/pull/16921)
+- **(deps)** apply the release age cutoff to project lockfile upgrades by @jdx in [#16936](https://github.com/jdx/mise/pull/16936)
+- **(deps)** bump Cargo and npm requirements with their lockfiles by @jdx in [#16938](https://github.com/jdx/mise/pull/16938)
+- **(deps)** let projects register upgrade commands in mise.toml by @jdx in [#16944](https://github.com/jdx/mise/pull/16944)
+- **(deps)** let custom providers plan and apply selected upgrades by @jdx in [#16948](https://github.com/jdx/mise/pull/16948)
+- **(deps)** run dependency upgrades through vfox plugins by @jdx in [#16949](https://github.com/jdx/mise/pull/16949)
+- **(deps)** update GitHub Actions with jactionlint by @jdx in [#16950](https://github.com/jdx/mise/pull/16950)
+- **(deps)** update Dockerfile and GitHub workflow images by @jdx in [#16951](https://github.com/jdx/mise/pull/16951)
+- **(deps)** refresh Ruby lockfiles with Bundler by @jdx in [#16952](https://github.com/jdx/mise/pull/16952)
+- **(deps)** update Go modules and checksums together by @jdx in [#16953](https://github.com/jdx/mise/pull/16953)
+- **(generate)** include project lockfiles in scheduled upgrade workflows by @jdx in [#16923](https://github.com/jdx/mise/pull/16923)
+- **(install)** verify installed tools against mise.lock by @jdx in [#16974](https://github.com/jdx/mise/pull/16974)
+- **(lock)** compute tree digests from mise-versions archive lists by @jdx in [#16975](https://github.com/jdx/mise/pull/16975)
+- **(lock)** record install trees for gitlab and forgejo by @jdx in [#16987](https://github.com/jdx/mise/pull/16987)
+- **(lock)** record install trees for aqua by @jdx in [#16994](https://github.com/jdx/mise/pull/16994)
+- **(lock)** record install trees for http by @jdx in [#16996](https://github.com/jdx/mise/pull/16996)
+- **(lock)** record install trees for packslip by @jdx in [#17000](https://github.com/jdx/mise/pull/17000)
+- **(lock)** record install trees for node and go by @jdx in [#17015](https://github.com/jdx/mise/pull/17015)
+- **(lock)** list artifacts as they stream in, for mise-versions by @jdx in [#17008](https://github.com/jdx/mise/pull/17008)
+- **(lock)** record install trees for windows by @jdx in [#17011](https://github.com/jdx/mise/pull/17011)
+- **(skills)** add `mise skills sync --agents-md` to point AGENTS.md at `mise status` by @jdx in [#16943](https://github.com/jdx/mise/pull/16943)
+- **(skills)** add `mise skills remove` by @jdx in [#17016](https://github.com/jdx/mise/pull/17016)
+- **(status)** add `mise status`, a summary of tools, tasks and env that skips untrusted config by @jdx in [#16930](https://github.com/jdx/mise/pull/16930)
+- **(upgrade)** include project dependencies in tool upgrade pull requests by @jdx in [#16922](https://github.com/jdx/mise/pull/16922)
+
+### 🐛 Bug Fixes
+
+- **(dotfiles)** let save record incoming tracked files before keep-local by @jdx in [#16993](https://github.com/jdx/mise/pull/16993)
+- **(env)** keep a package manager's install-time bin dirs on PATH for shims and mise x by @jdx in [#16955](https://github.com/jdx/mise/pull/16955)
+- **(hint)** keep hints out of CI logs by @jdx in [#16966](https://github.com/jdx/mise/pull/16966)
+- **(install)** name the chosen artifact on the install summary line by @jdx in [#16967](https://github.com/jdx/mise/pull/16967)
+- **(install)** stop mise.run from printing ldd errors on NixOS by @jdx in [#16984](https://github.com/jdx/mise/pull/16984)
+- **(java)** resolve major-version queries like liberica-8 to 8u releases by @jdx in [#17005](https://github.com/jdx/mise/pull/17005)
+- **(lock)** keep lockfile entries of monorepo projects that are not checked out by @jdx in [#16937](https://github.com/jdx/mise/pull/16937)
+- **(lock)** say when safe mode ignores a lockfile's dependency graph by @jdx in [#16972](https://github.com/jdx/mise/pull/16972)
+- **(lock)** download lock-time artifacts to the cache dir, not /tmp by @jdx in [#16973](https://github.com/jdx/mise/pull/16973)
+- **(lock)** keep a lockfile's dependency graphs where it records them by @jdx in [#16971](https://github.com/jdx/mise/pull/16971)
+- **(npm)** apply allow_builds to bun installs by @jdx in [#16958](https://github.com/jdx/mise/pull/16958)
+- **(npm)** stop creating shims for dependency executables of bun installs by @jdx in [#16957](https://github.com/jdx/mise/pull/16957)
+- **(shim)** keep shims of installed tools whose backend is disabled by @jdx in [#16959](https://github.com/jdx/mise/pull/16959)
+- **(shim)** restore the mise shim when a plugin launcher's tool is uninstalled by @jdx in [#16961](https://github.com/jdx/mise/pull/16961)
+- **(shim)** run a shim's tool when mise is started with the shim's path as argv[0] by @jdx in [#17002](https://github.com/jdx/mise/pull/17002)
+- **(skills)** upgrade declared skills in parallel by @jdx in [#17014](https://github.com/jdx/mise/pull/17014)
+- **(task)** send a lockfile's dependency graphs with mise run --on by @jdx in [#16978](https://github.com/jdx/mise/pull/16978)
+
+### 🚜 Refactor
+
+- **(backend)** split backend/mod.rs into focused modules by @jdx in [#16976](https://github.com/jdx/mise/pull/16976)
+- **(bootstrap)** split cli/bootstrap.rs into focused modules by @jdx in [#16980](https://github.com/jdx/mise/pull/16980)
+- **(config)** split mise_toml.rs into focused modules by @jdx in [#16983](https://github.com/jdx/mise/pull/16983)
+- **(config)** split config/mod.rs into focused modules by @jdx in [#16981](https://github.com/jdx/mise/pull/16981)
+- **(task)** split task_executor.rs and task_source_checker.rs into focused modules by @jdx in [#16979](https://github.com/jdx/mise/pull/16979)
+- **(task)** split task/mod.rs into focused modules by @jdx in [#16985](https://github.com/jdx/mise/pull/16985)
+
+### 📚 Documentation
+
+- **(security)** warn that coding-agent edits to a trusted config stay trusted by @jdx in [#17006](https://github.com/jdx/mise/pull/17006)
+
+### 🧪 Testing
+
+- **(backend)** stop the gem wrapper quoting test from timing out on macOS CI by @jdx in [#16962](https://github.com/jdx/mise/pull/16962)
+- **(lock)** keep the verify_installs e2e test off mise-versions' archive lists by @jdx in [#17018](https://github.com/jdx/mise/pull/17018)
+
+### 📦️ Dependency Updates
+
+- group mise’s dependency updates by package family and project by @jdx in [#16939](https://github.com/jdx/mise/pull/16939)
+- refresh pinned actions and container images with mise tasks by @jdx in [#16940](https://github.com/jdx/mise/pull/16940)
+
+### Chore
+
+- **(ci)** retry unit-macos tests twice after a runner stall by @jdx in [#17001](https://github.com/jdx/mise/pull/17001)
+- **(ci)** make shfmt fixes follow .editorconfig and drop SC2016 by @jdx in [#16997](https://github.com/jdx/mise/pull/16997)
+
+### Ci
+
+- preview scheduled dependency upgrades before switching off Renovate by @jdx in [#16941](https://github.com/jdx/mise/pull/16941)
+- publish mise dependency pull requests and retire Renovate by @jdx in [#16942](https://github.com/jdx/mise/pull/16942)
+
+### Security
+
+- **(java)** refuse directory symlinks when installing a macOS JDK by @jdx in [#16995](https://github.com/jdx/mise/pull/16995)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (2)
+
+- [`getkeystile/keystile`](https://github.com/getkeystile/keystile)
+- [`github/gh-pr-artifact`](https://github.com/github/gh-pr-artifact)
+
+## [2026.12.10](https://github.com/jdx/mise/releases/tag/v2026.12.10) - 2026-12-16
+
+### 🚀 Features
+
+- **(bootstrap)** apply only the named services with `mise bootstrap services apply NAME...` by @jdx in [#16895](https://github.com/jdx/mise/pull/16895)
+- **(bootstrap)** clone bare repositories and set git config in [bootstrap.repos] by @jdx in [#16893](https://github.com/jdx/mise/pull/16893)
+- **(bootstrap)** fetch bootstrap secrets from fnox only when a template needs them by @jdx in [#16891](https://github.com/jdx/mise/pull/16891)
+- **(completion)** set environment variables for a declared completion command by @jdx in [#16892](https://github.com/jdx/mise/pull/16892)
+- **(lock)** pin a project's declared skills in safe mode by @jdx in [#16920](https://github.com/jdx/mise/pull/16920)
+- **(release)** declare mise's agent skill in the release packslip by @jdx in [#16917](https://github.com/jdx/mise/pull/16917)
+- **(skills)** ship mise's docs as Markdown in a built-in agent skill and on the site by @jdx in [#16899](https://github.com/jdx/mise/pull/16899)
+- **(task)** split a task across CI jobs with `mise run --shard` by @jdx in [#16838](https://github.com/jdx/mise/pull/16838)
+- **(task)** add an experimental built-in shell so sh-style tasks run on Windows without bash by @jdx in [#16837](https://github.com/jdx/mise/pull/16837)
+- **(task)** run tasks on another machine over SSH with mise run --on by @jdx in [#16839](https://github.com/jdx/mise/pull/16839)
+- **(task)** rerun cached tasks when a tool's options change by @jdx in [#16889](https://github.com/jdx/mise/pull/16889)
+- **(task)** let a task run with only the tools it uses via enable_tools by @jdx in [#16894](https://github.com/jdx/mise/pull/16894)
+
+### 🐛 Bug Fixes
+
+- **(activate)** let fish's first hook-env see the terminal so exec of tty works by @jdx in [#16916](https://github.com/jdx/mise/pull/16916)
+- **(backend)** treat a v-prefixed exact pin as exempt from minimum_release_age by @jdx in [#16879](https://github.com/jdx/mise/pull/16879)
+- **(bootstrap)** leave macOS extended attributes out of the remote source upload by @jdx in [#16844](https://github.com/jdx/mise/pull/16844)
+- **(bootstrap)** set the login shell with sudo when sudo needs no password by @jdx in [#16845](https://github.com/jdx/mise/pull/16845)
+- **(bootstrap)** don't report a never-launched sandboxed app's defaults as written by @jdx in [#16884](https://github.com/jdx/mise/pull/16884)
+- **(bootstrap)** skip miserc dotfiles in the dry-run config preview by @jdx in [#16876](https://github.com/jdx/mise/pull/16876)
+- **(bootstrap)** stop the history watcher at once when a bootstrap command stops its service by @jdx in [#16898](https://github.com/jdx/mise/pull/16898)
+- **(bootstrap)** run brew post_install outside the source build tree by @jdx in [#16907](https://github.com/jdx/mise/pull/16907)
+- **(config)** name the unknown keys when a [vars] or [env] table has no value by @jdx in [#16906](https://github.com/jdx/mise/pull/16906)
+- **(dotfiles)** write the sync mode chosen with `mise dot origin set` even when a setting already matches by @jdx in [#16896](https://github.com/jdx/mise/pull/16896)
+- **(dotfiles)** record `mise dot capture` as an operation in local-only history by @jdx in [#16897](https://github.com/jdx/mise/pull/16897)
+- **(lock)** record npm provenance with mise lock so the first install leaves mise.lock unchanged by @jdx in [#16887](https://github.com/jdx/mise/pull/16887)
+- **(npm)** apply minimum_release_age to dependencies of exact versions by @jdx in [#16881](https://github.com/jdx/mise/pull/16881)
+- **(npm)** pass [env] values to the embedded aube installer by @jdx in [#16882](https://github.com/jdx/mise/pull/16882)
+- **(release)** keep bins at top level in the published floating registry by @jdx in [#16877](https://github.com/jdx/mise/pull/16877)
+- **(shim)** pass an unresolved command on to the program after the shims directory by @jdx in [#16886](https://github.com/jdx/mise/pull/16886)
+- **(shim)** run mise as mise when argv[0] names another command by @jdx in [#16928](https://github.com/jdx/mise/pull/16928)
+- **(skills)** keep global skills installed when home is reached through a link by @jdx in [#16888](https://github.com/jdx/mise/pull/16888)
+- **(system-packages)** make scripts in bin and sbin executable after brew source builds by @jdx in [#16914](https://github.com/jdx/mise/pull/16914)
+- **(system-packages)** support wrapper script helpers in brew source builds by @jdx in [#16908](https://github.com/jdx/mise/pull/16908)
+- **(task)** select projects when pnpm metadata changes for a peer-qualified dependency by @jdx in [#16909](https://github.com/jdx/mise/pull/16909)
+- **(task)** attribute two-document pnpm lockfile changes in --affected by @jdx in [#16910](https://github.com/jdx/mise/pull/16910)
+- **(task)** attribute changes in very large pnpm lockfiles in --affected by @jdx in [#16915](https://github.com/jdx/mise/pull/16915)
+- **(task)** accept tasks that only start daemons in tasks validate by @jdx in [#16929](https://github.com/jdx/mise/pull/16929)
+
+### 📚 Documentation
+
+- regenerate the mise.toml reference for new bootstrap and task keys by @jdx in [#16918](https://github.com/jdx/mise/pull/16918)
+
+### ⚡ Performance
+
+- **(dotfiles)** stop history pulls and adoption from waiting on unrelated disk writes by @jdx in [#16900](https://github.com/jdx/mise/pull/16900)
+- **(task)** skip git-ignored directories when walking sources with !@gitignore by @jdx in [#16890](https://github.com/jdx/mise/pull/16890)
+
+### 🧪 Testing
+
+- **(cmd)** wait for the killed orphan before checking it in cleans_up_descendants_when_parent_exits by @jdx in [#16847](https://github.com/jdx/mise/pull/16847)
+- **(task)** stop the held-lock history test timing out on loaded machines by @jdx in [#16874](https://github.com/jdx/mise/pull/16874)
+
+### 📦️ Dependency Updates
+
+- update rust crate aube-store to v2.12.0 by @renovate[bot] in [#16862](https://github.com/jdx/mise/pull/16862)
+- update docker images by @renovate[bot] in [#16859](https://github.com/jdx/mise/pull/16859)
+- update rust crates by @renovate[bot] in [#16864](https://github.com/jdx/mise/pull/16864)
+- update aube to v2.12.0 by @renovate[bot] in [#16858](https://github.com/jdx/mise/pull/16858)
+- update mise tools by @renovate[bot] in [#16861](https://github.com/jdx/mise/pull/16861)
+- update github actions by @renovate[bot] in [#16860](https://github.com/jdx/mise/pull/16860)
+- update dependency jdx/mise to v2026.12.9 by @renovate[bot] in [#16871](https://github.com/jdx/mise/pull/16871)
+- update dependency python to v3.15.3 by @renovate[bot] in [#16873](https://github.com/jdx/mise/pull/16873)
+- update rust crate walkdir to v3 by @renovate[bot] in [#16867](https://github.com/jdx/mise/pull/16867)
+- lock file maintenance by @renovate[bot] in [#16869](https://github.com/jdx/mise/pull/16869)
+- lock file maintenance by @renovate[bot] in [#16903](https://github.com/jdx/mise/pull/16903)
+- update rust crate sigstore-verify to 0.18 by @renovate[bot] in [#16863](https://github.com/jdx/mise/pull/16863)
+- update rust crate serde-saphyr to v3 by @renovate[bot] in [#16866](https://github.com/jdx/mise/pull/16866)
+- bump mbx to 2.2.0 by @jdx in [#16932](https://github.com/jdx/mise/pull/16932)
+- lock file maintenance by @renovate[bot] in [#16913](https://github.com/jdx/mise/pull/16913)
+- lock file maintenance by @renovate[bot] in [#16933](https://github.com/jdx/mise/pull/16933)
+
+### 📦 Registry
+
+- add xtool by @jdx in [#16883](https://github.com/jdx/mise/pull/16883)
+- limit ccache bins to ccache by @jdx in [#16875](https://github.com/jdx/mise/pull/16875)
+
+### Security
+
+- **(backend)** apply extract_max_ratio to vfox plugins, conda packages and mise oci layers by @jdx in [#16830](https://github.com/jdx/mise/pull/16830)
+- **(github)** stop sending the exported OAuth token to other GitHub hosts by @jdx in [#16827](https://github.com/jdx/mise/pull/16827)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (3)
+
+- [`Autotouch-AI/autotouch-go`](https://github.com/Autotouch-AI/autotouch-go)
+- [`Hamuz-git/Orb`](https://github.com/Hamuz-git/Orb)
+- [`fission-systems/Fission`](https://github.com/fission-systems/Fission)
+
+#### Updated Packages (4)
+
+- [`birdayz/kaf`](https://github.com/birdayz/kaf)
+- [`kubevirt/kubevirt/virtctl`](https://github.com/kubevirt/kubevirt)
+- [`openai/codex`](https://github.com/openai/codex)
+- [`plumlang/plumlang`](https://github.com/plumlang/plumlang)
+
+## [2026.12.9](https://github.com/jdx/mise/releases/tag/v2026.12.9) - 2026-12-15
+
+### 🚀 Features
+
+- **(bootstrap)** add formula build options to brew packages by @jdx in [#16791](https://github.com/jdx/mise/pull/16791)
+- **(bootstrap)** keep chosen files while adopting, and print pull plans as JSON by @jdx in [#16824](https://github.com/jdx/mise/pull/16824)
+- **(completion)** complete tools from any backend, with defaults from the registry by @jdx in [#16813](https://github.com/jdx/mise/pull/16813)
+- **(config)** add per-tool preuninstall and postuninstall options by @jdx in [#16754](https://github.com/jdx/mise/pull/16754)
+- **(sbom)** add mise sbom to print a CycloneDX bill of materials by @jdx in [#16833](https://github.com/jdx/mise/pull/16833)
+- **(skills)** add exclude globs to leave files out of a fetched skill by @jdx in [#16806](https://github.com/jdx/mise/pull/16806)
+- **(skills)** find skills anywhere in a repository with `mise skills add --all` by @jdx in [#16764](https://github.com/jdx/mise/pull/16764)
+- **(skills)** change a fetched skill's frontmatter from mise.toml by @jdx in [#16804](https://github.com/jdx/mise/pull/16804)
+- **(task)** report how long each task waited for its lock by @jdx in [#16808](https://github.com/jdx/mise/pull/16808)
+- **(task)** retry failed tasks and report flaky passes by @jdx in [#16832](https://github.com/jdx/mise/pull/16832)
+- **(task)** run a task once per combination of tool versions by @jdx in [#16836](https://github.com/jdx/mise/pull/16836)
+- **(upgrade)** open a GitHub pull request that upgrades the project's tools with mise upgrade --pr by @jdx in [#16835](https://github.com/jdx/mise/pull/16835)
+- show deprecation notices in mise doctor, outdated and tool by @jdx in [#16821](https://github.com/jdx/mise/pull/16821)
+
+### 🐛 Bug Fixes
+
+- **(backend)** keep new npm and pypi tools usable when a lockfile exists by @jdx in [#16811](https://github.com/jdx/mise/pull/16811)
+- **(exec)** run a tool@version override of a locked npm or pipx tool by @jdx in [#16815](https://github.com/jdx/mise/pull/16815)
+- **(github)** look up release tags that hold a slash through the GitHub relay by @jdx in [#16814](https://github.com/jdx/mise/pull/16814)
+- **(registry)** stop mise search printing broken project URLs by @jdx in [#16822](https://github.com/jdx/mise/pull/16822)
+- **(task)** stop what a task started when a parallel sibling fails in a terminal by @jdx in [#16800](https://github.com/jdx/mise/pull/16800)
+
+### 🚜 Refactor
+
+- **(deps)** use jiff instead of chrono for dates and times by @jdx in [#16819](https://github.com/jdx/mise/pull/16819)
+
+### 📦️ Dependency Updates
+
+- float oxfmt on latest and refresh deny.toml advisory reasons by @jdx in [#16816](https://github.com/jdx/mise/pull/16816)
+- bump mbx to 2.1.0 by @jdx in [#16818](https://github.com/jdx/mise/pull/16818)
+
+### Security
+
+- **(backend)** date aqua release tags by when the release was published by @jdx in [#16828](https://github.com/jdx/mise/pull/16828)
+- **(conda)** bound what a channel's repodata decompresses to by @jdx in [#16834](https://github.com/jdx/mise/pull/16834)
+- **(config)** trust only the file a config write changed by @jdx in [#16823](https://github.com/jdx/mise/pull/16823)
+- **(config)** do not record trust for help, dry runs or unknown task names by @jdx in [#16825](https://github.com/jdx/mise/pull/16825)
+- **(http)** keep a mirror's headers off a registry tool's upstream URLs by @jdx in [#16829](https://github.com/jdx/mise/pull/16829)
+- **(task)** fetch an untrusted project's remote task file without the netrc login by @jdx in [#16820](https://github.com/jdx/mise/pull/16820)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (4)
+
+- [`GoogleCloudPlatform/khi`](https://github.com/GoogleCloudPlatform/khi)
+- [`Mattbusel/throng`](https://github.com/Mattbusel/throng)
+- [`nao1215/gomagi`](https://github.com/nao1215/gomagi)
+- [`nocompiler-dev/h5i`](https://github.com/nocompiler-dev/h5i)
+
+#### Updated Packages (1)
+
+- [`suzuki-shunsuke/ghcp`](https://github.com/suzuki-shunsuke/ghcp)
+
+## [2026.12.8](https://github.com/jdx/mise/releases/tag/v2026.12.8) - 2026-12-14
+
+### 🚀 Features
+
+- **(aqua)** add platform URL fallback, and Windows aws-cli and kiro-cli by @jdx in [#16690](https://github.com/jdx/mise/pull/16690)
+- **(bootstrap)** add start_on_mount to launchd agents and daemons by @jdx in [#16746](https://github.com/jdx/mise/pull/16746)
+- **(bootstrap)** render templates in raw macos defaults values by @jdx in [#16749](https://github.com/jdx/mise/pull/16749)
+- **(bootstrap)** prune undeclared pacman and AUR packages by @jdx in [#16755](https://github.com/jdx/mise/pull/16755)
+- **(bootstrap)** prune undeclared apt and dnf packages by @jdx in [#16786](https://github.com/jdx/mise/pull/16786)
+- **(completions)** complete configured packages for bootstrap packages upgrade and apply by @jdx in [#16797](https://github.com/jdx/mise/pull/16797)
+- **(config)** merge aqua.registries and url_replacements across config files by @jdx in [#16760](https://github.com/jdx/mise/pull/16760)
+- **(daemons)** share one daemon across a repository's worktrees with main_checkout by @jdx in [#16757](https://github.com/jdx/mise/pull/16757)
+- **(deps)** add status.deps_stale_reminder to repeat the stale warning by @jdx in [#16689](https://github.com/jdx/mise/pull/16689)
+- **(dotfiles)** add merge = "union" so appends to tracked files do not conflict by @jdx in [#16781](https://github.com/jdx/mise/pull/16781)
+- **(lock)** add a setting to leave idiomatic version file tools out of mise.lock by @jdx in [#16747](https://github.com/jdx/mise/pull/16747)
+- **(shim)** let a command wrapper name its own command to add env or args by @jdx in [#16750](https://github.com/jdx/mise/pull/16750)
+- **(skills)** choose which directories each declared skill is linked into by @jdx in [#16703](https://github.com/jdx/mise/pull/16703)
+- **(skills)** add a per-tool skills option to leave a tool's skills unsynced by @jdx in [#16701](https://github.com/jdx/mise/pull/16701)
+- **(skills)** add every skill of a repository with `mise skills add --all` by @jdx in [#16700](https://github.com/jdx/mise/pull/16700)
+- **(skills)** declare every skill of a directory with one `[skills]` entry by @jdx in [#16706](https://github.com/jdx/mise/pull/16706)
+- **(skills)** accept git:: sources in [skills] and mise skills add by @jdx in [#16775](https://github.com/jdx/mise/pull/16775)
+- **(task)** apply mise run --global and --no-global to named tasks and completion by @jdx in [#16765](https://github.com/jdx/mise/pull/16765)
+- **(task)** track upstream workspace code with ^glob in sources by @jdx in [#16774](https://github.com/jdx/mise/pull/16774)
+- **(task)** select tasks whose depends or sources reach an --affected change by @jdx in [#16773](https://github.com/jdx/mise/pull/16773)
+- **(task)** add experimental `mise tasks plan` to show what a run would do by @jdx in [#16785](https://github.com/jdx/mise/pull/16785)
+
+### 🐛 Bug Fixes
+
+- **(aqua)** put only the git-lfs binary on PATH, without breaking existing installs by @jdx in [#16683](https://github.com/jdx/mise/pull/16683)
+- **(aqua)** put godot on PATH when installing from mise.lock by @jdx in [#16793](https://github.com/jdx/mise/pull/16793)
+- **(aqua)** install the registry's asset when the host glibc is too old for the gnu build by @jdx in [#16763](https://github.com/jdx/mise/pull/16763)
+- **(backend)** let pypi tools install with pipx under a group-writable umask by @jdx in [#16769](https://github.com/jdx/mise/pull/16769)
+- **(backend)** stop suggesting a rename_exe that collides, and drop krew's extra shim by @jdx in [#16758](https://github.com/jdx/mise/pull/16758)
+- **(bootstrap)** keep going when a sandboxed app's defaults can't be written by @jdx in [#16748](https://github.com/jdx/mise/pull/16748)
+- **(bootstrap)** avoid a systemd ordering cycle in the nftables firewall unit by @jdx in [#16771](https://github.com/jdx/mise/pull/16771)
+- **(bootstrap)** keep packages other projects declare during brew and plugin prune by @jdx in [#16782](https://github.com/jdx/mise/pull/16782)
+- **(bootstrap)** don't fail a dry run on templates whose secrets are unavailable by @jdx in [#16805](https://github.com/jdx/mise/pull/16805)
+- **(cache)** keep automatic pruning out of explicit cache commands by @jdx in [#16691](https://github.com/jdx/mise/pull/16691)
+- **(config)** don't stall on unresponsive mounts in ignored_config_paths by @jdx in [#16702](https://github.com/jdx/mise/pull/16702)
+- **(config)** apply a project's stricter minimum_release_age in safe mode by @jdx in [#16783](https://github.com/jdx/mise/pull/16783)
+- **(daemons)** stop listing removed daemons that pitchfork no longer knows by @jdx in [#16801](https://github.com/jdx/mise/pull/16801)
+- **(dotfiles)** let dot add save edits of copied files that are also tracked by @jdx in [#16698](https://github.com/jdx/mise/pull/16698)
+- **(dotfiles)** say which saved version cannot be decrypted by @jdx in [#16752](https://github.com/jdx/mise/pull/16752)
+- **(install)** preserve tool options with environment version overrides by @jdx in [#16658](https://github.com/jdx/mise/pull/16658)
+- **(install)** keep project lockfile platforms when lockfile_platforms is set globally by @jdx in [#16744](https://github.com/jdx/mise/pull/16744)
+- **(install)** list installed tools next to the installed count in the summary by @jdx in [#16766](https://github.com/jdx/mise/pull/16766)
+- **(lock)** don't mark GitHub checksums as mise-versions on relock by @jdx in [#16777](https://github.com/jdx/mise/pull/16777)
+- **(python)** install the build a checksum-only lock entry pins by @jdx in [#16759](https://github.com/jdx/mise/pull/16759)
+- **(registry)** resolve flutter@stable to the newest stable release by @jdx in [#16796](https://github.com/jdx/mise/pull/16796)
+- **(release)** don't publish test-signed Windows binaries by @jdx in [#16792](https://github.com/jdx/mise/pull/16792)
+- **(rust)** stop rustup-init reporting mise's own shims as an existing Rust install by @jdx in [#16778](https://github.com/jdx/mise/pull/16778)
+- **(rust)** keep the external rustup when mise env exports the default homes by @jdx in [#16780](https://github.com/jdx/mise/pull/16780)
+- **(shim)** stop runaway processes when MISE_DATA_DIR is overridden by @jdx in [#16695](https://github.com/jdx/mise/pull/16695)
+- **(skills)** pass the host API URL when `skills add --all` lists directories by @jdx in [#16742](https://github.com/jdx/mise/pull/16742)
+- **(skills)** keep the record of skill links a sync does not recognise by @jdx in [#16770](https://github.com/jdx/mise/pull/16770)
+- **(system-packages)** let tap formulae ask questions during source builds by @jdx in [#16788](https://github.com/jdx/mise/pull/16788)
+- **(system-packages)** evaluate tap formulae that read MacOS.version by @jdx in [#16776](https://github.com/jdx/mise/pull/16776)
+- **(upgrade)** rebuild locked pypi tools from mise.lock after a Python upgrade by @jdx in [#16772](https://github.com/jdx/mise/pull/16772)
+- **(upgrade)** leave bump = false tools out of the newer-versions note by @jdx in [#16762](https://github.com/jdx/mise/pull/16762)
+
+### 📚 Documentation
+
+- **(contributing)** raise the registry popularity bar to 5,000 GitHub stars by @jdx in [#16784](https://github.com/jdx/mise/pull/16784)
+- **(lock)** say merge mode records a checksum when a signature or attestation was verified by @jdx in [#16741](https://github.com/jdx/mise/pull/16741)
+- **(shim)** follow MISE_DATA_DIR when adding shims to Path on Windows by @jdx in [#16794](https://github.com/jdx/mise/pull/16794)
+- **(task)** explain why parallel run groups print unlabelled output by @jdx in [#16803](https://github.com/jdx/mise/pull/16803)
+- document sandbox provisioning for coding agents by @jdx in [#16656](https://github.com/jdx/mise/pull/16656)
+
+### 🧪 Testing
+
+- **(skills)** expect MISE_<TOOL>_VERSION to keep skills = false by @jdx in [#16756](https://github.com/jdx/mise/pull/16756)
+
+### 📦️ Dependency Updates
+
+- update Packslip to its Jiff 1 release by @jdx in [#16682](https://github.com/jdx/mise/pull/16682)
+- update rust crates by @renovate[bot] in [#16627](https://github.com/jdx/mise/pull/16627)
+- update mise tools to latest by @renovate[bot] in [#16640](https://github.com/jdx/mise/pull/16640)
+- update rust crate xx to v2.7.1 by @renovate[bot] in [#16802](https://github.com/jdx/mise/pull/16802)
+- lock file maintenance by @renovate[bot] in [#16629](https://github.com/jdx/mise/pull/16629)
+
+### 📦 Registry
+
+- add wails3, c3c and skopeo by @jdx in [#16692](https://github.com/jdx/mise/pull/16692)
+- stop installing blaze's library tarball on x86_64 Linux by @jdx in [#16734](https://github.com/jdx/mise/pull/16734)
+- prefer Packslip for ghorg by @jdx in [#16722](https://github.com/jdx/mise/pull/16722)
+- add packslip backend for recyclarr by @jdx in [#16740](https://github.com/jdx/mise/pull/16740)
+- add nsh by @jdx in [#16751](https://github.com/jdx/mise/pull/16751)
+- put standalone rust-analyzer ahead of rustup's proxy by @jdx in [#16779](https://github.com/jdx/mise/pull/16779)
+- support mole on Linux and Windows by @jdx in [#16767](https://github.com/jdx/mise/pull/16767)
+
+### Ci
+
+- detect registry changes reliably on large diffs by @jdx in [#16710](https://github.com/jdx/mise/pull/16710)
+- update Homebrew before installing macOS test tools by @jdx in [#16790](https://github.com/jdx/mise/pull/16790)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (4)
+
+- [`Flurit/applygate`](https://github.com/Flurit/applygate)
+- [`github/gh-aw`](https://github.com/github/gh-aw)
+- [`neves/boci`](https://github.com/neves/boci)
+- [`suzuki-shunsuke/tfpal`](https://github.com/suzuki-shunsuke/tfpal)
+
+#### Updated Packages (2)
+
+- [`apple/pkl`](https://github.com/apple/pkl)
+- [`sattyamjjain/agent-audit-kit`](https://github.com/sattyamjjain/agent-audit-kit)
+
+## [2026.12.7](https://github.com/jdx/mise/releases/tag/v2026.12.7) - 2026-12-12
+
+### 🚀 Features
+
+- **(skills)** support GitHub Enterprise hosts in [skills] and mise skills add by @jdx in [#16709](https://github.com/jdx/mise/pull/16709)
+
+### 🐛 Bug Fixes
+
+- **(core)** apply minimum_release_age to when Node.js releases were published by @jdx in [#16707](https://github.com/jdx/mise/pull/16707)
+- **(dotfiles)** keep symlink-each links when dot apply runs from a different directory by @jdx in [#16618](https://github.com/jdx/mise/pull/16618)
+- **(dotnet)** preserve working shared SDKs during macOS upgrades by @jdx in [#16681](https://github.com/jdx/mise/pull/16681)
+- **(exec)** explain why a line break can't be passed to a .cmd/.bat tool by @jdx in [#16693](https://github.com/jdx/mise/pull/16693)
+- **(exec)** start the tool when its full path makes a Windows command line too long by @jdx in [#16704](https://github.com/jdx/mise/pull/16704)
+- **(generate)** wait for mise install before devcontainer clients connect by @jdx in [#16657](https://github.com/jdx/mise/pull/16657)
+- **(lock)** honor quiet for human status output by @jdx in [#16659](https://github.com/jdx/mise/pull/16659)
+- **(task)** preserve task reports when running at a revision by @jdx in [#16660](https://github.com/jdx/mise/pull/16660)
+- **(upgrade)** run the most recently published release with version_order = "published_at" by @jdx in [#16705](https://github.com/jdx/mise/pull/16705)
+- **(vfox)** use the detected backend on the first install by @jdx in [#16680](https://github.com/jdx/mise/pull/16680)
+
+### 📚 Documentation
+
+- **(dot)** clarify unattended sync with tagged age recipients by @jdx in [#16678](https://github.com/jdx/mise/pull/16678)
+
+### 🧪 Testing
+
+- **(ci)** stabilize watcher fixtures and pipefail checks by @jdx in [#16679](https://github.com/jdx/mise/pull/16679)
+
+### 📦️ Dependency Updates
+
+- update rust crate nodejs-semver to v8 by @renovate[bot] in [#16628](https://github.com/jdx/mise/pull/16628)
+- update p521 to 0.14.1 for RUSTSEC-2026-0662 by @jdx in [#16677](https://github.com/jdx/mise/pull/16677)
+
+### 📦 Registry
+
+- add gh-stack and gh-actions-lock by @jdx in [#16616](https://github.com/jdx/mise/pull/16616)
+- add trzsz alias for trzsz-go by @jdx in [#16699](https://github.com/jdx/mise/pull/16699)
+- add droast by @jdx in [#16688](https://github.com/jdx/mise/pull/16688)
+- add fish by @jdx in [#16685](https://github.com/jdx/mise/pull/16685)
+- add trzsz as an alias for trzsz-go by @jdx in [#16686](https://github.com/jdx/mise/pull/16686)
+- add runs-on by @jdx in [#16687](https://github.com/jdx/mise/pull/16687)
+
+### Chore
+
+- **(ci)** update mbx action to v1.10.0 with the empty-volume fallback off by @jdx in [#16697](https://github.com/jdx/mise/pull/16697)
+
+### 📦 Aqua Registry Updates
+
+#### New Packages (5)
+
+- [`conn3xorg/conn3x`](https://github.com/conn3xorg/conn3x)
+- [`easyp-tech/easyp`](https://github.com/easyp-tech/easyp)
+- [`netbirdio/netbird`](https://github.com/netbirdio/netbird)
+- [`nitaking/azlogtail`](https://github.com/nitaking/azlogtail)
+- [`sattyamjjain/agent-audit-kit`](https://github.com/sattyamjjain/agent-audit-kit)
+
+#### Updated Packages (5)
+
+- [`EuroZig/git-native-issuez`](https://github.com/EuroZig/git-native-issuez)
+- [`concourse/concourse/fly`](https://github.com/concourse/concourse)
+- [`distribution/distribution/registry`](https://github.com/distribution/distribution)
+- [`fluxcd/flux2`](https://github.com/fluxcd/flux2)
+- [`miniscruff/changie`](https://github.com/miniscruff/changie)
+
 ## [2026.12.6](https://github.com/jdx/mise/releases/tag/v2026.12.6) - 2026-12-09
 
 ### 🚀 Features

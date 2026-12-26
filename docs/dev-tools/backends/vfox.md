@@ -49,12 +49,16 @@ To use a particular plugin, write its `vfox:` identifier, as in
 
 ## Plugin sources {#plugins}
 
-A `vfox:` identifier names a GitHub repository (`vfox:owner/repo`) or a full Git
-URL. You can also install a plugin under a name of your own, from Git, a zip
-archive or a local directory, and then use that name in `[tools]`, or
-`name:tool` for a backend plugin that manages several tools. See
-[Plugins](/plugins.html) to install, update and remove plugins. To write one,
-see [tool plugins](/tool-plugin-development.html).
+`vfox:` 标识符可以指定 GitHub 仓库（`vfox:owner/repo`）或完整的 Git URL。也可以从 Git、zip 归档或本地目录安装插件并自行命名，然后在 `[tools]` 中使用该名称。如果后端插件管理多个工具，则使用 `name:tool`。要让团队成员和 CI 使用完全相同的插件代码，请在 `[plugins]` 中声明插件，在 `#` 后写出完整的 40 字符提交 SHA（mise 不接受缩写的 SHA）：
+
+```toml [mise.toml]
+[plugins]
+my-tool = "https://github.com/your-org/mise-my-tool#0123456789abcdef0123456789abcdef01234567"
+```
+
+如果 `my-tool` 已安装了其他修订版（例如在团队成员的机器或 CI 缓存中），`mise install` 会警告版本不匹配，并保留现有检出目录。运行 `mise plugins install --force my-tool` 可用固定的提交替换它。
+
+安装、更新和移除插件请参见[插件](/plugins.html)。编写插件请参见[工具插件](/tool-plugin-development.html)。
 
 ### From a signed packslip release {#install-from-a-signed-packslip}
 
@@ -121,5 +125,14 @@ mise installs it first and puts it on `PATH` for the plugin's install commands.
 or have it on `PATH` already. See
 [tool dependencies](/dev-tools/tool-options.html#tool-dependencies); plugin authors declare their
 own with [`PLUGIN.depends`](/tool-plugin-development.html#depends).
+
+## 故障排除 {#troubleshooting}
+
+| 现象 | 原因和解决方法 |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 列出版本或安装时 Lua 钩子失败 | 运行 `MISE_DEBUG=1 mise install <tool>` 查看 Lua 堆栈跟踪和命令输出。确认插件执行的所有外部命令均已安装或列在 [`depends`](#install-dependencies) 中。 |
+| 获取插件时遇到 `403` 或速率限制错误 | 配置 [GitHub 令牌](/dev-tools/github-tokens.html)，避免插件的 API 调用和 GitHub 克隆触发匿名请求的速率限制，然后通过 `mise token github` 验证。 |
+| 注册表简写使用了插件而非 aqua | 已安装的同名插件优先于注册表条目（参见 [mise 如何选择后端](/dev-tools/backends/#how-backend-selection-works)）。运行 `mise tool <name> --backend` 检查，卸载插件，或显式指定后端前缀。 |
+| 版本列表或插件缓存数据过期 | 运行 `mise cache clear` 清除缓存的远程版本列表和插件的 `RUNTIME.cacheDirPath` 目录，然后重试。 |
 
 Implementation: [`src/backend/vfox.rs`](https://github.com/jdx/mise/blob/main/src/backend/vfox.rs).

@@ -34,6 +34,11 @@ pub trait ConfigFileView: Debug + Send + Sync {
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig>;
     fn dotfile_groups_config(&self) -> Option<DotfileGroupsTomlConfig>;
     fn history_config(&self) -> Option<HistoryTomlConfig>;
+    /// The template context of the config this file was read from, when that is not the loaded
+    /// config, such as one a bootstrap dry run simulates.
+    fn template_context(&self) -> Option<&tera::Context> {
+        None
+    }
 }
 
 /// The config files of one configuration root, highest precedence first.
@@ -65,6 +70,8 @@ pub trait BootstrapConfig {
     fn redact(&self, input: &str) -> String;
     /// The config files tracked by `mise dot`, loaded on demand.
     async fn get_tracked_config_files(&self) -> Result<ConfigMap>;
+    /// The tracked config files, and the paths of those that exist but could not be read.
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(ConfigMap, Vec<PathBuf>)>;
     /// This configuration without the files declared only for `environments`.
     fn without_environments(&self, environments: &[String]) -> Arc<dyn BootstrapConfig>;
 }
@@ -109,6 +116,9 @@ impl<T: BootstrapConfig + ?Sized> BootstrapConfig for Arc<T> {
     async fn get_tracked_config_files(&self) -> Result<ConfigMap> {
         (**self).get_tracked_config_files().await
     }
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(ConfigMap, Vec<PathBuf>)> {
+        (**self).get_tracked_config_files_and_unread().await
+    }
     fn without_environments(&self, environments: &[String]) -> Arc<dyn BootstrapConfig> {
         (**self).without_environments(environments)
     }
@@ -140,6 +150,9 @@ pub struct Host {
     pub describe_command_setting: fn(&Path) -> Result<Option<String>>,
     /// Auto platform environments followed by the explicit `MISE_ENV` entries.
     pub mise_env_with_auto: fn() -> &'static [String],
+    /// The variables that give a command mise starts the active environments,
+    /// so that a `mise` among its descendants sees `-E` as well.
+    pub mise_env_for_child: fn() -> Vec<(&'static str, String)>,
     /// Verify a minisign signature made with mise's release key.
     pub verify_release_signature: fn(&[u8], &str) -> Result<()>,
     /// Parse a config file from disk.
@@ -231,6 +244,10 @@ pub fn describe_command_setting(path: &Path) -> Result<Option<String>> {
 
 pub fn mise_env_with_auto() -> &'static [String] {
     (host().mise_env_with_auto)()
+}
+
+pub fn mise_env_for_child() -> Vec<(&'static str, String)> {
+    (host().mise_env_for_child)()
 }
 
 pub fn verify_release_signature(data: &[u8], signature: &str) -> Result<()> {

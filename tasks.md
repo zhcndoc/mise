@@ -19,6 +19,12 @@
 
 清理构建产物。
 
+## `deps:check-aube`
+
+- **Usage:** `deps:check-aube`
+
+Check that the aube tool in mise.lock is the release whose crates mise embeds
+
 ## `docs`
 
 - 依赖：docs:setup
@@ -186,11 +192,11 @@ Run Clippy with the flags CI uses
 
 ## `render:llms`
 
-- 依赖：render:usage、render:help
+- Depends: render:usage, render:help, render:schema
 
 - **用法：** `render:llms`
 
-生成 docs/public/llms.txt（面向 AI 代理的文档索引）。
+Generate docs/public/llms.txt and the mise.toml reference as Markdown (docs for AI agents)
 
 ## `render:mangen`
 
@@ -281,6 +287,12 @@ Check that each workspace crate compiles on its own
 - **用法：** `test:perf`
 
 运行性能测试。
+
+## `test:registry-add-bins`
+
+- **Usage:** `test:registry-add-bins`
+
+Test how the published registry archive gets top-level bins
 
 ## `test:shuffle`
 

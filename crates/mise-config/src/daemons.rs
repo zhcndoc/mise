@@ -46,6 +46,9 @@ pub struct DaemonSettings {
     #[serde(default)]
     #[schemars(extend("default" = true))]
     pub namespace_per_worktree: Option<bool>,
+    /// Project component of this project's proxy hostnames, shared with other projects that set the same label, so their daemons are served as one project. Daemon IDs still use the namespace. Needs pitchfork 2.41.0 or later.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 impl DaemonSettings {
@@ -59,6 +62,9 @@ impl DaemonSettings {
         }
         if other.namespace_per_worktree.is_some() {
             self.namespace_per_worktree = other.namespace_per_worktree;
+        }
+        if other.label.is_some() {
+            self.label = other.label;
         }
     }
 
@@ -125,13 +131,17 @@ pub struct DaemonPortAuto {
     pub stride: Option<u16>,
 }
 
-/// Hostname label the reverse proxy routes to this daemon, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is <proxy>.<worktree>.<project>.<tld> in a linked git worktree and <proxy>.<project>.<tld> in the primary checkout.
+/// Hostname label the reverse proxy routes to this daemon, "@" to serve it at its checkout's own address, false to opt out, or true to use the daemon's name. Only a daemon with a port is routed. The hostname is `<proxy>.<worktree>.<project>.<tld>` in a linked git worktree and `<proxy>.<project>.<tld>` in the primary checkout, or `<proxy>.<primary_label>.<project>.<tld>` there when pitchfork's `primary_label` is set. A worktree of a bare repository has no `<worktree>` part. "@" leaves out `<proxy>`, and needs pitchfork 2.39.0 or later.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(transform = crate::schema::one_of)]
 pub enum DaemonProxy {
     Label(
-        #[schemars(length(max = 63), regex(pattern = r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"))] String,
+        #[schemars(
+            length(max = 63),
+            regex(pattern = r"^(@|[a-z0-9]([a-z0-9-]*[a-z0-9])?)$")
+        )]
+        String,
     ),
     /// false opts out of the reverse proxy; true uses the daemon's name, which re-enables routing for a preset that opts out.
     Enabled(bool),
@@ -194,6 +204,95 @@ pub enum DaemonDecl {
     Container(Box<DaemonContainerDecl>),
     Project(DaemonProjectDecl),
     Provider(DaemonProviderRefDecl),
+    Extends(Box<DaemonExtendsDecl>),
+}
+
+/// A daemon that inherits the keys of a `[daemon_templates]` entry.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(extend(
+    "additionalProperties" = true,
+    "not" = {"anyOf": [
+        {"required": ["project"]},
+        {"required": ["provider"]},
+        {"required": ["resource"]}
+    ]}
+))]
+pub struct DaemonExtendsDecl {
+    /// Name of the `[daemon_templates]` entry to inherit. Keys set here replace the template's; `env`, `ports` and `options` are merged by key.
+    pub extends: String,
+    // Keys that replace the template's. Which kind of daemon results is only
+    // known after merging, so each takes its widest shape and none is required.
+    /// Shell command for the daemon's long-running process.
+    pub run: Option<String>,
+    /// mise task run as this daemon's long-running process
+    pub task: Option<String>,
+    /// arguments passed to the task after `--`
+    pub args: Option<Vec<String>>,
+    /// Service preset that supplies the daemon's command, port and data directory.
+    #[serde(default)]
+    #[schemars(schema_with = "preset_names")]
+    pub preset: Option<String>,
+    /// Version request for the preset's tool.
+    pub version: Option<String>,
+    /// Tool to install the server from, in place of the preset's default.
+    pub tool: Option<String>,
+    /// Preset options, such as `database`.
+    #[serde(default)]
+    #[schemars(schema_with = "any_table")]
+    pub options: Option<toml::Table>,
+    /// Named ports, merged with the template's by name.
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "not": {"enum": ["port", "container", "runtime"]}
+    }))]
+    pub ports: Option<std::collections::BTreeMap<String, DaemonExtendsNamedPort>>,
+    /// Container image the daemon runs with Docker, Podman or wslc.
+    #[schemars(length(min = 1))]
+    pub image: Option<String>,
+    /// Docker, Podman or wslc (Windows only), or `auto`.
+    pub runtime: Option<DaemonContainerRuntime>,
+    pub command: Option<DaemonContainerCommand>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_init")]
+    pub init: Option<DaemonInit>,
+    /// false runs the daemon's setup steps and probes without the project's tool environment.
+    pub mise: Option<bool>,
+    pub port: Option<DaemonCommandPort>,
+    /// Port the container listens on for `port`.
+    #[schemars(range(min = 1, max = 65535))]
+    pub container_port: Option<u16>,
+    /// Volumes as `source:target[:options]`.
+    pub volumes: Option<Vec<String>>,
+    /// Path inside the container where a host data directory is mounted.
+    #[schemars(regex(pattern = r"^/"))]
+    pub data_mount: Option<String>,
+    /// Data directory, relative to the declaring project root or absolute.
+    #[schemars(length(min = 1))]
+    pub data_dir: Option<String>,
+    /// Extra arguments for `<runtime> run`.
+    pub runtime_args: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy")]
+    pub proxy: Option<DaemonProxy>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy_tls")]
+    pub proxy_tls: Option<DaemonProxyTls>,
+    #[serde(default)]
+    #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
+    pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`.
+    pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon declared in the repository's main checkout.
+    pub main_checkout: Option<bool>,
+}
+
+// A named port of whichever kind of daemon the template makes.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum DaemonExtendsNamedPort {
+    Fixed(#[schemars(range(min = 1, max = 65535))] u16),
+    Table(#[schemars(schema_with = "any_table")] toml::Table),
 }
 
 // Extra keys are forwarded to pitchfork, so the table is open.
@@ -201,6 +300,7 @@ pub enum DaemonDecl {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["preset"]},
         {"required": ["project"]},
         {"required": ["task"]},
@@ -219,7 +319,7 @@ pub struct DaemonCommandDecl {
     /// false runs the process and its setup without the project's tool environment.
     pub mise: Option<bool>,
     pub port: Option<DaemonCommandPort>,
-    /// More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.
+    /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "not": {"enum": ["port", "container", "runtime"]}
@@ -234,14 +334,17 @@ pub struct DaemonCommandDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
-    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["run"]},
         {"required": ["preset"]},
         {"required": ["project"]},
@@ -261,7 +364,7 @@ pub struct DaemonTaskDecl {
     /// false runs the daemon's setup steps and probes without the project's tool environment; the task itself always runs through `mise run`.
     pub mise: Option<bool>,
     pub port: Option<DaemonCommandPort>,
-    /// More named ports, each exported as <NAME>_<PORT>_PORT and moved by the same worktree slot as `port`.
+    /// More named ports, each exported as `<NAME>_<PORT>_PORT` and moved by the same worktree slot as `port`.
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
         "not": {"enum": ["port", "container", "runtime"]}
@@ -276,14 +379,17 @@ pub struct DaemonTaskDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
-    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["project"]},
         {"required": ["task"]},
         {"required": ["args"]},
@@ -326,6 +432,8 @@ pub struct DaemonPresetDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 /// The container runtime that runs a daemon's image.
@@ -383,6 +491,7 @@ pub struct DaemonContainerPortTable {
 #[schemars(extend(
     "additionalProperties" = true,
     "not" = {"anyOf": [
+        {"required": ["extends"]},
         {"required": ["run"]},
         {"required": ["preset"]},
         {"required": ["project"]},
@@ -405,7 +514,11 @@ pub struct DaemonContainerDecl {
     /// Port the container listens on for `port`. Defaults to the port's `base`, or to the port itself when it is fixed.
     #[schemars(range(min = 1, max = 65535))]
     pub container_port: Option<u16>,
-    /// More published ports by name, each exported as <NAME>_<PORT>_PORT.
+    /// More published ports by name, each exported as `<NAME>_<PORT>_PORT`.
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "not": {"enum": ["port", "container", "runtime", "image"]}
+    }))]
     pub ports: Option<std::collections::BTreeMap<String, DaemonContainerPort>>,
     /// Volumes as `source:target[:options]`. A source starting with `.`, `/` or `~` is a path, relative to the project root, and is created when missing; anything else is a named volume.
     pub volumes: Option<Vec<String>>,
@@ -431,8 +544,10 @@ pub struct DaemonContainerDecl {
     #[serde(default)]
     #[schemars(schema_with = "refs::daemon_proxy_idle_timeout")]
     pub proxy_idle_timeout: Option<DaemonProxyIdleTimeout>,
-    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as <NAME>_URL and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
+    /// URL the daemon answers on, a template that sees `port`, `ports` and `name`, such as `redis://127.0.0.1:{{ port }}/0`. Used when the proxy does not serve the daemon, for example with `proxy = false`: mise exports it as `<NAME>_URL` and pitchfork gives it as `{{ daemons.<name>.url }}`. Needs pitchfork 2.36.0 or later.
     pub url: Option<String>,
+    /// In a linked Git worktree, use the daemon this project declares in the repository's main checkout instead of running one per worktree: the same process, port and data. A worktree of a bare repository has no main checkout and runs its own.
+    pub main_checkout: Option<bool>,
 }
 
 /// Port for this named port of the preset: a fixed port, or an allocation that gives each linked git worktree its own.
@@ -503,6 +618,57 @@ pub struct DaemonProviderRefDecl {
     pub resource: Option<String>,
 }
 
+// A provider reads the shapes a daemon's `port` has, and means something else by them: it is one
+// server for every checkout, so its slot comes from its own state directory, never a checkout.
+/// The server's port, the same in every checkout: a fixed port, or "auto" (the default) for the preset's default port moved by a slot derived from the provider's state directory, `$MISE_STATE_DIR/daemon-providers/<name>`, so it is never the preset's default port itself.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum DaemonProviderPort {
+    Fixed(#[schemars(range(min = 1, max = 65535))] u16),
+    /// Move the preset's default port by the provider's slot.
+    Auto(#[schemars(extend("const" = "auto"))] String),
+    Slot(DaemonProviderPortAuto),
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonProviderPortAuto {
+    /// Derive the port from the provider's slot.
+    #[schemars(schema_with = "always_true")]
+    pub auto: bool,
+    /// Port the slot is counted from. Defaults to the preset's port. The server never gets this port itself: its slot is at least 1.
+    #[schemars(range(min = 1, max = 65535))]
+    pub base: Option<u16>,
+    /// Distance between consecutive slots. Defaults to 1.
+    #[schemars(range(min = 1, max = 65535))]
+    pub stride: Option<u16>,
+}
+
+/// Port for this named port of the preset, the same in every checkout: a fixed port, or a base port moved by the provider's slot.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum DaemonProviderNamedPort {
+    Fixed(#[schemars(range(min = 1, max = 65535))] u16),
+    /// Move a base port by the provider's slot: the one its `port = "auto"` uses, or with a fixed `port` the slot of its state directory, which is 0 unless that directory is in a linked Git worktree.
+    Slot(DaemonProviderNamedPortAuto),
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonProviderNamedPortAuto {
+    /// Derive this named port from the provider's slot.
+    #[schemars(schema_with = "always_true")]
+    pub auto: bool,
+    /// Port the slot is counted from. Defaults to the preset's default for this port; independent of the provider's own `port`.
+    #[schemars(range(min = 1, max = 65535))]
+    pub base: Option<u16>,
+    /// Distance between consecutive slots. Defaults to 1.
+    #[schemars(range(min = 1, max = 65535))]
+    pub stride: Option<u16>,
+}
+
 // One `[daemon_providers]` entry: a shared server owned by the user.
 /// A PostgreSQL, CockroachDB or NATS server that every checkout shares, with a separate database or NATS account for each.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -513,16 +679,14 @@ pub struct DaemonProviderDecl {
     pub preset: String,
     /// Version request for the preset's tool.
     pub version: String,
-    #[serde(default)]
-    #[schemars(schema_with = "refs::daemon_port")]
-    pub port: Option<DaemonPort>,
+    pub port: Option<DaemonProviderPort>,
     /// Overrides for the preset's additional named ports.
-    pub ports: Option<std::collections::BTreeMap<String, DaemonPortNumber>>,
+    pub ports: Option<std::collections::BTreeMap<String, DaemonProviderNamedPort>>,
     /// Preset options, such as `database`.
     #[serde(default)]
     #[schemars(schema_with = "any_table")]
     pub options: Option<toml::Table>,
-    /// Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to $MISE_STATE_DIR/daemon-providers/<name>/data.
+    /// Persistent server data directory; a relative path resolves inside the provider's state directory. Defaults to `$MISE_STATE_DIR/daemon-providers/<name>/data`.
     #[schemars(length(min = 1))]
     pub data_dir: Option<String>,
     /// Tool to install the server from, in place of the preset's default.

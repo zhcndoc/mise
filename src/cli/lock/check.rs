@@ -10,7 +10,8 @@ use mise_util::redactions::{redact_json, redact_output};
 
 use super::{Lock, LockInputs, LockSetup};
 use crate::backend::platform_target::PlatformTarget;
-use crate::config::{Settings, SettingsExt};
+use crate::config::config_file::ConfigFile;
+use crate::config::{Config, ConfigMap, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::lockfile::{self, PlatformInfo};
 use crate::platform::Platform;
@@ -43,6 +44,16 @@ fn provenance(entry: Option<&PlatformInfo>) -> String {
         }) => "checksum only".to_string(),
         _ => "none".to_string(),
     }
+}
+
+/// `request` with the backend of its lockfile entry, which `mise lock` keeps for it even
+/// where the project's own config chooses another.
+fn with_locked_backend(config: &Config, request: ToolRequest) -> Result<ToolRequest> {
+    let locked = (request.lockfile_resolve(config)?).and_then(|entry| entry.backend);
+    Ok(match locked {
+        Some(locked) => request.with_recorded_backend(&locked),
+        None => request,
+    })
 }
 
 /// What checking one lockfile found.
@@ -174,6 +185,14 @@ impl Lock {
         let missing: Vec<String> = self
             .tool
             .iter()
+            .filter(|arg| {
+                !names_pinned_tool(
+                    &arg.ba,
+                    setup.config,
+                    setup.effective_config_files,
+                    inputs.lockfile_targets.keys().map(PathBuf::as_path),
+                )
+            })
             .filter(|arg| !configured.iter().any(|ba| tool_arg_names(&arg.ba, ba)))
             .map(|arg| arg.ba.to_string())
             .collect();
@@ -275,6 +294,11 @@ impl Lock {
                 requests.push(request);
             }
         };
+        // A pipx tool can select a Python, so it matters whose backend a tool gets.
+        let as_locked = |request: ToolRequest| match setup.projects {
+            Some(_) => with_locked_backend(config, request),
+            None => Ok(request),
+        };
         for (path, cf) in setup.effective_config_files.iter() {
             let source = cf.source();
             let idiomatic_here = source.is_idiomatic_version_file()
@@ -286,18 +310,22 @@ impl Lock {
             if !(config_paths.contains(path) || idiomatic_here) {
                 continue;
             }
-            for (ba, tool_requests, _) in cf.to_tool_request_set()?.iter() {
-                for request in tool_requests {
-                    select_python(ba, request)?;
-                }
-                if named(ba) {
-                    tool_requests.iter().cloned().for_each(&mut push);
+            let declared = match setup.projects {
+                Some(projects) => projects.tool_requests_of(cf.as_ref())?,
+                None => cf.to_tool_request_set()?,
+            };
+            for request in declared.tools.into_values().flatten() {
+                let ba = request.ba().clone();
+                let request = as_locked(request)?;
+                select_python(&ba, &request)?;
+                if named(&ba) {
+                    push(request);
                 }
             }
         }
         for task in setup.tasks.values() {
             let Some(config_path) =
-                self.task_config_path(task, config, config_paths, setup.effective_config_files)
+                task.tool_lock_config_path(config, setup.effective_config_files, config_paths)
             else {
                 continue;
             };
@@ -315,12 +343,12 @@ impl Lock {
                 let Some(request) = tool.tvr.as_ref() else {
                     continue;
                 };
-                let request = ToolRequest::new_with_options(
+                let request = as_locked(ToolRequest::new_with_options(
                     tool.ba.clone(),
                     &request.version(),
                     request.options(),
                     ToolSource::MiseToml(config_path.clone()),
-                )?;
+                )?)?;
                 select_python(&tool.ba, &request)?;
                 if named(&tool.ba) {
                     push(request);
@@ -329,7 +357,7 @@ impl Lock {
         }
         // Tool stubs that read their entries from this lockfile, as `mise
         // lock` locks them: no config file declares them.
-        for (path, stub) in super::live_tool_stubs(lockfile_path, config_paths)? {
+        for (path, stub) in super::live_tool_stubs(lockfile_path, config_paths, None)? {
             let skip = |err: eyre::Report| {
                 warn!(
                     "skipping tool stub {}: not a valid tool stub",
@@ -392,7 +420,7 @@ impl Lock {
                     // A locked install enforces the lockfile only for the
                     // scopes in `locked_scopes`, never for the global override
                     // config, unless `tool_config.locked` says so.
-                    && (config.invocation_locked_for(request.source(), true)
+                    && (config.invocation_locked_for_request(request, true)
                         || request.tool_config_locked(config, true))
             })
             .collect();
@@ -555,6 +583,9 @@ impl Lock {
                         backend
                             .locked_entry_error(&tv, &key, locked_platform)
                             .or_else(|| {
+                                backend.locked_url_error(&tv, &target, &key, locked_platform)
+                            })
+                            .or_else(|| {
                                 backend.locked_dependencies_error(
                                     config,
                                     &tv,
@@ -583,6 +614,41 @@ impl Lock {
 /// its full backend.
 fn tool_arg_names(arg: &crate::args::BackendArg, ba: &crate::args::BackendArg) -> bool {
     (!arg.short.contains(':') && arg.short == ba.short) || arg.full() == ba.full()
+}
+
+/// Whether `arg` names a tool that only `lockfile_idiomatic_version_files`
+/// keeps out of this run: its version file would otherwise lock it in one of
+/// `targets`, and no other config in that directory declares it instead.
+pub(super) fn names_pinned_tool<'a>(
+    arg: &crate::args::BackendArg,
+    config: &Config,
+    config_files: &ConfigMap,
+    targets: impl Iterator<Item = &'a Path> + Clone,
+) -> bool {
+    if Settings::get().lockfile_idiomatic_version_files {
+        return false;
+    }
+    let declares = |cf: &dyn ConfigFile| {
+        cf.declared_tool_names()
+            .into_iter()
+            .any(|name| tool_arg_names(arg, &crate::args::BackendArg::new(name, None)))
+    };
+    let monorepo_root = config.monorepo_lockfile_root();
+    config_files.iter().any(|(path, version_file)| {
+        version_file.source().is_idiomatic_version_file()
+            && declares(version_file.as_ref())
+            && lockfile::lockfile_path_for_version_file(config, path, monorepo_root.as_deref())
+                .is_some_and(|(own, _)| {
+                    targets
+                        .clone()
+                        .any(|target| lockfile::same_file_path(target, &own))
+                })
+            && !config_files.values().any(|other| {
+                !other.source().is_idiomatic_version_file()
+                    && other.config_root() == version_file.config_root()
+                    && declares(other.as_ref())
+            })
+    })
 }
 
 fn not_in_lockfile(request: &ToolRequest, version: &str) -> String {

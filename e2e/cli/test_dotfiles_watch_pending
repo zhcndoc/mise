@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # A populated tree moved into a missing tracked path is captured without a
 # periodic scan or a later edit inside the tree.
+# macOS appears to drop the event for the move now and then on busy hosts;
+# the watcher's check of missing paths, once a minute, captures it then.
 require_cmd git
 export MISE_EXPERIMENTAL=0
 export MISE_HISTORY_WATCH_RECONCILE=0
@@ -17,13 +19,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Waits until the shell condition $1 holds, for at most two minutes of wall
+# clock: a busy macOS host can hold back FSEvents deliveries for tens of
+# seconds, the check that finds a lost one runs once a minute, and a count of
+# sleeps would shrink with every slow `mise` call.
 wait_until() {
-  for _ in $(seq 1 100); do
+  local deadline=$((SECONDS + 120))
+  while ((SECONDS < deadline)); do
     if eval "$1" >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.2
   done
+  echo "timed out waiting for: $1" >&2
   cat watch.log >&2
   return 1
 }

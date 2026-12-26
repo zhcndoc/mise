@@ -11,6 +11,33 @@
 const toml = (strings: TemplateStringsArray) => strings[0].replace(/^\n/, "");
 
 export const examples: Record<string, string> = {
+  // ---------------------------------------------------------------- packages
+  packages: toml`
+[settings]
+experimental = true
+lockfile = true
+
+# Use a mise version that supports lockfile revision 7 on every machine.
+# Older writers can replace the lockfile and discard pins.
+# On Unix, run mise lock, then mise install --locked. For lockfiles older
+# than revision 5, use mise lock --upgrade first. With pkg-config installed,
+# check the version with mise exec -- pkg-config --modversion zlib.
+# Resolution uses Conda metadata. Installation rejects archives requiring
+# binary prefix relocation, package hooks or a Python environment.
+[packages]
+zlib = "*"
+`,
+  "packages.<key>": toml`
+[packages]
+"conda:zlib" = ">=1.2"
+`,
+  "tasks.<name>.packages": toml`
+[tasks.build]
+run = "make"
+
+[tasks.build.packages]
+zlib = "*"
+`,
   // ---------------------------------------------------------------- tools
   tools: toml`
 [tools]
@@ -61,6 +88,17 @@ postinstall = "corepack enable"
 [tools.python]
 version = "3.13"
 postinstall = { run = "python -m pip install --upgrade pip", when = "always" }
+`,
+  "tools.<tool>.preuninstall": toml`
+[tools.node]
+version = "22"
+preuninstall = 'echo "removing node $MISE_TOOL_VERSION"'
+`,
+  "tools.<tool>.postuninstall": toml`
+[tools.node]
+version = "22"
+postinstall = 'node --version > ~/.node-"$MISE_TOOL_VERSION"'
+postuninstall = 'rm -f ~/.node-"$MISE_TOOL_VERSION"'
 `,
   "tools.<tool>.install_env": toml`
 [tools.ruby]
@@ -479,6 +517,19 @@ run = "mdbook build"
 [tasks.docs.tools]
 mdbook = "latest"
 `,
+  "tasks.<name>.matrix": toml`
+# Runs \`npm test\` once with each Node version (experimental)
+[tasks.test]
+run = "npm test"
+matrix = { node = ["20", "22", "24"] }
+`,
+  "tasks.<name>.matrix.<key>": toml`
+[tasks.test]
+run = "npm test"
+
+[tasks.test.matrix]
+node = ["20", "22", "24"]
+`,
   "tasks.<name>.hide": toml`
 # Left out of \`mise tasks\`, still runnable
 [tasks.internal-setup]
@@ -541,6 +592,13 @@ run = "cargo build"
 output = "interleave"
 run = "npm run watch"
 `,
+  "tasks.<name>.mise_env": toml`
+[tasks.test]
+# Loads mise.test.toml for this task
+mise_env = "test"
+run = "rspec"
+`,
+
   "tasks.<name>.quiet": toml`
 # Do not print the \`[task] $ command\` line
 [tasks.version]
@@ -595,6 +653,28 @@ postgres = "18"
 daemons = "postgres"
 run = "npm run dev"
 `,
+  "tasks.<name>.daemons.name": toml`
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+`,
+  "tasks.<name>.daemons.stop": toml`
+[settings]
+experimental = true
+
+[daemons.api]
+run = "exec npm run dev"
+
+[tasks.e2e]
+daemons = { name = "api", stop = "after" }
+run = "playwright test"
+`,
   "tasks.<name>.secrets": toml`
 [tasks.deploy]
 secrets = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
@@ -636,6 +716,47 @@ run = "npm ci && npm run {{ vars.script }}"
 [tasks.test]
 extends = "node-ci"
 vars = { script = "test" }
+`,
+  // A template's dependencies are tasks, and a template is not a task itself, so these
+  // show a task that extends the template next to the tasks it names.
+  "task_templates.<name>.depends": toml`
+[task_templates.cargo-test]
+depends = ["build", "lint"]
+run = "cargo test"
+
+[tasks.build]
+run = "cargo build"
+
+[tasks.lint]
+run = "cargo clippy"
+
+# \`mise run test\` runs build and lint (in parallel) first
+[tasks.test]
+extends = "cargo-test"
+`,
+  "task_templates.<name>.depends_post": toml`
+[task_templates.cargo-build]
+run = "cargo build"
+depends_post = ["notify"]
+
+[tasks.notify]
+run = "echo build finished"
+
+# \`mise run build\` also runs notify afterwards
+[tasks.build]
+extends = "cargo-build"
+`,
+  "task_templates.<name>.wait_for": toml`
+[task_templates.cargo-build]
+run = "cargo build"
+wait_for = ["lint"]
+
+[tasks.lint]
+run = "cargo clippy"
+
+# lint is not required, but if it is part of the run, build waits for it
+[tasks.build]
+extends = "cargo-build"
 `,
   task_config: toml`
 [task_config]
@@ -731,7 +852,7 @@ source = "scripts/env.sh"
 file = ".env"                                    # one file
 
 # or several, with options
-# file = [".env", { path = ".env.local", required = false }]
+# file = [".env", { path = ".env.secrets", redact = true }]
 `,
   "env._.path": toml`
 [env._]
@@ -751,6 +872,7 @@ venv = { path = ".venv", create = true }
 file = { path = ".env.secrets", redact = true }
 `,
   "env._.file.required": toml`
+# Accepted, but it changes nothing: a file that does not exist is skipped either way
 [env._]
 file = { path = ".env.local", required = false }
 `,
@@ -831,6 +953,18 @@ command = "cargo"
 args = ["--locked"]
 env = { CARGO_TERM_COLOR = "always" }
 `,
+  completions: toml`
+# each key is a command, and the value prints its completion script
+[completions]
+kubectl = "kubectl completion {shell}"
+scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
+# turn off the completions a parent config or a packslip release provides
+hk = false
+`,
+  "completions.<key>": toml`
+[completions]
+kubectl = "kubectl completion {shell}"
+`,
 
   // ---------------------------------------------------------------- hooks, watch_files
   hooks: toml`
@@ -902,7 +1036,7 @@ jobs = 4
 idiomatic_version_file_enable_tools = ["node", "python"]
 `,
   include: toml`
-include = ["mise.shared.toml", "config/*.toml"]
+include = ["mise.shared.toml", "config/ci.toml"]
 `,
   min_version: toml`
 # Refuse to run on a mise older than 2024.11.0
@@ -917,7 +1051,8 @@ hard = "2024.11.0"   # mise refuses to run with an older version
 soft = "2025.1.0"    # mise warns, then carries on
 `,
   redactions: toml`
-# Hidden in output wherever they appear
+# Their values show as [redacted] in task output and in mise's own logs.
+# Raw and interactive task output is not redacted.
 redactions = ["API_TOKEN", "*_SECRET"]
 `,
   "secrets.fnox": toml`
@@ -938,6 +1073,40 @@ locked = true
 [_]
 team = "platform"
 owners = ["alice", "bob"]
+`,
+
+  // ---------------------------------------------------------------- upgrade pull requests
+  upgrade_prs: toml`
+[settings]
+experimental = true
+
+[upgrade_prs]
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+`,
+  "upgrade_prs.groups": toml`
+# The aube tool and its crates in one pull request, every other crate in another
+[upgrade_prs.groups.aube]
+tools = ["aube"]
+cargo = ["aube", "aube-*"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+`,
+  "upgrade_prs.groups.<key>": toml`
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+verify = "test"
 `,
 
   // ---------------------------------------------------------------- monorepo
@@ -970,6 +1139,12 @@ monorepo_root = true
 affected_ignore = ["README.md", "LICENSE", ".github/renovate.json"]
 `,
   "monorepo.path_aliases": toml`
+monorepo_root = true
+
+# An alias points to one of the config roots
+[monorepo]
+config_roots = ["projects/frontend", "projects/backend"]
+
 [monorepo.path_aliases]
 web = "projects/frontend"
 api = "projects/backend"
@@ -988,6 +1163,23 @@ auto = true
 
 [deps.uv]
 auto = true
+`,
+  "deps.github-actions": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.github-actions]
+run = "arbitre"
+sources = [".github/workflows/*.yml"]
+`,
+  "deps.docker": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.docker]
+run = "docker build -t local-app ."
+sources = ["Dockerfile"]
+`,
+  "deps.cargo": toml`
+[deps.cargo]
+run = "cargo fetch --locked"
+sources = ["Cargo.toml", "Cargo.lock"]
 `,
   "deps.npm": toml`
 # Run \`npm install\` automatically when package-lock.json changes
@@ -1050,6 +1242,23 @@ postgres = "18"
 run = "exec npm run dev"
 port = 3000
 `,
+  daemon_templates: toml`
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+ready_delay = 1
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+`,
+  "daemons.<name>.extends": toml`
+[daemon_templates.dev-server]
+run = "exec npm run dev"
+
+[daemons.web]
+extends = "dev-server"
+port = 3000
+`,
   "daemons.<name>.run": toml`
 [daemons.api]
 run = "exec npm run dev"
@@ -1089,6 +1298,7 @@ full = ["default", "worker"]
 [daemons_settings]
 namespace = "my-app"
 namespace_per_worktree = true
+label = "my-system"
 `,
   doctor: toml`
 [doctor.checks.openssl]
@@ -1320,6 +1530,10 @@ os = "linux"
 [bootstrap.packages.openssl]
 names = { apt = "libssl-dev" }
 `,
+  "bootstrap.packages.<key>.options": toml`
+[bootstrap.packages]
+"brew:acme/tools/widget" = { options = ["with-extras"] }
+`,
   "bootstrap.packages.<key>.names": toml`
 [bootstrap.packages.openssl]
 names = { apt = "libssl-dev", dnf = "openssl-devel" }
@@ -1343,6 +1557,24 @@ submodules = true
   "bootstrap.plugins": toml`
 [bootstrap.plugins]
 brew = "https://github.com/my-org/mise-package-plugin"
+`,
+  "bootstrap.plugins.<name>.url": toml`
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+`,
+  "bootstrap.plugins.<name>.version": toml`
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
+`,
+  "bootstrap.plugins.<name>.version_prefix": toml`
+[bootstrap.plugins.ps5-config]
+url = "git::https://github.com/my-org/mise-plugins.git//ps5-config"
+version = "0.3"
+version_prefix = "ps5-config-v"
 `,
   "bootstrap.files": toml`
 [bootstrap.files."/etc/ssh/sshd_config.d/10-hardening.conf"]
@@ -1383,6 +1615,15 @@ mode = "0750"
 owner = "deploy"
 mode = "0700"
 phase = "post-packages"
+`,
+  "bootstrap.files.<key>.on_change": toml`
+[bootstrap.files."/etc/sysctl.d/99-inotify.conf"]
+content = "fs.inotify.max_user_watches = 524288"
+on_change = "sudo sysctl --system"
+`,
+  "bootstrap.directories.<key>.on_change": toml`
+[bootstrap.directories."/etc/udev/rules.d"]
+on_change = ["sudo udevadm control --reload-rules", "sudo udevadm trigger"]
 `,
   "bootstrap.services": toml`
 [bootstrap.services.sshd]
@@ -1537,6 +1778,12 @@ GITHUB_TOKEN = "GITHUB_TOKEN"
 [bootstrap.secrets.NPM_TOKEN]
 env = "NPM_TOKEN"
 description = "Token for the private registry"
+`,
+  "bootstrap.secrets.<key>.fnox_profile": toml`
+[bootstrap.secrets.NPM_TOKEN]
+env = "NPM_TOKEN"
+fnox = "NPM_TOKEN"
+fnox_profile = "prod"
 `,
   "bootstrap.groups": toml`
 [bootstrap.groups.deploy]
@@ -1753,6 +2000,19 @@ insteadOf = "https://github.com/"
   "bootstrap.settings.git.<key>.<key>.<key>": toml`
 [bootstrap.settings.git.url."git@github.com:"]
 insteadOf = "https://github.com/"
+`,
+  "bootstrap.settings.host": toml`
+[bootstrap.settings.host]
+hostname = "{{ bootstrap.host.name }}"
+timezone = "Etc/UTC"
+`,
+  "bootstrap.settings.host.hostname": toml`
+[bootstrap.settings.host]
+hostname = "web-1"
+`,
+  "bootstrap.settings.host.timezone": toml`
+[bootstrap.settings.host]
+timezone = "America/Chicago"
 `,
   "bootstrap.settings.macos": toml`
 [bootstrap.settings.macos.dock]
@@ -2029,7 +2289,7 @@ run = [{ parallel = ["cargo fmt --check", "cargo clippy"] }, "cargo test"]
 // top-level section of that name.
 const taskSections = { tasks: "build", task_templates: "ci" } as const;
 
-// The example for `path`: its own, else, for a key below a task's `tools`, `env` or `vars`,
+// The example for `path`: its own, else, for a key below a task's `tools`, `packages`, `env` or `vars`,
 // the top-level key's example written under a task, so `tasks.<name>.tools.python` shows
 // `[tasks.build.tools]` where `tools.python` shows `[tools]`.
 export function exampleFor(path: string): string | undefined {
@@ -2043,14 +2303,18 @@ export function exampleFor(path: string): string | undefined {
     );
   }
   const task = path.match(
-    /^(tasks|task_templates)\.<name>\.((?:tools|env|vars)\..+)$/,
+    /^(tasks|task_templates)\.<name>\.((?:tools|packages|env|vars)\..+)$/,
   );
   const base = task && exampleFor(task[2]);
   if (task && base !== undefined) {
     const prefix = `${task[1]}.${taskSections[task[1] as keyof typeof taskSections]}`;
-    return base.replace(/^(\[\[?)(tools|env|vars)\b/gm, `$1${prefix}.$2`);
+    return base.replace(
+      /^(\[\[?)(tools|packages|env|vars)\b/gm,
+      `$1${prefix}.$2`,
+    );
   }
-  // a deps provider takes the keys of npm's
+  // a deps provider takes the keys of npm's; the comment on npm's names what npm runs, so
+  // the others get one that is true of every provider
   const provider = path.match(/^deps\.([a-z-]+)$/);
   if (
     provider &&
@@ -2058,10 +2322,12 @@ export function exampleFor(path: string): string | undefined {
     path !== "deps.disable" &&
     "deps.npm" in examples
   ) {
-    return examples["deps.npm"].replace(
-      /^\[deps\.npm\]/m,
-      `[deps.${provider[1]}]`,
-    );
+    return examples["deps.npm"]
+      .replace(
+        /^#.*\n/,
+        "# Run this provider before `mise exec` and `mise run` when it is stale\n",
+      )
+      .replace(/^\[deps\.npm\]/m, `[deps.${provider[1]}]`);
   }
   // a backend's platform tables take that backend's own options
   const platforms = path.match(
@@ -2073,7 +2339,8 @@ export function exampleFor(path: string): string | undefined {
     const table = (platform: string, value: string) =>
       `[tools."${name}".${platforms[2]}.${platform}]\n${option.key} = ${value}\n`;
     const linux = table("linux-x64", option.linux);
-    return `[tools."${name}"]\nversion = "1.2.3"\n\n${
+    const tool = option.tool ? `${option.tool}\n` : "";
+    return `[tools."${name}"]\nversion = "1.2.3"\n${tool}\n${
       platforms[3]
         ? linux
         : `${linux}\n${table("macos-arm64", option.macos ?? option.linux)}`
@@ -2083,10 +2350,17 @@ export function exampleFor(path: string): string | undefined {
 }
 
 // A repository and an option a platform can set, for each backend with platform tables:
-// its value on Linux, and on macOS when it differs.
+// its value on Linux, and on macOS when it differs. `tool` is a line for the tool's own
+// table: an option the backend reads there and not in a platform table.
 const platformOptions: Record<
   string,
-  { repository: string; key: string; linux: string; macos?: string }
+  {
+    repository: string;
+    key: string;
+    linux: string;
+    macos?: string;
+    tool?: string;
+  }
 > = {
   github: {
     repository: "owner/tool",
@@ -2119,5 +2393,12 @@ const platformOptions: Record<
     macos: '"s3://my-bucket/tools/tool-1.2.3-darwin-arm64.tar.gz"',
   },
   cargo: { repository: "cargo-edit", key: "bin", linux: '"cargo-add"' },
-  spm: { repository: "owner/tool", key: "filter_bins", linux: '["tool"]' },
+  // build from source on Linux, and require the release's artifact bundle on macOS
+  spm: {
+    repository: "owner/tool",
+    key: "artifactbundle",
+    linux: "false",
+    macos: "true",
+    tool: 'filter_bins = ["tool"]',
+  },
 };

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,9 +17,10 @@ use crate::install_before::{
 use crate::install_context::install_dependency_declarations;
 use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
+use crate::tool_uninstall_hooks;
 use crate::toolset::is_outdated_version;
-use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::prefixed_latest_query;
+use crate::toolset::outdated_info::{OutdatedInfo, drop_replaced_inactive};
 use crate::toolset::{
     ConfigScope, InstallOptions, NeededVersions, ResolveOptions, ToolRequest, ToolSource,
     ToolVersion, Toolset, ToolsetBuilder, get_versions_needed_by_tracked_configs_excluding_locks,
@@ -36,6 +37,8 @@ use eyre::{Context, Result, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
+
+use super::deps::upgrade as deps_upgrade;
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
 
@@ -57,7 +60,8 @@ struct ExplicitConfigBump {
 /// are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
 ///
 /// A run that names no tools also moves the skills `[skills]` declares to what
-/// their `ref` names now, unless it is `--interactive` or `--vulnerable`.
+/// their `ref` or `version` names now, unless it is `--interactive` or
+/// `--vulnerable`. With `--bump`, a `version` moves to the newest release first.
 ///
 /// The version you upgraded from is removed after the `upgrade.prune_after`
 /// setting's grace period unless a tracked config or tool stub still uses it.
@@ -74,7 +78,9 @@ struct ExplicitConfigBump {
     example(r###"mise upgrade --exclude go"###, help = r###"Upgrade everything except go"###),
     example(r###"mise upgrade --interactive"###, help = r###"Choose tools from a menu"###),
     example(r###"mise upgrade --vulnerable"###, help = r###"Upgrade only tools with a known vulnerability (see `mise audit`)"###),
-    example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###))]
+    example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###),
+    example(r###"mise upgrade --pr"###, help = r###"Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
+    example(r###"mise upgrade --bump --pr"###, help = r###"Open a GitHub pull request that upgrades every tool and relocks mise.lock"###))]
 pub(crate) struct Upgrade {
     /// Tools to upgrade, such as node@20 python@3.10
     ///
@@ -163,7 +169,7 @@ pub(crate) struct Upgrade {
     /// config, lockfiles, and `[env]` are neither read nor changed. Tools that
     /// update themselves, such as coding agents, run this instead of their own
     /// updater; see https://mise.jdx.dev/dev-tools/self-updating-tools.html
-    #[usage(long, conflicts = ["local", "no_global", "inactive"])]
+    #[usage(long, short = 'g', conflicts = ["local", "no_global", "inactive"])]
     global: bool,
 
     /// Deprecated alias for --no-global
@@ -178,6 +184,22 @@ pub(crate) struct Upgrade {
     /// tools set through `MISE_<TOOL>_VERSION` environment variables.
     #[usage(long, conflicts = ["global", "local"])]
     no_global: bool,
+
+    /// Also run dependency upgrade providers in the current directory (experimental)
+    ///
+    /// Implies --no-global. Runs `mise deps upgrade` after upgrading the tools.
+    /// With --pr, include project updates (including go.mod) in the same PR. With
+    /// --dry-run, list the package manager commands without running them.
+    /// --bump also moves the `version` of each `[skills]` and `[bootstrap.plugins]`
+    /// entry, but only when no tool is named. It does not apply to project
+    /// packages. An explicit --minimum-release-age also applies to them within
+    /// their manifest ranges.
+    ///
+    /// The npm provider updates the first existing lockfile. It checks
+    /// aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock,
+    /// npm-shrinkwrap.json and package-lock.json, in that order.
+    #[usage(long, conflicts = ["global", "inactive", "vulnerable", "dry_run_code"])]
+    deps: bool,
 
     /// Only upgrade to versions released before this date or older than this duration
     ///
@@ -219,6 +241,151 @@ pub(crate) struct Upgrade {
     /// global config, and keep stdout, which belongs to the launched tool, clean.
     #[usage(skip)]
     for_auto_update: bool,
+
+    /// Commit the upgrade to a branch and open a GitHub pull request for it
+    ///
+    /// Upgrades as usual, then commits what changed in the project's config
+    /// files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes
+    /// it to the `origin` remote, and opens a pull request against the current
+    /// branch (`--pr-base`). The description lists each tool's old and new
+    /// version, a link to the release notes where the backend knows one, and
+    /// the advisories `mise audit` reports for the old version but not the new.
+    ///
+    /// On its own, `--pr` covers the whole project without any config: one pull
+    /// request for the tools, one for each package manager with a lockfile, and
+    /// one each for GitHub Actions (with arbitre) and Docker images. It moves
+    /// past the configured ranges, and gives each breaking package update a
+    /// pull request of its own. Releases have to be 7 days old, or as old as
+    /// `minimum_release_age` says when it is set, except for Go modules, a
+    /// `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run`
+    /// lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take
+    /// their place.
+    ///
+    /// With tool names, `--bump`, `--deps` or another flag that says what to
+    /// upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all
+    /// upgrades go into one pull request instead, which only works while
+    /// mise.toml has no `[upgrade_prs]` groups. A later run
+    /// force-pushes the same branch and rewrites the open pull request instead
+    /// of opening another.
+    /// A run that changes nothing closes the pull request mise opened once
+    /// every file its commit changed is the same on the base branch, unless
+    /// the pull request also carries commits the base lacks. A branch
+    /// whose tip is not mise's own commit, such as a fix someone pushed or an
+    /// amended commit with changed files, is left alone until it is deleted.
+    /// An amend that changes only the message is replaced.
+    /// Only project config is upgraded, as with `--no-global`, and the
+    /// versions upgraded from stay installed: the checkout is left as it was,
+    /// and the upgrade lives on the branch.
+    ///
+    /// With `[upgrade_prs]` in mise.toml, each group there gets a pull request
+    /// of its own on its own branch, and the tools and packages to upgrade,
+    /// `--bump` and the release age come from the groups; see
+    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups.
+    /// A group that fails is reported and the others still run.
+    ///
+    /// Needs a clean working tree and a GitHub token (see
+    /// https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
+    #[usage(long, conflicts = ["dry_run_code", "global", "local", "inactive", "prune"])]
+    pr: bool,
+
+    /// With --pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them (repeatable)
+    #[usage(long, requires = "pr", value_name = "GLOB")]
+    group: Vec<String>,
+
+    /// With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
+    ///
+    /// Lists each pull request's group, branch, directory, tools and packages, and whether it moves `[skills]`.
+    #[usage(long, requires = "pr")]
+    json: bool,
+
+    /// Leave `[skills]` alone, for an `[upgrade_prs]` group that does not move them.
+    #[usage(skip)]
+    skip_skills: bool,
+
+    /// Leave `[bootstrap.plugins]` alone, as an `[upgrade_prs]` group or a
+    /// bootstrap that skips plugins does.
+    #[usage(skip)]
+    skip_plugins: bool,
+
+    /// Fail when a tool could not be checked for updates, as an `[upgrade_prs]`
+    /// group does: its pull request would otherwise look up to date.
+    #[usage(skip)]
+    fail_unchecked: bool,
+
+    /// Tools an `[upgrade_prs]` group that bumps shares with one that does
+    /// not: it upgrades them only when their requirement changes, and leaves
+    /// an update within it to the other group.
+    #[usage(skip)]
+    requirement_only: Vec<ToolArg>,
+
+    /// The only `[skills]` an `[upgrade_prs]` group moves, or all without any.
+    #[usage(skip)]
+    skill_names: Vec<String>,
+
+    /// The `[upgrade_prs]` table a parent run hands to the run it starts in a
+    /// group's `dir`, so that run keeps the group as the parent read it
+    #[usage(long, hide = true, requires = "pr", value_name = "JSON")]
+    upgrade_prs_json: Option<String>,
+
+    /// Branch to push the upgrade to [default: mise/upgrade]
+    #[usage(long, requires = "pr", value_name = "BRANCH")]
+    pr_branch: Option<String>,
+
+    /// With --pr, redo this pull request from the latest commit of its base branch
+    ///
+    /// This is what ticking the rebase box mise comments on an upgrade pull
+    /// request asks for; the workflow `mise generate github-action
+    /// --upgrade-pr` writes runs it. The pull request must be open, on a branch
+    /// of this repository, opened by mise, with that box ticked, and the
+    /// checkout must be at the latest commit of its base. Commits someone else
+    /// pushed to its branch are replaced, and the box is unticked again. With
+    /// `[upgrade_prs]`, only that pull request of the group its branch belongs
+    /// to is updated; without, its branch must be the one --pr-branch names.
+    #[usage(long, requires = "pr", conflicts = ["group", "pr_base", "dry_run"], value_name = "NUMBER")]
+    pr_rebase: Option<u64>,
+
+    /// A file the run in a group's `dir` writes once it has finished the
+    /// `--pr-rebase` request, so the parent run leaves the box to it
+    #[usage(long, hide = true, requires = "pr_rebase", value_name = "PATH")]
+    pr_rebase_report: Option<PathBuf>,
+
+    /// Branch the pull request targets [default: the current branch]
+    #[usage(long, requires = "pr", value_name = "BRANCH")]
+    pr_base: Option<String>,
+
+    /// Run this task after upgrading, and open no pull request if it fails
+    ///
+    /// The task runs as with `mise run --force`, so outputs from before the
+    /// upgrade do not count. A task that changes a config file mise loaded,
+    /// creates one in the repository, or changes a lockfile in the repository
+    /// stops the pull request too; other files it writes are not committed.
+    #[usage(long, requires = "pr", value_name = "TASK")]
+    pr_verify: Option<String>,
+
+    /// Title of the pull request and its commit
+    ///
+    /// Defaults to `Upgrade node to 22.3.0` for one tool, or
+    /// `Upgrade 3 tools (node, python, go)` for several.
+    #[usage(long, requires = "pr", value_name = "TITLE")]
+    pr_title: Option<String>,
+}
+
+/// What an `[upgrade_prs]` group upgrades its tools with.
+pub(super) struct GroupUpgrade {
+    /// The project tools the group does not take.
+    pub exclude: Vec<ToolArg>,
+    pub bump: bool,
+    pub pin: bool,
+    /// The tools an earlier group without bump also takes, which this one
+    /// upgrades only when it changes their requirement.
+    pub requirement_only: Vec<ToolArg>,
+    /// Whether the group also moves `[skills]`.
+    pub skills: bool,
+    /// The only ones it moves, or all without any.
+    pub skill_names: Vec<String>,
+    /// `--jobs` and `--raw` from the command line.
+    pub jobs: Option<usize>,
+    pub raw: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,8 +407,19 @@ impl Upgrade {
         }
     }
 
+    /// Leaves `[bootstrap.plugins]` alone, for a bootstrap that skips them.
+    pub(super) fn skip_plugins(mut self, skip: bool) -> Self {
+        self.skip_plugins = skip;
+        self
+    }
+
     pub(super) fn is_dry_run(&self) -> bool {
         self.dry_run || self.dry_run_code
+    }
+
+    /// `mise --dry-run upgrade` previews as `mise upgrade --dry-run` does.
+    pub(super) fn inherit_root_dry_run(&mut self, dry_run: bool) {
+        self.dry_run |= dry_run;
     }
 
     /// An `auto_update` launch shows only the install itself, not the lookups.
@@ -328,7 +506,6 @@ impl Upgrade {
                     filter_tools,
                     exclude_tools,
                     named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                    honor_bump_option: true,
                     show_progress: self.show_resolution_progress(),
                     select: &|tv| !unrun.contains(&tv.request),
                 },
@@ -358,7 +535,6 @@ impl Upgrade {
                         filter_tools,
                         exclude_tools,
                         named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                        honor_bump_option: true,
                         show_progress: false,
                         select: &|tv| needed.contains(&tv.request),
                     },
@@ -372,8 +548,13 @@ impl Upgrade {
     /// Move the skills `[skills]` declares, when every tool is being upgraded:
     /// naming tools, or choosing among them, leaves skills alone. The links of
     /// the ones that moved follow at once, whatever happens to the tools.
-    async fn upgrade_skills(&self, config: &Arc<Config>) -> Result<DeclaredUpgrade> {
-        if !self.tool.is_empty() || self.interactive || self.vulnerable || self.for_auto_update {
+    async fn upgrade_skills(&self, config: &mut Arc<Config>) -> Result<DeclaredUpgrade> {
+        if !self.tool.is_empty()
+            || self.interactive
+            || self.vulnerable
+            || self.for_auto_update
+            || self.skip_skills
+        {
             return Ok(DeclaredUpgrade::default());
         }
         let scope = match self.scope() {
@@ -381,18 +562,67 @@ impl Upgrade {
             ConfigScope::LocalOnly => SkillsScope::Project,
             ConfigScope::All => SkillsScope::Active,
         };
-        let upgrade = crate::skills::upgrade_declared(
+        let upgrade = crate::skills::upgrade_bumped(
             config,
             scope,
-            &[],
+            &self.skill_names,
             self.get_before_date()?,
             self.is_dry_run(),
+            self.bump,
         )
         .await?;
         if upgrade.upgraded > 0 && !self.is_dry_run() {
             crate::skills::sync_upgraded_skills(config, &upgrade).await;
         }
         Ok(upgrade)
+    }
+
+    /// Move the installed `[bootstrap.plugins]` entries that have a `version`,
+    /// on the runs that move skills, except those that open a pull request: the
+    /// installed plugin is shared, and could not be put back. Returns how many moved, or would have,
+    /// and the ones that failed.
+    async fn upgrade_plugins(&self, config: &Arc<Config>) -> Result<(usize, Vec<String>)> {
+        let mut upgraded = 0;
+        let mut failed = vec![];
+        if !self.tool.is_empty()
+            || self.interactive
+            || self.vulnerable
+            || self.for_auto_update
+            || self.skip_skills
+            || self.skip_plugins
+            || self.pr
+        {
+            return Ok((upgraded, failed));
+        }
+        let global = match self.scope() {
+            ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
+            ConfigScope::LocalOnly => Some(false),
+            ConfigScope::All => None,
+        };
+        let checked = crate::cli::bootstrap::plugin_updates(config, global, self.bump).await?;
+        failed.extend(checked.unchecked);
+        for update in checked.updates {
+            let change = format!(
+                "plugin {} from {} to {}",
+                update.name, update.current, update.latest.tag
+            );
+            if self.is_dry_run() {
+                miseprintln!("Would upgrade {change}");
+                upgraded += 1;
+                continue;
+            }
+            match crate::cli::bootstrap::upgrade_plugin(config, &update).await {
+                Ok(()) => {
+                    info!("upgraded {change}");
+                    upgraded += 1;
+                }
+                Err(err) => {
+                    error!("failed to upgrade {change}: {err:#}");
+                    failed.push(format!("plugin:{}", update.name));
+                }
+            }
+        }
+        Ok((upgraded, failed))
     }
 
     fn scope(&self) -> ConfigScope {
@@ -405,7 +635,189 @@ impl Upgrade {
         }
     }
 
+    /// The upgrade an `[upgrade_prs]` group runs: every project tool but the
+    /// ones it leaves out, as `mise upgrade --pr` would upgrade them.
+    pub(super) fn for_group(group: GroupUpgrade) -> Self {
+        Self {
+            exclude: group.exclude,
+            bump: group.bump,
+            pin: group.pin,
+            requirement_only: group.requirement_only,
+            skip_skills: !group.skills,
+            skill_names: group.skill_names,
+            skip_plugins: true,
+            jobs: group.jobs,
+            raw: group.raw,
+            fail_unchecked: true,
+            no_global: true,
+            no_prune: true,
+            ..Default::default()
+        }
+    }
+
+    /// The first flag given of those `[upgrade_prs]` groups set for themselves.
+    fn group_flag(&self) -> Option<&'static str> {
+        let set = [
+            (!self.tool.is_empty(), "naming tools"),
+            (self.bump || self.legacy_bump, "--bump"),
+            (self.pin, "--pin"),
+            (self.interactive, "--interactive"),
+            (!self.exclude.is_empty(), "--exclude"),
+            (self.vulnerable, "--vulnerable"),
+            (self.deps, "--deps"),
+            (self.minimum_release_age.is_some(), "--minimum-release-age"),
+            (self.pr_branch.is_some(), "--pr-branch"),
+            (self.pr_title.is_some(), "--pr-title"),
+            (self.pr_verify.is_some(), "--pr-verify"),
+            (self.monorepo, "--monorepo"),
+        ];
+        set.iter().find(|(set, _)| *set).map(|(_, flag)| *flag)
+    }
+
+    fn check_group_flags(&self) -> Result<()> {
+        if let Some(flag) = self.group_flag() {
+            eyre::bail!(
+                "{flag} cannot be combined with --pr while mise.toml has [upgrade_prs]: each group sets what it upgrades, its bump, release age, branch and verify task"
+            );
+        }
+        if self.json && !self.dry_run {
+            eyre::bail!("--json requires --dry-run");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run(mut self) -> Result<()> {
+        // A preview would untick the box without redoing anything. The flag
+        // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
+        if self.pr_rebase.is_some() && self.is_dry_run() {
+            eyre::bail!("--pr-rebase cannot be combined with a dry run");
+        }
+        if self.pr {
+            let declared = match self.upgrade_prs_json.take() {
+                Some(json) => Some(super::upgrade_groups::inherited(&json)?),
+                None => super::upgrade_groups::declared(&*Config::get().await?),
+            };
+            // Without groups, a run that says what to upgrade opens one pull
+            // request with that. A bare one gets mise's own groups.
+            let declared = match declared {
+                Some(declared) if declared.has_groups() => Some(declared),
+                declared if self.group_flag().is_none() => Some(match declared {
+                    Some(declared) => declared,
+                    None => super::upgrade_groups::Declared::nothing(&*Config::get().await?)?,
+                }),
+                _ => None,
+            };
+            if let Some(declared) = declared {
+                self.check_group_flags()?;
+                let args = super::upgrade_groups::Args {
+                    groups: std::mem::take(&mut self.group),
+                    rebase: self.pr_rebase.take(),
+                    rebase_report: self.pr_rebase_report.take(),
+                    base: self.pr_base.take(),
+                    dry_run: self.dry_run,
+                    json: self.json,
+                    jobs: self.jobs,
+                    raw: self.raw,
+                };
+                return Box::pin(super::upgrade_groups::run(args, declared)).await;
+            }
+            if !self.group.is_empty() || self.json {
+                let flag = if self.json { "--json" } else { "--group" };
+                eyre::bail!(
+                    "{flag} works on groups, and {} asks for one pull request instead",
+                    self.group_flag().unwrap_or("this run")
+                );
+            }
+            if self.dry_run {
+                eyre::bail!(
+                    "--pr cannot be combined with --dry-run and {}, which asks for one pull request instead of groups",
+                    self.group_flag().unwrap_or("other flags")
+                );
+            }
+        }
+        // Checked before anything is planned, and unticked however the run ends.
+        let request = match self.pr_rebase.take() {
+            Some(number) => {
+                Settings::get().ensure_experimental("mise upgrade --pr")?;
+                Some(super::upgrade_pr::RebaseRequest::check(number).await?)
+            }
+            None => None,
+        };
+        let published = std::rc::Rc::new(std::cell::Cell::new(false));
+        let result = self.run_plain(request.as_ref(), &published).await;
+        if let Some(request) = &request {
+            request.finish(published.get()).await;
+        }
+        result
+    }
+
+    /// Runs the upgrade, or with --pr, publishes it without `[upgrade_prs]`,
+    /// setting `published` once the pull request is.
+    async fn run_plain(
+        mut self,
+        request: Option<&super::upgrade_pr::RebaseRequest>,
+        published: &std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Result<()> {
+        if let Some(request) = request {
+            let branch = self
+                .pr_branch
+                .as_deref()
+                .unwrap_or(super::upgrade_pr::DEFAULT_BRANCH);
+            if request.branch != branch {
+                eyre::bail!(
+                    "pull request #{} is on {}, not {branch}, the branch this run updates; pass --pr-branch {} to rebase it",
+                    request.number,
+                    request.branch,
+                    request.branch
+                );
+            }
+            self.pr_base = Some(request.base.clone());
+        }
+        let upgrades = if self.deps {
+            self.no_global = true;
+            deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
+        } else {
+            Default::default()
+        };
+        if self.pr {
+            // Only project config goes into the pull request, and the checkout
+            // goes back to the versions it had, so those stay installed.
+            self.no_global = true;
+            self.no_prune = true;
+            let opts = super::upgrade_pr::PrOptions {
+                branch: self.pr_branch.take(),
+                base: self.pr_base.take(),
+                verify: self.pr_verify.take(),
+                title: self.pr_title.take(),
+                subject: None,
+                scope: Some(self.scope()),
+                defer_lazy: self.defers_missing_lazy(),
+                tools: true,
+                upgrades,
+                retire: false,
+                carries: vec![],
+                updates: vec![],
+                unplanned: false,
+                group: None,
+                rebase: request.map(|request| request.number),
+                fixup_authors: vec![],
+                published: published.clone(),
+                automerge: false,
+            };
+            return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
+                .await
+                .map(drop);
+        }
+        let deps = self.deps;
+        let dry_run = self.is_dry_run();
+        Box::pin(self.run_tools()).await?;
+        if deps {
+            deps_upgrade::update(&upgrades, dry_run).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run_tools(mut self) -> Result<()> {
         if self.local {
             deprecated_at!(
                 "2027.1.0",
@@ -522,15 +934,21 @@ impl Upgrade {
             });
         }
         if !self.is_dry_run() && !self.for_auto_update && !Settings::get().generate_lockfiles() {
-            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
+            crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
-        let skills = self.upgrade_skills(&config).await?;
+        let skills = self.upgrade_skills(&mut config).await?;
+        let (plugins_upgraded, plugins_failed) = self.upgrade_plugins(&config).await?;
         let ts = self
             .toolset_builder()
             .with_resolution_progress(self.show_resolution_progress())
             .with_args(&self.tool)
             .build(&config)
             .await?;
+        // An upgrade with nothing to install still takes in edited uninstall commands.
+        if !self.is_dry_run() {
+            // From the config's own requests: a tool named with a version replaces them.
+            tool_uninstall_hooks::refresh_from_config(&config).await;
+        }
         // Compute before_date once to ensure consistency when using relative durations
         let before_date = self.get_before_date()?;
         let opts = ResolveOptions {
@@ -620,8 +1038,58 @@ impl Upgrade {
             )
             .await
         };
+        if self.fail_unchecked {
+            // A request that did not resolve has no version to check, so the
+            // outdated check leaves it out: count its tool as one it could not
+            // check. Resolution stops at a tool's first failed request, so the
+            // requests past its versions are the ones that failed. A lazy tool
+            // left unresolved on purpose still has its version.
+            let picked = |tools: Option<&[ToolArg]>, ba: &BackendArg| {
+                tools.is_some_and(|tools| tools.iter().any(|t| t.ba.as_ref() == ba))
+            };
+            for (ba, tvl) in &ts.versions {
+                if !picked(exclude_tools, ba)
+                    && (filter_tools.is_none() || picked(filter_tools, ba))
+                    && tvl
+                        .requests
+                        .iter()
+                        .skip(tvl.versions.len())
+                        .any(ToolRequest::is_os_supported)
+                {
+                    checked.unchecked.push(ba.short.clone());
+                }
+            }
+        }
         let mut outdated = std::mem::take(&mut checked.outdated);
+        // `--prune` still takes these, since it removes them right away.
+        let pending_prune = if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+            drop_replaced_inactive(&config, &ts, &mut outdated).await?
+        } else {
+            vec![]
+        };
         let pin = self.pin || Settings::get().pin;
+        // Groups claim tools by the name the config gives them, so two aliases
+        // of one backend are two tools here too.
+        let requirement_only = |o: &OutdatedInfo| {
+            self.requirement_only
+                .iter()
+                .any(|tool| tool.ba.short == o.tool_version.ba().short)
+        };
+        // A tool with several versions, or one that only a daemon, an
+        // idiomatic version file or no config file asks for, gets no
+        // requirement written, as below.
+        let writes_requirement = |o: &OutdatedInfo| {
+            o.bump.is_some()
+                && writable_source(&o.source)
+                && !ts.versions.iter().any(|(ba, tvl)| {
+                    ba.short == o.tool_version.ba().short && tvl.requests.len() > 1
+                })
+        };
+        // A newer version within the requirement is another group's update,
+        // unless the requirement is pinned to it: then it changes too.
+        if !pin {
+            outdated.retain(|o| writes_requirement(o) || !requirement_only(o));
+        }
         // Naming a tool without a version (`mise upgrade node --bump --pin`) pins
         // just that tool; a named version is handled as an explicit bump.
         let pin_all = pin && self.bump && self.tool.iter().all(|tool| tool.tvr.is_none());
@@ -714,12 +1182,37 @@ impl Upgrade {
                 }
             }
         }
+        // With pin, such an update stays only for a tool whose requirement
+        // the pin changes: one it cannot pin is the other group's.
+        if pin {
+            explicit_config_bumps.retain(|bump| {
+                writable_source(bump.configured.source())
+                    || !self
+                        .requirement_only
+                        .iter()
+                        .any(|tool| tool.ba.short == bump.request.ba().short)
+            });
+            outdated.retain(|o| {
+                writes_requirement(o)
+                    || !requirement_only(o)
+                    || explicit_config_bumps.iter().any(|bump| {
+                        bump.request.ba().short == o.tool_version.ba().short
+                            && o.tool_version.request.version() == bump.request.version()
+                    })
+            });
+        }
         if self.installed_only {
             outdated.retain(|o| o.current.is_some());
         }
         if self.vulnerable {
-            self.keep_vulnerable(&config, &ts, &mut outdated, &mut explicit_config_bumps)
-                .await?;
+            self.keep_vulnerable(
+                &config,
+                &ts,
+                &mut outdated,
+                &mut explicit_config_bumps,
+                &pending_prune,
+            )
+            .await?;
             if outdated.is_empty() && explicit_config_bumps.is_empty() {
                 checked.warn_unchecked();
                 return Ok(());
@@ -826,7 +1319,7 @@ impl Upgrade {
             } else {
                 // The note only reports, and installs nothing, so a missing lazy tool
                 // is left out even when a reported tool depends on it.
-                let bumps = ts
+                let mut bumps = ts
                     .list_outdated_versions_selecting(
                         &config,
                         true,
@@ -835,7 +1328,6 @@ impl Upgrade {
                             filter_tools,
                             exclude_tools,
                             named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                            honor_bump_option: false,
                             show_progress: false,
                             select: &|tv| !(self.tool.is_empty() && tv.is_unrun_lazy()),
                         },
@@ -843,6 +1335,9 @@ impl Upgrade {
                     .await;
                 // A tool whose backend-wide lookup failed may be out of date too.
                 checked.unchecked.extend(bumps.unchecked);
+                if self.inactive && self.prune_mode()? != PruneMode::Immediate {
+                    drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
+                }
                 // With `python = ["3.15", "3.14"]`, 3.15.2 is not news for the
                 // 3.14 entry: another entry of the same tool already uses it.
                 let current = ts.list_current_versions();
@@ -891,7 +1386,10 @@ impl Upgrade {
                     .any(|o| !o.tool_request.options().bump_enabled())
                 {
                     // A tool that sets `bump = false` is bumped only when named.
-                    let names = bump_outdated.iter().map(|o| o.name.as_str()).join(" ");
+                    let names = bump_outdated
+                        .iter()
+                        .map(|o| super::outdated::quote_tool_name(&o.name))
+                        .join(" ");
                     format!(
                         "Run `mise outdated --bump {names}` to view all, or `mise upgrade --bump {names}` to update the configuration and upgrade."
                     )
@@ -907,10 +1405,19 @@ impl Upgrade {
                 .await?;
         }
         checked.warn_unchecked();
+        if self.fail_unchecked && !checked.unchecked.is_empty() {
+            eyre::bail!(
+                "could not check {} for updates",
+                checked.unchecked.iter().unique().join(", ")
+            );
+        }
         if !skills.failed.is_empty() {
             eyre::bail!("could not upgrade skills: {}", skills.failed.join(", "));
         }
-        if skills.upgraded > 0 && self.dry_run_code {
+        if !plugins_failed.is_empty() {
+            eyre::bail!("could not upgrade plugins: {}", plugins_failed.join(", "));
+        }
+        if (skills.upgraded > 0 || plugins_upgraded > 0) && self.dry_run_code {
             return Err(exit::request(1));
         }
 
@@ -925,6 +1432,7 @@ impl Upgrade {
         ts: &Toolset,
         outdated: &mut Vec<OutdatedInfo>,
         bumps: &mut Vec<ExplicitConfigBump>,
+        pending_prune: &[OutdatedInfo],
     ) -> Result<()> {
         let selected = |ba: &BackendArg| {
             (self.tool.is_empty()
@@ -1025,7 +1533,8 @@ impl Upgrade {
             };
             bumped.push(entry);
         }
-        let report = crate::audit::scan(installed).await?;
+        let with_config = |(backend, tv)| (backend, tv, config.clone());
+        let report = crate::audit::scan(installed.into_iter().map(with_config).collect()).await?;
         report.log_unchecked();
         let affected = |item: Option<usize>| item.is_some_and(|i| report.affected[i]);
         let bumped = std::mem::take(bumps)
@@ -1076,6 +1585,14 @@ impl Upgrade {
         let (kept_in_range, stuck): (Vec<_>, Vec<_>) = report
             .findings
             .iter()
+            // One waiting to be pruned was already replaced, so it is not
+            // missing a newer version.
+            .filter(|f| {
+                !pending_prune.iter().any(|o| {
+                    o.current.as_deref() == Some(f.version.as_str())
+                        && backend_args_match(o.tool_version.ba(), &f.ba)
+                })
+            })
             .filter(|f| {
                 !outdated.iter().zip(&replaced).any(|(o, version)| {
                     version.as_deref() == Some(f.version.as_str())
@@ -1136,7 +1653,9 @@ impl Upgrade {
                 targets.push(target);
             }
         }
-        let target_report = crate::audit::scan(targets).await?;
+        let with_config = |(backend, tv)| (backend, tv, config.clone());
+        let target_report =
+            crate::audit::scan(targets.into_iter().map(with_config).collect()).await?;
         target_report.log_unchecked();
         let still = target_report
             .findings
@@ -1263,9 +1782,12 @@ impl Upgrade {
                         UninstalledToolInfo::from(&tv)
                     })
                     .collect::<Vec<_>>();
-                for hook in [Hooks::Preuninstall, Hooks::Postuninstall] {
-                    hooks::run_uninstall_hooks(config, hook, &uninstalling, true).await;
+                hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, true).await;
+                for (o, current) in &to_remove {
+                    let tv = ToolVersion::new(o.tool_version.request.clone(), current.clone());
+                    tool_uninstall_hooks::preview(config, &tv).await;
                 }
+                hooks::run_uninstall_hooks(config, Hooks::Postuninstall, &uninstalling, true).await;
             }
             for o in &outdated {
                 miseprintln!("Would install {}@{}", o.name, o.latest);
@@ -1368,11 +1890,11 @@ impl Upgrade {
             });
         let user_requests = user_outdated
             .into_iter()
-            .map(|outdated| outdated.tool_request.clone())
+            .map(recorded_request)
             .collect::<Vec<_>>();
         let system_requests = system_outdated
             .into_iter()
-            .map(|outdated| outdated.tool_request.clone())
+            .map(recorded_request)
             .collect::<Vec<_>>();
 
         let mut successful_versions = vec![];
@@ -1609,7 +2131,18 @@ impl Upgrade {
                         Err(_) => pr.finish_with_icon(String::new(), ProgressIcon::Error),
                     }
                 }
-                result?
+                let mut needed = result?;
+                let removing = to_remove
+                    .iter()
+                    .filter(|(o, _)| {
+                        successful_versions
+                            .iter()
+                            .any(|v| v.ba() == o.tool_version.ba())
+                    })
+                    .map(|(o, old)| ToolVersion::new(o.tool_version.request.clone(), old.clone()))
+                    .collect::<Vec<_>>();
+                crate::toolset::need_released_env_pythons(&removing, &mut needed)?;
+                needed
             };
 
             // Only uninstall old versions of tools that were successfully upgraded
@@ -1682,6 +2215,23 @@ impl Upgrade {
                 );
             }
 
+            // Environments go before Pythons, so that one which stays after all
+            // keeps its interpreter.
+            immediate.sort_by_key(|tv| *tv.ba() == BackendArg::from("python"));
+            let mut runs_on = BTreeMap::new();
+            for tv in &immediate {
+                let pythons = crate::toolset::pythons_run_by(tv, &immediate)?;
+                runs_on.insert(tv.install_path(), pythons);
+            }
+            let mut held = HashSet::new();
+            immediate.retain(|tv| {
+                if let Err(err) = tv.backend().and_then(|backend| backend.check_install_resources(tv)) {
+                    warn!("Failed to uninstall old version of {tv}: {err:#}");
+                    held.extend(runs_on.get(&tv.install_path()).into_iter().flatten().cloned());
+                    return false;
+                }
+                true
+            });
             if !immediate.is_empty() {
                 let mut progress = removal_progress(
                     &mpr,
@@ -1696,6 +2246,13 @@ impl Upgrade {
                 hooks::run_uninstall_hooks(config, Hooks::Preuninstall, &uninstalling, false).await;
                 let mut uninstalled = Vec::with_capacity(uninstalling.len());
                 for (old_tv, info) in immediate.into_iter().zip(uninstalling) {
+                    if held.contains(&old_tv.install_path()) {
+                        warn!(
+                            "keeping {}: an environment still runs on it",
+                            old_tv.style()
+                        );
+                        continue;
+                    }
                     let key = format!("{}@{}", old_tv.ba().short, old_tv.version);
                     let tool = progress
                         .as_ref()
@@ -1709,6 +2266,15 @@ impl Upgrade {
                         .await;
                     if let Some(tool) = &tool {
                         tool.complete(result.as_ref().err().map(|e| e.to_string()).as_deref());
+                    }
+                    if !info.is_removed() {
+                        held.extend(
+                            runs_on
+                                .get(&old_tv.install_path())
+                                .into_iter()
+                                .flatten()
+                                .cloned(),
+                        );
                     }
                     if result.is_ok() || info.is_removed() {
                         uninstalled.push(info);
@@ -1803,8 +2369,8 @@ impl Upgrade {
         tv: &ToolVersion,
         pr: &dyn SingleReport,
     ) -> Result<()> {
-        tv.backend()?
-            .uninstall_version(config, tv, pr, self.dry_run)
+        let backend = tv.backend()?;
+        tool_uninstall_hooks::uninstall_version(&backend, config, tv, pr, self.dry_run)
             .await
             .wrap_err_with(|| format!("failed to uninstall {tv}"))?;
         pr.finish();
@@ -1832,7 +2398,9 @@ impl Upgrade {
     }
 
     fn get_interactive_tool_set(&self, outdated: &Vec<OutdatedInfo>) -> Result<Vec<OutdatedInfo>> {
-        if !console::user_attended_stderr() || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        if mise_util::env::prompts_disabled()
+            || !console::user_attended_stderr()
+            || !std::io::IsTerminal::is_terminal(&std::io::stdin())
         {
             eyre::bail!("--interactive requires an interactive terminal");
         }
@@ -2023,6 +2591,14 @@ impl Upgrade {
     }
 }
 
+/// The request to install for an outdated tool. The upgrade writes it to the
+/// lockfile even when it came from a `tool@version` argument.
+fn recorded_request(outdated: &OutdatedInfo) -> ToolRequest {
+    let mut request = outdated.tool_request.clone();
+    request.record_in_lockfile();
+    request
+}
+
 /// Upgrade one tool within its global config request, for `auto_update`. Only
 /// global config is read, so a project's config and lockfile never change.
 pub(crate) async fn upgrade_global_tool(tool: ToolArg) -> Result<()> {
@@ -2056,6 +2632,16 @@ fn backend_matches(backends: &HashSet<String>, ba: &BackendArg) -> bool {
         || backends.contains(&ba.tool_name)
         || backends.contains(&ba.full())
         || backends.contains(&ba.full_without_opts())
+}
+
+/// Whether `upgrade` can write a new requirement where `source` holds one:
+/// `mise.toml` and `.tool-versions`, but not a daemon, an idiomatic version
+/// file, a tool stub, or no file at all.
+fn writable_source(source: &ToolSource) -> bool {
+    matches!(
+        source,
+        ToolSource::MiseToml(_) | ToolSource::ToolVersions(_)
+    )
 }
 
 fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool {
@@ -2186,16 +2772,17 @@ async fn hidden_release_details(
     age: Option<&str>,
 ) -> (String, String) {
     let created_at = match tv.backend() {
-        Ok(backend) => backend
-            .list_remote_versions_with_info(config)
-            .await
-            .ok()
-            .and_then(|versions| {
-                versions
-                    .iter()
-                    .find(|v| v.version == hidden_version)
-                    .and_then(|v| v.created_at_timestamp())
-            }),
+        Ok(backend) => {
+            let listed = backend
+                .list_remote_versions_with_info(config)
+                .await
+                .ok()
+                .and_then(|versions| versions.into_iter().find(|v| v.version == hidden_version));
+            match listed {
+                Some(listed) => backend.release_timestamp(config, &listed).await,
+                None => None,
+            }
+        }
         Err(_) => None,
     };
     format_hidden_release_details(created_at, age, jiff::tz::TimeZone::system())

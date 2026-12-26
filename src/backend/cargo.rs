@@ -256,11 +256,7 @@ impl Backend for CargoBackend {
             }
         }
 
-        let response = HTTP_FETCH
-            .get_text(get_crate_url(&self.tool_name())?)
-            .await?;
-
-        parse_crate_versions(&response)
+        crates_io_versions(&self.tool_name()).await
     }
 
     async fn resolve_exact_version(
@@ -299,7 +295,11 @@ impl Backend for CargoBackend {
     /// A crate from another registry is not the crates.io crate of the same
     /// name, so it has no known advisory source. A git install is looked up by
     /// its repository either way.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         if self.git_url().is_none()
             && registry::alternate(&tv.request.options().literal()).is_some()
         {
@@ -705,6 +705,12 @@ fn format_tool_options(options: &[&'static str]) -> String {
         .join(", ")
 }
 
+/// Unyanked releases in the public sparse index, including publication times.
+pub async fn crates_io_versions(name: &str) -> Result<Vec<VersionInfo>> {
+    let response = HTTP_FETCH.get_text(get_crate_url(name)?).await?;
+    parse_crate_versions(&response)
+}
+
 fn get_crate_url(name: &str) -> eyre::Result<Url> {
     Ok(Url::parse("https://index.crates.io/")?.join(&crate_index_path(name)?)?)
 }
@@ -832,12 +838,13 @@ mod tests {
         let backend = CargoBackend::from_arg("cargo:tool".into());
         let git = CargoBackend::from_arg("cargo:https://github.com/owner/tool".into());
 
-        assert!(!backend.advisory_queries(&tv).await.is_empty());
+        let config = Config::get().await.unwrap();
+        assert!(!backend.advisory_queries(&config, &tv).await.is_empty());
         let mut partial = SettingsPartial::empty();
         partial.cargo.registry_name = Some("internal".to_string());
         Settings::reset(Some(partial));
-        let private = backend.advisory_queries(&tv).await;
-        let from_git = git.advisory_queries(&tv).await;
+        let private = backend.advisory_queries(&config, &tv).await;
+        let from_git = git.advisory_queries(&config, &tv).await;
         Settings::reset(None);
 
         assert!(private.is_empty(), "{private:?}");

@@ -81,6 +81,8 @@ mise daemons prune
 
 清理会停止相关守护进程、注销其生成的配置，并删除其配置、状态和数据。也会从[共享服务器提供程序](/daemons/sharing.html#clean-up-after-deleted-checkouts)中删除每个已删除项目的数据库，除非项目通过显式 `resource` 共享该数据库。确认提示会显示将移除的状态目录数量、总大小和将删除的提供程序数据库数量，默认回答为否。删除无法撤销，请先备份想保留的数据。
 
+从项目配置中移除某个守护进程后，只要 pitchfork 仍保有它的记录，它就会留在 `mise daemons ls` 中，供你检查和停止。要清除它，请先停止该进程，运行 `mise daemons register` 更新已注册的配置，再运行 `pitchfork clean` 移除 pitchfork 中该已停止进程的记录。其数据不会被删除。
+
 仍然存在的项目状态会保留，即使项目已不再声明任何 daemon。`mise daemons start` 发现可由 prune 清理的状态时会显示提醒，但不会自行删除任何内容。
 
 ### 非交互式清理 {#non-interactive-cleanup}

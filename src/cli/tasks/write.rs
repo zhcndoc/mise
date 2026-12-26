@@ -113,6 +113,11 @@ pub(super) struct TaskFields {
     /// Do not print the command or its output
     #[usage(long)]
     pub(super) silent: bool,
+    /// Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
+    ///
+    /// Repeat for several packages. Without a version, writes `*`.
+    #[usage(long, value_name = "PACKAGE@VERSION")]
+    pub(super) packages: Vec<String>,
     /// Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
     ///
     /// Written to the task's `tools` table. Without a version, writes `latest`.
@@ -143,6 +148,7 @@ impl TaskFields {
             run_windows,
             shell,
             silent,
+            packages,
             tools,
             usage,
         } = self;
@@ -154,6 +160,7 @@ impl TaskFields {
             depends_post,
             env_var,
             outputs,
+            packages,
             tools,
         ]
         .iter()
@@ -217,6 +224,14 @@ impl TaskFields {
         if !tools.is_empty() {
             entries.push(("tools", Value::InlineTable(inline_table(&tools))));
         }
+        if !self.packages.is_empty() {
+            let mut packages = InlineTable::new();
+            for spec in &self.packages {
+                let (name, version) = crate::packages::parse_spec(spec)?;
+                insert_package(&mut packages, &name, version.into())?;
+            }
+            entries.push(("packages", Value::InlineTable(packages)));
+        }
         if let Some(usage) = &self.usage {
             entries.push(("usage", usage.into()));
         }
@@ -231,6 +246,9 @@ impl TaskFields {
 
     /// The `#MISE` and `#USAGE` header lines of a file task with these fields.
     pub(super) fn header_lines(&self) -> Result<Vec<String>> {
+        if !self.packages.is_empty() {
+            bail!("--packages requires a TOML task and cannot be used with --file");
+        }
         let mut lines = vec![];
         if !self.depends.is_empty() {
             lines.push(header_line("depends", basic_strings(&self.depends)));
@@ -321,6 +339,12 @@ fn last_wins<'a>(pairs: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str)> {
         unique.insert(key, value);
     }
     unique.into_iter().collect()
+}
+
+pub(super) fn insert_package(table: &mut dyn TableLike, name: &str, version: Value) -> Result<()> {
+    crate::cli::packages::remove_replaced(table, name)?;
+    table.insert(name, Item::Value(version));
+    Ok(())
 }
 
 fn inline_table(pairs: &[(&str, &str)]) -> InlineTable {
@@ -667,10 +691,10 @@ fn is_already_trusted(path: &Path) -> bool {
         || config_file::is_path_trusted(path)
 }
 
-/// Writes config file `path` the way `mise set` does: asks for trust beforehand, for the files the
-/// record will cover, and records trust for the file's config root after. Returns whether the
-/// write newly trusted that root.
-pub(super) fn write_config(path: &Path, content: &str) -> Result<bool> {
+/// Writes config file `path` the way `mise set` does: asks for trust beforehand and records trust
+/// for the file after (see [`config_file::trust_after_write`]). Returns what the write newly
+/// trusted, if anything.
+pub(in crate::cli) fn write_config(path: &Path, content: &str) -> Result<Option<PathBuf>> {
     let already_trusted = is_already_trusted(path);
     config_file::symlink_check_before_write(path)?;
     config_file::trust_check_before_write(path)?;
@@ -681,9 +705,31 @@ pub(super) fn write_config(path: &Path, content: &str) -> Result<bool> {
         file::create_dir_all(parent)?;
     }
     let trusted_before = config_file::trusted_before_write(path, &destination);
+    let prior = match std::fs::read(&destination) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
     file::write(&destination, content)?;
-    config_file::trust_after_write(trusted_before, content)?;
-    Ok(!already_trusted)
+    let recorded = trusted_before.recorded_for(path);
+    if let Err(err) = config_file::trust_after_write(trusted_before, content) {
+        let restore: Result<()> = match prior {
+            Some(bytes) => file::write(&destination, bytes),
+            None => match std::fs::remove_file(&destination) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            },
+        };
+        if let Err(restore_err) = restore {
+            return Err(err.wrap_err(format!(
+                "failed to roll back {} after trust update error: {restore_err:#}",
+                file::display_path(&destination)
+            )));
+        }
+        return Err(err);
+    }
+    Ok(recorded.filter(|_| !already_trusted))
 }
 
 /// What a command did to a task.
@@ -715,9 +761,10 @@ pub(super) struct Report {
     pub(super) path: PathBuf,
     /// The task's table as it now is, or as it was before `mise tasks rm`. A file task has none.
     pub(super) table: Option<serde_json::Value>,
-    /// Whether this command trusted the config root of `path`, which it did not need before.
+    /// Whether this command trusted `path` or its config root, which was not trusted before.
     pub(super) newly_trusted: bool,
-    /// The config root that was trusted, when `newly_trusted` is set.
+    /// What was trusted, when `newly_trusted` is set: `path`, or its config root when the
+    /// command trusted the whole root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) trust_root: Option<PathBuf>,
     pub(super) dry_run: bool,
@@ -742,9 +789,9 @@ impl Report {
         Ok(self)
     }
 
-    pub(super) fn trusted(mut self, newly_trusted: bool) -> Self {
-        self.newly_trusted = newly_trusted;
-        self.trust_root = newly_trusted.then(|| config_file::config_trust_root(&self.path));
+    pub(super) fn trusted(mut self, trusted: Option<PathBuf>) -> Self {
+        self.newly_trusted = trusted.is_some();
+        self.trust_root = trusted;
         self
     }
 
@@ -761,11 +808,41 @@ impl Report {
             Action::Removed => info!("task {task} {would}removed from {path}"),
         }
         if let Some(root) = &self.trust_root {
-            info!(
-                "trusted {} so that mise loads {path}; `mise trust --untrust {}` undoes it",
-                display_path(root),
-                display_path(root)
-            );
+            let reason = if *root == self.path {
+                String::new()
+            } else {
+                format!(" so that mise loads {path}")
+            };
+            let root = display_path(root);
+            info!("trusted {root}{reason}; `mise trust --untrust {root}` undoes it");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packages_write_repeatable_toml_requirements() {
+        let fields = TaskFields {
+            packages: vec![
+                "sqlite".into(),
+                "openssl".into(),
+                "conda:openssl@>=3".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(!fields.is_empty());
+        let entries = fields.toml_entries(&[]).unwrap();
+        let [(key, Value::InlineTable(packages))] = entries.as_slice() else {
+            panic!("expected a packages table");
+        };
+        assert_eq!(*key, "packages");
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages["sqlite"].as_str(), Some("*"));
+        assert_eq!(packages["conda:openssl"].as_str(), Some(">=3"));
+        assert!(fields.header_lines().is_err());
+        ensure_task_field("packages").unwrap();
     }
 }

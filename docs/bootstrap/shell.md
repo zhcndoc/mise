@@ -176,15 +176,30 @@ mise 会在检查或应用设置时解析名称，此时 `bootstrap.packages` �
 
 如果未找到可执行文件，`status` 会报告 `not installed`；`apply` 会失败，但不会修改 `/etc/shells` 或用户账户；`apply --dry-run` 则会说明安装后才能解析路径。
 
-Many systems accept only shells listed in `/etc/shells`, so mise adds the path
-there when it is missing. Then, if the account's shell differs, mise runs
-`chsh -s /opt/homebrew/bin/fish`, which may ask for your password.
+许多系统只接受 `/etc/shells` 中列出的 Shell，因此当路径不在其中时，mise 会先将其添加进去。随后，如果账户当前的 Shell 不同，mise 会用 `chsh` 修改它。
 
 `/etc/shells` is usually owned by root. When mise cannot write it directly, it
 uses sudo, which can prompt for a password in an interactive terminal; otherwise
 mise needs passwordless sudo, and it never elevates when
 [`system_packages.sudo`](/configuration/settings.html#system_packages.sudo) is
 `false`.
+
+在 Linux 和 macOS 上，即使 sudo 不需要密码，以你的身份运行 `chsh -s /opt/homebrew/bin/fish` 仍会询问账户密码。没有终端可供询问时，命令会失败。root 执行 `chsh` 则无须回答任何问题。因此，允许使用 sudo 时，mise 会先尝试以 root 身份执行 `chsh`：
+
+- mise 会运行 `sudo -n chsh -s /opt/homebrew/bin/fish <user>`。使用 `-n` 后，sudo 不会询问密码，只会执行 `chsh` 或拒绝执行。如果存在适用于 `chsh` 的 `NOPASSWD` 规则，或 sudo 还记得你在本次运行中先前输入的密码，就能执行该命令。
+- 如果没有终端但有 `SUDO_ASKPASS` 辅助程序（包括使用 [`--ask-sudo-password`](/bootstrap/remote.html#sudo) 的情况），mise 会改用 `sudo -A chsh -s /opt/homebrew/bin/fish <user>`，由辅助程序提供密码。
+- 如果 sudo 拒绝执行，mise 会告知你，并以你的身份运行 `chsh -s /opt/homebrew/bin/fish`。该命令会在终端中要求输入密码，没有终端就会失败。sudo 会在日志中记录被拒绝的命令。
+- 如果没有安装 sudo，或已通过 `system_packages.sudo = false` 禁用它，mise 会直接以你的身份运行 `chsh`，不会尝试 sudo。此步骤不使用 `doas` 或 `run0`。
+
+如果 `chsh` 本身报错，例如 `/etc/passwd` 已锁定，此步骤就会结束。
+
+以 root 身份运行的 `chsh` 即使遇到不存在或账户无权执行的 Shell，也只会警告并继续设置，导致该账户无法再登录。因此，mise 只会将你的账户有权执行的文件传给通过 sudo 运行的 `chsh`。仅其他用户具有执行权限并不算数，例如你自己的文件权限模式为 `0641`。对于其他路径，mise 会询问 sudo 是否允许执行 `chsh`。如果允许，此步骤会失败，登录 Shell 保持不变。如果不允许，路径会交给你自己的 `chsh`，由它拒绝。mise 本身以 root 身份运行（`sudo mise ...`）时不会进行此检查。
+
+`apply --dry-run` 不执行任何操作，因此无法实际尝试 sudo。它会询问 sudo 能否免密执行该命令（`sudo -n -l chsh -s /opt/homebrew/bin/fish <user>`），如果可以就打印 `sudo -n chsh ...`，否则打印 `chsh ...`。如果有 `SUDO_ASKPASS` 辅助程序但没有终端，就会打印 `sudo -A chsh ...`，不调用辅助程序。sudo 的回答可能与实际运行情况不同：
+
+- 如果其他命令有 `NOPASSWD` 规则，sudo 可能回答可以，但执行 `chsh` 时仍需要密码。此时实际运行最终会使用你自己的 `chsh`。
+- 如果 sudoers 中有 `Defaults listpw=always`，列出权限也需要密码，sudo 就会对 `NOPASSWD` 规则允许执行的命令回答不可以。实际运行时仍会先尝试 sudo，并通过它更改 Shell。
+- 在 sudo 需要密码的主机上，完整的 `mise bootstrap --dry-run` 会显示普通的 `chsh`，但实际运行时，之前的步骤已经询问过 sudo 密码，因此 `sudo -n chsh` 可以成功执行。
 
 This changes only the account's login shell. It does not affect the shell you
 are in, so `mise bootstrap` ends with a follow-up reminding you to start a new

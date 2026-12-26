@@ -43,6 +43,8 @@ socialDescription: "重写 mise 请求的 URL，通过镜像或代理获取下�
 
 规则按照配置中的顺序执行。mise 使用第一条能将 URL 改写为另一个有效 URL 的规则，然后停止，因此替换不会级联。若规则未改变 URL 或生成了无效 URL，mise 会跳过该规则；无效正则表达式会产生警告并被跳过。没有规则改写 URL 时，mise 会发送原始请求。请将具体规则放在宽泛规则之前。
 
+多个配置文件中的规则会合并，因此项目可以添加规则并保留全局或系统规则。较高优先级文件中的规则先执行。若其他文件也设置了同一个键，以较高优先级文件的替换值为准。`MISE_URL_REPLACEMENTS` 会替换合并后的规则。参见[哪个值生效](/configuration/settings.html#which-value-wins)。
+
 URL 替换是路由规则，不是允许列表。如果必须禁止流量访问某个上游主机，请在 mise 之外配置网络策略。
 
 ## 正则规则
@@ -134,6 +136,23 @@ machine mirror.example.com
 
 netrc 凭据用于回退，已有 `Authorization` 头优先。规则改换主机时会移除该请求头，并使用新主机的 netrc 凭据。如果切换到同一主机的另一个端口，会移除请求头且不添加 netrc 凭据，因为 netrc 条目按主机指定，不区分各端口上的服务器。只更改路径或查询字符串则会保留已有的 `Authorization`。
 上游令牌的来源见 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。
+
+### 从命令或 Git 获取凭据 {#http-credentials}
+
+如果镜像的令牌应来自钥匙串或辅助程序而非文件，请使用 [`http.credentials`](/configuration/settings.html#http.credentials)。它指定主机以及向该主机发送请求时获取密钥的方式，无须将任何内容写入磁盘：
+
+```toml [~/.config/mise/config.toml]
+[settings.url_replacements]
+"https://github.com/" = "https://artifacts.example.com/github/"
+
+[settings.http.credentials."artifacts.example.com"]
+command = "my-token-helper"   # prints a token, sent as `Authorization: Bearer <token>`
+
+[settings.http.credentials."nexus.example.com"]
+git_credentials = true        # asks `git credential fill`, so your Git credential helpers apply
+```
+
+它遵循与 netrc 相同的规则，仅适用于重写后请求实际发往的主机，绝不会用于其他主机。URL 中的登录信息优先，对于同一主机，会先尝试此方式，再尝试 netrc。由于核心工具镜像（`node.mirror_url`）、版本查询和 `http:` 后端均通过 mise 的 HTTP 客户端发送请求，因此都支持此方式。只有全局配置可以设置它。
 
 ## 通过环境变量设置规则
 

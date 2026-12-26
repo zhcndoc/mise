@@ -27,7 +27,10 @@ use crate::task::task_output::TaskOutput;
 use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
 use crate::task::task_scheduler::RunLoopHooks;
 use crate::task::{Deps, Task, TaskCacheMode, usage_command_for_args};
-use crate::toolset::{InstallOptions, ResolveOptions, ToolVersion, ToolsetBuilder};
+use crate::toolset::{
+    InstallOptions, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ResolveOptions, ToolVersion,
+    ToolsetBuilder,
+};
 use crate::ui::{ctrlc, info, style};
 use bytesize::ByteSize;
 use eyre::{Context, Result, bail, eyre};
@@ -128,7 +131,8 @@ pub(crate) struct Run {
     /// Counts committed changes between the base and head revisions, plus staged,
     /// unstaged, and untracked changes in the working tree when the head revision
     /// is the checked-out commit. Under a monorepo root (`monorepo_root = true`),
-    /// runs the tasks in the affected projects. Otherwise runs the tasks whose
+    /// runs the tasks in the affected projects, and tasks whose `depends` or
+    /// `sources` reach a change. Otherwise runs the tasks whose
     /// `sources` or defining config file include a changed file, and the tasks
     /// that declare no `sources`.
     #[usage(long)]
@@ -214,19 +218,25 @@ pub(crate) struct Run {
     #[usage(long, conflicts = ["task", "affected"])]
     pub all: bool,
 
-    /// Open the task picker with only the global tasks
+    /// Use only the global tasks
+    ///
+    /// A task you name is looked up among the global tasks, so it runs even when the
+    /// project has a task of the same name. With no task name, opens the task picker.
     ///
     /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
     /// and the global task directory, `~/.config/mise/tasks`.
-    #[usage(long, conflicts = ["task", "affected", "tag", "no_global"])]
+    #[usage(long, short = 'g', conflicts = ["affected", "tag", "no_global"])]
     pub global: bool,
 
-    /// Open the task picker without the global tasks
+    /// Leave out the global tasks
+    ///
+    /// A task you name is looked up without the global tasks. With no task name, opens
+    /// the task picker.
     ///
     /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
     /// and the global task directory, `~/.config/mise/tasks`.
     /// Combine with `--all` or `--multi` to filter those pickers too.
-    #[usage(long, conflicts = ["task", "affected", "tag", "global"])]
+    #[usage(long, conflicts = ["affected", "tag", "global"])]
     pub no_global: bool,
 
     /// Open the task picker as a checklist and run every task you check
@@ -255,9 +265,36 @@ pub(crate) struct Run {
     #[usage(long, short, env = "MISE_JOBS")]
     pub jobs: Option<usize>,
 
-    /// Print the tasks in the order they would run, without running them
+    /// Print the tasks in the order they would run, without running them; deps `skip_if` checks still run
     #[usage(long, short = 'n')]
     pub dry_run: bool,
+
+    /// [experimental] Run the tasks' commands on another machine over SSH
+    ///
+    /// HOST is a host of the `[bootstrap.remote.hosts]` inventory, or else an
+    /// SSH destination such as `user@devbox`. This machine still schedules the
+    /// run and checks which tasks are up to date. For each task that has to
+    /// run, mise sends the files its `sources` select and the project's config
+    /// to a temporary directory on the host, runs the task there with the
+    /// project's tools, prints its output here, and brings back its declared
+    /// `outputs`. Every task of the run needs `sources`.
+    ///
+    /// See https://mise.jdx.dev/tasks/remote-execution.html
+    #[usage(long, value_name = "HOST")]
+    pub on: Option<String>,
+
+    /// Write the task's declared outputs to this archive once it succeeds
+    ///
+    /// `--on` passes this to the mise it starts on the host.
+    #[usage(long, hide = true, value_name = "FILE")]
+    pub outputs_archive: Option<PathBuf>,
+
+    /// Run as the host's half of `mise run --on`
+    ///
+    /// The mise that started the run prints the closing `task failed` line, so
+    /// this one only exits with the task's status.
+    #[usage(long, hide = true)]
+    pub remote_worker: bool,
 
     /// How task output is displayed
     ///
@@ -288,8 +325,8 @@ pub(crate) struct Run {
     /// the run ends
     ///
     /// Written on success, failure, Ctrl-C and `--timeout`. Each task gets a
-    /// status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or
-    /// `not_run`), its exit code, duration and timestamps. Tasks the run starts
+    /// status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached`
+    /// or `not_run`), its exit code, duration and timestamps. Tasks the run starts
     /// do not inherit `MISE_TASK_REPORT_FILE`.
     #[usage(
         long,
@@ -331,6 +368,21 @@ pub(crate) struct Run {
     /// Extra tools to use with the tasks, e.g. node@24 python@3.13
     #[usage(short, long, value_name = "TOOL@VERSION")]
     pub tool: Vec<ToolArg>,
+
+    /// [experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+    ///
+    /// Repeat the flag for more tools: the tasks run once per combination. These versions
+    /// replace those the task's `matrix` lists for the same tool, so one version per tool
+    /// runs a single cell. Put this flag before the task name.
+    #[usage(long, value_name = "TOOL=VERSIONS")]
+    pub matrix: Vec<String>,
+
+    /// [experimental] Print the matrix cells of the named task as JSON without running it
+    ///
+    /// The JSON is what GitHub Actions' `strategy.matrix` takes:
+    /// `{"include":[{"node":"20"},{"node":"22"}]}`.
+    #[usage(long, conflicts = ["dry_run", "affected_json"])]
+    pub matrix_json: bool,
 
     #[usage(skip)]
     pub is_linear: bool,
@@ -472,6 +524,20 @@ pub(crate) struct Run {
     #[usage(long)]
     pub timeout: Option<String>,
 
+    /// Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+    ///
+    /// A task that lists files in `shard` gets this shard's share of them in
+    /// `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are
+    /// split by path, so every machine computes the same slices. Experimental.
+    #[usage(long, value_name = "K/N")]
+    pub shard: Option<String>,
+    /// Run a failed task's commands again, up to N more times
+    ///
+    /// Replaces every task's own `retry`; `--retry 0` turns retries off. A task
+    /// that fails and then passes is reported as flaky. Experimental.
+    #[usage(long, value_name = "N")]
+    pub retry: Option<u32>,
+
     /// Fail a task that waits longer than this for a lock, e.g. 30s or 5m
     ///
     /// Overrides the `task.lock_timeout` setting.
@@ -493,6 +559,9 @@ pub(crate) struct Run {
     #[usage(skip)]
     pub context_builder: crate::task::task_context_builder::TaskContextBuilder,
 
+    #[usage(flatten)]
+    pub flake: crate::cli::flake_args::FlakeArgs,
+
     #[usage(skip)]
     pub executor: Option<crate::task::task_executor::TaskExecutor>,
 
@@ -507,6 +576,10 @@ pub(crate) struct Run {
     #[usage(skip)]
     pub task_history: Option<Arc<crate::task::task_history::TaskHistory>>,
 
+    /// Daemons to stop once the run ends
+    #[usage(skip)]
+    pub stop_after: Arc<crate::daemons::tasks::StopAfter>,
+
     /// Set by launchers that start tasks without a person asking for them.
     #[usage(skip)]
     pub secrets_denied: Option<crate::secrets::SecretsDenied>,
@@ -514,6 +587,12 @@ pub(crate) struct Run {
     /// What `--secrets` and `--secrets-all` grant, once the named tasks are known.
     #[usage(skip)]
     pub cli_secrets: Option<crate::secrets::CliSecretGrant>,
+}
+
+/// The host of `mise run --on`, and where the run leaves what it opened there.
+struct OnHost {
+    host: crate::system::remote::RemoteHost,
+    exec: Arc<std::sync::OnceLock<Arc<crate::task::task_remote_exec::RemoteExec>>>,
 }
 
 /// C3: `mise run deploy --secrets X` hands `--secrets` to the task, which is almost never
@@ -721,15 +800,31 @@ fn config_scope_dir(root: &std::path::Path, relative: &std::path::Path) -> PathB
         .unwrap_or_default()
 }
 
+/// What `--affected` prints about its selection.
+#[derive(Clone, Copy)]
+struct AffectedReport<'a> {
+    /// `--affected-explain`
+    explain: bool,
+    /// `--affected-json`
+    json: bool,
+    /// The arguments after `--`, which the run attaches to each selected task.
+    args_last: &'a [String],
+}
+
 async fn get_affected_task_list(
     config: &Arc<Config>,
     args: &[String],
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
-    explain: bool,
-    json: Option<&[String]>,
+    report: AffectedReport<'_>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
+    let AffectedReport {
+        explain,
+        json,
+        args_last,
+    } = report;
+    let json = json.then_some(args_last);
     let Some(workspace_root) = config.monorepo_root() else {
         return get_source_affected_task_list(config, args, only, revisions, explain, json, tags)
             .await;
@@ -811,6 +906,19 @@ async fn get_affected_task_list(
         .collect::<BTreeSet<_>>();
     let included_config_projects =
         included_config_projects(config, &workspace_root, &graph, &included_changes).await?;
+    let mut source_paths = regular_paths
+        .iter()
+        .filter(|path| {
+            !manifest_projects.contains_key(*path) && !lockfile_projects.contains_key(*path)
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    // Projects own a submodule as one path, but `sources` name the files in it.
+    source_paths.extend(
+        crate::task::task_affected::submodule_file_changes(&workspace_root, &changes)
+            .into_iter()
+            .filter(|path| !ignore.ignores(path)),
+    );
     let affected = graph.affected_projects_for_changes(
         &workspace_root,
         regular_paths,
@@ -819,27 +927,40 @@ async fn get_affected_task_list(
         &manifest_projects,
         &included_config_projects,
     )?;
-    let affected_roots = affected
-        .projects()
-        .map(|(id, _)| id)
-        .filter_map(|id| graph.get(id))
-        .map(|project| crate::file::desymlink_path(&workspace_root.join(&project.root)))
-        .collect::<BTreeSet<_>>();
+    let selection = crate::task::task_affected::MonorepoAffected::new(
+        &workspace_root,
+        &graph,
+        &affected,
+        included_changes,
+        source_paths,
+    );
 
     let args = affected_task_args(args);
-    let mut tasks = get_task_lists(config, &args, true, only, None).await?;
+    // `--skip-deps` drops dependencies from the run, not from what a task needs, so load
+    // them for the selection and drop them afterwards.
+    let mut candidates =
+        get_task_lists(config, &args, true, false, None, GlobalTasks::Include).await?;
+    candidates.retain(|task| !task.global);
+    // Before the selection, so a task `--tag` leaves out has its dependencies left alone.
+    // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
+    keep_tagged(config, &mut candidates, tags.tags, tags.no_cache).await?;
     // Restrict only the task-pattern matches. `Run::run` calls `resolve_depends`
     // after this returns, so prerequisites from unaffected projects remain intact.
-    tasks.retain(|task| {
-        !task.global
-            && task
-                .config_root
-                .as_deref()
-                .map(crate::file::desymlink_path)
-                .is_some_and(|root| affected_roots.contains(&root))
-    });
-    // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
-    keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
+    let mut tasks = Vec::new();
+    // One entry per selected task: two may share a name and differ in arguments.
+    let mut causes = Vec::new();
+    for mut task in candidates {
+        let Some(task_causes) = selection.select(&task, config, args_last).await else {
+            continue;
+        };
+        if only {
+            task.depends.clear();
+            task.depends_post.clear();
+            task.wait_for.clear();
+        }
+        tasks.push(task);
+        causes.push(task_causes);
+    }
     if let Some(args_last) = json {
         display_affected_json(
             config,
@@ -847,7 +968,10 @@ async fn get_affected_task_list(
             &workspace_root,
             &graph,
             &affected,
-            &tasks,
+            SelectedTasks {
+                tasks: &tasks,
+                causes: &causes,
+            },
             DependencyInspection {
                 skip_deps: only,
                 args_last,
@@ -855,7 +979,14 @@ async fn get_affected_task_list(
         )
         .await?;
     } else if explain {
-        display_affected_explanation(&revisions, &workspace_root, &graph, &affected, &tasks)?;
+        display_affected_explanation(
+            &revisions,
+            &workspace_root,
+            &graph,
+            &affected,
+            &tasks,
+            &causes,
+        )?;
     }
     Ok(tasks)
 }
@@ -874,7 +1005,7 @@ async fn get_source_affected_task_list(
     use crate::task::task_affected::affected_task_reasons;
 
     let mut repos = crate::task::task_affected::AffectedRepos::new(&revisions, config)?;
-    let mut tasks = get_task_lists(config, args, true, only, None).await?;
+    let mut tasks = get_task_lists(config, args, true, only, None, GlobalTasks::Include).await?;
     // As in a monorepo, finding no tagged task is not an error.
     keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
     // As in a monorepo, only the pattern matches are filtered: `Run::run` resolves their
@@ -1058,7 +1189,50 @@ struct AffectedProjectOutput<'a> {
 struct AffectedTaskOutput<'a> {
     name: &'a str,
     projects: Vec<&'a crate::task::workspace::ProjectId>,
-    dependencies: Vec<AffectedDependencyOutput<'a>>,
+    /// `null` when they cannot be resolved, which an empty list would not say.
+    dependencies: Option<Vec<AffectedDependencyOutput<'a>>>,
+    /// Why a task outside the affected projects was selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasons: Option<&'a BTreeSet<crate::task::task_affected::AffectedTaskCause>>,
+}
+
+/// The tasks `--affected` selected in a monorepo.
+#[derive(Clone, Copy)]
+struct SelectedTasks<'a> {
+    tasks: &'a [Task],
+    /// Why each of `tasks` was selected, in their order; empty for one its affected
+    /// project selected.
+    causes: &'a [BTreeSet<crate::task::task_affected::AffectedTaskCause>],
+}
+
+/// Prints the cells `--matrix-json` asks for. The named tasks must share one matrix, which is
+/// what one GitHub Actions job list can hold.
+fn print_matrix_json(
+    tasks: &[Task],
+    overrides: &crate::task::task_matrix::MatrixAxes,
+) -> Result<()> {
+    let mut matrices: Vec<(Vec<String>, Vec<crate::task::task_matrix::MatrixCell>)> = vec![];
+    for task in tasks {
+        let cells = task.matrix_cells(overrides)?;
+        if cells.is_empty() {
+            continue;
+        }
+        match matrices.iter_mut().find(|(_, c)| *c == cells) {
+            Some((names, _)) => names.push(task.name.clone()),
+            None => matrices.push((vec![task.name.clone()], cells)),
+        }
+    }
+    match matrices.as_slice() {
+        [] => bail!("no task to run has a matrix; give it one with `matrix` or --matrix"),
+        [(_, cells)] => {
+            miseprintln!("{}", crate::task::task_matrix::github_matrix_json(cells)?);
+            Ok(())
+        }
+        _ => bail!(
+            "--matrix-json prints one matrix, but these tasks have different ones: {}",
+            matrices.iter().flat_map(|(names, _)| names).join(", ")
+        ),
+    }
 }
 
 async fn display_affected_json(
@@ -1067,9 +1241,10 @@ async fn display_affected_json(
     workspace_root: &std::path::Path,
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     affected: &crate::task::workspace::AffectedProjects,
-    tasks: &[Task],
+    selected: SelectedTasks<'_>,
     inspection: DependencyInspection<'_>,
 ) -> Result<()> {
+    let SelectedTasks { tasks, causes } = selected;
     // A dependency can belong to any project, affected or not.
     let mut all_projects_by_root = BTreeMap::<PathBuf, Vec<_>>::new();
     for project in graph.projects() {
@@ -1107,15 +1282,27 @@ async fn display_affected_json(
         })
         .collect();
     let mut outputs = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let dependencies = affected_task_dependencies(config, task, inspection)
-            .await?
-            .into_iter()
-            .map(|dependency| AffectedDependencyOutput {
-                projects: Some(projects_of(&dependency)),
-                name: dependency.display_name,
-            })
-            .collect();
+    for (task, causes) in tasks.iter().zip(causes) {
+        let dependencies = match affected_task_dependencies(config, task, inspection).await {
+            Ok(dependencies) => Some(
+                dependencies
+                    .into_iter()
+                    .map(|dependency| AffectedDependencyOutput {
+                        projects: Some(projects_of(&dependency)),
+                        name: dependency.display_name,
+                    })
+                    .collect(),
+            ),
+            // A task its own declarations selected must not cost the rest of the report.
+            Err(err) if !causes.is_empty() => {
+                warn!(
+                    "--affected: cannot resolve the dependencies of {}: {err:#}",
+                    task.display_name
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
         outputs.push(AffectedTaskOutput {
             name: &task.display_name,
             projects: task
@@ -1126,6 +1313,7 @@ async fn display_affected_json(
                 .cloned()
                 .unwrap_or_default(),
             dependencies,
+            reasons: (!causes.is_empty()).then_some(causes),
         });
     }
     let mut tasks = outputs;
@@ -1146,7 +1334,9 @@ fn display_affected_explanation(
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     affected: &crate::task::workspace::AffectedProjects,
     tasks: &[Task],
+    causes: &[BTreeSet<crate::task::task_affected::AffectedTaskCause>],
 ) -> Result<()> {
+    use crate::task::task_affected::AffectedTaskCause;
     use crate::task::workspace::AffectedProjectReason;
 
     miseprintln!(
@@ -1193,7 +1383,7 @@ fn display_affected_explanation(
         "Affected tasks:{}",
         if tasks.is_empty() { " none" } else { "" }
     );
-    for task in tasks {
+    for (task, causes) in tasks.iter().zip(causes) {
         miseprintln!("  {}", display_affected_text(&task.display_name));
         if let Some(ids) = task
             .config_root
@@ -1203,6 +1393,25 @@ fn display_affected_explanation(
         {
             for id in ids {
                 miseprintln!("    affected project: {id}");
+            }
+        }
+        for cause in causes {
+            match cause {
+                AffectedTaskCause::ChangedSource { path } => {
+                    miseprintln!("    changed source: {}", display_affected_path(path));
+                }
+                AffectedTaskCause::AffectedDependency { task } => {
+                    miseprintln!(
+                        "    depends on affected task: {}",
+                        display_affected_text(task)
+                    );
+                }
+                AffectedTaskCause::ChangedPath { path } => {
+                    miseprintln!("    changed path: {}", display_affected_path(path));
+                }
+                AffectedTaskCause::GlobalPath { path } => {
+                    miseprintln!("    workspace-global path: {}", display_affected_path(path));
+                }
             }
         }
     }
@@ -1218,26 +1427,88 @@ fn display_affected_text(text: &str) -> String {
 }
 
 impl Run {
-    /// How the task picker opens, when a flag asks for it instead of a named task
-    fn picker(&self) -> Option<Picker> {
-        let globals = if self.global {
+    /// The scope `--global` or `--no-global` asks for
+    fn globals(&self) -> GlobalTasks {
+        if self.global {
             GlobalTasks::Only
         } else if self.no_global {
             GlobalTasks::Exclude
         } else {
             GlobalTasks::Include
-        };
-        (self.all || self.multi || globals != GlobalTasks::Include).then_some(Picker {
+        }
+    }
+
+    /// How the task picker opens, when a flag asks for it instead of a named task
+    fn picker(&self) -> Option<Picker> {
+        let globals = self.globals();
+        let scope_only = globals != GlobalTasks::Include && self.task.is_none();
+        (self.all || self.multi || scope_only).then_some(Picker {
             all: self.all,
             multi: self.multi,
             globals,
         })
     }
 
+    /// Whether any `--allow-*` or `--deny-*` flag is given.
+    fn sandbox_flags(&self) -> bool {
+        self.deny_all
+            || self.deny_read
+            || self.deny_write
+            || self.deny_net
+            || self.deny_unix
+            || self.deny_env
+            || !self.allow_read.is_empty()
+            || !self.allow_write.is_empty()
+            || !self.allow_net.is_empty()
+            || !self.allow_unix.is_empty()
+            || !self.allow_env.is_empty()
+    }
+
+    /// `--on` runs every task on the host or none: refuse what it cannot carry there.
+    fn check_on_flags(&self) -> Result<()> {
+        Settings::get().ensure_experimental("remote task execution")?;
+        if cfg!(windows) {
+            bail!("mise run --on is not supported from Windows yet");
+        }
+        let sandbox_flags = self.sandbox_flags();
+        let unsupported = [
+            (
+                self.raw || Settings::get().raw,
+                "--raw: a task on a host gets no terminal",
+            ),
+            (
+                !self.secrets.is_empty() || self.secrets_all,
+                "--secrets: secrets are not sent to a host",
+            ),
+            (
+                sandbox_flags,
+                "the --allow-* and --deny-* flags: set the sandbox on the task instead",
+            ),
+            (!self.tool.is_empty(), "--tool"),
+            (self.shell.is_some(), "--shell"),
+            (self.outputs_archive.is_some(), "--outputs-archive"),
+            (self.remote_worker, "--remote-worker"),
+            (
+                self.flake.selected().is_some(),
+                "--flake: a flake shell's inputs stay on this machine",
+            ),
+        ];
+        if let Some((_, what)) = unsupported.iter().find(|(given, _)| *given) {
+            bail!("--on cannot be combined with {what}");
+        }
+        Ok(())
+    }
+
     /// The parser leaves `--help` to the task, so `mise run --help` arrives here as a task name.
     /// It prints this command's own help and runs nothing the project defines.
     pub(crate) fn only_prints_help(&self) -> bool {
         matches!(self.task.as_deref(), Some("-h" | "--help"))
+    }
+
+    /// Whether the task's arguments ask for its help, which runs nothing unless the task takes
+    /// its arguments raw.
+    pub(crate) fn asks_task_help(&self) -> bool {
+        is_task_help(&self.args)
     }
 
     pub(crate) async fn run(mut self) -> Result<()> {
@@ -1297,6 +1568,10 @@ impl Run {
             .unwrap_or_else(|| default_task.to_string());
 
         Settings::ensure_not_safe("running tasks")?;
+        // Before any tool, dependency or daemon starts.
+        if let Some(shard) = &self.shard {
+            shard.parse::<crate::task::task_shard::Shard>()?;
+        }
 
         if let Some(rev) = &self.at {
             let args = crate::cli::run_at_child_args(&env::ARGS.read().unwrap());
@@ -1308,6 +1583,14 @@ impl Run {
                 report_writer,
             )
             .await;
+        }
+
+        // After `--at`, whose child sees the files of the revision it runs.
+        self.flake.check_next_word()?;
+
+        // After `--at`, whose child checks the setting of the revision it runs.
+        if self.shard.is_some() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
         }
 
         // Unescape task args early so we can check for help flags
@@ -1322,8 +1605,7 @@ impl Run {
         // Check if --help or -h is in the task args BEFORE toolset/deps
         // NOTE: Only check self.args, not self.args_last, because args_last contains
         // arguments after explicit -- which should always be passed through to the task
-        let has_help_in_task_args =
-            self.args.contains(&"--help".to_string()) || self.args.contains(&"-h".to_string());
+        let has_help_in_task_args = self.asks_task_help();
 
         let mut config = Config::get().await?;
 
@@ -1339,7 +1621,8 @@ impl Run {
                 )
                 .collect_vec();
 
-            let mut task_list = get_task_lists(&config, &args, false, false, None).await?;
+            let mut task_list =
+                get_task_lists(&config, &args, false, false, None, self.globals()).await?;
             // Help is for the task `--tag` would run.
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
 
@@ -1378,6 +1661,22 @@ impl Run {
         if !self.skip_deps {
             self.skip_deps = Settings::get().task.skip_depends;
         }
+        // Set here, not where providers run, so `--on` passes it to the host. There
+        // this machine's decision stands: it sends `--no-deps` or wants providers run,
+        // and the host does not see a `MISE_DEPS_AUTO` that was set here.
+        if !self.no_deps && !self.remote_worker {
+            self.no_deps = !Settings::get().deps.auto;
+        }
+
+        // Before tools are installed or anything starts: `--on` either runs every task
+        // of this run on the host or fails here.
+        let on_host = match &self.on {
+            Some(on) => {
+                self.check_on_flags()?;
+                Some(crate::task::task_remote_exec::resolve_host(&config, on)?)
+            }
+            None => None,
+        };
 
         time!("run init");
         let tmpdir = tempfile::tempdir()?;
@@ -1396,8 +1695,11 @@ impl Run {
                 &args,
                 self.skip_deps,
                 self.affected_revisions(),
-                self.affected_explain,
-                self.affected_json.then_some(self.args_last.as_slice()),
+                AffectedReport {
+                    explain: self.affected_explain,
+                    json: self.affected_json,
+                    args_last: &self.args_last,
+                },
                 TagSelection {
                     tags: &self.tag,
                     no_cache: self.no_cache,
@@ -1405,15 +1707,26 @@ impl Run {
             )
             .await?
         } else {
-            get_task_lists(&config, &args, true, self.skip_deps, self.picker()).await?
+            get_task_lists(
+                &config,
+                &args,
+                true,
+                self.skip_deps,
+                self.picker(),
+                self.globals(),
+            )
+            .await?
         };
         if !self.affected {
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
         }
+        // The command line named tasks, so a shorthand's trust stands.
+        crate::config::config_file::confirm_task_shorthand();
         // Nothing was affected, so there is nothing to install tools or dependencies for.
         if self.affected_json || (self.affected && task_list.is_empty()) {
             return Ok(());
         }
+        let matrix_overrides = crate::task::task_matrix::parse_matrix_args(&self.matrix)?;
         warn_secrets_flag_in_task_args(&task_list);
 
         // Args after -- go directly to tasks (no prefix). They are also
@@ -1455,6 +1768,10 @@ impl Run {
             fetcher.fetch_tasks(&config, &mut task_list),
         )
         .await?;
+        // After the fetch: a remote file task's `matrix` can come from its `#MISE` header.
+        if self.matrix_json {
+            return print_matrix_json(&task_list, &matrix_overrides);
+        }
 
         // Re-render sources, outputs, and dependencies with this invocation's
         // usage arg/flag values before resolving the execution graph. A task `task.skip`
@@ -1474,6 +1791,12 @@ impl Run {
                 }
             }
         }
+        // A task with a matrix, or one `--matrix` applies to, runs as each of its cells.
+        let task_list = task_list
+            .into_iter()
+            .map(|task| task.expand_matrix(&matrix_overrides))
+            .flatten_ok()
+            .collect::<Result<Vec<_>>>()?;
         // A process that requires explicit trust (a task hook, an MCP request) has no typed
         // `mise run` behind it. Task files already need trust there, but the inline tasks of a
         // tasks-only `mise.toml` load without it, so check every task this run would reach. The
@@ -1521,15 +1844,11 @@ impl Run {
             .filter_map(|task| task.cf.clone())
             .collect();
 
-        // Validate deps configuration before toolset construction can install
-        // anything, then retain the engine for execution below.
+        // The toolset needs every config file of the selected subprojects,
+        // whether or not `[deps]` providers run.
         let mut layered_subdir_configs = vec![];
-        let deps_engine = if self.no_deps {
-            None
-        } else if subdir_configs.is_empty() {
-            Some(DepsEngine::new(&config)?)
-        } else {
-            let mut deps_config_files = config.config_files.clone();
+        let mut deps_config_files = config.config_files.clone();
+        if !subdir_configs.is_empty() {
             let selected_config_roots: HashSet<_> =
                 subdir_configs.iter().map(|cf| cf.config_root()).collect();
             for config_root in subdir_configs.iter().map(|cf| cf.config_root()).unique() {
@@ -1550,6 +1869,15 @@ impl Run {
                     && config.project_root.as_ref() != Some(&config_root)
             });
             layered_subdir_configs.extend(deps_config_files.values().cloned());
+        }
+
+        // Validate deps configuration before toolset construction can install
+        // anything, then retain the engine for execution below.
+        let deps_engine = if self.no_deps {
+            None
+        } else if subdir_configs.is_empty() {
+            Some(DepsEngine::new(&config)?)
+        } else {
             Some(DepsEngine::new_task_monorepo(
                 &config,
                 deps_config_files.into_values(),
@@ -1587,6 +1915,9 @@ impl Run {
             .with_args(&self.tool)
             .with_default_to_latest(true)
             .with_config_files(combined_configs)
+            // A run started by a restricted task sets up like any other run; each of its
+            // tasks decides for itself which tools it gets.
+            .with_project_tools_only(ProjectToolsOnly::Off)
             .with_resolve_options(resolve_options)
             .build(&config)
             .await?;
@@ -1620,9 +1951,42 @@ impl Run {
             Vec::new()
         };
 
+        // Every task gets the flake shell as the top layer of its
+        // environment. Its inputs stay in place until the run ends, and
+        // every task inherits their lock in case mise exits first. A dry run
+        // builds and captures nothing.
+        eyre::ensure!(
+            !self.flake.hook,
+            "--hook is not supported by mise run yet: use mise x --flake --hook -- mise run"
+        );
+        // The sandbox does not grant the flake shell's inputs yet.
+        eyre::ensure!(
+            self.flake.selected().is_none() || !self.sandbox_flags(),
+            "--flake cannot be combined with sandbox restrictions yet"
+        );
+        let _flake = if self.dry_run {
+            None
+        } else {
+            self.flake.prepare(&config).await?
+        };
+        if let Some(layer) = &_flake {
+            // Tasks inherit the inputs' lock too, so the inputs stay in
+            // place for any task that outlives mise.
+            layer.share_with_children()?;
+            crate::cli::flake_args::apply(layer, &mut ts);
+            self.context_builder.flake = Some(crate::cli::flake_args::env(layer));
+            #[cfg(nix_store)]
+            layer.share_with_children()?;
+        }
+
         // Run auto-enabled deps steps (unless --no-deps)
         if let Some(engine) = deps_engine {
-            let (env, env_remove) = ts.env_with_path_and_removals(&config).await?;
+            let (mut env, mut env_remove) = ts.env_with_path_and_removals(&config).await?;
+            // Setup is not limited by the task that started this run, and neither is a
+            // `mise x` or shim in a deps command.
+            env.remove(PROJECT_TOOLS_ONLY_ENV);
+            env_remove.insert(PROJECT_TOOLS_ONLY_ENV.to_string());
+            let asked_skip_if = Arc::<AtomicBool>::default();
             let result = otel::TaskRunTelemetry::phase(
                 telemetry.as_ref(),
                 "deps",
@@ -1631,11 +1995,17 @@ impl Run {
                     dry_run: self.dry_run,
                     env,
                     env_remove,
+                    asked_skip_if: asked_skip_if.clone(),
                     ..Default::default()
                 }),
             )
-            .await?;
-            for step in result.steps {
+            .await;
+            // Before the `?`: a check that fails still needs the warning.
+            if self.dry_run && asked_skip_if.load(Ordering::Relaxed) {
+                // Boxed: this future is close to the stack limit.
+                Box::pin(engine.warn_if_skip_if_lacks_tools(&config, &ts)).await;
+            }
+            for step in result?.steps {
                 if let DepsStepResult::WouldRun(id, reason) = step {
                     info!("[dry-run] Would install dependency: {id} ({reason})");
                 }
@@ -1665,8 +2035,22 @@ impl Run {
         let telemetry = self.telemetry.clone();
         let run_report = self.run_report.clone();
         let task_history = self.task_history.clone();
+        // What `--outputs-archive` archives once the task has succeeded.
+        let outputs_archive = self
+            .outputs_archive
+            .clone()
+            .map(|path| (path, config.clone(), execution_tasks.clone()));
+        // The host's workspace is removed however the run ends, so the run leaves it
+        // here instead of owning it.
+        let on_host = on_host.map(|host| OnHost {
+            host,
+            exec: Arc::new(std::sync::OnceLock::new()),
+        });
+        let remote_exec = on_host.as_ref().map(|on_host| on_host.exec.clone());
+        // Likewise for the daemons to stop.
+        let stop_after = self.stop_after.clone();
         let result = if let Some(timeout) = timeout {
-            let run = self.parallelize_tasks(config, execution_tasks, previewed_tools);
+            let run = self.parallelize_tasks(config, execution_tasks, previewed_tools, on_host);
             tokio::pin!(run);
             match tokio::time::timeout(timeout, run.as_mut()).await {
                 Ok(result) => result,
@@ -1699,13 +2083,25 @@ impl Run {
                 }
             }
         } else {
-            self.parallelize_tasks(config, execution_tasks, previewed_tools)
+            self.parallelize_tasks(config, execution_tasks, previewed_tools, on_host)
                 .await
         };
+        if let Some(remote) = remote_exec.as_ref().and_then(|exec| exec.get()) {
+            remote.close().await;
+        }
+        stop_after.stop().await;
         if let Some(t) = telemetry {
             t.finish();
         }
         result?;
+        if let Some((path, config, tasks)) = outputs_archive {
+            let [task] = tasks.as_slice() else {
+                bail!("--outputs-archive takes exactly one task");
+            };
+            let dir = crate::task::task_source_checker::task_cwd(task, &config).await?;
+            crate::task::task_cache::pack_outputs(task, &dir, &path)
+                .wrap_err_with(|| format!("failed to archive the outputs of task {}", task.name))?;
+        }
 
         time!("run done");
         Ok(())
@@ -1716,11 +2112,29 @@ impl Run {
         mut config: Arc<Config>,
         tasks: Vec<Task>,
         previewed_tools: Vec<ToolVersion>,
+        on_host: Option<OnHost>,
     ) -> Result<()> {
         time!("parallelize_tasks start");
 
         // Step 1: Prepare tasks (resolve dependencies, fetch, validate)
         let tasks = self.prepare_tasks(&config, tasks).await?;
+        // Every task of the graph has to be one mise can send, before a daemon starts or
+        // a tool is installed for any of them. Nothing connects yet.
+        let remote_exec = match on_host {
+            Some(OnHost { host, exec }) => {
+                let remote = crate::task::task_remote_exec::RemoteExec::new(
+                    &config,
+                    host,
+                    tasks.all(),
+                    self.skip_deps,
+                    self.no_deps,
+                    self.tmpdir.clone(),
+                )
+                .await?;
+                Some(exec.get_or_init(|| Arc::new(remote)).clone())
+            }
+            None => None,
+        };
         // Start the daemons these tasks require and wait for pitchfork to
         // report them ready, before any task body runs. Daemons are a
         // dependency of the task, so `--skip-deps` skips them too; that is also
@@ -1747,6 +2161,7 @@ impl Run {
                     self.silent
                         || self.quiet
                         || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
+                    &self.stop_after,
                 ),
             )
             .await?;
@@ -1775,6 +2190,7 @@ impl Run {
         }
         if let Some(executor) = &mut self.executor {
             executor.run_report = self.run_report.clone();
+            executor.remote = remote_exec;
         }
 
         // Validate every scheduled invocation before starting the scheduler so
@@ -1787,6 +2203,12 @@ impl Run {
                 .wrap_err_with(|| format!("failed to validate task {}", task.name))?;
         }
         executor.preflight_secrets(&config, tasks.all()).await?;
+
+        // An interrupt during installs is only recorded while daemons wait to be
+        // stopped, and the reset below would forget it.
+        if !self.stop_after.is_empty() && ctrlc::is_cancelled() {
+            return Err(crate::request_exit(130));
+        }
 
         // Disable exit-on-ctrl-c so tasks can handle SIGINT gracefully
         ctrlc::exit_on_ctrl_c(false);
@@ -1851,11 +2273,22 @@ impl Run {
         let results_display = crate::task::task_results_display::TaskResultsDisplay::new(
             this.output_handler.clone().unwrap(),
             this.executor.as_ref().unwrap().failed_tasks.clone(),
+            this.executor.as_ref().unwrap().flaky_tasks.clone(),
             this.continue_on_error,
             this.timings(),
             this.is_interrupted(),
         );
-        let result = results_display.display_results(num_tasks, timer);
+        // The mise that runs this one with `--on` prints the closing `task failed`.
+        let failed_on_host = (this.remote_worker && !this.is_interrupted())
+            .then(|| {
+                let failed = this.executor.as_ref().unwrap().failed_tasks.lock().unwrap();
+                failed.first().map(|(_, status)| status.unwrap_or(1))
+            })
+            .flatten();
+        let result = match failed_on_host {
+            Some(status) => Err(crate::request_exit(status)),
+            None => results_display.display_results(num_tasks, timer),
+        };
         if this.task_cache_stats {
             this.display_task_cache_stats();
         }
@@ -2019,6 +2452,7 @@ impl Run {
                 injected,
                 covered,
                 env_resolved,
+                report_id,
             }))
             .catch_unwind()
             .await
@@ -2029,36 +2463,11 @@ impl Run {
                     true,
                 ),
             };
-            if let (Some(history), Some(id)) = (&this.task_history, history_run)
-                && result
-                    .as_ref()
-                    .is_err_and(Error::is_task_interrupted_before_start)
-            {
+            let abandoned = result.as_ref().is_err_and(never_started);
+            if abandoned && let (Some(history), Some(id)) = (&this.task_history, history_run) {
                 history.discard(id);
-            } else if let (Some(history), Some(id)) = (&this.task_history, history_run) {
-                // Provisional, for a `--timeout` that aborts this job before it records:
-                // the same rule as below, without what other jobs may still report.
-                let stopped = (ctrlc::is_cancelled() && !panicked)
-                    || result
-                        .as_ref()
-                        .is_err_and(|err| !panicked && Error::is_sigint(err));
-                let (status, exit_code) = history_status(&result, panicked, stopped);
-                history.ended(id, status, exit_code);
             }
             let otel_end = std::time::SystemTime::now();
-            // If the task executed or restored outputs and has sources defined,
-            // mark it so dependents' source freshness checks are invalidated.
-            // Tasks without sources always run and should not trigger invalidation.
-            if let Ok(outcome) = &result {
-                let mut deps = deps_for_remove.lock().await;
-                deps.mark_succeeded(&task);
-                if outcome.did_work && !task.sources.is_empty() {
-                    deps.mark_did_work(&task);
-                }
-                if let Some(cache_key) = &outcome.cache_key {
-                    deps.mark_cache_key(&task, cache_key.clone());
-                }
-            }
             let interrupted = result.as_ref().is_err_and(|err| {
                 if panicked {
                     return false;
@@ -2071,11 +2480,9 @@ impl Run {
                 // depending on which process happened to receive the signal
                 // (discussion #9482).
                 //
-                // `TaskInterrupted` still needs it: that variant means mise
-                // abandoned the task before starting it, which only happens
-                // when mise itself was cancelled.
-                Error::is_sigint(err)
-                    || (ctrlc::is_cancelled() && Error::is_task_interrupted_before_start(err))
+                // A task mise abandoned before starting it still needs it:
+                // that is only an interruption when mise itself was cancelled.
+                Error::is_sigint(err) || (ctrlc::is_cancelled() && never_started(err))
             });
             // Whether this task's failure is collateral damage — a ctrl-c, or
             // an earlier task failing and SIGTERMing its siblings — rather
@@ -2100,12 +2507,14 @@ impl Run {
                     let was_stopping =
                         this.add_failed_task(task.clone(), status) || this.is_interrupted();
                     // A task that exited on its own, or panicked, failed even
-                    // if another failure came first; only one mise killed, or a
-                    // parent whose nested tasks mise stopped, is cancelled.
+                    // if another failure came first; only one mise killed or
+                    // kept from starting, or a parent whose nested tasks mise
+                    // stopped, is cancelled.
                     cancelled |= was_stopping
                         && !this.continue_on_error
                         && !panicked
                         && (Error::is_killed_by_signal(err)
+                            || Error::is_stopped_before_start(err)
                             || Error::is_task_sequence_aborted(err));
                     was_stopping
                 };
@@ -2148,6 +2557,25 @@ impl Run {
             // ends with "task sequence aborted". The run report and task history share
             // this one answer, so they never disagree about a run.
             let stopped = cancelled || (ctrlc::is_cancelled() && !panicked);
+            // Provisional, for a `--timeout` that aborts this job before it records.
+            // Nothing awaits between the task ending and this.
+            if !abandoned && let (Some(history), Some(id)) = (&this.task_history, history_run) {
+                let (status, exit_code) = history_status(&result, panicked, stopped);
+                history.ended(id, status, exit_code);
+            }
+            // If the task executed or restored outputs and has sources defined,
+            // mark it so dependents' source freshness checks are invalidated.
+            // Tasks without sources always run and should not trigger invalidation.
+            if let Ok(outcome) = &result {
+                let mut deps = deps_for_remove.lock().await;
+                deps.mark_succeeded(&task);
+                if outcome.did_work && !task.sources.is_empty() {
+                    deps.mark_did_work(&task);
+                }
+                if let Some(cache_key) = &outcome.cache_key {
+                    deps.mark_cache_key(&task, cache_key.clone());
+                }
+            }
             if let (Some(history), Some(id)) = (&this.task_history, history_run) {
                 finish_task_run(history, &task, id, &result, panicked, stopped).await;
             }
@@ -2171,6 +2599,7 @@ impl Run {
                 // An interrupted task's output may be all there is to go on;
                 // one stopped because a sibling failed says nothing more.
                 let outcome = match &result {
+                    Ok(outcome) if outcome.attempts > 1 => SummaryOutcome::Flaky(outcome.attempts),
                     Ok(_) => SummaryOutcome::Passed,
                     Err(_) if interrupted || RUN_TIMED_OUT.load(Ordering::SeqCst) => {
                         SummaryOutcome::Failed
@@ -2181,10 +2610,7 @@ impl Run {
                 oh.finish_summary(&task, outcome);
             }
             let mut deps = deps_for_remove.lock().await;
-            if result
-                .as_ref()
-                .is_err_and(Error::is_task_interrupted_before_start)
-            {
+            if abandoned {
                 deps.unmark_executed(&task);
             }
             deps.remove(&task);
@@ -2349,6 +2775,15 @@ impl Run {
             self.validate_task(task)?;
             self.output_handler.as_mut().unwrap().init_task(task);
         }
+        // Each shard of a CI matrix would otherwise run everything. A task a `run` entry
+        // starts is not in the graph yet, so this can only warn.
+        if let Some(shard) = &self.shard
+            && !tasks.all().any(|task| !task.shard.is_empty())
+        {
+            warn!(
+                "--shard {shard}: no task of this run lists `shard` files, so every task runs in full"
+            );
+        }
 
         Ok(())
     }
@@ -2389,6 +2824,8 @@ impl Run {
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
             affected: self.affected.then(|| self.affected_revisions()),
+            shard: self.shard.as_deref().map(str::parse).transpose()?,
+            retry: self.retry,
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
                 self.deny_all,
@@ -2519,6 +2956,12 @@ impl Run {
             Settings::get()
                 .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
         }
+        if self.shard.is_some() || !task.shard.is_empty() {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_SHARD.what)?;
+        }
+        if self.retry.is_some() || task.retry.is_some_and(|retry| retry > 0) {
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_RETRY.what)?;
+        }
         if let Some(path) = &task.file
             && path.exists()
             && !file::is_executable(path)
@@ -2640,6 +3083,14 @@ fn history_status(
     }
 }
 
+/// Whether the task was abandoned before it started, so the run never reached it. A
+/// Ctrl-C that ends the wait for a busy cache input command says so with a different
+/// error than one that ends the wait for the task's own command.
+fn never_started(err: &eyre::Report) -> bool {
+    Error::is_task_interrupted_before_start(err)
+        || (ctrlc::is_cancelled() && Error::is_stopped_before_start(err))
+}
+
 /// How a finished task job appears in the run report.
 fn report_status(
     result: &Result<crate::task::task_executor::TaskRunOutcome>,
@@ -2651,9 +3102,7 @@ fn report_status(
         Ok(outcome) if !outcome.did_work => (TaskReportStatus::Skipped, None),
         Ok(_) => (TaskReportStatus::Passed, Some(0)),
         // Abandoned before it started: the run never reached it.
-        Err(err) if Error::is_task_interrupted_before_start(err) => {
-            (TaskReportStatus::NotRun, None)
-        }
+        Err(err) if never_started(err) => (TaskReportStatus::NotRun, None),
         Err(err) => {
             let exit_code = if panicked {
                 Some(1)
@@ -2747,6 +3196,13 @@ fn render_usage_help(spec: &usage::Spec, args: &[String]) -> String {
         usage::docs::cli::Style::PLAIN
     };
     usage::docs::cli::render_help_styled(spec, cmd, true, style)
+}
+
+/// Whether `args`, a task's arguments as parsed, ask for the task's help.
+pub(crate) fn is_task_help(args: &[String]) -> bool {
+    unescape_task_args(args)
+        .iter()
+        .any(|arg| arg == "--help" || arg == "-h")
 }
 
 #[cfg(test)]

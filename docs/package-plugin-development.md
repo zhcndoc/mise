@@ -139,7 +139,13 @@ end
 | `supports_version_pins` | `false`        | 管理器是否支持安装固定版本，例如 `"0.40.0"`                                                            |
 | `os`                    | 所有平台       | 管理器支持运行的平台：`macos`、`linux` 或 `windows`                                                    |
 
-缺少 `requires` 中的程序时，mise 会将管理器标记为不可用，并提示用户将程序加入 `[tools]` 或自行安装。钩子可访问进程原有的 `PATH`、mise 的 shim，以及全局配置中的工具。`supports_version_pins` 为 `false` 时，mise 会发出警告并跳过固定版本的请求。
+如果缺少 `requires` 中的某个程序，mise 会将管理器报告为不可用，并提示用户将该程序添加到 `[tools]` 或安装它。如果 `supports_version_pins` 为 `false`，mise 会发出警告并跳过固定版本的请求。
+
+## 钩子环境 {#hook-environment}
+
+包管理器钩子使用你的环境和 mise 已加载配置中的 `[env]` 值，包括配置指定要取消设置的变量。通过 `-E` 或 `MISE_ENV` 选择环境时，钩子会收到 `MISE_ENV`，因此钩子启动的 `mise` 会选择相同的环境。
+
+`PATH` 由进程的 `PATH`、mise 的垫片和全局配置中的工具组成，不包含项目工具或 `_.path` 条目。设置了 `tools = true` 的 `[env]` 指令不会生效，因为它们需要的工具可能尚未安装。
 
 ## Hooks {#hooks}
 

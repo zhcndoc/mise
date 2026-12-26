@@ -7,6 +7,7 @@ use std::{
 use crate::args::ToolArg;
 use crate::config::Config;
 use crate::env_diff::EnvMap;
+use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
 use crate::shell::{ShellType, get_shell};
 use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
 use crate::wildcard::wildcard_match;
@@ -78,14 +79,19 @@ pub(crate) struct Env {
     /// Print the PATH entries mise manages, in PATH order, one per line
     #[usage(long)]
     paths: bool,
+
+    #[usage(flatten)]
+    flake: crate::cli::flake_args::FlakeArgs,
 }
 
 impl Env {
     pub(crate) async fn run(self) -> Result<()> {
+        self.flake.check_next_word()?;
         let mut config = Config::get().await?;
         let mut ts = ToolsetBuilder::new()
             .with_args(&self.tool)
             .with_deferred_lazy_resolution()
+            .with_enclosing_task_tools()
             .build(&config)
             .await?;
         let (_, missing) = ts
@@ -102,6 +108,21 @@ impl Env {
         }
         ts.notify_missing_versions(missing);
 
+        eyre::ensure!(
+            !self.flake.hook,
+            "--hook needs a command: use mise x --flake --hook -- COMMAND"
+        );
+        let layer = self.flake.prepare(&config).await?;
+        if let Some(layer) = &layer {
+            crate::cli::flake_args::apply(layer, &mut ts);
+            // Nothing holds the printed paths once mise exits.
+            warn!(
+                "the printed environment names flake shell inputs that stay in place only \
+                 until other flake shells need their slot: to keep them for a command, use \
+                 mise x --flake -- COMMAND"
+            );
+        }
+
         if self.paths {
             for path in ts.managed_path_entries(&config).await? {
                 miseprintln!("{}", path.display());
@@ -112,7 +133,7 @@ impl Env {
         // Pre-compute final_env when needed by --redacted or --dotenv to
         // avoid calling it twice. final_env includes the tools-only pass
         // whose redactions are not in config.env_results().
-        let final_env = if self.redacted || self.dotenv {
+        let final_env = if self.redacted || (self.dotenv && ts.flake.is_none()) {
             Some(ts.final_env(&config).await?)
         } else {
             None
@@ -148,7 +169,12 @@ impl Env {
         } else if self.json_extended {
             self.output_extended_json(&config, ts, &redacted_keys).await
         } else if self.dotenv {
-            self.output_dotenv(final_env.unwrap().0, &redacted_keys)
+            let env = if ts.flake.is_some() {
+                ts.env_with_path(&config).await?
+            } else {
+                final_env.unwrap().0
+            };
+            self.output_dotenv(env, &redacted_keys)
         } else if self.values {
             self.output_values(&config, ts, &redacted_keys).await
         } else {
@@ -165,7 +191,7 @@ impl Env {
         let mut env = ts.env_with_path(config).await?;
 
         if let Some(keys) = redacted_keys {
-            env.retain(|k, _| keys.matches(k));
+            keys.retain(&mut env);
         }
 
         miseprintln!("{}", serde_json::to_string_pretty(&env)?);
@@ -180,19 +206,29 @@ impl Env {
     ) -> Result<()> {
         let mut res = BTreeMap::new();
 
-        ts.env_with_path(config).await?.iter().for_each(|(k, v)| {
+        let layered = ts.flake.is_some();
+        let env = ts.env_with_path(config).await?;
+        env.iter().for_each(|(k, v)| {
             res.insert(k.to_string(), BTreeMap::from([("value", v.to_string())]));
         });
 
-        config.env_with_sources().await?.iter().for_each(|(k, v)| {
-            res.insert(
-                k.to_string(),
-                BTreeMap::from([
-                    ("value", v.0.to_string()),
-                    ("source", v.1.to_string_lossy().into_owned()),
-                ]),
-            );
-        });
+        // Only a source whose value won: an explicit flake shell, above every
+        // config and tool, can replace a value without being a source here.
+        let wins = |name: &str, value: &str| !layered || env.get(name).is_some_and(|v| v == value);
+        config
+            .env_with_sources()
+            .await?
+            .iter()
+            .filter(|(k, v)| wins(k, &v.0))
+            .for_each(|(k, v)| {
+                res.insert(
+                    k.to_string(),
+                    BTreeMap::from([
+                        ("value", v.0.to_string()),
+                        ("source", v.1.to_string_lossy().into_owned()),
+                    ]),
+                );
+            });
 
         let tool_map: BTreeMap<String, String> = ts
             .list_all_versions(config)
@@ -213,6 +249,7 @@ impl Env {
         ts.env_from_tools(config)
             .await
             .iter()
+            .filter(|(name, value, _)| wins(name, value))
             .for_each(|(name, value, tool_id)| {
                 res.insert(
                     name.to_string(),
@@ -230,8 +267,37 @@ impl Env {
                 );
             });
 
+        // A config that supplies the OAuth export marker is its source, but the value mise
+        // exports is that marker with the bindings of the tokens already in the environment,
+        // under its one name. On Windows a config can spell the name in another case.
+        let other_spellings: Vec<String> = res
+            .keys()
+            .filter(|k| is_export_marker(k) && *k != EXPORT_MARKER_ENV)
+            .cloned()
+            .collect();
+        for key in other_spellings {
+            if let Some(entry) = res.remove(&key) {
+                res.entry(EXPORT_MARKER_ENV.to_string())
+                    .or_default()
+                    .extend(entry);
+            }
+        }
+        if let (Some(entry), Some(marker)) =
+            (res.get_mut(EXPORT_MARKER_ENV), env.get(EXPORT_MARKER_ENV))
+        {
+            entry.insert("value", marker.to_string());
+        }
+
         if let Some(keys) = redacted_keys {
+            let marker = keys.export_marker(
+                res.iter()
+                    .filter_map(|(k, v)| Some((k.as_str(), v.get("value")?.as_str()))),
+            );
+            let marker_entry = res.remove(EXPORT_MARKER_ENV);
             res.retain(|k, _| keys.matches(k));
+            if let (Some(_), Some(entry)) = (marker, marker_entry) {
+                res.insert(EXPORT_MARKER_ENV.to_string(), entry);
+            }
         }
 
         miseprintln!("{}", serde_json::to_string_pretty(&res)?);
@@ -249,7 +315,7 @@ impl Env {
         let (mut env, mut env_remove) = ts.env_with_path_and_removals(config).await?;
 
         if let Some(keys) = redacted_keys {
-            env.retain(|k, _| keys.matches(k));
+            keys.retain(&mut env);
             env_remove.retain(|k| keys.matches(k));
         }
 
@@ -265,8 +331,10 @@ impl Env {
     }
 
     fn output_dotenv(&self, mut env: EnvMap, redacted_keys: &Option<RedactedKeys>) -> Result<()> {
+        // This environment did not go through the OAuth export, which does this for the others.
+        crate::github::oauth::carry_inherited_bindings(&mut env);
         if let Some(keys) = redacted_keys {
-            env.retain(|k, _| keys.matches(k));
+            keys.retain(&mut env);
         }
 
         // Render everything first so one unrepresentable name does not leave a partial file.
@@ -291,6 +359,8 @@ impl Env {
     ) -> Result<()> {
         let mut env = ts.env_with_path(config).await?;
 
+        // Values are printed without their names, so there is no token here
+        // for a marker to bind.
         if let Some(keys) = redacted_keys {
             env.retain(|k, _| keys.matches(k));
         }
@@ -316,6 +386,34 @@ impl RedactedKeys {
                 .patterns
                 .iter()
                 .any(|pattern| wildcard_match(key, pattern))
+    }
+
+    /// Reduces `env` to the selected variables. A GitHub OAuth token mise exported keeps the
+    /// marker that binds it to its host: the output is made to be loaded into another
+    /// environment, and a mise that finds the token there without its marker would take it for
+    /// one the user set, for every host.
+    fn retain(&self, env: &mut EnvMap) {
+        let marker = self.export_marker(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        env.retain(|k, _| self.matches(k));
+        if let Some(marker) = marker {
+            env.insert(EXPORT_MARKER_ENV.to_string(), marker);
+        }
+    }
+
+    /// The OAuth export marker among `vars`, when it binds a variable this selects.
+    ///
+    /// It is the whole marker, with the bindings of variables that are not selected too. A
+    /// shell that evaluates the output replaces its marker with this one, and a token it still
+    /// holds under another name (an export from before `github.oauth_export_env` changed) must
+    /// stay bound. The marker holds no secret: a binding is a SHA-256 hash of a token, a
+    /// variable name and a host, and the unfiltered output prints it as it is.
+    fn export_marker<'a>(
+        &self,
+        vars: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    ) -> Option<String> {
+        let (_, marker) = vars.clone().find(|(k, _)| is_export_marker(k))?;
+        crate::github::oauth::marker_for_kept(marker, vars.filter(|(k, _)| self.matches(k)))
+            .map(|_| marker.to_string())
     }
 }
 
@@ -343,6 +441,59 @@ fn fallback_shell() -> ShellType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn redacted_keys(patterns: &[&str]) -> RedactedKeys {
+        RedactedKeys {
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+            exclusions: BTreeSet::new(),
+        }
+    }
+
+    /// `--redacted` output that keeps an exported OAuth token keeps the marker beside it, whole.
+    #[test]
+    fn redacted_output_keeps_the_marker_of_an_oauth_token_it_keeps() {
+        let insert_export = crate::github::oauth::test_support::insert_export;
+        let mut full = EnvMap::new();
+        insert_export(&mut full, "GITHUB_TOKEN", "api.github.com", "ghu-exported");
+        insert_export(
+            &mut full,
+            "OTHER_TOKEN",
+            "github.mycompany.com",
+            "ghu-other",
+        );
+        full.insert("DB_PASSWORD".to_string(), "hunter2".to_string());
+        full.insert("EDITOR".to_string(), "vi".to_string());
+        let marker = full[EXPORT_MARKER_ENV].clone();
+
+        // The marker keeps the binding of OTHER_TOKEN, which is not printed: a shell that
+        // evaluates this output may still hold that token, and its marker is replaced.
+        let mut env = full.clone();
+        redacted_keys(&["GITHUB_TOKEN", "DB_*"]).retain(&mut env);
+        assert_eq!(
+            env,
+            EnvMap::from([
+                ("DB_PASSWORD".to_string(), "hunter2".to_string()),
+                ("GITHUB_TOKEN".to_string(), "ghu-exported".to_string()),
+                (EXPORT_MARKER_ENV.to_string(), marker.clone()),
+            ])
+        );
+        assert!(
+            marker.contains(":OTHER_TOKEN:github.mycompany.com"),
+            "{marker}"
+        );
+        assert!(!marker.contains("ghu-"), "{marker}");
+
+        // No exported token is selected: no marker.
+        let mut env = full.clone();
+        redacted_keys(&["DB_*"]).retain(&mut env);
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["DB_PASSWORD"]);
+
+        // The variable holds a token the user set, which the marker does not describe.
+        let mut env = full.clone();
+        env.insert("GITHUB_TOKEN".to_string(), "ghp-user".to_string());
+        redacted_keys(&["GITHUB_TOKEN"]).retain(&mut env);
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["GITHUB_TOKEN"]);
+    }
 
     /// Asserted on the output rather than on the enum, which would only restate the `cfg!` above.
     /// What matters is that the syntax is one the platform's shell can run.

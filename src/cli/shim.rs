@@ -15,7 +15,7 @@ use color_eyre::eyre::{Result, bail};
 use itertools::Itertools;
 #[cfg(windows)]
 use path_absolutize::Absolutize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -66,7 +66,13 @@ pub(crate) async fn handle_shim() -> Result<()> {
     let mut config = Config::get().await?;
     env::PREFER_OFFLINE.store(true, Ordering::Relaxed);
     trace!("shim[{bin_name}] args: {}", args.join(" "));
-    let (mut command, mut ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args).await?;
+    // A fallback this process already handed the command to, and that sent it back here.
+    #[cfg(unix)]
+    let handed_off = |bin: &Path| fallback_chain.handed_off_to(bin_name, bin);
+    #[cfg(not(unix))]
+    let handed_off = |_: &Path| false;
+    let (mut command, mut ts) =
+        which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
     // A due `auto_update` upgrades this shim's tool before it runs, so look
     // the binary up again to launch the new version. Never while completing.
     // Nor for a shim that only passes the command on: the binary it runs is not this shim's tool.
@@ -76,7 +82,7 @@ pub(crate) async fn handle_shim() -> Result<()> {
         && super::tool_update::update_before_launch(&config, &ts, shim_name).await
     {
         config = Config::reset().await?;
-        (command, ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args).await?;
+        (command, ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
     }
     let (bin, wrapper) = match command {
         ShimCommand::Tool(bin) => (bin, None),
@@ -119,6 +125,7 @@ pub(crate) async fn handle_shim() -> Result<()> {
         allow_env: vec![],
         secrets: vec![],
         secrets_all: false,
+        flake: Default::default(),
         native_shim_completion: false,
     };
     time!("shim exec");
@@ -136,6 +143,7 @@ pub(crate) async fn handle_shim() -> Result<()> {
             ts,
             with_active_command_wrapper(
                 shim_name,
+                wrapper.command(),
                 wrapper
                     .env()
                     .iter()
@@ -191,10 +199,11 @@ fn invoked_shim_path() -> PathBuf {
             .map(|path| path.into_owned())
             .unwrap_or(argv0);
     }
-    which::which(&argv0)
-        .ok()
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or(argv0)
+    // A bare name does not say which file was started. `CreateProcess` appends only `.exe` and
+    // Node's `execFile` passes the name on unchanged, while a `PATH` lookup also tries the other
+    // `PATHEXT` extensions and finds a tool's own `npx.cmd` ahead of the `npx.exe` shim. Ask the
+    // OS which file is running instead.
+    std::env::current_exe().unwrap_or(argv0)
 }
 
 /// Whether a selected but uninstalled tool version may provide `shim_name`: it is named after the
@@ -267,12 +276,17 @@ fn first_on_path<'a>(bin_name: &str, dirs: impl Iterator<Item = &'a PathBuf>) ->
 fn bin_behind_wrapper_dirs(bin_name: &str) -> Option<PathBuf> {
     // `env::PATH` is this `PATH` without what a parent mise added, the wrapper directory and
     // the tool directories included, so it is not what the lookup ran on.
-    let bin = first_on_path(
-        looked_up_name(bin_name),
+    program_on(
+        bin_name,
         env::PATH_NON_PRISTINE
             .iter()
             .filter(|dir| !file::is_command_wrapper_dir(dir)),
-    )?;
+    )
+}
+
+/// The first `bin_name` on `dirs`, unless it is one of mise's shims.
+fn program_on<'a>(bin_name: &str, dirs: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    let bin = first_on_path(looked_up_name(bin_name), dirs)?;
     let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
     let is_mise_shim = is_shim_file(&bin)
         || file::is_active_mise_shim(&bin)
@@ -337,6 +351,7 @@ pub(crate) async fn apply_native_shim_command_wrapper(
     command.splice(1..1, wrapper.args().iter().cloned());
     Ok(Some(with_active_command_wrapper(
         shim_name,
+        wrapper.command(),
         wrapper
             .env()
             .iter()
@@ -401,35 +416,18 @@ async fn command_wrapper_for(
     let Some((name, wrapper)) = wrapper else {
         return Ok(None);
     };
-    // Like the file's other values, a wrapper renders with its file's `config_root` and resolves
-    // relative paths from the file's directory.
-    let source = command_wrapper_source(&config.config_files, name)?;
-    let dir = match source.as_deref().and_then(Path::parent) {
-        Some(dir) => dir.to_path_buf(),
-        None => env::current_dir()?,
-    };
-    let with_source = |ctx: &tera::Context| {
-        let mut ctx = ctx.clone();
-        if let Some(source) = &source {
-            insert_config_file_template_vars(&mut ctx, source);
-        }
-        ctx
-    };
-    // `command` renders from `vars` and the process environment only: the full toolset context
-    // needs the project's tools installed, and the command may be what installs them.
-    let command = render_template(
-        wrapper.command(),
-        &with_source(&config.tera_ctx),
-        &dir,
-        source.as_deref(),
-    )?;
+    let (source, dir) = wrapper_source(config, name)?;
+    let command = render_wrapper_command(config, wrapper, source.as_deref(), &dir)?;
     if command.trim().is_empty() {
         bail!(
             "command wrapper command rendered blank: {:?}",
             wrapper.command()
         );
     }
-    if same_command_name(&command, shim_name) {
+    // Naming itself is how a wrapper only adds `args` or `env`: the wrapper is skipped while its
+    // command runs, so the name finds the real program. With neither, the entry does nothing.
+    if is_self_command(&command, shim_name) && wrapper.args().is_empty() && wrapper.env().is_empty()
+    {
         bail!("command wrapper for {shim_name} cannot delegate to itself");
     }
     if install_command {
@@ -448,7 +446,7 @@ async fn command_wrapper_for(
         })));
     }
     // The toolset context carries the resolved project `[env]`, which `config.tera_ctx` lacks.
-    let mut ctx = with_source(ts.tera_ctx(config).await?);
+    let mut ctx = with_source(ts.tera_ctx(config).await?.clone(), source.as_deref());
     // What the user typed after the command name, for `args` and `env` only.
     ctx.insert("argv", call_args);
     let args = wrapper
@@ -473,6 +471,42 @@ async fn command_wrapper_for(
     })))
 }
 
+/// The file that declares the wrapper for `name`, and the directory its values render from.
+/// Like the file's other values, a wrapper renders with its file's `config_root` and resolves
+/// relative paths from the file's directory.
+fn wrapper_source(config: &Config, name: &str) -> Result<(Option<PathBuf>, PathBuf)> {
+    let source = command_wrapper_source(&config.config_files, name)?;
+    let dir = match source.as_deref().and_then(Path::parent) {
+        Some(dir) => dir.to_path_buf(),
+        None => env::current_dir()?,
+    };
+    Ok((source, dir))
+}
+
+/// `ctx` with the variables of the file that declares the wrapper.
+fn with_source(mut ctx: tera::Context, source: Option<&Path>) -> tera::Context {
+    if let Some(source) = source {
+        insert_config_file_template_vars(&mut ctx, source);
+    }
+    ctx
+}
+
+/// `command` renders from `vars` and the process environment only: the full toolset context
+/// needs the project's tools installed, and the command may be what installs them.
+fn render_wrapper_command(
+    config: &Config,
+    wrapper: &CommandWrapper,
+    source: Option<&Path>,
+    dir: &Path,
+) -> Result<String> {
+    render_template(
+        wrapper.command(),
+        &with_source(config.tera_ctx.clone(), source),
+        dir,
+        source,
+    )
+}
+
 /// Render a wrapper value as a template, so a wrapper can use `vars` and the path functions
 /// like a task. Values without template syntax are left untouched. `source` is the file that
 /// declares the wrapper; one from global or system config keeps `env` in safe mode.
@@ -490,6 +524,44 @@ fn render_template(
         Some(source) => crate::tera::render_config_str(&mut tera, input, ctx, source)?,
         None => crate::tera::render_str(&mut tera, input, ctx)?,
     })
+}
+
+/// What `exec_program` compares two `PATH` entries by.
+fn lookup_key(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let dir = file::replace_path(dir).to_string_lossy().to_lowercase();
+        PathBuf::from(dir.replace('/', "\\"))
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// The program a wrapper naming itself ran, for what it starts under its own name: looked up as
+/// `mise x` looks it up, with the directories mise adds ahead of the inherited ones.
+async fn self_wrapped_program(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    bin_name: &str,
+) -> Result<Option<PathBuf>> {
+    let (_, _, configured) = ts.env_with_path_removals_and_paths(config).await?;
+    let configured: HashSet<_> = configured.iter().map(|dir| lookup_key(dir)).collect();
+    let pristine: HashSet<_> = env::PATH
+        .iter()
+        .map(|dir| lookup_key(dir))
+        .filter(|dir| !configured.contains(dir))
+        .collect();
+    let shims = file::ShimsDirs::current();
+    let (added, inherited): (Vec<_>, Vec<_>) = env::PATH_NON_PRISTINE
+        .iter()
+        .filter(|dir| !file::is_command_wrapper_dir(dir) && !shims.contains(dir))
+        .partition(|dir| !pristine.contains(&lookup_key(dir)));
+    // Look past what `exec_program` looks past, and no more: only the shim that is running.
+    let path = std::env::join_paths(added.into_iter().chain(inherited))?;
+    let cwd = crate::dirs::CWD.clone().unwrap_or_default();
+    let found = which::which_in_all(looked_up_name(bin_name), Some(path), cwd)
+        .ok()
+        .and_then(|mut bins| bins.find(|bin| !file::is_active_mise_shim(bin)));
+    Ok(found)
 }
 
 /// Shell completion invokes `usage complete-word` through the `usage` shim, and a usage-rs
@@ -511,6 +583,7 @@ async fn which_shim(
     config: &mut Arc<Config>,
     bin_name: &str,
     args: &[String],
+    handed_off: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Result<(ShimCommand, Toolset)> {
     let shim_name = command_name_without_exe_suffix(bin_name);
     let completion_offline = is_offline_completion(shim_name, args);
@@ -537,12 +610,20 @@ async fn which_shim(
     }
     // No wrapper here, so a shim in the wrapper directory is another project's: pass the command
     // on. `mise x -- <name>` never picks such a shim, so this is a lookup on `PATH`.
-    if !is_active_command_wrapper(shim_name)
-        && invoked_from_wrapper_dir(bin_name, &env::PATH_NON_PRISTINE)
-        && let Some(bin) = bin_behind_wrapper_dirs(bin_name)
-    {
-        trace!("shim[{bin_name}] PATH {bin}", bin = display_path(&bin));
-        return Ok((ShimCommand::PathLookup(bin), ts));
+    // What a wrapper naming itself starts under its own name gets the program the wrapper ran,
+    // which may be in a `_.path` or venv directory.
+    if invoked_from_wrapper_dir(bin_name, &env::PATH_NON_PRISTINE) {
+        let bin = if !is_active_command_wrapper(shim_name) {
+            bin_behind_wrapper_dirs(bin_name)
+        } else if is_active_self_wrapper(shim_name) {
+            self_wrapped_program(config, &ts, bin_name).await?
+        } else {
+            None
+        };
+        if let Some(bin) = bin {
+            trace!("shim[{bin_name}] PATH {bin}", bin = display_path(&bin));
+            return Ok((ShimCommand::PathLookup(bin), ts));
+        }
     }
     // A configured tool may intentionally override an executable bundled by another installed
     // tool (for example, a pinned npm overrides Node's npm). Install a missing provider declared
@@ -628,25 +709,11 @@ async fn which_shim(
     // Installed tools were tried above.
     let inactive_wrapper = invoked_from_wrapper_dir(bin_name, &env::PATH)
         && !missing_version_may_provide(config, &ts, shim_name, bin_name).await;
-    if Settings::get().not_found_system_fallback || inactive_wrapper {
-        let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
-        for path in &*env::PATH {
-            if file::is_mise_shims_dir(path) || file::is_command_wrapper_dir(path) {
-                continue;
-            }
-            let bin = path.join(bin_name);
-            if bin.is_file() && file::is_executable(&bin) {
-                if file::is_active_mise_shim(&bin) {
-                    continue;
-                }
-                // Skip if this binary is a mise shim (symlink pointing to the mise binary)
-                if file::canonicalize_cached(&bin).is_some_and(|bin| bin == mise_bin) {
-                    continue;
-                }
-                trace!("shim[{bin_name}] SYSTEM {bin}", bin = display_path(&bin));
-                return Ok((ShimCommand::SystemFallback(bin), ts));
-            }
-        }
+    if (Settings::get().not_found_system_fallback || inactive_wrapper)
+        && let Some(bin) = system_fallback_bin(bin_name, handed_off)
+    {
+        trace!("shim[{bin_name}] SYSTEM {bin}", bin = display_path(&bin));
+        return Ok((ShimCommand::SystemFallback(bin), ts));
     }
     let mut tvs = ts.list_rtvs_with_bin(config, shim_name).await?;
     if tvs.is_empty() && shim_name != bin_name {
@@ -663,6 +730,231 @@ async fn which_shim(
     match err_no_version_set(config, ts, shim_name, tvs).await {
         Ok(_) => unreachable!("err_no_version_set always returns an error"),
         Err(err) => Err(err),
+    }
+}
+
+/// The program a shim passes the command on to when no tool provides it: an executable of the
+/// same name on `PATH` that does not lead back to mise.
+///
+/// A shim run by name runs because nothing earlier on `PATH` took the command. A shim run by its
+/// path was handed the command by something, often a program earlier on `PATH` that found the shim
+/// with `command -v` and execs it. Either way the next program is one after mise's shim on the
+/// `PATH` the command was looked up on: one before it would be handed the command it has just
+/// passed on, and the two would pass it back and forth. That is this process's `PATH`, which
+/// `mise x` and tasks reorder (the command wrapper directory goes first), while the programs are
+/// searched for on the inherited one, which may also hold directories this `PATH` dropped. A
+/// program in neither place after the shim is still better than an error, so it is the last
+/// resort.
+///
+/// Which program before the shim handed the command on cannot be told from `PATH` alone, so a
+/// program this process already handed the command to, and that sent it back, goes last unless
+/// it comes after the shim: a program there may exec itself again on purpose, as
+/// `bash -c 'bash ...'` does.
+fn system_fallback_bin(bin_name: &str, handed_off: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mise_bin = file::canonicalize_or_self(&env::MISE_BIN);
+    let shims = file::ShimsDirs::current();
+    let is_mise_dir = |dir: &Path| shims.contains(dir) || file::is_command_wrapper_dir(dir);
+    let is_mise_shim = |bin: &Path| {
+        file::is_active_mise_shim(bin)
+            // A symlink to the mise binary is a shim, whichever directory it is in.
+            || file::canonicalize_cached(bin).is_some_and(|bin| bin == mise_bin)
+    };
+    let cwd = crate::dirs::CWD.clone().unwrap_or_default();
+    let shim_on_path = MiseShimOnPath::find(bin_name, &cwd, |bin| {
+        bin.parent().is_some_and(is_mise_dir) || is_mise_shim(bin)
+    });
+    let programs = env::PATH.iter().filter_map(|dir| {
+        if is_mise_dir(dir) {
+            return None;
+        }
+        let bin = dir.join(bin_name);
+        if !bin.is_file() || !file::is_executable(&bin) || is_mise_shim(&bin) {
+            return None;
+        }
+        let place = match shim_on_path.place(dir, &cwd) {
+            Place::AfterShim => Place::AfterShim,
+            _ if handed_off(&file::canonicalize_or_self(&bin)) => Place::HandedOffBefore,
+            place => place,
+        };
+        Some((bin, place))
+    });
+    next_program(programs)
+}
+
+/// Where the first mise shim is that a lookup of `bin_name` on this process's `PATH` finds, as the
+/// platform looks it up (on Windows with the `PATHEXT` extensions).
+///
+/// Each entry is looked up on its own, so a relative entry needs no comparison with the absolute
+/// path a lookup returns.
+struct MiseShimOnPath {
+    /// The entries before the shim, by the directory they name: another spelling of one of them
+    /// later on `PATH`, such as a symlink or a path with `..`, is still a directory the lookup
+    /// passed.
+    passed: HashSet<PathBuf>,
+    /// The entries after the shim, by [`path_entry_key`]. Empty when the lookup finds no shim, as
+    /// for a shim run by its path from a directory not on `PATH`.
+    after: HashSet<PathBuf>,
+}
+
+impl MiseShimOnPath {
+    fn find(bin_name: &str, cwd: &Path, leads_to_mise: impl Fn(&Path) -> bool) -> Self {
+        let name = looked_up_name(bin_name);
+        let mut dirs = env::PATH_NON_PRISTINE.iter();
+        let mut passed = HashSet::new();
+        for dir in dirs.by_ref() {
+            if which::which_in(name, Some(dir), cwd).is_ok_and(|bin| leads_to_mise(&bin)) {
+                let after = dirs.map(|dir| path_entry_key(dir, cwd)).collect();
+                return Self { passed, after };
+            }
+            passed.insert(dir_identity(dir, cwd));
+        }
+        Self {
+            passed,
+            after: HashSet::new(),
+        }
+    }
+
+    fn place(&self, dir: &Path, cwd: &Path) -> Place {
+        if !self.after.contains(&path_entry_key(dir, cwd)) {
+            Place::Elsewhere
+        } else if self.passed.contains(&dir_identity(dir, cwd)) {
+            Place::AgainAfterShim
+        } else {
+            Place::AfterShim
+        }
+    }
+}
+
+/// Where a program's directory is on the `PATH` the command was looked up on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// After mise's shim, and not passed on the way to it.
+    AfterShim,
+    /// After mise's shim, but also passed on the way to it, under this or another name: the same
+    /// directory as one before the shim, which may hold the program that handed the command on,
+    /// or may hold the real program under an alias such as `/bin` for `/usr/bin`.
+    AgainAfterShim,
+    /// Before mise's shim only, or not on that `PATH`.
+    Elsewhere,
+    /// Not after mise's shim, and this process already handed the command to it.
+    HandedOffBefore,
+}
+
+/// A `PATH` entry as a lookup from `cwd` uses it: a relative entry names a directory under `cwd`.
+fn path_entry_key(dir: &Path, cwd: &Path) -> PathBuf {
+    lookup_key(&cwd.join(dir))
+}
+
+/// The directory a `PATH` entry names, whatever its spelling.
+fn dir_identity(dir: &Path, cwd: &Path) -> PathBuf {
+    lookup_key(&file::canonicalize_path_entry_or_self(&cwd.join(dir)))
+}
+
+/// The first program after mise's shim in a directory not passed on the way to it, else the first
+/// one after the shim in a directory that was, else the first other program, else the first one
+/// this process already handed the command to. Programs are looked at in order and no further than
+/// the one chosen: a `PATH` entry can be a slow mount.
+fn next_program(programs: impl IntoIterator<Item = (PathBuf, Place)>) -> Option<PathBuf> {
+    let mut again_after_shim = None;
+    let mut elsewhere = None;
+    let mut handed_off_before = None;
+    for (bin, place) in programs {
+        match place {
+            Place::AfterShim => return Some(bin),
+            Place::AgainAfterShim => again_after_shim.get_or_insert(bin),
+            Place::Elsewhere => elsewhere.get_or_insert(bin),
+            Place::HandedOffBefore => handed_off_before.get_or_insert(bin),
+        };
+    }
+    again_after_shim.or(elsewhere).or(handed_off_before)
+}
+
+#[cfg(test)]
+mod fallback_order_tests {
+    use super::Place::{self, AfterShim, AgainAfterShim, Elsewhere, HandedOffBefore};
+    use super::next_program;
+    use std::path::PathBuf;
+
+    fn program(dir: &str, place: Place) -> (PathBuf, Place) {
+        (PathBuf::from(dir), place)
+    }
+
+    #[test]
+    fn a_program_after_the_shim_wins_over_one_before_it() {
+        let programs = [
+            program("/wrapper", Elsewhere),
+            program("/usr/bin", AfterShim),
+        ];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/usr/bin")));
+    }
+
+    #[test]
+    fn a_program_ahead_of_the_shim_is_the_last_resort() {
+        let programs = [program("/wrapper", Elsewhere), program("/other", Elsewhere)];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/wrapper")));
+    }
+
+    #[test]
+    fn a_directory_listed_again_after_the_shim_loses_to_a_new_one() {
+        // PATH=/wrapper:shims:/wrapper:/usr/bin
+        let programs = [
+            program("/wrapper", AgainAfterShim),
+            program("/usr/bin", AfterShim),
+        ];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/usr/bin")));
+    }
+
+    #[test]
+    fn a_directory_listed_again_after_the_shim_wins_over_one_only_before_it() {
+        // PATH=/wrapper:/bin:shims:/usr/bin with /bin a symlink to /usr/bin
+        let programs = [
+            program("/wrapper", Elsewhere),
+            program("/bin", AgainAfterShim),
+            program("/usr/bin", AgainAfterShim),
+        ];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/bin")));
+    }
+
+    #[test]
+    fn a_program_that_sent_the_command_back_goes_last() {
+        // PATH=/real:/wrapper:shims:/wrapper, after the wrapper sent the command back once.
+        let programs = [
+            program("/real", Elsewhere),
+            program("/wrapper", HandedOffBefore),
+            program("/wrapper", HandedOffBefore),
+        ];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/real")));
+        let programs = [program("/wrapper", HandedOffBefore)];
+        assert_eq!(next_program(programs), Some(PathBuf::from("/wrapper")));
+    }
+
+    #[test]
+    fn inherited_order_holds_among_programs_after_the_shim() {
+        // `mise x` puts the command wrapper directory first, so `~/.cargo/bin`, which the
+        // inherited PATH lists ahead of the shims directory, comes after the shim mise reached.
+        let programs = [
+            program("/home/me/.cargo/bin", AfterShim),
+            program("/usr/bin", AfterShim),
+        ];
+        assert_eq!(
+            next_program(programs),
+            Some(PathBuf::from("/home/me/.cargo/bin"))
+        );
+    }
+
+    #[test]
+    fn programs_after_the_chosen_one_are_not_looked_at() {
+        let programs = [program("/usr/bin", AfterShim)]
+            .into_iter()
+            .chain(std::iter::from_fn(|| {
+                panic!("looked past the chosen program")
+            }));
+        assert_eq!(next_program(programs), Some(PathBuf::from("/usr/bin")));
+    }
+
+    #[test]
+    fn nothing_to_run() {
+        assert_eq!(next_program([]), None);
     }
 }
 

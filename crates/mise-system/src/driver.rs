@@ -208,7 +208,17 @@ async fn run_manager(
     // until its lists are fetched. A source that fails is reported with the
     // run's other failures, and the packages still get their turn: most do
     // not come from it.
-    if let Err(err) = mp.manager.apply_sources(&mp.options, opts).await {
+    // upgrade removes neither packages nor sources declared absent
+    let upgrade_options;
+    let source_options = if action == Action::Upgrade {
+        let mut options = mp.options.clone();
+        crate::drop_absent_sources(&mut options);
+        upgrade_options = options;
+        &upgrade_options
+    } else {
+        &mp.options
+    };
+    if let Err(err) = mp.manager.apply_sources(source_options, opts).await {
         failures.push(err);
     }
     if !d.dry_run {
@@ -357,6 +367,10 @@ async fn run_manager(
                     PackageState::InstalledAutoUpdates { version } => {
                         Some((s.request.name.clone(), version.clone()))
                     }
+                    #[cfg(unix)]
+                    PackageState::OptionsMismatch { installed } => {
+                        Some((s.request.name.clone(), installed.clone()))
+                    }
                     PackageState::Missing => None,
                     #[cfg(unix)]
                     PackageState::Unavailable { .. } => None,
@@ -371,7 +385,22 @@ async fn run_manager(
                     .manager
                     .installed_with_options(&targets, &mp.options)
                     .await?;
-                let changed: Vec<String> = after
+                // a rebuild with other options keeps the version
+                #[cfg(unix)]
+                let rebuilt: Vec<String> = after
+                    .iter()
+                    .filter(|a| matches!(a.state, PackageState::Installed { .. }))
+                    .filter(|a| {
+                        statuses.iter().any(|s| {
+                            s.request.name == a.request.name
+                                && matches!(s.state, PackageState::OptionsMismatch { .. })
+                        })
+                    })
+                    .map(|a| format!("{} (rebuilt)", a.request.name))
+                    .collect();
+                #[cfg(not(unix))]
+                let rebuilt: Vec<String> = vec![];
+                let mut changed: Vec<String> = after
                     .iter()
                     .filter_map(|s| match &s.state {
                         PackageState::Installed { version }
@@ -387,14 +416,25 @@ async fn run_manager(
                             (old != version)
                                 .then(|| format!("{} {old} -> {version}", s.request.name))
                         }
+                        #[cfg(unix)]
+                        PackageState::OptionsMismatch { .. } => None,
                         PackageState::Missing => None,
                         #[cfg(unix)]
                         PackageState::Unavailable { .. } => None,
                         PackageState::Unresolved { .. } => None,
                     })
                     .collect();
+                for entry in rebuilt {
+                    let name = entry.trim_end_matches(" (rebuilt)");
+                    if !changed.iter().any(|c| c.starts_with(&format!("{name} "))) {
+                        changed.push(entry);
+                    }
+                }
                 if changed.is_empty() {
-                    info!("{name}: already up to date");
+                    // a declined upgrade has already been reported as skipped
+                    if !mp.manager.upgrade_declined() {
+                        info!("{name}: already up to date");
+                    }
                 } else {
                     info!("{name}: upgraded {}", changed.join(", "));
                 }

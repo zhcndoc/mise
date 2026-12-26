@@ -11,9 +11,10 @@ use crate::lockfile::{Lockfile, lockfile_path_for_config};
 use crate::registry::REGISTRY;
 use crate::runtime_symlinks::is_runtime_symlink;
 use crate::{backend, parallel};
-pub use builder::{ConfigScope, ToolsetBuilder};
+pub use builder::{ConfigScope, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
+pub use flake_layer::FlakeEnv;
 use helpers::TVTuple;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -23,7 +24,7 @@ use petgraph::Direction;
 use petgraph::graphmap::DiGraphMap;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{
@@ -32,9 +33,9 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-pub use install_options::InstallOptions;
+pub use install_options::{InstallOptions, SettledVersions};
 pub use running::RunningProcess;
-pub use tool_deps::ensure_compatible_install_requests;
+pub use tool_deps::{ensure_compatible_install_requests, tool_key};
 pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};
 pub(crate) use tool_request_set::configured_options_for_runtime_request;
@@ -43,8 +44,9 @@ pub use tool_request_set::{
     tool_env_vars, tool_from_env_var_name,
 };
 pub use tool_source::ToolSource;
-pub use tool_version::resolve_sub_base;
 pub use tool_version::{ResolveOptions, ToolVersion};
+pub(crate) use tool_version::{lock_query, reset_install_path_cache};
+pub use tool_version::{names_a_release, resolve_sub_base};
 pub(crate) use tool_version_list::ToolVersionList;
 pub(crate) use tool_version_options::fill_registry_defaults;
 pub use tool_version_options::{
@@ -57,6 +59,7 @@ pub(crate) use toolset_env::path_without_tools;
 
 mod builder;
 pub mod env_cache;
+pub(crate) mod flake_layer;
 mod helpers;
 mod install_options;
 pub mod install_state;
@@ -72,6 +75,8 @@ mod tool_version_options;
 mod toolset_env;
 mod toolset_install;
 mod toolset_paths;
+
+pub(crate) use toolset_install::{install_resolve_options, installed_version_to_keep};
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ToolInfo {
@@ -91,11 +96,29 @@ pub(crate) enum ToolInfos {
 /// one example is a .tool-versions file
 /// the idea is that we start with an empty toolset, then
 /// merge in other toolsets from various sources
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Toolset {
     pub versions: IndexMap<Arc<BackendArg>, ToolVersionList>,
     pub source: Option<ToolSource>,
+    /// Original declarations for tools whose active requests were replaced by an environment override.
+    pre_env_requests: tool_request_set::RuntimeOptionCandidates,
     tera_ctx: OnceCell<tera::Context>,
+    /// An explicitly selected flake development shell, the top layer.
+    pub flake: Option<Arc<FlakeEnv>>,
+    /// Tools that only global or system config declares were left out.
+    pub project_tools_only: bool,
+}
+
+impl Debug for Toolset {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        // Only show the active requests, not the declarations shadowed by an override.
+        f.debug_struct("Toolset")
+            .field("versions", &self.versions)
+            .field("source", &self.source)
+            .field("tera_ctx", &self.tera_ctx)
+            .field("flake", &self.flake.as_ref().map(|layer| layer.root()))
+            .finish()
+    }
 }
 
 /// Which versions `Toolset::list_outdated_versions_selecting` looks up.
@@ -139,9 +162,6 @@ pub struct OutdatedSelection<'a> {
     /// The tools the command names. A named tool is bumped even when it sets
     /// `bump = false`, whether or not `filter_tools` narrows the lookup to it.
     pub named_tools: Option<&'a [crate::args::ToolArg]>,
-    /// Whether `bump = false` keeps a tool out of the lookup. A report of the
-    /// versions outside the configured ranges, which writes nothing, leaves it off.
-    pub honor_bump_option: bool,
     pub show_progress: bool,
     pub select: &'a dyn Fn(&ToolVersion) -> bool,
 }
@@ -164,6 +184,13 @@ impl Toolset {
             .entry(tvr.ba().clone())
             .or_insert_with(|| ToolVersionList::new(ba.clone(), self.source.clone().unwrap()));
         tvl.requests.push(tvr);
+    }
+
+    /// Keeps only the tools `keep` accepts, as if the others had never been requested.
+    pub(crate) fn retain_tools(&mut self, keep: impl Fn(&BackendArg) -> bool) {
+        self.versions.retain(|ba, _| keep(ba));
+        self.pre_env_requests.retain(|ba, _| keep(ba));
+        self.tera_ctx = OnceCell::new();
     }
 
     pub(crate) fn merge(&mut self, other: Toolset) {
@@ -366,11 +393,11 @@ impl Toolset {
         self.installed_versions_of(self.list_backends_for_installed_version_listing())
     }
 
-    /// The installed versions of tools that `enable_tools` or `disable_tools` excludes, which
+    /// The installed versions of tools that the tool or backend filter settings exclude, which
     /// [`Self::list_installed_versions`] leaves out. Only shim rebuilding wants them: the shims
     /// directory is shared with every process, filtered or not.
-    pub(crate) fn list_installed_versions_excluded_by_tool_filters(&self) -> Result<Vec<TVTuple>> {
-        self.installed_versions_of(backend::list_installed_excluded_by_tool_filters())
+    pub(crate) fn list_installed_versions_excluded_by_settings(&self) -> Result<Vec<TVTuple>> {
+        self.installed_versions_of(backend::list_installed_excluded_by_settings())
     }
 
     fn installed_versions_of(&self, backends: backend::BackendList) -> Result<Vec<TVTuple>> {
@@ -398,13 +425,18 @@ impl Toolset {
                 // very installation: with the identity layout the same version name can
                 // be an installation the configuration no longer asks for (another
                 // backend or options).
-                let same_installation = |tv: &ToolVersion| {
-                    crate::install_layout::resolver::physical_dir(b.ba(), &v)
-                        .is_none_or(|dir| tv.install_path() == dir)
+                let same_installation = |p: &Arc<dyn Backend>, tv: &ToolVersion| {
+                    // A configured replacement for a disabled backend can look for the
+                    // bins elsewhere, so it does not stand for the recorded install.
+                    let replaced = p.get_type() != b.get_type()
+                        && backend::is_disabled_backend_type(&b.get_type());
+                    !replaced
+                        && crate::install_layout::resolver::physical_dir(b.ba(), &v)
+                            .is_none_or(|dir| tv.install_path() == dir)
                 };
                 if let Some((p, tv)) =
                     current_versions.get(&(b.ba().installs_path().to_path_buf(), v.clone()))
-                    && same_installation(tv)
+                    && same_installation(p, tv)
                 {
                     versions.push((p.clone(), tv.clone()));
                 } else {
@@ -479,7 +511,25 @@ impl Toolset {
         self.list_cached_and_current_backends()
             .into_iter()
             .chain(backend::list())
-            .unique_by(|backend| backend.ba().short.clone())
+            // A preference may point a shorthand at another installation
+            // (jq -> nix:jq). Still enumerate the directory jq owned before
+            // that choice, without changing normal backend resolution.
+            .flat_map(|current| {
+                let ba = current.ba();
+                let recorded = if ba.install_short() != ba.short {
+                    install_state::get_tool(&ba.short)
+                        .filter(|tool| tool.full.is_some())
+                        .and_then(|mut tool| {
+                            tool.explicit_backend = true;
+                            backend::arg_to_backend(tool.into())
+                        })
+                        .filter(|b| !backend::is_disabled_backend_type(&b.get_type()))
+                } else {
+                    None
+                };
+                std::iter::once(current).chain(recorded)
+            })
+            .unique_by(|backend| backend.ba().install_short().to_owned())
             .collect()
     }
 
@@ -511,7 +561,14 @@ impl Toolset {
         trace!("list_current_versions");
         self.list_versions_by_plugin()
             .iter()
-            .flat_map(|(p, tvl)| tvl.os_supported_versions().map(|v| (p.clone(), v.clone())))
+            .flat_map(|(p, tvl)| {
+                // Projects of a monorepo can give one name several backends.
+                let several = tvl.requests.iter().any(|tr| tr.ba().project().is_some());
+                tvl.os_supported_versions().map(move |tv| {
+                    let own = several.then(|| tv.backend().ok()).flatten();
+                    (own.unwrap_or_else(|| p.clone()), tv.clone())
+                })
+            })
             .collect()
     }
 
@@ -592,7 +649,6 @@ impl Toolset {
                 filter_tools,
                 exclude_tools,
                 named_tools: filter_tools,
-                honor_bump_option: true,
                 show_progress,
                 select: &|_| true,
             },
@@ -614,7 +670,6 @@ impl Toolset {
             filter_tools,
             exclude_tools,
             named_tools,
-            honor_bump_option,
             show_progress,
             select,
         } = selection;
@@ -651,8 +706,7 @@ impl Toolset {
                 // `bump = false` keeps a tool out of a sweep. Naming the tool asks for it.
                 let named =
                     named_tools.is_some_and(|tools| tools.iter().any(|t| t.ba.as_ref() == tv.ba()));
-                let tool_bump =
-                    bump && (named || !honor_bump_option || tv.request.options().bump_enabled());
+                let tool_bump = bump && (named || tv.request.options().bump_enabled());
                 (config.clone(), t, tv, tool_bump, opts.clone())
             })
             .collect::<Vec<_>>();
@@ -1095,14 +1149,14 @@ pub type NeededVersions = HashMap<(String, String), BTreeSet<PathBuf>>;
 
 /// The key a tool version is retained or pruned by.
 ///
-/// A legacy install is `(short, version)`. An identity-layout installation is
+/// A legacy install is `(install_short, version)`. An identity-layout installation is
 /// keyed by its directory alone, with an empty tool name, so that a request
 /// spelled `age` and one spelled `aqua:FiloSottile/age` protect the same
 /// installation, and two variants of one version are two keys.
 pub fn needed_key(tv: &ToolVersion) -> (String, String) {
     match crate::install_layout::resolver::dir_name_of(&tv.install_path()) {
         Some(dir) => (String::new(), dir),
-        None => (tv.ba().short.to_string(), tv.tv_pathname()),
+        None => (tv.ba().install_short().to_owned(), tv.tv_pathname()),
     }
 }
 
@@ -1148,6 +1202,20 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     let mut workspace_graphs = crate::config::WorkspaceGraphCache::new();
     // Many projects lock the same versions, and each lookup reads the install catalogs.
     let mut installs_matching = HashMap::new();
+    // Configs in one directory (`conf.d/*.toml`, `config.local.toml`) share a lockfile, so
+    // excluding a config's lock must exclude the file, not just the config's own path.
+    // A unified monorepo lock also records pins of roots that are not checked out, so a
+    // config under the monorepo root only excludes its own read, never the shared file.
+    let monorepo_root = config.monorepo_lockfile_root();
+    let excluded_lockfiles: HashSet<PathBuf> = exclude_locked_config_paths
+        .iter()
+        .filter(|path| {
+            monorepo_root
+                .as_ref()
+                .is_none_or(|root| !path.starts_with(root))
+        })
+        .map(|path| lockfile_path_for_config(path, None).0)
+        .collect();
     for (done, (path, cf)) in tracked.clone().into_iter().enumerate() {
         // Without the animated display each message is a separate log line, so
         // a long list of configs would flood CI logs and piped output.
@@ -1169,9 +1237,12 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             defer_missing_lazy_online: defer_missing_lazy,
             ..Default::default()
         };
-        if use_locked_version && Settings::get().lockfile_enabled() {
-            let (lockfile_path, _) =
-                lockfile_path_for_config(&path, config.monorepo_lockfile_root().as_deref());
+        let (lockfile_path, _) =
+            lockfile_path_for_config(&path, config.monorepo_lockfile_root().as_deref());
+        if use_locked_version
+            && Settings::get().lockfile_enabled()
+            && !excluded_lockfiles.contains(&lockfile_path)
+        {
             match Lockfile::read(&lockfile_path) {
                 Ok(lockfile) => {
                     for (short, tools) in lockfile.tools() {
@@ -1239,6 +1310,11 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         // A tool version that no longer parses is skipped like a config that no
         // longer parses, so one broken project does not stop the whole prune.
         let project = projects.around(&cf);
+        let keep_templated = |short: &str, needed: &mut NeededVersions| {
+            for ba in crate::config::templated_backends(config, &project, &cf, short) {
+                keep_every_installation(&ba, &path, needed);
+            }
+        };
         let mut requests = match requests {
             Ok(requests) => {
                 crate::config::route_project_tool_aliases(config, &project, &cf, requests)
@@ -1250,7 +1326,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                 Ok(requests) => {
                     crate::config::report_tracked_config_error(&path, &err);
                     for short in cf.templated_tool_backends() {
-                        keep_every_installation(&short, &path, &mut needed);
+                        keep_templated(&short, &mut needed);
                     }
                     crate::config::route_project_tool_aliases(config, &project, &cf, requests)
                 }
@@ -1267,11 +1343,11 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             }
             if current.keep_all {
                 for short in cf.templated_tool_backends() {
-                    keep_every_installation(&short, &path, &mut needed);
+                    keep_templated(&short, &mut needed);
                 }
             }
             for short in &current.keep_tools {
-                keep_every_installation(short, &path, &mut needed);
+                keep_templated(short, &mut needed);
             }
         }
         let files = [(path.clone(), cf.clone())].into_iter().collect();
@@ -1289,7 +1365,7 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             requests.add_version(tvr, &cf.source());
         }
         for short in &task_templated {
-            keep_every_installation(short, &path, &mut needed);
+            keep_templated(short, &mut needed);
         }
         let mut ts = Toolset::from(requests);
         ts.resolve_with_opts(config, &opts).await?;
@@ -1412,9 +1488,30 @@ pub async fn prunable_tools(
     tools: Vec<&BackendArg>,
     scope: PruneScope,
 ) -> Result<Vec<(Arc<dyn Backend>, ToolVersion)>> {
-    Ok(prunable_tools_with_sources(config, tools, scope, None)
+    #[allow(unused_mut)]
+    let mut to_delete = prunable_tools_with_sources(config, tools, scope, None)
         .await?
-        .to_delete)
+        .to_delete;
+    #[cfg(all(nix_platform, not(nix_store)))]
+    keep_nix_installs(&mut to_delete);
+    Ok(to_delete)
+}
+
+/// A build without the Nix backend can't retire a Nix install's private
+/// prefix, so pruning keeps those installs and removes the rest. Removing
+/// one by name, as `mise uninstall` does, still refuses. Returns the kept
+/// versions.
+#[cfg(all(nix_platform, not(nix_store)))]
+pub fn keep_nix_installs(to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>) -> Vec<ToolVersion> {
+    let mut kept = vec![];
+    to_delete.retain(|(backend, tv)| {
+        let nix = backend.get_type() == crate::backend::backend_type::BackendType::Nix;
+        if nix {
+            kept.push(tv.clone());
+        }
+        !nix
+    });
+    kept
 }
 
 /// Which install directories pruning may remove versions from.
@@ -1511,7 +1608,15 @@ pub async fn prunable_tools_with_sources(
     if let Some(progress) = progress {
         progress.set_message("resolving tools for this directory".into());
     }
-    let ts = ToolsetBuilder::new().build(config).await?;
+    // Only installed versions can be pruned, so a remote version list cannot change
+    // the result, and looking one up for each missing tool stalls on a slow network.
+    let ts = ToolsetBuilder::new()
+        .with_resolve_options(ResolveOptions {
+            offline: true,
+            ..Default::default()
+        })
+        .build(config)
+        .await?;
     if let Some(progress) = progress {
         progress.set_message("listing installed versions".into());
     }
@@ -1628,6 +1733,7 @@ pub async fn prunable_tools_with_sources(
     });
 
     keep_nodes_of_kept(&installed, &mut to_delete, &mut needed)?;
+    keep_released_env_pythons(&mut to_delete, &mut needed)?;
 
     Ok(PrunableTools {
         to_delete: to_delete.into_values().collect(),
@@ -1671,6 +1777,212 @@ fn keep_nodes_of_kept(
     Ok(())
 }
 
+/// Marks a `needed` entry that names, in place of a version, the directory of a
+/// replaced environment whose Python was not kept. No tool has this name.
+const RELEASED_ENV: &str = "released-env:";
+
+/// A replaced environment can still survive prune: a lockfile or another config
+/// keeps it, `prune.exclude` or a running process spares it, or only other tools
+/// or the other installs directory were pruned. Keep the Python it runs on then.
+fn keep_released_env_pythons(
+    to_delete: &mut PruneCandidates,
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    // The identity layout also lists an environment through a link to it.
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let deleting = to_delete
+        .keys()
+        .map(|(_, path)| canonical(path))
+        .collect::<HashSet<_>>();
+    let pythons = EnvPythons::of(surviving_released_envs(needed, &deleting))?;
+    to_delete.retain(|(key, _), (_, tv)| {
+        let Some(env) = pythons.env_running_on(key, tv) else {
+            return true;
+        };
+        needed
+            .entry(needed_key(tv))
+            .or_default()
+            .insert(env.to_path_buf());
+        false
+    });
+    Ok(())
+}
+
+/// For a caller that removes only `removing`: mark as needed the Pythons among
+/// them that a replaced environment outside that list still runs on.
+pub fn need_released_env_pythons(
+    removing: &[ToolVersion],
+    needed: &mut NeededVersions,
+) -> Result<()> {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let deleting = removing
+        .iter()
+        .map(|tv| canonical(&tv.install_path()))
+        .collect::<HashSet<_>>();
+    let pythons = EnvPythons::of(surviving_released_envs(needed, &deleting))?;
+    for tv in removing {
+        if let Some(env) = pythons.env_running_on(&needed_key(tv), tv) {
+            needed
+                .entry(needed_key(tv))
+                .or_default()
+                .insert(env.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// The replaced environments in `needed` that are not among `deleting`.
+fn surviving_released_envs(needed: &NeededVersions, deleting: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    needed
+        .keys()
+        .filter(|(short, _)| short == RELEASED_ENV)
+        .map(|(_, dir)| PathBuf::from(dir))
+        .filter(|dir| !deleting.contains(&dir.canonicalize().unwrap_or_else(|_| dir.clone())))
+        .collect()
+}
+
+/// Drop from `to_delete` the Pythons that environments staying after all run on:
+/// ones the user declined to remove, or that the caller left out of the list.
+pub fn keep_pythons_of_kept(
+    kept: &[ToolVersion],
+    to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>,
+) -> Result<()> {
+    let pythons = EnvPythons::of(kept.iter().map(|tv| tv.install_path()))?;
+    to_delete.retain(|(_, tv)| {
+        let Some(env) = pythons.env_running_on(&needed_key(tv), tv) else {
+            return true;
+        };
+        info!("keeping {}: {} runs on it", tv.style(), display_path(env));
+        false
+    });
+    Ok(())
+}
+
+/// The install paths among `candidates` that the environment `env` runs on.
+pub fn pythons_run_by<'a>(
+    env: &ToolVersion,
+    candidates: impl IntoIterator<Item = &'a ToolVersion>,
+) -> Result<Vec<PathBuf>> {
+    let pythons = EnvPythons::of([env.install_path()])?;
+    Ok(candidates
+        .into_iter()
+        .filter(|tv| pythons.env_running_on(&needed_key(tv), tv).is_some())
+        .map(|tv| tv.install_path())
+        .collect())
+}
+
+/// The mise Pythons that a set of `pipx:`/`pypi:` environments run on.
+struct EnvPythons {
+    /// The ones their receipts name.
+    receipts: Vec<EnvPython>,
+    /// Each environment with a virtualenv's interpreter, fully resolved. A
+    /// later patch release can move it away from the receipt's Python.
+    venvs: Vec<(PathBuf, PathBuf)>,
+    /// One whose interpreter cannot be told, so it may run on any Python.
+    unknown: Option<PathBuf>,
+}
+
+struct EnvPython {
+    env: PathBuf,
+    key: (String, String),
+    /// The interpreter as the receipt names it, and fully resolved: a
+    /// virtualenv's `python` is a link into a mise installation.
+    interpreters: Vec<PathBuf>,
+}
+
+impl EnvPythons {
+    fn of(envs: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let python_ba = BackendArg::from("python");
+        let system_installs = Settings::get().system_installs_dir().to_path_buf();
+        let python_roots = [
+            python_ba.installs_path().to_path_buf(),
+            system_installs.join(python_ba.tool_dir_name()),
+        ];
+        let mut receipts = vec![];
+        let mut venvs = vec![];
+        let mut unknown = None;
+        for env in envs {
+            // A broken receipt must not stop removals that are not of a Python.
+            let mut read = || -> Result<()> {
+                for python in crate::backend::pipx::venv_interpreters(&env)? {
+                    if let Ok(python) = python.canonicalize() {
+                        venvs.push((env.clone(), python));
+                    }
+                }
+                let (ReceiptRuntime::Python(key)
+                | ReceiptRuntime::Other {
+                    installed: Some(key),
+                    ..
+                }) = receipt_python_key(&env, &python_ba, &python_roots)?
+                else {
+                    return Ok(());
+                };
+                let receipt = env.join(".mise-uv/python.json");
+                let contents = crate::file::read_to_string(&receipt)?;
+                let (interpreter, _) = selected_python_receipt(&contents, &receipt)?;
+                receipts.push(EnvPython {
+                    env: env.clone(),
+                    key,
+                    interpreters: [
+                        Some(resolve_receipt_python(&interpreter)),
+                        interpreter.canonicalize().ok(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                });
+                Ok(())
+            };
+            if let Err(err) = read() {
+                debug!("{err:#}; keeping every Python for {}", display_path(&env));
+                unknown = Some(env);
+            }
+        }
+        Ok(Self {
+            receipts,
+            venvs,
+            unknown,
+        })
+    }
+
+    /// The environment that runs on the installation `tv`, listed under `key`.
+    fn env_running_on(&self, key: &(String, String), tv: &ToolVersion) -> Option<&Path> {
+        let own_key = needed_key(tv);
+        let path = tv.install_path();
+        let store = path.parent()?;
+        let canonical_store = store.canonicalize().ok();
+        let linked = path.canonicalize().ok().and_then(|path| {
+            self.venvs
+                .iter()
+                .find(|(_, python)| python.starts_with(&path))
+        });
+        if let Some((env, _)) = linked {
+            return Some(env);
+        }
+        self.receipts
+            .iter()
+            .find(|python| {
+                // A tool/version key names both the user's and the system's
+                // copy, so the interpreter has to be in this one's directory.
+                // An identity key is a directory name of its own.
+                (python.key == *key || python.key == own_key)
+                    && (python.key.0.is_empty()
+                        || python.interpreters.iter().any(|interpreter| {
+                            interpreter.starts_with(store)
+                                || canonical_store
+                                    .as_ref()
+                                    .is_some_and(|store| interpreter.starts_with(store))
+                        }))
+            })
+            .map(|python| python.env.as_path())
+            .or_else(|| {
+                self.unknown
+                    .as_deref()
+                    .filter(|_| *tv.ba() == BackendArg::from("python"))
+            })
+    }
+}
+
 async fn is_version_satisfied(
     config: &Arc<Config>,
     backend: &Arc<dyn Backend>,
@@ -1688,17 +2000,16 @@ async fn is_version_satisfied(
 
 /// Keep every installed version of a tool for `source`, for a config whose
 /// templated versions of it cannot be told apart.
-fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersions) {
-    let ba = crate::args::BackendArg::from(short);
-    if let Some(backend) = backend::get(&ba) {
+fn keep_every_installation(ba: &BackendArg, source: &Path, needed: &mut NeededVersions) {
+    if let Some(backend) = backend::get(ba) {
         for v in backend.list_installed_versions() {
             needed
-                .entry((ba.short.clone(), v))
+                .entry((backend.ba().install_short().to_owned(), v))
                 .or_default()
                 .insert(source.to_path_buf());
         }
     }
-    for (_, dir) in crate::install_layout::resolver::installs_of(&ba) {
+    for (_, dir) in crate::install_layout::resolver::installs_of(ba) {
         if let Some(dir) = crate::install_layout::resolver::dir_name_of(&dir) {
             needed
                 .entry((String::new(), dir))
@@ -1707,12 +2018,12 @@ fn keep_every_installation(short: &str, source: &Path, needed: &mut NeededVersio
         }
     }
     if ba.backend_type() == crate::backend::backend_type::BackendType::Pipx
-        && let Err(err) = keep_environment_pythons(&ba, source, needed)
+        && let Err(err) = keep_environment_pythons(ba, source, needed)
     {
         // The environments stay, but which Python they run on is unknown, so
         // keep every Python rather than risk removing the one in use.
         warn!("{err:#}; keeping every Python installation");
-        keep_every_installation("python", source, needed);
+        keep_every_installation(&BackendArg::from("python"), source, needed);
     }
 }
 
@@ -1801,7 +2112,8 @@ fn is_named_in(names: &std::collections::BTreeSet<String>, ba: &BackendArg) -> b
 /// the Python it was built with, and that Python comes from the directory the
 /// toolset is resolved in. A global tool therefore resolves to a different
 /// directory per project, so keep the installs of the same version built with
-/// any other Python as well.
+/// any other Python as well, unless the one this config resolves to replaces
+/// them (see [`UvReplacement`]).
 fn keep_uv_python_variants(
     tv: &ToolVersion,
     source: &Path,
@@ -1818,18 +2130,36 @@ fn keep_uv_python_variants(
     let Ok(backend) = tv.backend() else {
         return Ok(());
     };
-    for v in backend.list_installed_versions() {
-        if v.starts_with(&prefix) {
-            needed
-                .entry((tv.ba().short.to_string(), v))
-                .or_default()
-                .insert(source.to_path_buf());
-        }
-    }
     // Graph locks also write receipts for system and non-core interpreters.
     // Only an explicit selector owns a mise Python runtime that must be
     // retained through the receipt closure below.
     let selected_python = crate::backend::pipx::has_selected_python(tv)?;
+    let replacement = UvReplacement::of(tv, selected_python);
+    let replaced = |dir: &Path| replacement.as_ref().is_some_and(|r| r.replaces(dir));
+    // The listing names one copy of a version installed both for the user and
+    // for the system, so look in each directory.
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let roots = [
+        tv.ba().installs_path().to_path_buf(),
+        system_installs.join(tv.ba().tool_dir_name()),
+    ];
+    for v in backend.list_installed_versions() {
+        if !v.starts_with(&prefix) {
+            continue;
+        }
+        let mut dirs = roots
+            .iter()
+            .map(|root| root.join(&v))
+            .filter(|dir| dir.is_dir())
+            .peekable();
+        if dirs.peek().is_some() && dirs.all(|dir| replaced(&dir)) {
+            continue;
+        }
+        needed
+            .entry((tv.ba().short.to_string(), v))
+            .or_default()
+            .insert(source.to_path_buf());
+    }
     // A retained variant may have been built before its selector's lock entry
     // advanced. Its receipt is authoritative for the runtime closure of that
     // existing environment, so retain that exact Python as well. Do not merely
@@ -1838,7 +2168,6 @@ fn keep_uv_python_variants(
     // key. A receipt that cannot be mapped safely aborts pruning rather than
     // leaving a retained environment with a deleted interpreter.
     let python_ba = BackendArg::from("python");
-    let system_installs = Settings::get().system_installs_dir().to_path_buf();
     // A system environment's receipt names a system interpreter, which has the
     // same tool/version key as the user's copy.
     let python_roots = [
@@ -1853,12 +2182,6 @@ fn keep_uv_python_variants(
         // The default layout stores environments under `<tool>/<version>`, which
         // `installs_of` intentionally does not enumerate. Include those retained
         // variants so an older receipt can keep its exact interpreter alive too.
-        // The listing names one copy of a version installed both for the user
-        // and for the system, so read the receipt in each directory.
-        let roots = [
-            tv.ba().installs_path().to_path_buf(),
-            system_installs.join(tv.ba().tool_dir_name()),
-        ];
         variant_dirs.extend(
             backend
                 .list_installed_versions()
@@ -1869,6 +2192,14 @@ fn keep_uv_python_variants(
         variant_dirs.sort();
         variant_dirs.dedup();
         for dir in variant_dirs {
+            if replaced(&dir) {
+                // Its Python is kept only if prune keeps it after all.
+                needed
+                    .entry((RELEASED_ENV.to_string(), dir.to_string_lossy().into_owned()))
+                    .or_default()
+                    .insert(source.to_path_buf());
+                continue;
+            }
             match receipt_python_key(&dir, &python_ba, &python_roots)? {
                 ReceiptRuntime::Python(key) => {
                     needed.entry(key).or_default().insert(source.to_path_buf());
@@ -1895,6 +2226,7 @@ fn keep_uv_python_variants(
     }
     for (name, dir) in crate::install_layout::resolver::installs_of(tv.ba()) {
         if name.starts_with(&prefix)
+            && !replaced(&dir)
             && let Some(dir) = crate::install_layout::resolver::dir_name_of(&dir)
         {
             needed
@@ -1904,6 +2236,52 @@ fn keep_uv_python_variants(
         }
     }
     Ok(())
+}
+
+/// The installed environment a config resolves a `pipx:`/`pypi:` tool to, which
+/// makes other environments of the same version unused.
+///
+/// With a `python` option the request alone decides the interpreter, so every
+/// other environment was built for something the config no longer asks for.
+/// Without one the interpreter comes from the directory mise runs in, so only
+/// environments built with the same Python, with other options or another
+/// dependency graph, are replaced.
+struct UvReplacement {
+    dir: PathBuf,
+    /// The interpreter identity an environment must have been built with to be
+    /// replaced; `None` when the `python` option makes it irrelevant.
+    python: Option<String>,
+}
+
+impl UvReplacement {
+    /// `None` when nothing may be replaced: the environment the config resolves
+    /// to is unknown or not installed, so another one may be all that works, or
+    /// the tool is excluded from pruning and its environments need their Pythons.
+    fn of(tv: &ToolVersion, selected_python: bool) -> Option<Self> {
+        tv.uv_install_identity()?;
+        let (_, python) = tv.uv_python.as_ref()?;
+        let dir = tv.install_path();
+        if !dir.is_dir() || tv.is_incomplete_at(&dir) || is_excluded_from_pruning(tv.ba()) {
+            return None;
+        }
+        Some(Self {
+            dir,
+            python: (!selected_python).then(|| python.clone()),
+        })
+    }
+
+    fn replaces(&self, dir: &Path) -> bool {
+        // The system copy of the same environment has the same directory name.
+        if dir.file_name() == self.dir.file_name() {
+            return false;
+        }
+        self.python.as_ref().is_none_or(|python| {
+            crate::file::read_to_string(dir.join(".mise-uv/python.json"))
+                .ok()
+                .and_then(|contents| serde_json::from_str::<(PathBuf, String)>(&contents).ok())
+                .is_some_and(|(_, built_with)| built_with == *python)
+        })
+    }
 }
 
 /// What the Python receipt of a `pipx:`/`pypi:` environment names.
@@ -2171,6 +2549,10 @@ fn selected_python_receipt(contents: &str, receipt: &Path) -> Result<(PathBuf, O
 /// unreachable remote would otherwise cost a timeout for each one, so a failed
 /// lookup is remembered too.
 async fn rolling_head(config: &Arc<Config>, backend: &Arc<dyn Backend>) -> Option<String> {
+    // Not remembered: the network may only be off for the deferred cleanup.
+    if Settings::get().offline() {
+        return None;
+    }
     static HEADS: std::sync::Mutex<BTreeMap<String, Option<String>>> =
         std::sync::Mutex::new(BTreeMap::new());
     // Keyed by the full source, since two projects can alias different
@@ -2195,6 +2577,13 @@ async fn collect_needed_versions(
     source: &Path,
     needed: &mut NeededVersions,
 ) -> Result<()> {
+    // Which version a request that did not resolve stands for is unknown, so none of the
+    // tool's versions may go.
+    for (ba, tvl) in &ts.versions {
+        if tvl.versions.len() < tvl.requests.len() {
+            keep_every_installation(ba, source, needed);
+        }
+    }
     for (_, tv) in ts.list_current_versions() {
         needed
             .entry(needed_key(&tv))
@@ -2247,7 +2636,7 @@ async fn collect_needed_versions(
                     .or_default()
                     .insert(source.to_path_buf());
             } else {
-                keep_every_installation(&tv.ba().short, source, needed);
+                keep_every_installation(tv.ba(), source, needed);
             }
         }
         // Offline can't resolve `sub-N:latest` to a concrete version
@@ -2259,7 +2648,7 @@ async fn collect_needed_versions(
             && orig_version == "latest"
             && let Ok(backend) = tv.backend()
         {
-            let short = tv.ba().short.to_string();
+            let short = tv.ba().install_short().to_owned();
             for v in backend.list_installed_versions() {
                 needed
                     .entry((short.clone(), v))

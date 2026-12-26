@@ -12,14 +12,14 @@ description: "显示每个已配置 bootstrap 项的状态"
 
 Show the state of every configured bootstrap part
 
-Lists secret inputs, packages, accounts, files and directories, services,
-the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
-login shell, `[tools]`, and the system dependencies of those tools, without
-changing anything.
+Lists the hostname and timezone, secret inputs, packages, accounts, files
+and directories, services, the firewall, Compose projects, repositories,
+dotfiles, shell activation, macOS defaults, LaunchAgents and LaunchDaemons,
+systemd user units, the login shell, `[tools]`, and the system dependencies
+of those tools, without changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
-
-`[bootstrap.settings]` 尚未纳入此命令的检查范围：请改用 `mise bootstrap settings status`。
+The rest of `[bootstrap.settings]` is not checked yet: use
+`mise bootstrap settings status`.
 
 `--missing` exits with status 1 if anything differs from the config; it
 still lists every entry.

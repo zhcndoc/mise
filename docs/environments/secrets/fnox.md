@@ -44,7 +44,7 @@ mise 每次加载配置时都会读取所有 `[env]` 值，并解密 [SOPS](/env
 mise use fnox
 ```
 
-mise 需要 fnox 1.39.0 或更新版本，要从 fnox 守护进程读取还需要 1.51.0 或更新版本。它会先从项目工具中查找 fnox CLI，再查找 `PATH`。
+mise 需要 fnox 1.39.0 或更高版本，从 fnox 守护进程读取数据则需要 1.54.0 或更高版本。它先在项目工具中查找 fnox CLI，然后在 `PATH` 上查找。
 
 ### 2. 将 fnox 设为密钥来源并授权密钥
 
@@ -195,13 +195,18 @@ mise x --secrets GH_TOKEN -- gh release list
 mise x -- gh release list                   # 不会获取密钥；fnox 不会运行
 ```
 
-- `mise run --secrets KEY[,KEY...]` 会将密钥授予命令行中指定的任务，包括通过 glob、`default` 或 `--all` 选择的任务；但不会授予其依赖、后置依赖或由 `run` 条目启动的任务。任务自己的 `secrets` 列表仍然有效。
-- `--secrets-all` 会将项目中所有可注入的密钥（fnox 的 `env = true` 或 `"exec"`，不包括 `env = false`）授予同一命令中指定的任务，也包括动态租约生成的密钥。若密钥由 mise 本身设置，或会被任务沙箱丢弃，则会跳过并警告，而不会导致本次运行失败。
-- `mise run` 会将任务名之后的参数传给任务，因此 `mise run deploy --secrets X` 会把 `--secrets` 传给 `deploy` 并显示警告。mise 的选项应放在任务名之前。`--` 后的参数始终传给任务。
-- `mise x --secrets` 和 `--secrets-all` 只会将密钥值传给指定命令。没有任何设置或环境变量会自动启用这些选项；shim、`mise en` 和 pitchfork 守护进程探测也不会传递这些选项。
-- `mise x` 不能授予文件密钥（`as_file = true`），因为 mise 会通过 `exec` 将进程控制权交出，之后无法删除该文件。`--secrets GCP_SA_JSON` 会报错，`--secrets-all` 会跳过文件密钥；请改用任务或 `fnox exec -- <command>`。`mise x` 的 `--secrets-all` 也会按名称向 fnox 请求各密钥，因此不会包括仅由动态租约生成的密钥。
-- mise 不会隐藏 `mise x` 的输出，因为 `exec` 会替换 mise。`fnox exec` 的行为相同。
-- 这些选项要求项目中存在 `[secrets.fnox]` 来源，且安全模式下不可使用。
+| 对比项 | `mise run --secrets` / `--secrets-all` | `mise x --secrets` / `--secrets-all` |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 接收对象 | 命令行指定的任务（包括通过 glob、`default` 或 `--all` 匹配的任务），以及各任务自身的 `secrets` 列表。不会传给依赖任务、后置依赖或 `run = [{ task = "..." }]` 条目 | 仅传给执行的命令 |
+| `--secrets-all` 的范围 | 所有可注入的项目密钥（`env = true` 或 `"exec"`，不含 `env = false`），包括动态租约密钥，不包括[个人密钥](#personal-keys)。对于 mise 已设置或被沙箱移除的键，会发出警告并跳过 | 按名称请求的所有可注入的非文件项目密钥（不含[个人密钥](#personal-keys)）。跳过文件密钥，且不包含仅由动态租约生成的密钥 |
+| 文件密钥（`as_file = true`） | 支持，任务结束时删除 | 不支持（`exec` 会替换 mise，使其无法删除文件）。`--secrets` 会失败，`--secrets-all` 会跳过这些密钥（请使用任务或 `fnox exec -- <command>`） |
+| 输出脱敏 | 默认脱敏，除非任务在终端中设置了 `raw = true` 或 `interactive = true`（参见[脱敏、原始输出和标准输入](#redaction-raw-output-and-stdin)） | 不脱敏（与 `fnox exec` 一样，`exec` 会替换 mise） |
+
+一次性授权还须遵循以下规则：
+
+- 请将 `--secrets` 和 `--secrets-all` 放在任务名称之前。`mise run` 会将任务名之后的选项转发给任务（对于 `mise run deploy --secrets X` 会打印警告），`--` 之后的参数始终会传给任务。
+- 任何设置或环境变量都不会启用这些选项。垫片、`mise en` 和 pitchfork 守护进程探测也绝不会传入这些选项。
+- 这些选项要求项目中有 `[secrets.fnox]` 来源，安全模式会拒绝使用它们。
 
 ## 组合密钥值 {#compose-values}
 
@@ -223,11 +228,13 @@ mise 会在任务启动前组合出 `PGURL`，并在任务输出中隐藏它。�
 
 ### 组合规则 {#composition-rules}
 
-- 当 `env_shell_expand`（默认启用）打开时，组合值的字面文本中任何位置出现 `$NAME`、`${...}` 或 `$$` 都会报错，因为 mise 不会对由密钥构造的值执行 Shell 展开。引用前紧邻的 `$`（<span v-pre>`${{ secrets.X }}`</span>）也始终会报错。
-- 环境变量值不能占用任务导出的密钥名称：例如同时设置 `secrets = ["DB_PASSWORD"]` 和 <span v-pre>`env.DB_PASSWORD = "{{ secrets.DB_PASSWORD }}x"`</span> 会报错，因为两者使用了相同名称。
-- `--secrets-all` 仍会以密钥原名向任务提供所有可注入密钥，包括 `DB_PASSWORD`。引用仅会让该密钥不参与已列出密钥的检查；若名称已由 mise 使用或被沙箱丢弃，则会跳过并警告，而不会导致任务失败。
-- 组合值遵循常规环境变量优先级。它会覆盖父任务（通过 run 条目传入）的环境变量、模板或较低配置块中的值以及默认值。依赖项或 run 条目的环境变量会覆盖任务自身定义中的值，但叠加在任务上的 `[tasks.<name>]` 配置块仍按普通值的规则优先。更高优先级配置块中的值或 `env.NAME = false` 会覆盖该值，此时不会获取密钥。从依赖项或 run 条目传入任务的环境变量不会被视为授权，因此不能传递密钥引用。`[env]`、工具和设置不能使用同一名称。
-- mise 会检查配置中的环境变量值、默认值和路径指令，以及解密后的 age 值，确认它们不会读取组合变量。指令仅在渲染时读取的内容不会检查，例如 `_.file` dotenv 文件内容或 `_.source` 脚本读取的值；它们看到的是密钥注入前的值。
+| 范围 | 规则 |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shell 展开 | 开启 `env_shell_expand`（默认开启）时，组合值的字面文本中出现 `$NAME`、`${...}` 或 `$$` 会报错，因为 mise 不会对由密钥组合而成的值执行 Shell 展开。引用前紧挨着 `$`（<span v-pre>`${{ secrets.X }}`</span>）始终会报错。 |
+| 名称冲突 | 环境变量不能与任务导出的键同名（例如同时使用 `secrets = ["DB_PASSWORD"]` 和 <span v-pre>`env.DB_PASSWORD = "{{ secrets.DB_PASSWORD }}x"`</span>），`[env]`、工具和设置也不得设置相同的名称。 |
+| `--secrets-all` | 仍以各自的名称导出所有可注入的键（包括 `DB_PASSWORD`）。引用只会免除显式列出键时的相关错误。因此，遇到 mise 已设置或沙箱移除的名称时，会发出警告并跳过，不会失败。 |
+| 优先级 | 遵循常规的环境变量优先级，可覆盖父任务的运行条目环境、模板环境、低优先级配置块和默认值。依赖或运行条目的环境会替换任务自身定义的值（优先级更高的 `[tasks.<name>]` 块仍然优先），更高优先级块中的值或 `env.NAME = false` 则会直接替换它，无须获取密钥。依赖和运行条目的环境都不能传入密钥引用。 |
+| 配置读取 | mise 会检查环境变量值、默认值、路径指令和经 age 解密的值是否读取了组合变量。只在渲染时求值的指令（如 `_.file` 的 dotenv 内容或 `_.source` 脚本）不参与检查，读取到的是注入密钥前的值。 |
 
 ## 登录、CI 与 fnox 守护进程 {#signing-in-ci-and-the-fnox-daemon}
 
@@ -262,7 +269,7 @@ jobs:
 
 ### 使用 fnox 守护进程缓存 {#caching-with-the-fnox-daemon}
 
-fnox 守护进程正在运行且已缓存你的值时，mise 会直接从守护进程的套接字读取。这需要使用协议 9 的 fnox 1.51.0 或更新版本：
+如果 fnox 守护进程正在运行且已缓存所需的值，mise 就会直接从守护进程的套接字读取。这需要使用协议 10 的 fnox 1.54.0 或更高版本：
 
 ```toml [fnox.toml]
 root = true
@@ -271,21 +278,13 @@ root = true
 enabled = true
 ```
 
-- A hit replaces the resolving `fnox env --json` call with one socket round
-  trip: no provider calls and no prompt. `MISE_DEBUG=1` shows
-  `secrets: fnox daemon hit`. mise still runs `fnox env --json --describe` once
-  per run to check the grants.
-- 这也适用于 fnox 以 `[daemon] socket_scope = "user"` 在配置档案和选项之间共享的守护进程：`fnox env --json --describe` 会报告地址，mise 从此地址读取。
-- On a miss, when a key is not cached or needs a lease, mise runs
-  `fnox env --json` on your terminal. fnox resolves the values, prompts if it
-  must, and stores them in the daemon, so the next run hits for every key that
-  does not need a lease.
-- 当 fnox 配置了 `[daemon] enabled = false`，设置了 `FNOX_DAEMON=0`，未运行守护进程（早于 fnox 1.51.0 的版本监听的套接字不在 mise 的查找范围内，因此也视为未运行），守护进程使用不同协议或其套接字不归你所有，以及在 CI 中或没有终端时，mise 会运行 fnox CLI。mise 通过 `fnox env --json --describe` 读取 fnox 自己的决定，因此无法报告该决定的旧版 fnox 也只会使用 CLI。
-- A daemon that accepts the connection but does not answer in time is skipped
-  for the rest of the run; the fnox CLI then runs with `--no-daemon`, still
-  interactively.
-- Optional keys that resolve to nothing, and keys that need a lease, always go
-  through the CLI.
+| 情况 | mise 的行为 |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 缓存命中 | 使用一次套接字往返替代 `fnox env --json`（不调用提供程序，也不显示提示。设置 `MISE_DEBUG=1` 时会记录 `secrets: fnox daemon hit`）。支持 `fnox env --json --describe` 报告的 `[daemon] socket_scope = "user"` 套接字，mise 每次运行仍会执行一次该命令以检查授权。 |
+| 缓存未命中 | 在终端运行 `fnox env --json`，由 fnox 解析值、在必要时提示输入，并将非租约密钥缓存在守护进程中，供后续运行使用。 |
+| 超时 | 本次运行的后续操作都会跳过守护进程，通过 `--no-daemon` 以交互方式运行 fnox CLI。 |
+| 绕过守护进程 | 出现以下任一情况时直接运行 fnox CLI：设置了 `[daemon] enabled = false` 或 `FNOX_DAEMON=0`、没有守护进程在运行（fnox 1.51.0 之前的守护进程使用其他套接字路径）、协议不同、套接字不归你所有、fnox 版本过旧而无法在 `--describe` 中报告守护进程状态，或 mise 处于 CI 环境或没有终端。 |
+| 租约和空的可选密钥 | 解析结果为空的可选密钥和需要租约的密钥始终通过 CLI 获取。 |
 
 ## How mise protects values {#where-values-go-and-where-they-never-go}
 
@@ -372,32 +371,32 @@ mise x -- fnox check --all            # 检查 fnox 能否解析所有密钥
 MISE_DEBUG=1 mise run deploy          # 查看 mise 如何调用 fnox 以及守护进程是否响应
 ```
 
-| Message contains                                              | What to do                                                                                                                       |
+| Message contains                                              | What to do                                                                                                                    |
 | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `unknown secret X`                                            | The key is not in fnox's profile. Check `mise secrets ls`, the spelling, and the profile.                                        |
-| `--secrets after the task name`                               | Put mise flags before the task name: `mise run --secrets X deploy`.                                                              |
-| `X is a file secret (as_file = true)`                         | `mise x` cannot give files. Use a task (`mise run`) or `fnox exec -- <command>`.                                                 |
-| `X cannot be injected`                                        | fnox sets `env = false` for it. Read it with `fnox get X`, or set `env = "exec"` in `fnox.toml`.                                 |
-| `is not a valid environment variable name`                    | Use names matching `[A-Za-z_][A-Za-z0-9_]*`.                                                                                     |
-| `secrets = true is not supported`                             | List key names: `secrets = ["DEPLOY_KEY"]`.                                                                                      |
-| `per-task source options`                                     | `secrets = { fnox = ... }` is not supported yet; list key names.                                                                 |
-| `wildcards are not supported`                                 | List each key.                                                                                                                   |
-| `secrets is not allowed in [task_templates.<t>]`              | Move `secrets` to each task.                                                                                                     |
-| `comes from a remote source`                                  | Remote tasks cannot list secrets. Copy the task into your project.                                                               |
-| `but it was started by`                                       | Run the task directly: `mise run <task>`. After an interrupted shell hook, open a new shell or `unset __MISE_SECRETS_DENIED`.    |
-| `X is both a secret and a mise env var`                       | Keep one: move the default into `fnox.toml` or rename the mise variable.                                                         |
-| `secret name PATH is reserved by mise`                        | Names mise uses itself cannot be granted.                                                                                        |
-| `but its sandbox denies env vars`                             | Add `allow_env = ["X"]` to the task or pass `--allow-env X`.                                                                     |
-| `fnox could not resolve X`                                    | fnox's provider failed. Sign in, or give CI the provider's credentials. The rest of the message comes from fnox.                 |
-| `not retrying X`                                              | fnox failed for it earlier in this run; fix the first error.                                                                     |
-| <span v-pre>`{{ env.X }} in run cannot see the secret`</span> | Read `"$X"` from the environment instead.                                                                                        |
+| `unknown secret X`                                            | The key is not in fnox's profile. Check `mise secrets ls`, the spelling, and the profile.                                     |
+| `--secrets after the task name`                               | Put mise flags before the task name: `mise run --secrets X deploy`.                                                           |
+| `X is a file secret (as_file = true)`                         | `mise x` cannot give files. Use a task (`mise run`) or `fnox exec -- <command>`.                                              |
+| `X cannot be injected`                                        | fnox sets `env = false` for it. Read it with `fnox get X`, or set `env = "exec"` in `fnox.toml`.                              |
+| `is not a valid environment variable name`                    | Use names matching `[A-Za-z_][A-Za-z0-9_]*`.                                                                                  |
+| `secrets = true is not supported`                             | List key names: `secrets = ["DEPLOY_KEY"]`.                                                                                   |
+| `per-task source options`                                     | `secrets = { fnox = ... }` is not supported yet; list key names.                                                              |
+| `wildcards are not supported`                                 | List each key.                                                                                                                |
+| `secrets is not allowed in [task_templates.<t>]`              | Move `secrets` to each task.                                                                                                  |
+| `comes from a remote source`                                  | Remote tasks cannot list secrets. Copy the task into your project.                                                            |
+| `but it was started by`                                       | Run the task directly: `mise run <task>`. After an interrupted shell hook, open a new shell or `unset __MISE_SECRETS_DENIED`. |
+| `X is both a secret and a mise env var`                       | Keep one: move the default into `fnox.toml` or rename the mise variable.                                                      |
+| `secret name PATH is reserved by mise`                        | Names mise uses itself cannot be granted.                                                                                     |
+| `but its sandbox denies env vars`                             | Add `allow_env = ["X"]` to the task or pass `--allow-env X`.                                                                  |
+| `fnox could not resolve X`                                    | fnox's provider failed. Sign in, or give CI the provider's credentials. The rest of the message comes from fnox.              |
+| `not retrying X`                                              | fnox failed for it earlier in this run; fix the first error.                                                                  |
+| <span v-pre>`{{ env.X }} in run cannot see the secret`</span> | Read `"$X"` from the environment instead.                                                                                     |
 
 ## `mise secrets ls` {#mise-secrets-ls}
 
 [`mise secrets ls`](/cli/secrets/ls.html) 会显示现有密钥以及列出它们的任务，但不会显示密钥值。
 
 ```text
-fnox · profile dev · ~/src/app (mise.toml) · fnox 1.51.0 · daemon: running (protocol 9)
+fnox · profile dev · ~/src/app (mise.toml) · fnox 1.54.0 · daemon: running (protocol 10)
 KEY                ENV    FILE  SCOPES     TASKS   DESCRIPTION
 AWS_ACCESS_KEY_ID  -      no    run, exec          (lease aws)
 DATABASE_URL       true   no    run, exec  deploy  app database
@@ -429,8 +428,8 @@ SIGNING_KEY        false  no    -                  release signing key
     "declared_in": ["/home/me/src/app/mise.toml"],
     "profile": "dev",
     "tool": {
-      "path": "/home/me/.local/share/mise/installs/fnox/1.51.0/fnox",
-      "version": "1.51.0"
+      "path": "/home/me/.local/share/mise/installs/fnox/1.54.0/fnox",
+      "version": "1.54.0"
     }
   },
   "keys": [

@@ -152,7 +152,7 @@ VERSION = "{{ read_file(path='VERSION') | trim }}"
 AWS_ACCOUNT_ID = "{{ exec(command='aws sts get-caller-identity --query Account --output text', cache_key='aws-account', cache_duration='1d') }}"
 ```
 
-这两个函数都需要[受信任的配置](/security.html#configuration-trust)。在[安全模式](/security.html#safe-mode)（`MISE_SAFE=1`）下，调用会直接报错，在 `.miserc.toml` 中也不可用。安全模式同样拒绝 `get_env()` 和 `hash_file`、`file_size`、`last_modified` 过滤器，在全局和系统配置文件之外，`env` 和 `vars` 也为空。
+两个函数都需要[受信任](/security.html#configuration-trust)的配置。在[安全模式](/security.html#safe-mode)（`MISE_SAFE=1`）下，调用它们会报错，两者也都不能用于 `.miserc.toml`。安全模式还会拒绝 `get_env()` 及 `hash_file`、`file_size`、`last_modified` 和 `worktree_slot` 过滤器。在全局和系统配置文件之外，`env` 和 `vars` 均为空。
 
 ::: warning
 每次渲染模板时都会运行 `exec()`，包括使用 `--dry-run` 时。因此只能用它运行没有副作用的命令。
@@ -227,7 +227,22 @@ run = "touch {{ config_root | quote }}/generated.toml"
 | `file_stem`     | 字符串  | 将 `/foo/bar/baz.txt` 转换为 `baz`。                                                        |
 | `file_size`     | 数值    | 文件大小，单位为字节。                                                                     |
 | `last_modified` | 数值    | 文件修改时间，以 Unix 纪元起算的秒数表示。                                                 |
+| `worktree_slot` | number | `0`，如果项目目录位于[链接的 Git 工作树](#worktree-slot)中，则为 `1` 到 `511` |
 | `join_path`     | 字符串  | 拼接路径片段列表：<span v-pre>`{{ [config_root, "bar.txt"] \| join_path }}`</span>。      |
+
+#### 工作树槽位 {#worktree-slot}
+
+<span v-pre>`{{ config_root | worktree_slot }}`</span> 为每个链接的 Git 工作树分配一个编号，让不由 mise 运行的服务器可以在各个检出目录中使用不同的端口：
+
+```toml
+[env]
+DEV_PORT_OFFSET = "{{ config_root | worktree_slot }}"
+RSPACK_PORT = "{{ 9111 + (config_root | worktree_slot) }}"
+```
+
+主检出目录及链接工作树之外的目录会得到 `0`。链接工作树的编号根据目录路径得出，范围为 `1` 到 `511`。只要目录不移动，编号就保持不变，但升级 mise 可能会改变路径到数字的映射方式。
+
+[守护进程自动端口](/daemons/worktrees.html#automatic-ports)使用的就是这个槽位。守护进程在基础端口上加上槽位与 `stride` 的乘积，并保留已经记录的端口，因此请从其[导出变量](/daemons/worktrees.html#port-variables)读取端口，不要自行根据槽位计算。两个工作树可能得到相同的槽位，mise 也不会检查按槽位计算的端口是否空闲。
 
 ### 哈希 {#hash}
 

@@ -186,8 +186,10 @@ cd ../project-1.0.0
 
 # What an interrupted generation leaves is not a completion, and the shells
 # asking at once run the tool once between them rather than once each.
-cache="../1.0.0/.mise-packslip/completions-v2/probe"
-mkdir -p "$cache"
+# The cache is mise's, not the install's: a first completion shows where.
+mise completion zsh --tool probe >/dev/null
+cache=$(dirname "$(find "$MISE_CACHE_DIR/packslip-generated" -name zsh.completion | head -1)")
+assert_not_contains "find ../1.0.0 -name '*.completion'" "completion"
 printf ' \n' >"$cache/fish.completion"
 for i in 1 2 3 4; do
   mise completion fish --tool probe >"completion-$i" &
@@ -205,8 +207,9 @@ mise completion zsh --tool probe >zsh.completion
 wait
 assert_contains "cat bash.completion" "__usage_complete_word"
 assert_contains "cat zsh.completion" "__usage_complete_word"
-assert_contains "cat ../1.0.0/.mise-packslip/specs/bash/probe.usage" "// bash 1.0.0"
-assert_contains "cat ../1.0.0/.mise-packslip/specs/zsh/probe.usage" "// zsh 1.0.0"
+specs="$(dirname "$cache")/../specs"
+assert_contains "cat '$specs/bash/probe.usage'" "// bash 1.0.0"
+assert_contains "cat '$specs/zsh/probe.usage'" "// zsh 1.0.0"
 
 # The skill the release ships is the skill, and the link follows the
 # version that is active here.
@@ -244,7 +247,6 @@ if command -v pwsh >/dev/null; then
   mise completion powershell --tool probe --install 2>pwsh.install
   stub="$(sed -n 's/^installing to //p' pwsh.install)"
   rm -f ../2.0.0/calls-powershell
-  # shellcheck disable=SC2016 # the $ names below are PowerShell's, not bash's
   PACKSLIP_STUB="$stub" pwsh -NoProfile -NonInteractive -Command '
     . $env:PACKSLIP_STUB
     if (Test-Path ../2.0.0/calls-powershell) { throw "the stub ran the tool when it was loaded" }
@@ -274,7 +276,7 @@ assert_contains "cat ../skills/probe/SKILL.md" "# probe 1.0.0"
 # system or shared install, which is read-only, complete at all.
 cd ../project-3.0.0
 assert_contains "mise completion bash --tool probe" "complete -W 'shipped' probe"
-assert "test ! -e ../3.0.0/.mise-packslip/completions-v2 && echo clean" "clean"
+assert "find ../3.0.0 -name '*.completion' | wc -l | tr -d ' '" "0"
 if [ "$(id -u)" != 0 ]; then
   chmod -R a-w ../3.0.0
   assert_contains "mise completion bash --tool probe" "complete -W 'shipped' probe"
@@ -287,10 +289,34 @@ fi
 cd ../project-1.0.0
 mv ../1.0.0/skill/SKILL.md ../1.0.0/skill/SKILL.md.gone
 assert_contains "mise skills ls 2>&1" "declares a skill probe that is not installed"
-assert_contains "mise skills ls 2>&1" "the active tools declare skills, but none are installed"
-assert "mise skills ls --json 2>/dev/null" "[]"
+# (without mise's own skill, which would otherwise be the one row listed)
+assert_contains "MISE_SKILLS_BUILTIN=0 mise skills ls 2>&1" "the active tools declare skills, but none are installed"
+assert "MISE_SKILLS_BUILTIN=0 mise skills ls --json 2>/dev/null" "[]"
 assert_contains "mise skills sync --dir ../skills 2>&1" "declares a skill probe that is not installed"
 # The setting that kept it off disk is the reason worth naming.
 assert_contains "env MISE_SKILLS_FETCH=0 mise skills ls 2>&1" "skills.fetch is off"
 mv ../1.0.0/skill/SKILL.md.gone ../1.0.0/skill/SKILL.md
 assert_contains "mise skills ls" "probe"
+
+# --install runs nothing, but says so where the command that is to print a script is
+# not there to run.
+# with nothing cached, which would answer without the tool being run
+rm -rf ../2.0.0/calls-fish "$MISE_CACHE_DIR/packslip-generated"
+assert_not_contains "mise -C ../project-2.0.0 completion fish --tool probe --install --force 2>&1" "will not complete yet"
+assert_fail "test -e ../2.0.0/calls-fish"
+
+mkdir -p ../4.0.0/bin ../project-4.0.0
+cp ../3.0.0/bin/probe ../4.0.0/bin/probe
+# the release lists a second executable that the install does not have
+sed 's/3\.0\.0/4.0.0/g; s|"bin/probe"\]|"bin/probe", "bin/absent"]|; s/"shell": "bash"/"shells": ["bash"]/; s/"archive": "_probe.bash"/"exec": ["absent", "{shell}"]/' ../3.0.0/.mise-packslip.json >../4.0.0/.mise-packslip.json
+mise link "packslip:test/probe@4.0.0" "$PWD/../4.0.0"
+printf '[tools]\n"packslip:test/probe" = "4.0.0"\n' >../project-4.0.0/mise.toml
+assert_contains "mise -C ../project-4.0.0 completion bash --tool probe --install --force 2>&1" "has no executable called absent"
+
+# a spec in a format mise derives nothing from is no script either
+mkdir -p ../5.0.0/bin ../project-5.0.0
+cp ../3.0.0/bin/probe ../5.0.0/bin/probe
+sed 's/3\.0\.0/5.0.0/g; s/"kind": "completion"/"kind": "cli-spec", "format": "clap"/; s/"shell": "bash", //; s/"archive": "_probe.bash"/"exec": ["probe", "{shell}"]/' ../3.0.0/.mise-packslip.json >../5.0.0/.mise-packslip.json
+mise link "packslip:test/probe@5.0.0" "$PWD/../5.0.0"
+printf '[tools]\n"packslip:test/probe" = "5.0.0"\n' >../project-5.0.0/mise.toml
+assert_contains "mise -C ../project-5.0.0 completion bash --tool probe --install --force 2>&1" "mise derives no completion from a clap spec"

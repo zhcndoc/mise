@@ -13,7 +13,7 @@ use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_tool_installer::TaskToolInstaller;
 use crate::toolset::{
     InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions,
-    Toolset, ensure_compatible_install_requests, tool_env_vars,
+    Toolset, ensure_compatible_install_requests, tool_env_vars, tool_key,
 };
 use crate::ui::install_progress::install_progress;
 use crate::ui::multi_progress_report::MultiProgressReport;
@@ -123,6 +123,14 @@ pub(crate) struct Install {
     #[usage(long, overrides = "jobs")]
     raw: bool,
 
+    /// Check installed tools' files against the digests in mise.lock
+    ///
+    /// A tool whose files differ is reinstalled from its checksum-verified
+    /// download. The same as the `verify_installs` setting, for this run.
+    /// Experimental: needs `experimental = true`.
+    #[usage(long, verbatim_doc_comment)]
+    verify: bool,
+
     /// Install into DIR instead of the mise data directory
     ///
     /// May require elevated permissions, depending on the path.
@@ -213,6 +221,10 @@ impl Install {
 
     #[async_backtrace::framed]
     pub async fn run(self) -> Result<()> {
+        crate::install_tree::ensure_available(self.verify)?;
+        if self.verify {
+            crate::install_tree::request();
+        }
         // Before anything lists versions, so cached lists are kept no longer
         // than this cutoff allows.
         if let Some(cutoff) = self.get_before_date()? {
@@ -225,8 +237,73 @@ impl Install {
             // install them before the tool requests are built.
             config = Toolset::install_config_plugins_and_reload(config, self.is_dry_run()).await?;
         }
+        let mut packages_pending = false;
+        if self.tool.is_none() && !self.system && self.shared.is_none() {
+            let locked = Settings::get().locked;
+            let mut inputs = std::collections::BTreeMap::new();
+            let scopes = crate::packages::install_scopes(&config, self.monorepo, |tasks| {
+                if !locked && !self.is_dry_run() {
+                    super::lock::snapshot_task_declarations(tasks.values(), &mut inputs)?;
+                }
+                Ok(())
+            })
+            .await?;
+            if !scopes.is_empty() {
+                eyre::ensure!(
+                    Settings::get().lockfile_enabled(),
+                    "native packages require lockfile = true"
+                );
+                if !locked && !config.lockfile_creation_enabled() {
+                    for scope in &scopes {
+                        eyre::ensure!(
+                            crate::lockfile::generate::has_previous_file(&config, &scope.path),
+                            "missing native package lockfile {}. Run `mise lock` or set lockfile = true in config",
+                            scope.path.display()
+                        );
+                    }
+                }
+                let mode = if locked {
+                    crate::packages::Mode::Locked
+                } else {
+                    crate::packages::Mode::Sync
+                };
+                // The install may spend minutes resolving and materializing
+                // packages. Recheck all contributing inputs before committing.
+                if !locked && !self.is_dry_run() {
+                    let union = if self.monorepo {
+                        Some(config.monorepo_union().await?)
+                    } else {
+                        None
+                    };
+                    let files = union
+                        .as_ref()
+                        .map_or(&config.config_files, |u| &u.config_files);
+                    super::lock::snapshot_config_files(files, &mut inputs)?;
+                }
+                let plan = crate::packages::Plan::prepare_before(
+                    &config,
+                    scopes,
+                    mode,
+                    self.get_before_date()?,
+                )
+                .await?;
+                if self.is_dry_run() {
+                    super::packages::preview(&plan, true)?;
+                    packages_pending = self.dry_run_code && plan.pending_install()?;
+                } else {
+                    plan.install().await?;
+                    if !locked {
+                        plan.publish(&config, || {
+                            super::lock::verify_generation_snapshots(inputs.iter())
+                        })?;
+                    }
+                }
+            }
+        }
         if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
-            crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
+            // Native migrations belong to Plan::publish. A locked or
+            // tool-only install may read those pins but must leave them in place.
+            crate::lockfile::migrate_tool_lockfiles(&config)?;
         }
         let task_requests = self.collect_task_tool_requests(&config).await?;
         crate::plugins::warn_plugin_drift(&config);
@@ -237,8 +314,12 @@ impl Install {
                 self.install_runtimes(config, runtime, original_tool_args, task_requests)
                     .await?
             }
-            None => self.install_missing_runtimes(config, task_requests).await?,
+            None => {
+                self.install_missing_runtimes(config, task_requests, packages_pending)
+                    .await?
+            }
         };
+        crate::install_tree::report();
         self.hint_missing_system_packages().await;
         Ok(())
     }
@@ -358,10 +439,10 @@ impl Install {
         config: Arc<Config>,
         runtimes: &[ToolArg],
         original_tool_args: Vec<ToolArg>,
-        task_requests: Vec<ToolRequest>,
+        mut task_requests: Vec<ToolRequest>,
     ) -> Result<()> {
-        let monorepo_union = if self.monorepo {
-            Some(config.monorepo_union().await?)
+        let mut monorepo_union = if self.monorepo {
+            Some(config.monorepo_install_union().await?)
         } else {
             None
         };
@@ -369,11 +450,11 @@ impl Install {
             .effective_config(&config, monorepo_union.as_ref())
             .await?;
         crate::lockfile::warn_outdated_lockfiles(&install_config);
-        let base_trs = match &monorepo_union {
+        let mut base_trs = match &monorepo_union {
             Some(union) => union.tool_request_set.clone(),
             None => config.get_tool_request_set().await?.clone(),
         };
-        let trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        let mut trs = extend_tool_request_set(base_trs.clone(), &task_requests);
 
         // Expand wildcards (e.g., "pipx:*") to actual ToolArgs from config
         let mut has_unmatched_wildcard = false;
@@ -459,9 +540,42 @@ impl Install {
             };
             check_named_os(ta, configured)?;
         }
+        // Comparing backends needs their plugins, so only once the named tools are known
+        // to be ones to install.
+        let mut ts: Toolset = trs.clone().filter_by_tool(tools.clone()).into();
+        extend_toolset(&mut ts, &task_requests);
+        let named = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
+        let anything = !named.is_empty() || !task_requests.is_empty();
+        if let Some(union) = &mut monorepo_union
+            && union.has_other_backends()
+            && anything
+        {
+            union
+                .ensure_plugins_installed(&install_config, self.is_dry_run())
+                .await?;
+            union
+                .settle_backends(
+                    &install_config,
+                    &self.settle_options(true)?,
+                    &mut task_requests,
+                )
+                .await?;
+            base_trs = union.tool_request_set.clone();
+            trs = extend_tool_request_set(base_trs.clone(), &task_requests);
+        }
         let mut ts: Toolset = trs.filter_by_tool(tools).into();
         extend_toolset(&mut ts, &task_requests);
         let mut tool_versions = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
+        if let Some(union) = &mut monorepo_union {
+            tool_versions = union
+                .named_in_projects(
+                    &install_config,
+                    tool_versions,
+                    &self.settle_options(true)?,
+                    &mut task_requests,
+                )
+                .await?;
+        }
         tool_versions.extend(task_requests);
         dedup_tool_requests(&mut tool_versions);
         ensure_compatible_install_requests(&tool_versions)?;
@@ -472,15 +586,13 @@ impl Install {
             (vec![], Ok(()))
         } else {
             if let Some(monorepo_union) = &monorepo_union {
-                Toolset::ensure_config_plugins_installed_from_urls(
-                    &install_config,
-                    &monorepo_union.repo_urls,
-                    self.is_dry_run(),
-                )
-                .await?;
+                monorepo_union
+                    .ensure_plugins_installed(&install_config, self.is_dry_run())
+                    .await?;
             }
+            let opts = self.install_opts(monorepo_union.as_ref())?;
             split_install_result(
-                ts.install_all_versions(&mut install_config, tool_versions, &self.install_opts()?)
+                ts.install_all_versions(&mut install_config, tool_versions, &opts)
                     .await,
             )
         };
@@ -516,8 +628,11 @@ impl Install {
                 let rebuild_config = self.effective_config(&config, None).await?;
                 let ts_owned;
                 let ts = if self.monorepo {
-                    ts_owned =
-                        Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
+                    ts_owned = Self::resolved_toolset_from_trs(
+                        &rebuild_config,
+                        recorded(&monorepo_union, &base_trs),
+                    )
+                    .await?;
                     &ts_owned
                 } else {
                     rebuild_config
@@ -603,7 +718,24 @@ impl Install {
         Ok(tools.map(|ba| root.join(ba.tool_dir_name())).collect())
     }
 
-    fn install_opts(&self) -> Result<InstallOptions> {
+    /// How to resolve what the projects of a monorepo ask for, to see what they would
+    /// share. Without `latest_versions` an installed version satisfies a request, as it
+    /// does for a bare `mise install`; `--force`, `--verify` and named tools look for a newer one.
+    fn settle_options(&self, latest_versions: bool) -> Result<config::SettleOptions> {
+        let destination = self.destination()?;
+        Ok(config::SettleOptions {
+            resolve: ResolveOptions {
+                latest_versions,
+                before_date: self.get_before_date()?,
+                ..ResolveOptions::without_lockfile_warnings()
+            },
+            installing: true,
+            keeps_installed: !self.force && destination.is_none(),
+            destination,
+        })
+    }
+
+    fn install_opts(&self, union: Option<&config::MonorepoUnion>) -> Result<InstallOptions> {
         #[cfg(unix)]
         if self.system && crate::system_install::under_sudo() {
             warn!(
@@ -613,6 +745,7 @@ impl Install {
         let install_dir = self.destination()?;
         Ok(InstallOptions {
             force: self.force,
+            verify: self.verify,
             jobs: self.jobs,
             raw: self.raw,
             missing_args_only: false,
@@ -637,9 +770,13 @@ impl Install {
                 keep_moved_alias_pins: false,
                 locked: false,
             },
+            settled_versions: union
+                .map(config::MonorepoUnion::settled_versions)
+                .unwrap_or_default(),
             dry_run: self.is_dry_run(),
             locked: Settings::get().locked,
             install_dir,
+            monorepo: self.monorepo,
             yes: self.yes || Settings::get().yes,
             explicit_yes: self.yes,
             ..Default::default()
@@ -703,13 +840,37 @@ impl Install {
     async fn install_missing_runtimes(
         &self,
         config: Arc<Config>,
-        task_requests: Vec<ToolRequest>,
+        mut task_requests: Vec<ToolRequest>,
+        packages_pending: bool,
     ) -> eyre::Result<()> {
-        let monorepo_union = if self.monorepo {
-            Some(config.monorepo_union().await?)
+        let mut monorepo_union = if self.monorepo {
+            Some(config.monorepo_install_union().await?)
         } else {
             None
         };
+        let mut install_config = self
+            .effective_config(&config, monorepo_union.as_ref())
+            .await?;
+        crate::lockfile::warn_outdated_lockfiles(&install_config);
+
+        // Install plugins from [plugins] config section first
+        // This must happen before checking for missing tools so env-only plugins get installed
+        if let Some(monorepo_union) = &mut monorepo_union {
+            monorepo_union
+                .ensure_plugins_installed(&install_config, self.is_dry_run())
+                .await?;
+            monorepo_union
+                .settle_backends(
+                    &install_config,
+                    &self
+                        .settle_options(self.force || crate::install_tree::enabled(self.verify))?,
+                    &mut task_requests,
+                )
+                .await?;
+        } else {
+            Toolset::ensure_config_plugins_installed(&config, self.is_dry_run()).await?;
+        }
+
         let base_trs = measure!("get_tool_request_set", {
             match &monorepo_union {
                 Some(union) => union.tool_request_set.clone(),
@@ -725,24 +886,6 @@ impl Install {
             .cloned()
             .collect_vec();
         ensure_compatible_install_requests(&install_candidates)?;
-        let mut install_config = self
-            .effective_config(&config, monorepo_union.as_ref())
-            .await?;
-        crate::lockfile::warn_outdated_lockfiles(&install_config);
-
-        // Install plugins from [plugins] config section first
-        // This must happen before checking for missing tools so env-only plugins get installed
-        if let Some(monorepo_union) = &monorepo_union {
-            Toolset::ensure_config_plugins_installed_from_urls(
-                &install_config,
-                &monorepo_union.repo_urls,
-                self.is_dry_run(),
-            )
-            .await?;
-        } else {
-            Toolset::ensure_config_plugins_installed(&config, self.is_dry_run()).await?;
-        }
-
         // Check for tools that don't exist in the registry
         // These were tracked during build() before being filtered out
         for ba in &trs.unknown_tools {
@@ -750,14 +893,14 @@ impl Install {
             ba.backend()?;
         }
         // Before the tools, so the sync that follows their install links these
-        let skills = crate::skills::fetch_declared(
+        let mut skills = crate::skills::fetch_declared(
             &install_config,
             self.get_before_date()?,
             self.monorepo,
             self.is_dry_run(),
         )
         .await?;
-        let opts = self.install_opts()?;
+        let opts = self.install_opts(monorepo_union.as_ref())?;
         let install_candidates = install_candidates
             .into_iter()
             .filter(|tr| self.include_lazy || tr.options().lazy != Some(true))
@@ -768,22 +911,24 @@ impl Install {
                     &MultiProgressReport::get(),
                     install_candidates
                         .iter()
-                        .map(|tr| (tr.to_string(), tr.to_string())),
+                        .map(|tr| (tool_key(tr), tool_key(tr))),
                 )
             })
             .flatten();
+        // A version that is installed is checked against mise.lock when it is
+        // installed again, so with verification on every one goes through. A
+        // preview checks too, and reports one whose files differ as an install.
+        let verify = crate::install_tree::enabled(self.verify);
         let requests = measure!("fetching install runtimes", {
-            if self.force {
+            if self.force || verify {
                 install_candidates
             } else {
                 let mut missing = vec![];
                 for tr in install_candidates {
-                    let reporter = progress
-                        .as_ref()
-                        .and_then(|p| p.start_tool(&tr.to_string()));
+                    let reporter = progress.as_ref().and_then(|p| p.start_tool(&tool_key(&tr)));
                     let satisfied = resolve_progress::scope(
                         reporter.as_ref().map(|p| p.reporter()),
-                        tr.is_install_satisfied(&install_config),
+                        tr.is_install_satisfied(&install_config, opts.settled_versions.get(&tr)),
                     )
                     .await;
                     // An installation that already satisfies the request is still recorded
@@ -802,7 +947,7 @@ impl Install {
                         }
                     } else {
                         if let Some(progress) = &progress {
-                            progress.queue_tool(&tr.to_string());
+                            progress.queue_tool(&tool_key(&tr));
                         }
                         missing.push(tr);
                     }
@@ -861,16 +1006,23 @@ impl Install {
                 )
             })
         };
-        // With nothing to install, no install syncs the skills,
-        // or once the last `[skills]` entry has gone, prunes its link.
+        // With nothing to install, no install syncs the skills, links mise's
+        // own, or once the last `[skills]` entry has gone, prunes its link.
         let settings = Settings::get();
         let prunes = settings.skills.auto_sync && settings.skills.prune;
-        if !has_work && (skills.declared || prunes) && !self.is_dry_run() {
-            crate::skills::auto_sync_skills(&install_config).await;
+        if !has_work && !self.is_dry_run() {
+            if self.monorepo {
+                Box::pin(crate::skills::auto_sync_monorepo_skills(&config)).await;
+            } else if skills.declared || prunes || crate::skills::auto_syncs_builtin() {
+                crate::skills::auto_sync_skills(&install_config).await;
+            } else {
+                crate::skills::refresh_builtin();
+            }
         }
         if self.is_dry_run() {
             if self.dry_run_code
-                && (skills.pending
+                && (packages_pending
+                    || skills.pending
                     || has_work && versions.iter().any(|tv| tv.install_satisfied != Some(true)))
             {
                 return Err(exit::request(1));
@@ -890,9 +1042,11 @@ impl Install {
                     let rebuild_config = self.effective_config(&install_config, None).await?;
                     let ts_owned;
                     let ts = if self.monorepo {
-                        ts_owned =
-                            Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone())
-                                .await?;
+                        ts_owned = Self::resolved_toolset_from_trs(
+                            &rebuild_config,
+                            recorded(&monorepo_union, &base_trs),
+                        )
+                        .await?;
                         &ts_owned
                     } else {
                         rebuild_config
@@ -925,8 +1079,35 @@ impl Install {
         } else {
             Ok(())
         };
+        // After the rebuild: a local skill may be one that a postinstall hook
+        // writes, reached through a runtime symlink
+        let settled = async {
+            // The project's own hook ran after the config was last read, and may
+            // have changed what it declares. The tools are installed all the same
+            // where it cannot be read now.
+            if hooks::may_run(&install_config, Hooks::Postinstall).await {
+                match Config::reset().await {
+                    Ok(reloaded) => install_config = reloaded,
+                    Err(err) => {
+                        warn!("could not read the config again after the postinstall hook: {err:#}")
+                    }
+                }
+            }
+            // Every project of a monorepo, whether or not a tool was installed
+            let config = self.effective_config(&install_config, None).await?;
+            let usable = skills.settle_local(&config, self.monorepo)?;
+            // Boxed: each project's config and toolset may be resolved in there.
+            Box::pin(crate::skills::auto_sync_local_skills(
+                &config,
+                &usable,
+                self.monorepo,
+            ))
+            .await;
+            Ok(())
+        }
+        .await;
         combine_with_skills(
-            combine_install_and_rebuild(install_error, rebuild_result),
+            combine_install_and_rebuild(install_error, rebuild_result.and(settled)),
             &skills.failed,
         )
     }
@@ -942,7 +1123,7 @@ impl Install {
         let (config_files, repo_urls) = match monorepo_union {
             Some(union) => (union.config_files.clone(), union.repo_urls.clone()),
             None => {
-                let union = config.monorepo_union().await?;
+                let union = config.monorepo_install_union().await?;
                 (union.config_files, union.repo_urls)
             }
         };
@@ -992,6 +1173,15 @@ type ToolRequestIdentity = (String, String, ToolVersionOptions);
 
 fn tool_request_identity(request: &ToolRequest) -> ToolRequestIdentity {
     (request.ba().full(), request.version(), request.options())
+}
+
+/// The requests of a monorepo install as the lockfiles record them.
+fn recorded(union: &Option<config::MonorepoUnion>, installed: &ToolRequestSet) -> ToolRequestSet {
+    let installed = installed.clone();
+    match union {
+        Some(union) => union.recorded_requests(installed),
+        None => installed,
+    }
 }
 
 fn extend_tool_request_set(
@@ -1055,7 +1245,7 @@ mod tests {
         let mut install = Install::default();
         install.inherit_root_yes(true);
 
-        let options = install.install_opts().unwrap();
+        let options = install.install_opts(None).unwrap();
         assert!(options.yes);
         assert!(options.explicit_yes);
     }

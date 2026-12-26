@@ -20,7 +20,7 @@ use versions::{Requirement, Versioning};
 use crate::cache::CacheManagerBuilder;
 use crate::cmd::cmd;
 use crate::env_diff::EnvMap;
-use crate::file::strip_shims_from_path;
+use crate::file::strip_shims_from_path_in;
 use crate::{dirs, duration, env, hash};
 use mise_settings::Settings;
 
@@ -413,6 +413,29 @@ pub async fn with_templates_trusted<T>(
     future: impl std::future::Future<Output = T>,
 ) -> T {
     TRUSTED_TEMPLATES.scope(trusted, future).await
+}
+
+tokio::task_local! {
+    static EXEC_REFUSED: Option<&'static str>;
+}
+
+/// Runs `future` so that the `exec()` template function fails with `why` instead of running
+/// its command, in whichever renderer a template reaches it. It is for a command that
+/// describes what would run, such as `mise tasks plan`, where the templates of a task render
+/// in many places with renderers of their own.
+pub async fn without_exec<T>(why: &'static str, future: impl std::future::Future<Output = T>) -> T {
+    EXEC_REFUSED.scope(Some(why), future).await
+}
+
+/// Runs `future` with `exec()` as it is outside [`without_exec`]. It is for work that has to
+/// come out the same for every command, such as loading task definitions, which are cached.
+pub async fn with_exec<T>(future: impl std::future::Future<Output = T>) -> T {
+    EXEC_REFUSED.scope(None, future).await
+}
+
+/// Why `exec()` is refused, inside [`without_exec`].
+pub fn exec_refused() -> Option<&'static str> {
+    EXEC_REFUSED.try_with(|why| *why).ok().flatten()
 }
 
 /// Whether the current task runs inside [`with_trusted_templates`].
@@ -897,6 +920,12 @@ static TERA: Lazy<Tera> = Lazy::new(|| {
                 .collect::<Option<PathBuf>>()
                 .ok_or_else(|| tera_err("join_path input must be an array of strings"))
                 .map(|p| Value::from(p.to_string_lossy().to_string()))
+        },
+    );
+    tera.register_filter(
+        "worktree_slot",
+        move |s: &str, _: Kwargs, _: &State| -> TeraResult<Value> {
+            Ok(Value::from(crate::git::worktree_slot(Path::new(s))))
         },
     );
     tera.register_filter(
@@ -1402,6 +1431,13 @@ static TERA1: Lazy<tera1::Tera> = Lazy::new(|| {
         tera1_path_filter(|p| dunce::canonicalize(p)),
     );
     tera.register_filter(
+        "worktree_slot",
+        move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
+            let p = Path::new(json_path(value)?);
+            Ok(json!(crate::git::worktree_slot(p)))
+        },
+    );
+    tera.register_filter(
         "dirname",
         move |value: &JsonValue, _: &HashMap<String, JsonValue>| {
             let p = Path::new(json_path(value)?);
@@ -1711,11 +1747,17 @@ fn get_tera_v1(dir: Option<&Path>) -> tera1::Tera {
 
 /// What safe mode takes away from templates: running commands, and reading the
 /// operator's environment (see also [`safe_context`]) or files. The filters only
-/// reveal a file's digest, size or age, but that is enough to confirm a guess
-/// about a file outside the project, and reading `/dev/zero` never ends.
+/// reveal a file's digest, size or age, or whether a directory is in a linked
+/// worktree, but that is enough to confirm a guess about a path outside the
+/// project, and reading `/dev/zero` never ends.
 const SAFE_DISABLED_FUNCTIONS: [&str; 3] = ["exec", "read_file", "get_env"];
-const SAFE_DISABLED_FILTERS: [&str; 4] =
-    ["hash_file", "file_size", "last_modified", "canonicalize"];
+const SAFE_DISABLED_FILTERS: [&str; 5] = [
+    "hash_file",
+    "file_size",
+    "last_modified",
+    "canonicalize",
+    "worktree_slot",
+];
 /// The tests that ask whether a path exists, which would let a template probe
 /// files outside the project.
 const SAFE_DISABLED_TESTS: [&str; 3] = ["dir", "file", "exists"];
@@ -1888,17 +1930,37 @@ pub fn get_tera_for_oci(dir: Option<&Path>) -> TeraEngine {
 /// out would either give a read-only command side effects or make the preview
 /// disagree with what is written.
 pub fn get_tera_without_exec(dir: Option<&Path>) -> TeraEngine {
-    const MESSAGE: &str = "exec() is not available in [bootstrap] resource values";
+    renderer_without_exec(
+        dir,
+        "exec() is not available in [bootstrap] resource values",
+    )
+}
+
+/// Upgrade discovery can print commands before a pull request is prepared.
+/// Neither get_env nor child processes should have access to the original environment.
+pub fn get_tera_for_deps_upgrade(dir: Option<&Path>, env: EnvMap) -> TeraEngine {
+    let mut engine = renderer_without_exec(
+        dir,
+        "exec() is not available in dependency upgrade templates",
+    );
+    match &mut engine {
+        TeraEngine::V1(tera) => tera.register_function("get_env", tera1_get_env(env)),
+        TeraEngine::V2(tera) => tera.register_function("get_env", tera_get_env(env)),
+    }
+    engine
+}
+
+fn renderer_without_exec(dir: Option<&Path>, message: &'static str) -> TeraEngine {
     if use_tera_v1() {
         let mut tera = get_tera_v1(dir);
         tera.register_function("exec", move |_: &HashMap<String, JsonValue>| {
-            Err(tera1_err(MESSAGE))
+            Err(tera1_err(message))
         });
         TeraEngine::V1(Box::new(tera))
     } else {
         let mut tera = get_tera_v2(dir);
         tera.register_function("exec", move |_: Kwargs, _: &State| -> TeraResult<Value> {
-            Err(tera_err(MESSAGE))
+            Err(tera_err(message))
         });
         TeraEngine::V2(Box::new(tera))
     }
@@ -2001,26 +2063,48 @@ pub fn render_for_dry_run(
 /// need Tera's own parser to get right, and a miss renders a preview without
 /// the unresolved vars, while a false positive only shows it unrendered.
 fn reads_whole_vars_map(input: &str) -> bool {
-    let s = input.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut i = 0;
-    while i < s.len() {
-        if !is_ident(s[i]) {
-            i += 1;
+    vars_identifiers(input).any(|rest| !rest.trim_start().starts_with(['.', '[']))
+}
+
+/// What follows each `vars` identifier in `code`, other than an attribute such
+/// as `x.vars`.
+fn vars_identifiers(code: &str) -> impl Iterator<Item = &str> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    code.match_indices("vars").filter_map(move |(start, name)| {
+        let (before, after) = (&code[..start], &code[start + name.len()..]);
+        // `...vars` spreads the whole map
+        let attribute = before.ends_with('.') && !before.ends_with("...");
+        let part = before.ends_with(is_ident) || after.starts_with(is_ident);
+        (!attribute && !part).then_some(after)
+    })
+}
+
+/// Whether a `{{ }}` or `{% %}` tag of `template` may read `vars`. Plain text,
+/// comments and `{% raw %}` blocks are not code. A `vars` in a string literal of
+/// a tag counts too: a false positive only makes a caller stricter.
+pub fn template_may_read_vars(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start..];
+        if let Some(end) = raw_block_end(rest) {
+            rest = &rest[end..];
             continue;
         }
-        let start = i;
-        while i < s.len() && is_ident(s[i]) {
-            i += 1;
-        }
-        // `x.vars` is an attribute, but `...vars` spreads the whole map
-        let attribute = start > 0 && s[start - 1] == b'.' && !s[..start].ends_with(b"...");
-        if &s[start..i] == b"vars" && !attribute {
-            let next = s[i..].iter().find(|b| !b.is_ascii_whitespace());
-            if !matches!(next, Some(b'.' | b'[')) {
-                return true;
+        let close = match rest.as_bytes().get(1) {
+            Some(b'{') => "}}",
+            Some(b'%') => "%}",
+            Some(b'#') => "#}",
+            _ => {
+                rest = &rest[1..];
+                continue;
             }
+        };
+        // a tag with no closer runs to the end
+        let end = template_tag_end(rest, close).unwrap_or(rest.len());
+        if close != "#}" && vars_identifiers(&rest[..end]).next().is_some() {
+            return true;
         }
+        rest = &rest[end..];
     }
     false
 }
@@ -2086,6 +2170,27 @@ pub fn get_tera_for_target(
     arch: &str,
     qualifier: Option<&str>,
 ) -> TeraEngine {
+    tera_for_target(dir, os, arch, qualifier, false)
+}
+
+/// [`get_tera_for_target`] with what safe mode disables (commands, file and
+/// environment reads) failing instead, for a render that must have no effects.
+pub fn get_tera_for_target_without_exec(
+    dir: Option<&Path>,
+    os: &str,
+    arch: &str,
+    qualifier: Option<&str>,
+) -> TeraEngine {
+    tera_for_target(dir, os, arch, qualifier, true)
+}
+
+fn tera_for_target(
+    dir: Option<&Path>,
+    os: &str,
+    arch: &str,
+    qualifier: Option<&str>,
+    without_exec: bool,
+) -> TeraEngine {
     // os_family() must follow the target too, not the host.
     let family = if os == "windows" { "windows" } else { "unix" };
     if use_tera_v1() {
@@ -2111,6 +2216,9 @@ pub fn get_tera_for_target(
         tera.register_function("libc", tera1_variant_fn(move || libc.clone()));
         let avx2 = target_avx2_name(qualifier);
         tera.register_function("avx2", tera1_variant_fn(move || avx2.clone()));
+        if without_exec {
+            disable_in_safe_mode_v1(&mut tera);
+        }
         TeraEngine::V1(Box::new(tera))
     } else {
         let mut tera = get_tera_v2(dir);
@@ -2142,6 +2250,9 @@ pub fn get_tera_for_target(
         tera.register_function("libc", tera2_variant_fn(move || libc.clone()));
         let avx2 = target_avx2_name(qualifier);
         tera.register_function("avx2", tera2_variant_fn(move || avx2.clone()));
+        if without_exec {
+            disable_in_safe_mode(&mut tera);
+        }
 
         TeraEngine::V2(Box::new(tera))
     }
@@ -2209,6 +2320,9 @@ pub fn tera1_exec(
     env: EnvMap,
 ) -> impl Fn(&HashMap<String, JsonValue>) -> tera1::Result<JsonValue> {
     move |args: &HashMap<String, JsonValue>| -> tera1::Result<JsonValue> {
+        if let Some(why) = exec_refused() {
+            return Err(tera1_err(why));
+        }
         let command = json_str_arg(args, "command")?;
         let shell = crate::shells::default_inline_shell(&Settings::get())
             .map_err(|e| tera1_err(e.to_string()))?;
@@ -2220,7 +2334,10 @@ pub fn tera1_exec(
             .collect::<Vec<String>>();
         let mut env_no_shims = env.clone();
         if let Some(path_val) = env_no_shims.get(&*env::PATH_KEY).cloned() {
-            env_no_shims.insert(env::PATH_KEY.to_string(), strip_shims_from_path(&path_val));
+            env_no_shims.insert(
+                env::PATH_KEY.to_string(),
+                strip_shims_from_path_in(&path_val, dir.as_deref().unwrap_or(Path::new("."))),
+            );
         }
         let run_once = || -> eyre::Result<String> {
             #[cfg(windows)]
@@ -2336,6 +2453,9 @@ pub fn tera_exec(
     env: EnvMap,
 ) -> impl Fn(Kwargs, &State) -> TeraResult<Value> {
     move |args: Kwargs, _: &State| -> TeraResult<Value> {
+        if let Some(why) = exec_refused() {
+            return Err(tera_err(why));
+        }
         let cache = args.get::<String>("cache_key")?;
         let cache_duration = match args.get::<String>("cache_duration")? {
             Some(duration) => match duration::parse_duration(&duration) {
@@ -2359,8 +2479,13 @@ pub fn tera_exec(
                 // evaluate the same template again indefinitely.
                 let mut env_no_shims = env.clone();
                 if let Some(path_val) = env_no_shims.get(&*env::PATH_KEY).cloned() {
-                    env_no_shims
-                        .insert(env::PATH_KEY.to_string(), strip_shims_from_path(&path_val));
+                    env_no_shims.insert(
+                        env::PATH_KEY.to_string(),
+                        strip_shims_from_path_in(
+                            &path_val,
+                            dir.as_deref().unwrap_or(Path::new(".")),
+                        ),
+                    );
                 }
                 // Run the command capturing stdout (duct `.read()` trims one
                 // trailing newline). On Windows a `cmd /c` command is passed

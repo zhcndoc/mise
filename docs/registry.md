@@ -30,7 +30,7 @@ mise tool aws-cli       # the backend and options mise uses for this tool
 
 ## 简称使用哪个后端 {#which-backend-a-shorthand-uses}
 
-mise 会从简称列出的后端中，选择第一个已启用、支持当前平台且涵盖所请求版本的后端。后端可以声明 `min_version` 和不包含在内的 `max_version`。hk 的 packslip 后端从 1.58.1 起适用，因此 `hk@1.58.1` 及更新版本会使用 packslip 安装，较旧版本则使用 aqua。锁文件条目、已安装插件、[`[tool_alias]`](/dev-tools/aliases.html) 或 `MISE_BACKENDS_<TOOL>` 环境变量都可以覆盖此选择。运行 `mise tool <name>` 可查看 mise 实际使用的后端；完整的选择顺序请参阅[后端选择机制](/dev-tools/backends/#how-backend-selection-works)。
+mise 使用简写列表中首个已启用、支持当前平台且涵盖所请求版本的后端。后端可以声明 `min_version` 和不含上限值的 `max_version`，`latest` 绝不会解析为该简写所选后端范围以外的版本。自行指定的后端（例如 `github:jdx/hk`）和 `MISE_BACKENDS_<TOOL>` 覆盖项不受注册表限制，即使覆盖项指定的是条目列出的后端。hk 的 packslip 后端从 1.58.1 开始支持，因此 `hk@1.58.1` 及更高版本使用 packslip 安装，较旧版本使用 aqua。锁定条目、已安装的插件、[`[tool_alias]`](/dev-tools/aliases.html) 或 `MISE_BACKENDS_<TOOL>` 环境变量均可覆盖这一选择。运行 `mise tool <name>` 查看 mise 使用的后端，完整顺序参见[后端选择机制](/dev-tools/backends/#how-backend-selection-works)。
 
 <a id="floating-registries"></a>
 

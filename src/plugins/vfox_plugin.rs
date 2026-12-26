@@ -2,12 +2,13 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::errors::Error::PluginNotInstalled;
 use crate::git::Git;
 use crate::http::HTTP;
+use crate::plugins::lock_plugin;
 use crate::plugins::packslip;
 use crate::plugins::warn_if_env_plugin_shadows_registry;
 use crate::plugins::{
     Plugin, PluginSource, PluginType, install_git_plugin_source, install_local_plugin_source,
-    local_plugin_source_path, managed_git_plugin_repo_path, remove_git_plugin_source,
-    validate_local_plugin_source,
+    local_plugin_source_path, managed_git_plugin_repo_path, remove_failed_plugin_install,
+    remove_git_plugin_source, validate_local_plugin_source,
 };
 use crate::result::Result;
 use crate::toolset::install_state;
@@ -192,8 +193,11 @@ impl VfoxPlugin {
         // `github.credential_command` (or hitting other token sources) for
         // operations that never need a token, like `mise hook-env` or shell
         // completion. `resolve_token` itself caches results per-process.
-        vfox.github_token_resolver = Some(Arc::new(|| {
-            crate::github::resolve_token("github.com").map(|(token, _)| token)
+        // The token is resolved for the host the plugin's request goes to
+        // (`api.github.com`, or `api.<tenant>.ghe.com`), so a token for one
+        // GitHub host is not sent to another.
+        vfox.github_token_resolver = Some(Arc::new(|host: &str| {
+            crate::github::resolve_token(host).map(|(token, _)| token)
         }));
         vfox.set_url_rewriter(crate::http::apply_url_replacements);
         // A mirror an operator's URL replacement chose keeps its netrc login
@@ -218,6 +222,41 @@ impl VfoxPlugin {
         vfox.backend_list_tools(&self.name)
             .await
             .map_err(Into::into)
+    }
+
+    async fn install_from_source(
+        &self,
+        source: PluginSource,
+        pr: &dyn SingleReport,
+    ) -> eyre::Result<()> {
+        match source {
+            PluginSource::Zip { url } => {
+                self.install_from_zip(&url, pr).await?;
+                pr.finish_with_message(url.to_string());
+                Ok(())
+            }
+            PluginSource::Git {
+                url: repo_url,
+                git_ref,
+                subdir,
+            } => {
+                let git = install_git_plugin_source(
+                    &self.name,
+                    &self.plugin_path,
+                    &repo_url,
+                    git_ref.as_deref(),
+                    subdir.as_deref(),
+                    pr,
+                )?;
+
+                let sha = git.current_sha_short()?;
+                pr.finish_with_message(format!(
+                    "{repo_url}#{}",
+                    style(&sha).bright().yellow().for_stderr(),
+                ));
+                Ok(())
+            }
+        }
     }
 
     async fn install_from_zip(&self, url: &str, pr: &dyn SingleReport) -> eyre::Result<()> {
@@ -370,11 +409,16 @@ impl Plugin for VfoxPlugin {
         let prefix = format!("plugin:{}", style(&self.name).blue().for_stderr());
         let pr = mpr.add_with_options(&prefix, dry_run);
         if !dry_run {
-            // Force requests reinstallation, but staged replacements still
-            // need exclusive access to their destination and backup.
-            let skip_lock = force && !self.get_repo_url(config)?.starts_with("packslip:");
-            let plugin_lock = lock_file::get(&self.plugin_path, skip_lock)?;
-            self.install(config, pr.as_ref()).await?;
+            // Forced reinstalls wait too: they replace the same destination.
+            let _lock = lock_plugin(&self.plugin_path).await?;
+            // Another process may have installed the plugin while this one waited
+            // for the lock, and be using it by now, so only --force replaces it.
+            let install = force || !self.is_installed();
+            if install {
+                self.install(config, pr.as_ref()).await?;
+            } else {
+                pr.finish_with_message("already installed".into());
+            }
             let discovered_type =
                 PluginType::from_plugin_path(&self.plugin_path).unwrap_or(PluginType::Vfox);
             // Only unprefixed declarations let the clone choose the backend.
@@ -386,8 +430,11 @@ impl Plugin for VfoxPlugin {
             if (plugin_type == PluginType::Package || discovered_type == PluginType::Package)
                 && crate::system::packages::is_builtin_manager_name(&self.name)
             {
-                drop(plugin_lock);
-                file::remove_all(&self.plugin_path)?;
+                // Leave a checkout this process didn't make: its owner may have
+                // configured the plugin differently and be using it.
+                if install {
+                    file::remove_all(&self.plugin_path)?;
+                }
                 bail!(
                     "package plugin '{}' collides with a built-in package manager",
                     self.name
@@ -501,34 +548,11 @@ impl Plugin for VfoxPlugin {
             return Ok(());
         }
 
-        match source {
-            PluginSource::Zip { url } => {
-                self.install_from_zip(&url, pr).await?;
-                pr.finish_with_message(url.to_string());
-                Ok(())
-            }
-            PluginSource::Git {
-                url: repo_url,
-                git_ref,
-                subdir,
-            } => {
-                let git = install_git_plugin_source(
-                    &self.name,
-                    &self.plugin_path,
-                    &repo_url,
-                    git_ref.as_deref(),
-                    subdir.as_deref(),
-                    pr,
-                )?;
-
-                let sha = git.current_sha_short()?;
-                pr.finish_with_message(format!(
-                    "{repo_url}#{}",
-                    style(&sha).bright().yellow().for_stderr(),
-                ));
-                Ok(())
-            }
+        let result = self.install_from_source(source, pr).await;
+        if result.is_err() {
+            remove_failed_plugin_install(&self.name, &self.plugin_path, pr);
         }
+        result
     }
 }
 

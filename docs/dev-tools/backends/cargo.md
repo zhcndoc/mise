@@ -202,14 +202,20 @@ index = "sparse+https://cargo.example.com/index/"
 
 mise 从稀疏索引列出版本。若注册表要求身份验证，mise 会发送取自 `CARGO_REGISTRIES_<NAME>_TOKEN` 或 `$CARGO_HOME/credentials.toml`（由 `cargo login --registry <name>` 写入）的令牌。它不会运行其他 Cargo 凭据提供程序。使用 Git 索引，或需要令牌的注册表未提供令牌时，mise 无法列出设有 `registry` 选项的工具版本，请请求 `"0.2.1"` 等确切版本。对于通过 `cargo.registry_name` 选择的注册表，这两种情况下的版本列表均取自 crates.io。
 
-如果多个项目将同一个注册表名称指向不同索引，请在工具的 [`install_env`](/dev-tools/backends/cargo.html#install-env) 中指定索引，或为各索引使用独立名称：
+#### `mise.toml` 中的索引 URL {#index-url-in-misetoml}
+
+若要像 `cargo install --index` 一样直接指定索引 URL，无须其他 Cargo 配置，可在工具的 [`install_env`](/dev-tools/backends/cargo.html#install-env) 中设置。此时注册表名称（这里是 `corp`）可以自行选择：
 
 ```toml
-[tools]
-"cargo:my-tool" = { version = "0.2.1", registry = "corp", install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://a.example.com/index/" } }
+[tools."cargo:my-tool"]
+version = "latest"
+registry = "corp"
+install_env = { CARGO_REGISTRIES_CORP_INDEX = "sparse+https://cargo.example.com/index/" }
 ```
 
-使用 [`install_layout = "identity"`](/configuration/settings.html#install_layout) 时，`install_env` 是安装标识的一部分，因此各索引各有一份安装。在 `[env]`、Shell 或 Cargo 配置文件中设置的索引不计入安装标识，仅这些位置不同的项目会共享安装。默认的 `legacy` 布局在两种情况下都对每个工具版本只保留一份安装。
+如果注册表需要身份验证，Cargo 还需要凭据提供程序。要让它使用令牌，请在 `install_env` 中添加 `CARGO_REGISTRIES_CORP_CREDENTIAL_PROVIDER = "cargo:token"`。请勿将令牌写入 `mise.toml`，应在环境中设置 `CARGO_REGISTRIES_CORP_TOKEN` 或将其存入 `$CARGO_HOME/credentials.toml`。
+
+这样还能区分使用同一注册表名称却指向不同索引的项目。设置 [`install_layout = "identity"`](/configuration/settings.html#install_layout) 后，`install_env` 会参与标识安装实例，因此各索引都有独立的安装实例。在 `[env]`、Shell 或 Cargo 配置文件中设置的索引不参与标识，因此仅这些设置不同的项目会共用一个安装实例。使用默认的 `legacy` 布局时，无论如何设置，每个工具版本都只保留一个安装实例。
 
 ## Settings
 

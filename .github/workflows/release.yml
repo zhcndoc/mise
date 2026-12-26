@@ -142,7 +142,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bolt-19
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+        uses: jdx/workflows/retry@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
           MISE_BOLT: ${{ matrix.bolt || '' }}
@@ -225,7 +225,7 @@ jobs:
         if: matrix.pgo
         run: rustup component add --toolchain stable llvm-tools
       - name: build-tarball ${{matrix.target}}
-        uses: jdx/workflows/retry@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+        uses: jdx/workflows/retry@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         env:
           MISE_PGO: ${{ matrix.pgo || '' }}
         with:
@@ -323,8 +323,8 @@ jobs:
             dist/mise-*.tar.gz
             dist/mise-*.tar.zst
           if-no-files-found: error
-  # The release PR's dry run builds the Windows zips in this run. Nothing is signed there, so the
-  # self-hosted runner is fine.
+  # The release PR's dry run builds the Windows zips in this run. Nothing is signed there, so
+  # sharing a run with the Namespace jobs is fine.
   build-windows:
     needs: [gate]
     if: needs.gate.outputs.build == 'true' && !startsWith(github.ref, 'refs/tags/v')
@@ -357,7 +357,7 @@ jobs:
             sleep 10
             run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release-windows.yml --event workflow_dispatch \
               --limit 50 --json databaseId,displayTitle \
-              --jq "[.[] | select(.displayTitle == \"release-windows $REQUEST_ID\")][0].databaseId // empty")"
+              --jq "[.[] | select(.displayTitle == \"release-windows $REQUEST_ID\")][0].databaseId // empty")" || run_id=""
             [ -n "$run_id" ] && break
           done
           if [ -z "$run_id" ]; then
@@ -369,7 +369,31 @@ jobs:
       - name: Wait for release-windows
         env:
           RUN_ID: ${{ steps.dispatch.outputs.run-id }}
-        run: gh run watch "$RUN_ID" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status > /dev/null
+        # `gh run watch` exits on the first failed API request, which would fail the release while
+        # release-windows is still building. Poll instead, and give up only when the run itself fails
+        # or the API has been unreachable for about 10 minutes.
+        run: |
+          failures=0
+          while true; do
+            if state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.status) \(.conclusion // "")"')"; then
+              failures=0
+              case "$state" in
+                "completed success") exit 0 ;;
+                "completed "?*)
+                  echo "::error::release-windows run $RUN_ID finished with: ${state#completed }"
+                  exit 1
+                  ;;
+              esac
+            else
+              failures=$((failures + 1))
+              echo "Could not read release-windows run $RUN_ID (failure $failures in a row)"
+              if [ "$failures" -ge 20 ]; then
+                echo "::error::Could not read release-windows run $RUN_ID after $failures attempts"
+                exit 1
+              fi
+            fi
+            sleep 30
+          done
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           run-id: ${{ steps.dispatch.outputs.run-id }}
@@ -437,12 +461,12 @@ jobs:
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    container: ghcr.io/jdx/mise:rpm@sha256:50280d527f3a2cbd05a8b5b5cdaa3499fa157cc64f03db9e38a6396042e8ff55
+    container: ghcr.io/jdx/mise:rpm@sha256:2d2d275906e67db01c4d18b4943382d9fb96d8dedd8755e910b23f85c0afa1d9
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+      - uses: jdx/workflows/gpg-import@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -463,13 +487,13 @@ jobs:
     needs: [gate, build-tarball-linux]
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
-    container: ghcr.io/jdx/mise:deb@sha256:db813ea8cc007968fdb92d504cd5a482e03a64a4b343bd541e02fcd7c2d13f7b
+    container: ghcr.io/jdx/mise:deb@sha256:0407ccdcc5bc8ed4967e8332578b8b5028c5968ba5e998ba0c0cf0ee96f374a7
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+      - uses: jdx/workflows/gpg-import@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -570,7 +594,7 @@ jobs:
             echo "No release found for $VERSION"
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      - uses: jdx/workflows/gpg-import@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
+      - uses: jdx/workflows/gpg-import@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
@@ -769,16 +793,28 @@ jobs:
             grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
-      - name: Publish the CLI specification and completions
+      # A packslip `repo:` skill holds only committed files, and the docs in
+      # mise's skill are generated at build time, so it ships as its own
+      # asset: the directory the release's own binary writes. The name must
+      # not start with `mise-`, which is how the artifacts are picked below.
+      - name: Archive the agent skill
+        run: |
+          set -o pipefail
+          skill=$(MISE_DATA_DIR="$RUNNER_TEMP/mise-skill" bin/mise/bin/mise skills ls --json |
+            jq -r '.[] | select(.name == "mise") | .path')
+          test -f "$skill/SKILL.md"
+          test -f "$skill/docs/configuration/reference.md"
+          tar -C "$(dirname "$skill")" --exclude=.mise-version -czf mise.skill.tar.gz mise
+      - name: Publish the CLI specification, completions, and agent skill
         env:
           GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$GITHUB_REF_NAME" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell --clobber
+        run: gh release upload "$GITHUB_REF_NAME" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell mise.skill.tar.gz --clobber
       # `out: .` keeps the bundle beside mise.usage.kdl. The action defaults to
       # writing it under packslip/, and an artifact holding files at two
       # depths keeps the directory, which the flat `sha256sum ./*` below
       # would then choke on.
-      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
+      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
         with:
           artifacts: release-assets/mise-*
           bin: mise
@@ -795,6 +831,7 @@ jobs:
             completion/zsh=asset:mise.zsh
             completion/fish=asset:mise.fish
             completion/powershell=asset:mise.powershell
+            skill/mise=asset:mise.skill.tar.gz
           attest: "false"
           out: "."
           token: ${{ secrets.MISE_GH_TOKEN }}
@@ -810,6 +847,7 @@ jobs:
             mise.zsh
             mise.fish
             mise.powershell
+            mise.skill.tar.gz
             packslip.sigstore.json
           if-no-files-found: error
           retention-days: 1
@@ -949,13 +987,36 @@ jobs:
             grep -Fq -- 'install' <<< "$completion"
           done
           bash -n mise.bash
-      - name: Publish the CLI specification and completions
+      # As in the packslip job, except that the tag being finished may be
+      # from before mise carried a skill, or before it had `mise skills` at
+      # all: then none is declared.
+      - name: Archive the agent skill
+        id: skill
+        run: |
+          set -o pipefail
+          skill=
+          if grep -q '^cmd skills ' mise.usage.kdl; then
+            skill=$(MISE_DATA_DIR="$RUNNER_TEMP/mise-skill" bin/mise/bin/mise skills ls --json |
+              jq -r '.[] | select(.name == "mise") | .path')
+          fi
+          if [[ -n $skill ]]; then
+            test -f "$skill/SKILL.md"
+            test -f "$skill/docs/configuration/reference.md"
+            tar -C "$(dirname "$skill")" --exclude=.mise-version -czf mise.skill.tar.gz mise
+            echo "resource=skill/mise=asset:mise.skill.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish the CLI specification, completions, and agent skill
         env:
           GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.finish-draft-resolve.outputs.tag }}
-        run: gh release upload "$TAG" mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell --clobber
-      - uses: jdx/packslip@85105b1b987eb6f1e7c90e8a7bb84ac204370749 # v1.11.6
+        run: |
+          files=(mise.usage.kdl mise.bash mise.zsh mise.fish mise.powershell)
+          if [[ -f mise.skill.tar.gz ]]; then
+            files+=(mise.skill.tar.gz)
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber
+      - uses: jdx/packslip@9c99dc0dc4b5607684826dfbb1ffbb1cb27f2041 # v1.12.1
         with:
           artifacts: release-assets/mise-*
           bin: mise
@@ -969,6 +1030,7 @@ jobs:
             completion/zsh=asset:mise.zsh
             completion/fish=asset:mise.fish
             completion/powershell=asset:mise.powershell
+            ${{ steps.skill.outputs.resource }}
           attest: "false"
           out: "."
           token: ${{ secrets.MISE_GH_TOKEN }}
@@ -982,6 +1044,7 @@ jobs:
             mise.zsh
             mise.fish
             mise.powershell
+            mise.skill.tar.gz
             packslip.sigstore.json
           if-no-files-found: error
           retention-days: 1

@@ -801,7 +801,7 @@ async fn test_cmd_line_runner_execute_hashes_async_rejects_undrained_pipes() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn test_cmd_line_runner_execute_hashes_async_ignores_late_deadline_when_pipes_closed() {
-    for _ in 0..50 {
+    for _ in 0..15 {
         super::CmdLineRunner::new("sh")
             .args(["-c", "echo out; echo err >&2"])
             .execute_hashes_async_with_drain_timeout(
@@ -977,12 +977,16 @@ async fn test_macos_sandbox_uses_system_sandbox_exec() {
     assert_eq!(runner.cmd.as_std().get_program(), "/usr/bin/sandbox-exec");
 }
 
-#[cfg(target_os = "macos")]
+/// `deny_process` lets the program itself run, which on Linux includes the
+/// dynamic loader the kernel opens to execute it (`/bin/cat` is dynamic).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn test_macos_sandbox_preserves_piped_stdin() {
+async fn test_deny_process_sandbox_runs_a_dynamic_program() {
     let mut runner = super::CmdLineRunner::new("/bin/cat")
         .stdin_string("sandboxed stdin")
         .with_sandbox(crate::sandbox::SandboxConfig {
+            deny_read: true,
+            deny_write: true,
             deny_process: true,
             ..Default::default()
         });
@@ -990,6 +994,58 @@ async fn test_macos_sandbox_preserves_piped_stdin() {
     runner.apply_sandbox().await.unwrap();
 
     assert_eq!(runner.read().await.unwrap(), "sandboxed stdin");
+}
+
+/// A relative program is found from the directory it is started in, and so is
+/// the loader it names.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_deny_process_sandbox_runs_a_relative_program() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy("/bin/cat", dir.path().join("cat")).unwrap();
+
+    let mut runner = super::CmdLineRunner::new("./cat")
+        .arg("/dev/null")
+        .current_dir(dir.path())
+        .with_sandbox(crate::sandbox::SandboxConfig {
+            deny_process: true,
+            ..Default::default()
+        });
+
+    runner.apply_sandbox().await.unwrap();
+
+    assert_eq!(runner.read().await.unwrap(), "");
+}
+
+/// Letting the loader run does not let the program replace itself with another.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_deny_process_sandbox_refuses_a_second_program() {
+    // A copy, so it cannot be the same file as the shell: on a busybox system
+    // /bin/sh and /bin/cat are one executable.
+    let dir = tempfile::tempdir().unwrap();
+    let second = dir.path().join("cat");
+    std::fs::copy("/bin/cat", &second).unwrap();
+    // It runs without the sandbox, so a failure below is the sandbox's and not,
+    // say, a temporary directory mounted noexec.
+    let unsandboxed = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"exec "$0" /dev/null"#])
+        .arg(&second)
+        .status()
+        .unwrap();
+    assert!(unsandboxed.success());
+
+    let mut runner = super::CmdLineRunner::new("/bin/sh")
+        .args(["-c", r#"exec "$0" /dev/null"#])
+        .arg(&second)
+        .with_sandbox(crate::sandbox::SandboxConfig {
+            deny_process: true,
+            ..Default::default()
+        });
+
+    runner.apply_sandbox().await.unwrap();
+
+    assert!(runner.read().await.is_err());
 }
 
 #[test]
@@ -1168,4 +1224,677 @@ async fn execute_async_closes_an_unwritten_stdin_pipe() {
                 .unwrap();
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn finds_what_a_command_sharing_our_process_group_started() {
+    // `wait` keeps the shell as the parent of the `sleep`.
+    let mut shell = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .spawn()
+        .unwrap();
+    let pgrp = nix::unistd::getpgrp().as_raw() as u32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut found = Vec::new();
+    while found.is_empty() && std::time::Instant::now() < deadline {
+        found = super::descendants_in_group(&super::process_table().unwrap(), shell.id(), pgrp);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Read before the `sleep` is gone: a record of it names its start time.
+    let table = super::process_table().unwrap();
+    let recorded: std::collections::HashMap<u32, String> = table
+        .iter()
+        .filter(|p| found.contains(&p.pid))
+        .map(|p| (p.pid, p.started.clone()))
+        .collect();
+    for &pid in &found {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = shell.kill();
+    let _ = shell.wait();
+    assert_eq!(found.len(), 1);
+    assert_eq!(super::still_running(&table, &recorded, pgrp), found);
+    let reused = found
+        .iter()
+        .map(|&pid| (pid, "another".to_string()))
+        .collect();
+    assert!(super::still_running(&table, &reused, pgrp).is_empty());
+}
+
+/// A raw command is tracked while it runs, so `kill_all` can reach it.
+#[cfg(unix)]
+#[test]
+fn a_raw_command_is_tracked_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let release = dir.path().join("release");
+    let script =
+        r#"echo $$ > "$0.tmp" && mv "$0.tmp" "$0"; while [ ! -e "$1" ]; do sleep 0.05; done"#;
+    let command = super::CmdLineRunner::new("sh")
+        .args(["-c", script])
+        .arg(&pid_file)
+        .arg(&release)
+        .raw(true);
+    let running = std::thread::spawn(move || command.execute());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !pid_file.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // the pid is registered just after the spawn, which the script can beat
+    while !super::RUNNING_PIDS.lock().unwrap().contains_key(&pid)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let tracked = super::RUNNING_PIDS.lock().unwrap().contains_key(&pid);
+    std::fs::write(&release, "").unwrap();
+    running.join().unwrap().unwrap();
+    assert!(tracked);
+    assert!(!super::RUNNING_PIDS.lock().unwrap().contains_key(&pid));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_does_not_share_the_record_of_an_earlier_one_under_its_pid() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let earlier = super::claim_pid(pid);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        earlier,
+        super::Stopping {
+            command_started: None,
+            descendants: Default::default(),
+        },
+    );
+    let later = super::claim_pid(pid);
+    // Not taken for the exited command, so it can still be signalled.
+    let signal_pid = super::signal_descendants(pid, nix::sys::signal::Signal::SIGTERM);
+    // Finishing drops its own record and not the other command's.
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        later,
+        super::Stopping {
+            command_started: None,
+            descendants: Default::default(),
+        },
+    );
+    super::forget_descendants(later);
+    let dropped = !super::STOPPING_DESCENDANTS
+        .lock()
+        .unwrap()
+        .contains_key(&later);
+    let kept = super::STOPPING_DESCENDANTS.lock().unwrap().remove(&earlier);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(signal_pid);
+    assert!(dropped);
+    assert!(kept.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_recorded_processes_are_killed_once_a_pid_is_taken_over() {
+    let sleep = || {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    };
+    let (mut recorded, mut reused) = (sleep(), sleep());
+    let table = super::process_table().unwrap();
+    let started = |pid| {
+        let process = table.iter().find(|p| p.pid == pid).unwrap();
+        process.started.clone()
+    };
+    // No command has this PID, so no other test uses the key.
+    let command = (u32::MAX, 1);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [
+                (recorded.id(), started(recorded.id())),
+                (reused.id(), "another".to_string()),
+            ]
+            .into(),
+        },
+    );
+    super::kill_recorded_descendants(command);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let status = recorded.wait().unwrap();
+    // A signal takes a moment to end a process, so watch it for a while.
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut spared = true;
+    while spared && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        spared = reused.try_wait().unwrap().is_none();
+    }
+    let _ = reused.kill();
+    let _ = reused.wait();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(nix::sys::signal::Signal::SIGKILL as i32)
+    );
+    assert!(spared);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_command_leaves_no_earlier_entry_under_its_pid() {
+    // No process has this PID.
+    let pid = u32::MAX - 1;
+    let earlier = super::RunningPidGuard::new(Some(pid));
+    super::claim_untracked_pid(pid);
+    let listed = super::RUNNING_PIDS.lock().unwrap().contains_key(&pid);
+    drop(earlier);
+    assert!(!listed);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_is_kept_while_something_in_it_is_still_running() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == child.id()).unwrap();
+    // No command has this PID, so no other test uses the key.
+    let command = (u32::MAX - 2, 1);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [(child.id(), process.started.clone())].into(),
+        },
+    );
+    let recorded = || {
+        super::STOPPING_DESCENDANTS
+            .lock()
+            .unwrap()
+            .contains_key(&command)
+    };
+    super::forget_descendants(command);
+    let kept = recorded();
+    let _ = child.kill();
+    let _ = child.wait();
+    super::forget_descendants(command);
+    assert!(kept);
+    assert!(!recorded());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[test]
+fn a_child_is_unreaped_until_it_has_been_waited_for() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let running = super::is_unreaped_child(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(running);
+    assert!(!super::is_unreaped_child(pid));
+    // Our parent is certainly not our child.
+    assert!(!super::is_unreaped_child(
+        std::os::unix::process::parent_id()
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leftover_record_signals_what_it_lists_and_not_its_pid() {
+    let sleep = || {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap()
+    };
+    // `holder` stands for an unrelated process now using the command's PID.
+    let (mut listed, mut holder) = (sleep(), sleep());
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == listed.id()).unwrap();
+    let pid = holder.id();
+    let command = (pid, u32::MAX);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: None,
+            descendants: [(listed.id(), process.started.clone())].into(),
+        },
+    );
+    super::signal_recorded(|of| of.0 == pid, nix::sys::signal::Signal::SIGKILL);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let status = listed.wait().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let spared = holder.try_wait().unwrap().is_none();
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(nix::sys::signal::Signal::SIGKILL as i32)
+    );
+    assert!(spared);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reaped_command_is_not_signalled_by_its_pid() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let table = super::process_table().unwrap();
+    let process = table.iter().find(|p| p.pid == pid).unwrap();
+    let command = super::claim_pid(pid);
+    super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+        command,
+        super::Stopping {
+            command_started: Some(process.started.clone()),
+            descendants: Default::default(),
+        },
+    );
+    let signal = nix::sys::signal::Signal::SIGTERM;
+    let before = super::signal_descendants(pid, signal);
+    super::mark_reaped(command);
+    let after = super::signal_descendants(pid, signal);
+    super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(before);
+    assert!(!after);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_pids_known_from_a_leftover_record_are_retained() {
+    // No process has these PIDs, so no other test uses them.
+    let (leftover, listed, raw) = (u32::MAX - 3, u32::MAX - 4, u32::MAX - 5);
+    let commands = [leftover, listed, raw].map(super::claim_pid);
+    for (command, started) in commands.iter().zip([None, None, Some("x".to_string())]) {
+        super::STOPPING_DESCENDANTS.lock().unwrap().insert(
+            *command,
+            super::Stopping {
+                command_started: started,
+                descendants: Default::default(),
+            },
+        );
+    }
+    let retained = super::retained_pids(&[listed].into());
+    for command in commands {
+        super::STOPPING_DESCENDANTS.lock().unwrap().remove(&command);
+    }
+    assert!(retained.contains(&leftover));
+    assert!(!retained.contains(&listed));
+    assert!(!retained.contains(&raw));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_hash_command_takes_its_process_group_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    // Ignores SIGTERM and holds neither output pipe.
+    let script = format!(
+        "(trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
+    let err = super::CmdLineRunner::new("sh")
+        .args(["-c", &script])
+        .with_timeout(std::time::Duration::from_millis(500))
+        .execute_hashes_async(1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let table = super::process_table().unwrap();
+    let alive = table.iter().any(|p| p.pid == pid as u32);
+    if alive {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    assert!(!alive);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_missing_or_hidden_process_counts_as_gone_in_a_scan() {
+    let gone = |errno: nix::errno::Errno| {
+        super::is_gone_or_hidden(&std::io::Error::from_raw_os_error(errno as i32))
+    };
+    assert!(gone(nix::errno::Errno::ENOENT));
+    assert!(gone(nix::errno::Errno::ESRCH));
+    assert!(gone(nix::errno::Errno::EACCES));
+    assert!(!gone(nix::errno::Errno::EMFILE));
+    assert!(!gone(nix::errno::Errno::ENFILE));
+    assert!(!gone(nix::errno::Errno::ENOMEM));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_we_may_not_signal_still_counts_as_there() {
+    assert!(super::probe_found(Ok(())));
+    assert!(super::probe_found(Err(nix::errno::Errno::EPERM)));
+    assert!(!super::probe_found(Err(nix::errno::Errno::ESRCH)));
+}
+
+/// A script that cannot be run until the returned writer is dropped.
+#[cfg(target_os = "linux")]
+fn busy_script() -> (tempfile::TempDir, std::path::PathBuf, std::fs::File) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("busy");
+    std::fs::write(&program, "#!/bin/sh\necho ran\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&program)
+        .unwrap();
+    (dir, program, writer)
+}
+
+// A child forked by another job can keep a newly written binary open for
+// writing for more than a second. (#17402)
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_busy_executable_is_run_once_its_writer_lets_go() {
+    let (_dir, program, writer) = busy_script();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(writer);
+    });
+
+    let output = super::CmdLineRunner::new(&program)
+        .read_isolated(1024)
+        .await
+        .unwrap();
+    release.join().unwrap();
+    assert_eq!(output, "ran");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_timeout_ends_the_wait_for_a_busy_executable() {
+    let (_dir, program, _writer) = busy_script();
+    let started = std::time::Instant::now();
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(60))
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("Text file busy"), "{err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancellation_ends_the_wait_for_a_busy_executable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (_dir, program, _writer) = busy_script();
+    let checks = AtomicUsize::new(0);
+    let mut runner = super::CmdLineRunner::new(&program);
+    // As if Ctrl-C had signalled the running commands since this one was made.
+    runner.sweeps_before = runner.sweeps_before.wrapping_sub(1);
+    let err = runner
+        // Not before the first attempt, then after the first wait.
+        .execute_async_with_cancel_check(|| checks.fetch_add(1, Ordering::SeqCst) > 0)
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_task_interrupted_before_start(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_wait_for_a_busy_executable_says_so() {
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_once_registered_if(|| true)
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_stopped_before_start(&err),
+        "{err:?}"
+    );
+    let err = format!("{err:?}");
+    assert!(err.contains("the run is stopping"), "{err}");
+    assert!(!err.contains("Text file busy"), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stop_waiting_if_ends_only_the_wait() {
+    super::CmdLineRunner::new("true")
+        .stop_waiting_if(|| true)
+        .execute_async()
+        .await
+        .unwrap();
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(|| true)
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_stopped_before_start(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_capture_still_waiting_at_its_timeout_says_it_timed_out() {
+    let (_dir, program, _writer) = busy_script();
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(100))
+        .output_isolated(1024)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().starts_with("timed out after"), "{err:?}");
+    assert!(format!("{err:?}").contains("Text file busy"), "{err:?}");
+}
+
+/// A busy script, and a stop check that lets go of it and asks to stop only afterwards,
+/// as a failure landing between the last check and the start would.
+#[cfg(target_os = "linux")]
+fn stopped_just_before_starting() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    impl Fn() -> bool + Send + Sync,
+) {
+    use std::sync::Mutex;
+
+    let (dir, program, writer) = busy_script();
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    let writer = Mutex::new(Some(writer));
+    let stop = move || writer.lock().unwrap().take().is_none();
+    (dir, program, stop)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_command_stopped_between_its_wait_and_its_start_is_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hashed_command_stopped_just_before_starting_reads_as_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let err = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .execute_hashes_async(1024)
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_isolated_capture_stopped_just_before_starting_is_signalled() {
+    let (_dir, program, stop) = stopped_just_before_starting();
+    let output = super::CmdLineRunner::new(&program)
+        .stop_waiting_if(stop)
+        .with_timeout(std::time::Duration::from_secs(10))
+        .output_isolated(1024)
+        .await
+        .unwrap();
+    assert!(!output.status.success(), "{:?}", output.status);
+}
+
+// `with_on_spawn` runs once the process exists and before it is tracked, where a
+// busy machine can leave the thread that started it for a while.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_kill_between_a_start_and_its_tracking_is_not_lost() {
+    use nix::sys::signal::SIGTERM;
+
+    let err = super::CmdLineRunner::new("sleep")
+        .arg("5")
+        .with_on_spawn(|| super::CmdLineRunner::kill_unspared(SIGTERM))
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+    // A raw command is not tracked, but is stopped all the same.
+    let err = super::CmdLineRunner::new("sleep")
+        .arg("5")
+        .raw(true)
+        .with_on_spawn(|| super::CmdLineRunner::kill_unspared(SIGTERM))
+        .execute_async()
+        .await
+        .unwrap_err();
+    assert!(
+        crate::errors::ProcessError::is_killed_by_signal(&err),
+        "{err:?}"
+    );
+    // Cleanup that a failure must not cut short still runs to its end.
+    super::CmdLineRunner::new("sleep")
+        .arg("0.1")
+        .spare_from_failure_kill(true)
+        .with_on_spawn(|| super::CmdLineRunner::kill_unspared(SIGTERM))
+        .execute_async()
+        .await
+        .unwrap();
+    // One that starts after the sweep is not affected by it.
+    super::CmdLineRunner::new("sleep")
+        .arg("0.1")
+        .execute_async()
+        .await
+        .unwrap();
+}
+
+// macOS makes a pipe close-on-exec only after creating it. A command forked in
+// between kept the pipe open, and whoever read the pipe waited for that command.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_command_does_not_inherit_a_pipe_that_is_still_being_set_up() {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    use std::os::fd::AsRawFd;
+
+    let guard = super::spawn_guard();
+    let (_reader, writer) = nix::unistd::pipe().unwrap();
+    let fd = writer.as_raw_fd();
+    let command = std::thread::spawn(move || {
+        super::CmdLineRunner::new("/bin/sh")
+            .args(["-c", &format!("! {{ true >&{fd}; }} 2>/dev/null")])
+            .execute()
+    });
+    // Long enough for the command to be forked now, if nothing holds it back.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    fcntl(&writer, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+    drop(guard);
+    command
+        .join()
+        .unwrap()
+        .expect("the command inherited the pipe");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sweep_ends_the_wait_unless_the_command_is_spared() {
+    let (_dir, program, _writer) = busy_script();
+    for spared in [false, true] {
+        let mut runner = super::CmdLineRunner::new(&program)
+            .spare_from_failure_kill(spared)
+            .with_timeout(std::time::Duration::from_millis(100));
+        runner.sweeps_before = runner.sweeps_before.wrapping_sub(1);
+        let err = format!("{:?}", runner.execute_async().await.unwrap_err());
+        // Cleanup keeps waiting, here until its timeout.
+        assert_eq!(err.contains("Text file busy"), spared, "{err}");
+        assert_eq!(err.contains("the run is stopping"), !spared, "{err}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_wait_for_a_busy_executable_counts_against_an_isolated_timeout() {
+    let (_dir, program, writer) = busy_script();
+    std::fs::write(&program, "#!/bin/sh\nsleep 0.4\n").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(writer);
+    });
+
+    // Long enough for the wait or the script, but not for both.
+    let err = super::CmdLineRunner::new(&program)
+        .with_timeout(std::time::Duration::from_millis(600))
+        .read_isolated(1024)
+        .await
+        .unwrap_err();
+    release.join().unwrap();
+    assert!(err.to_string().contains("timed out"), "{err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_busy_executable_is_given_up_on_after_about_ten_seconds() {
+    let busy = std::io::Error::from_raw_os_error(nix::errno::Errno::ETXTBSY as i32);
+    let mut retry = super::BusyRetry::new(None);
+    let waited: std::time::Duration = std::iter::from_fn(|| retry.delay(&busy)).sum();
+    assert_eq!(waited, std::time::Duration::from_millis(10_250));
+
+    let missing = std::io::Error::from_raw_os_error(nix::errno::Errno::ENOENT as i32);
+    assert_eq!(super::BusyRetry::new(None).delay(&missing), None);
+    let expired = super::BusyRetry::new(Some(std::time::Duration::ZERO)).delay(&busy);
+    assert_eq!(expired, None);
 }

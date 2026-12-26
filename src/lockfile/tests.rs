@@ -990,8 +990,28 @@ fn untrusted_lockfile_may_not_pin_a_version_that_needs_trust() {
         "cargo:o/s".to_string(),
         vec![basic_tool("tag:v1.0.0", "cargo:o/s")],
     );
+    // The version of these is a git ref without a prefix.
+    lockfile.tools.insert(
+        "npm:github:o/r".to_string(),
+        vec![basic_tool("5a457dc2a9", "npm:github:o/r")],
+    );
+    lockfile.tools.insert(
+        "pipx:psf/black".to_string(),
+        vec![
+            basic_tool("refs/pull/1/head", "pipx:psf/black"),
+            basic_tool("24.3.0", "pipx:psf/black"),
+        ],
+    );
     lockfile.drop_what_needs_trust(Path::new("mise.lock"));
-    assert_eq!(lockfile.tools.keys().collect::<Vec<_>>(), vec!["cargo:o/s"]);
+    let kept = lockfile
+        .tools
+        .iter()
+        .flat_map(|(tool, entries)| entries.iter().map(move |e| (&**tool, &*e.version)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kept,
+        vec![("cargo:o/s", "tag:v1.0.0"), ("pipx:psf/black", "24.3.0")]
+    );
 }
 
 #[test]
@@ -1516,12 +1536,12 @@ fn legacy_lockfiles_remain_unversioned_when_rewritten() {
 fn future_lockfile_versions_are_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("mise.lock");
-    file::write(&path, "lockfile_version = 7\n[tools]\n").unwrap();
+    file::write(&path, "lockfile_version = 9\n[tools]\n").unwrap();
 
     let err = Lockfile::read(&path).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported lockfile version 7; this mise supports up to version 6")
+            .contains("unsupported lockfile version 9; this mise supports up to version 8")
     );
 }
 
@@ -2870,6 +2890,71 @@ fn test_preserve_absent_tool_entries_for_monorepo_upsert() {
 }
 
 #[test]
+fn project_bindings_refresh_only_matching_versions_and_options() {
+    let row = |version: &str, selector: &str| {
+        let mut tool = basic_tool(version, "core:python");
+        tool.specifiers.insert(selector.to_owned());
+        tool
+    };
+    let bindings =
+        extra_bindings::ProjectBindings::capture(&[row("3.14.8", "3.14"), row("3.14.8", "latest")]);
+    let mut variant = row("3.14.8", "compiled");
+    variant.options.insert("compile".into(), "true".into());
+    let mut merged = [row("3.14.8", "old"), variant, row("3.13.5", "3.13")];
+
+    bindings.refresh(&mut merged);
+
+    assert_eq!(
+        merged[0].specifiers,
+        BTreeSet::from(["3.14".into(), "latest".into()])
+    );
+    assert_eq!(merged[1].specifiers, BTreeSet::from(["compiled".into()]));
+    assert_eq!(merged[2].specifiers, BTreeSet::from(["3.13".into()]));
+}
+
+#[test]
+fn task_variant_repairs_only_missing_platforms() {
+    let artifact = |name: &str| PlatformInfo {
+        url: Some(format!("https://example.invalid/{name}")),
+        ..Default::default()
+    };
+    let mut task = basic_tool("1.0", "github:fixture/tool");
+    task.options.insert("asset_pattern".into(), "task-*".into());
+    task.specifiers.insert("1".into());
+    task.platforms.insert("linux-x64".into(), artifact("task"));
+    task.platforms.insert("macos-arm64".into(), artifact("mac"));
+    let selected = HashSet::from([("1".to_string(), task.options.clone())]);
+    let mut project = task.clone();
+    project
+        .options
+        .insert("asset_pattern".into(), "project-*".into());
+    project.platforms = BTreeMap::from([("linux-x64".into(), artifact("project"))]);
+    let existing = vec![task.clone()];
+    let (mut merged, _) = merge_tool_entries(
+        vec![project.clone()],
+        Some(&existing),
+        &BTreeMap::new(),
+        &[],
+        |_, _| None,
+    )
+    .unwrap();
+    preserve_extra_bindings(&mut merged, Some(&existing), &selected);
+    assert_eq!(merged.len(), 2);
+    assert!(merged.contains(&project));
+    assert!(merged.contains(&task));
+
+    let mut refreshed = task;
+    refreshed
+        .platforms
+        .insert("linux-x64".into(), artifact("fresh"));
+    refreshed.platforms.remove("macos-arm64");
+    refreshed.unsupported_platforms.insert("macos-arm64".into());
+    let mut merged = vec![refreshed.clone()];
+    preserve_extra_bindings(&mut merged, Some(&existing), &selected);
+    assert_eq!(merged, [refreshed]);
+}
+
+#[test]
 fn test_preserve_selected_python_entries_keeps_only_unlocked_selections() {
     let python = |version: &str, specifier: &str| {
         let mut tool = basic_tool(version, "core:python");
@@ -2887,7 +2972,7 @@ fn test_preserve_selected_python_entries_keeps_only_unlocked_selections() {
     ];
     let mut merged = vec![python("3.15.1", "latest"), python("3.13.6", "3.13")];
 
-    preserve_selected_python_entries(
+    preserve_extra_bindings(
         &mut merged,
         Some(&existing),
         &HashSet::from([
@@ -2918,7 +3003,7 @@ fn test_preserve_selected_python_entries_ignores_entries_with_other_options() {
     let existing = vec![project.clone(), private.clone()];
     let mut merged = vec![project];
 
-    preserve_selected_python_entries(
+    preserve_extra_bindings(
         &mut merged,
         Some(&existing),
         &HashSet::from([("3.12".to_string(), BTreeMap::new())]),
@@ -2936,7 +3021,7 @@ fn test_preserve_selected_python_entries_matches_settings_derived_options() {
     private.options = options.clone();
     let mut merged = Vec::new();
 
-    preserve_selected_python_entries(
+    preserve_extra_bindings(
         &mut merged,
         Some(&vec![private]),
         &HashSet::from([("3.12".to_string(), options)]),
@@ -2993,7 +3078,7 @@ fn test_prune_verified_provenance_baselines_drops_resolved_baseline() {
         verified_github_tool("0.12.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform);
+    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform, None);
     assert_eq!(pruned, vec!["0.11.0".to_string()]);
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0"]);
 
@@ -3003,9 +3088,34 @@ fn test_prune_verified_provenance_baselines_drops_resolved_baseline() {
         verified_github_tool("0.10.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform);
+    let pruned = prune_verified_provenance_baselines(&mut tools, &requested, &platform, None);
     assert_eq!(pruned, vec!["0.11.0".to_string(), "0.10.0".to_string()]);
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0"]);
+}
+
+#[test]
+fn test_prune_verified_provenance_baselines_keeps_live_task_pin() {
+    let platform = Platform::current().to_key();
+    let requested = BTreeSet::from(["0.12.0".to_string()]);
+    let mut task = verified_github_tool("0.11.0", &platform);
+    task.specifiers.insert("0.11".to_string());
+    let mut tools = vec![verified_github_tool("0.12.0", &platform), task.clone()];
+    let bindings = HashSet::from([("0.11".to_string(), task.options.clone())]);
+
+    let pruned =
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, Some(&bindings));
+    assert!(pruned.is_empty());
+    assert_eq!(tools[1], task);
+
+    // The same selector with different options no longer needs this row.
+    let other = HashSet::from([(
+        "0.11".to_string(),
+        BTreeMap::from([("flavor".into(), "musl".into())]),
+    )]);
+    assert_eq!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, Some(&other)),
+        vec!["0.11.0"]
+    );
 }
 
 #[test]
@@ -3019,7 +3129,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         basic_tool("0.12.0", "github:owner/repo"),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // Verified on another platform only: this platform's check is still pending.
@@ -3027,7 +3139,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", "other-platform"),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // Recorded provenance is authoritative regardless of the legacy bit.
@@ -3039,7 +3153,7 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         .provenance_verified = None;
     let mut tools = vec![detected_only, verified_github_tool("0.11.0", &platform)];
     assert_eq!(
-        prune_verified_provenance_baselines(&mut tools, &requested, &platform),
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None),
         vec!["0.11.0"]
     );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0"]);
@@ -3055,7 +3169,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         musl_variant,
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(
         lockfile_tool_versions(&tools),
         vec!["0.12.0", "0.12.0", "0.11.0"]
@@ -3072,7 +3188,7 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.11.0", &platform),
     ];
     assert_eq!(
-        prune_verified_provenance_baselines(&mut tools, &requested, &platform),
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None),
         vec!["0.11.0".to_string()]
     );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.12.0"]);
@@ -3083,7 +3199,7 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &both, &platform).is_empty());
+    assert!(prune_verified_provenance_baselines(&mut tools, &both, &platform, None).is_empty());
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // A downgrade never has a baseline: the newer, unrequested entry is not ours to drop.
@@ -3092,7 +3208,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", &platform),
         verified_github_tool("0.11.0", &platform),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &downgrade, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &downgrade, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // A prior version without provenance was never a baseline.
@@ -3100,7 +3218,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
         verified_github_tool("0.12.0", &platform),
         basic_tool("0.11.0", "github:owner/repo"),
     ];
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 
     // Provenance baselines only exist for github backends.
@@ -3111,7 +3231,9 @@ fn test_prune_verified_provenance_baselines_keeps_entries_still_needed() {
     for tool in &mut tools {
         tool.backend = Some("aqua:owner/repo".to_string());
     }
-    assert!(prune_verified_provenance_baselines(&mut tools, &requested, &platform).is_empty());
+    assert!(
+        prune_verified_provenance_baselines(&mut tools, &requested, &platform, None).is_empty()
+    );
     assert_eq!(lockfile_tool_versions(&tools), vec!["0.12.0", "0.11.0"]);
 }
 #[test]
@@ -5867,7 +5989,7 @@ fn test_determine_target_platforms_respects_pre_install_keys() {
         .map(|s| s.to_string())
         .collect();
 
-    let platforms = determine_target_platforms_from_lockfile(&pre).unwrap();
+    let platforms = determine_target_platforms_from_lockfile(Path::new("mise.lock"), &pre).unwrap();
     let keys: BTreeSet<String> = platforms.iter().map(|p| p.to_key()).collect();
 
     assert!(keys.contains("linux-arm64"));
@@ -5892,7 +6014,7 @@ fn test_determine_target_platforms_one_platform_lockfile_is_authoritative() {
     let current = Platform::current().to_key();
     let pre: BTreeSet<String> = std::iter::once(current.clone()).collect();
 
-    let platforms = determine_target_platforms_from_lockfile(&pre).unwrap();
+    let platforms = determine_target_platforms_from_lockfile(Path::new("mise.lock"), &pre).unwrap();
     let keys: BTreeSet<String> = platforms.iter().map(|p| p.to_key()).collect();
 
     assert_eq!(keys.len(), 1, "expected only {current}, got {keys:?}");
@@ -5905,7 +6027,7 @@ fn test_determine_target_platforms_expands_for_fresh_lockfile() {
     // platform set so first-install gets cross-platform-locked.
     let pre: BTreeSet<String> = BTreeSet::new();
 
-    let platforms = determine_target_platforms_from_lockfile(&pre).unwrap();
+    let platforms = determine_target_platforms_from_lockfile(Path::new("mise.lock"), &pre).unwrap();
     let keys: BTreeSet<String> = platforms.iter().map(|p| p.to_key()).collect();
 
     for common in Platform::common_platforms() {
@@ -6320,7 +6442,11 @@ url_api = "https://api.github.com/repos/acme/locked/releases/assets/2"
     for id in [1, 2] {
         let url_api = format!("https://api.github.com/repos/acme/locked/releases/assets/{id}");
         assert!(
-            crate::versions_host::is_mirrored_asset_api_url(&url_api),
+            crate::versions_host::asset_api_url_needs_confirmation(&url_api),
+            "{url_api}"
+        );
+        assert!(
+            !crate::versions_host::is_mirrored_asset_api_url(&url_api),
             "{url_api}"
         );
     }
@@ -8086,5 +8212,118 @@ fn removing_a_pinned_alias_keeps_the_pin_for_an_unpinned_one() {
             .package_pin(Some("npm:two-aliases"))
             .map(|p| p.repository.as_str()),
         Some("github.com/two/aliases")
+    );
+}
+
+#[test]
+fn removing_a_moved_entry_keeps_its_package_pin() {
+    let requested = |mut tool: LockfileTool| {
+        tool.specifiers.insert("latest".to_string());
+        tool
+    };
+    let mut previous = Lockfile::default();
+    previous.tools.insert(
+        "npm:moved".to_string(),
+        vec![
+            requested(pinned_tool("1.0.0", "npm:moved", "github.com/moved/pkg")),
+            basic_tool("2.0.0", "npm:moved"),
+        ],
+    );
+    // `latest` has moved to 2.0.0.
+    let mut candidate = previous.clone();
+    let entries = candidate.tools.get_mut("npm:moved").unwrap();
+    entries[0].specifiers.clear();
+    entries[1].specifiers.insert("latest".to_string());
+
+    candidate.remove_moved_entries(&previous);
+
+    assert_eq!(candidate.tools_for("npm:moved").unwrap().len(), 1);
+    assert_eq!(
+        candidate
+            .package_pin(Some("npm:moved"))
+            .map(|p| p.repository.as_str()),
+        Some("github.com/moved/pkg")
+    );
+}
+
+#[test]
+fn removing_moved_entries_keeps_those_of_a_disagreeing_package() {
+    let mut old = pinned_tool("1.0.0", "npm:split", "github.com/one/pkg");
+    old.specifiers.insert("latest".to_string());
+    let new = pinned_tool("2.0.0", "npm:split", "github.com/two/pkg");
+    let mut previous = Lockfile::default();
+    previous
+        .tools
+        .insert("npm:split".to_string(), vec![old, new]);
+    let mut candidate = previous.clone();
+    let entries = candidate.tools.get_mut("npm:split").unwrap();
+    entries[0].specifiers.clear();
+    entries[1].specifiers.insert("latest".to_string());
+
+    candidate.remove_moved_entries(&previous);
+
+    assert_eq!(candidate.tools_for("npm:split").unwrap().len(), 2);
+}
+
+#[test]
+fn untrusted_lockfile_explains_only_the_graph_it_ignored() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut graphed = basic_tool("1.0.0", "pipx:ignored-graph-fixture");
+    graphed.uv = Some(UvLock::default().into());
+    let mut other_options = basic_tool("1.0.0", "pipx:ignored-graph-fixture");
+    other_options
+        .options
+        .insert("extras".to_string(), "cli".to_string());
+    // A sidecar that is not there does not load: trust would not fix it.
+    let mut broken = basic_tool("2.0.0", "pipx:ignored-graph-fixture");
+    broken.uv = Some(GraphRef::Sidecar {
+        dir: temp.path().join("missing"),
+        base: temp.path().to_path_buf(),
+        digest: "0".repeat(64),
+        cell: std::sync::OnceLock::new(),
+    });
+    let mut lockfile = Lockfile::default();
+    lockfile.tools.insert(
+        "pipx:ignored-graph-fixture".to_string(),
+        vec![graphed, other_options, broken],
+    );
+
+    let dropped_from = temp.path().join("mise.lock");
+    lockfile.drop_what_needs_trust(&dropped_from);
+
+    let reason = |version: &str, options: &BTreeMap<String, String>| {
+        ignored_graph_reason_in(
+            &dropped_from,
+            "pipx:ignored-graph-fixture",
+            version,
+            options,
+            "uv",
+        )
+    };
+    assert!(reason("1.0.0", &BTreeMap::new()).is_some_and(|reason| reason.contains("records one")));
+    let extras = BTreeMap::from([("extras".to_string(), "cli".to_string())]);
+    assert!(reason("1.0.0", &extras).is_none());
+    assert!(reason("2.0.0", &BTreeMap::new()).is_none());
+    assert!(
+        ignored_graph_reason_in(
+            &dropped_from,
+            "pipx:ignored-graph-fixture",
+            "1.0.0",
+            &BTreeMap::new(),
+            "aube"
+        )
+        .is_none()
+    );
+    // An entry read from another lockfile, which has no graph of its own,
+    // keeps the advice to lock it.
+    assert!(
+        ignored_graph_reason_in(
+            &temp.path().join("sub").join("mise.lock"),
+            "pipx:ignored-graph-fixture",
+            "1.0.0",
+            &BTreeMap::new(),
+            "uv"
+        )
+        .is_none()
     );
 }

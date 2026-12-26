@@ -71,7 +71,7 @@ outline: [2, 3]
 | 缓存                                      | `crates/mise-util/src/cache.rs`：`CacheManager<T>` 使用 MessagePack 和 zlib，并以原子方式写入                      | [缓存](/cache-behavior.html)                      |
 | packslip 清单                             | `src/packslip.rs`、`src/backend/packslip.rs`                                                                       | [packslip](/dev-tools/backends/packslip.html)     |
 | OCI 镜像                                  | `src/oci/`（构建器）、`crates/mise-oci`                                                                            | [OCI 镜像](/dev-tools/mise-oci.html)              |
-| OpenTelemetry                             | `src/otel/`                                                                                                        | [OpenTelemetry](/tasks/opentelemetry.html)        |
+| OpenTelemetry                            | `src/otel/`                                                                                                        | [OpenTelemetry](/tasks/opentelemetry.html)       |
 | Identity 安装布局                         | `src/install_layout/`                                                                                              | [安装布局](/dev-tools/install-layout.html)        |
 | 沙箱                                      | `src/sandbox.rs`                                                                                                   | [沙箱](/sandboxing.html)                          |
 | 自我更新                                  | `src/cli/self_update.rs`                                                                                           | [mise 打包](/packaging.html)                      |
@@ -149,7 +149,10 @@ flowchart TD
 | `completions/`                                                         | 使用说明规范，通过 `mise completion <shell>` 生成                                                                                                        | `mise run render:completions`                 |
 | `docs/.vitepress/cli_commands.ts` 和惯用版本文件表                      | `src/cli/` 以及 `registry/*.toml` 中的 `idiomatic_files` 键                                                                                              | `mise run render:help`                        |
 | `schema/mise.json`、`schema/mise-task.json`、`schema/miserc.json`      | `crates/mise-config` 中的类型和文档注释（顶层使用 `MiseTomlDecl`），以及 `settings.toml`；通过 mise-config 的 `render-schema` 示例生成               | `mise run render:schema`                      |
-| `docs/public/llms.txt`                                                 | 页面标题、导语和 `docs/.vitepress/sidebar.ts`                                                                                                            | `mise run render:llms`                        |
+| `docs/public/llms.txt` | 页面标题、frontmatter 描述和 `docs/.vitepress/sidebar.ts` | `mise run render:llms` |
+| `docs/public/configuration/reference.md` 和 `reference/*.md` | 通过 `docs/config-reference.data.ts` 处理的 `schema/mise.json` | `mise run render:llms` |
+| 编译进 mise 的自带技能 | `skills/mise/SKILL.md` 和通过 `build/agent_docs/` 生成的所有 Markdown 文档页面 | 每次构建（`build.rs`） |
+| 网站各页面的 `.md` 副本和 `llms-full.txt` | 由 `build/agent_docs/` 处理的文档页面 | `mise run docs:build` |
 | `Settings` 类型                                                        | `settings.toml`                                                                                                                                          | 每次构建（`crates/mise-settings/build.rs`）    |
 | 编译进 mise 的注册表                                                   | `registry/*.toml`                                                                                                                                        | 每次构建（`build.rs`）                        |
 | [设置参考](/configuration/settings.html)                               | `settings.toml`                                                                                                                                          | 每次文档构建                                   |

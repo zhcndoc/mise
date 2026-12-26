@@ -9,6 +9,8 @@ mise 不接受外部 pull request，GitHub 也不允许维护团队以外的人�
 
 Issues 或 Discussions 中的常规缺陷报告只受理实际使用 mise 时遇到的问题。请说明想完成的操作、运行的命令、有关配置及实际结果。通过阅读源码或让智能体搜索代码发现的常规问题会被关闭。
 
+只有当你也遇到同一问题且有新信息时，才在他人的报告下评论。否则，点个 👍 即可。
+
 安全问题（包括阅读源码时发现的问题）请按[报告漏洞](https://mise.jdx.dev/security.html#reporting-a-vulnerability)中的流程提交。
 
 可以使用 AI 协助撰写 Discussion、Issue 或回复。发布前请先审核，并以如下格式添加说明：
@@ -116,18 +118,19 @@ eval "$(@mise activate zsh)"
 | `mise run test:unit`          |                 | `cargo test --all-features --workspace`                              |
 | `mise run test:e2e <pattern>` | `e`、`e2e`      | 构建后运行所选的 [E2E 测试](#e2e-tests)                              |
 | `mise run test:crates-standalone` | | 像 crates.io 构建时一样，对工作区中的每个 crate 单独运行 `cargo check` |
+| `mise run test:registry-add-bins` | | 测试发布时如何为已发布的注册表文件添加顶层 `bins` |
 | `mise run snapshots`          |                 | 接受所有已更改的 insta 快照并删除不再引用的快照                       |
 | `mise run render`              |                 | 重新生成所有[生成文件](/architecture.html#generated-files)             |
 | `mise run docs`                |                 | 启动文档开发服务器                                                    |
 | `mise run docs:build`          |                 | 构建文档站点并检查链接                                                |
 | `mise run perf`                |                 | Release 构建并运行指令数基准测试                                      |
-| `mise run clean`               |                 | `cargo clean`                                                        |
+| `mise run clean`              |                 | `cargo clean`                                                        |
 
 `mise run test`（别名 `t`）先运行单元测试，再运行 `mise run test:e2e --all`，涵盖除 `*_slow` 外的所有端到端测试。`mise run ci` 会运行 `lint-fix`、`build` 和 `test`，CI 本身采用不同的流程。`mise run release-plz` 只能在 GitHub Actions 中运行。
 
 ## Lint 和格式化 {#linting-and-formatting}
 
-[`hk.pkl`](https://github.com/jdx/mise/blob/main/hk.pkl) 配置了 oxfmt、markdownlint、taplo、tombi、ShellCheck、shfmt、stylua、lua-language-server、jactionlint、`cargo fmt`、`cargo check`、JSON Schema 验证，以及 `docs/public/llms.txt` 和文档的一致性检查。
+[`hk.pkl`](https://github.com/jdx/mise/blob/main/hk.pkl) 配置了 oxfmt、markdownlint、taplo、tombi、ShellCheck、shfmt、stylua、lua-language-server、arbitre、`cargo fmt`、`cargo check`、JSON Schema 验证，以及检查 `docs/public/llms.txt` 和 Markdown 格式的 `mise.toml` 参考是否与文档和 Schema 一致的步骤。
 
 ```sh
 mise run lint               # check every file
@@ -204,6 +207,16 @@ the full suite, as CI does.
 宿主机仍需提供测试使用的 shell、编译器和服务。`MISE_E2E_DOCKER=1` 让各测试在 `ghcr.io/jdx/mise:e2e` 中运行。该镜像与 CI 运行端到端测试时使用的相同，已含所需软件包，需要 Linux 版的 mise 构建。依次运行的测试共享容器。每次进入下一项测试前，测试框架都会终止上一次留下的进程，并清空 `/tmp`、`/root` 和 `/home`，遇到测试失败时会移除容器。可以用 `MISE_E2E_DOCKER_REUSE=0` 为每项测试分配独立容器。调用 GitHub API 的测试可设置 `MISE_GITHUB_TOKEN` 或 `GITHUB_TOKEN`，测试框架会转发它。测试失败时，框架会保留测试目录并打印其路径。
 
 Do not run files under `e2e/` directly or make them executable.
+
+#### 在另一台机器上运行 {#e2e-tests-on-another-machine}
+
+若不想让繁忙的机器承担构建和测试工作，可以通过实验性的 [`mise run --on`](/tasks/remote-execution.html)，在你能够通过 `ssh` 连接的 Linux 主机上运行：
+
+```sh
+MISE_EXPERIMENTAL=1 mise run --on buildbox test:e2e '^test_version$' '^test_which$'
+```
+
+`build` 和 `test:e2e` 将读取的文件声明为 `sources`，因此 mise 会发送这些文件，在主机上构建 mise、运行选定的测试，并在本机打印输出。每次运行都在主机上的新目录中开始，不会传回任何文件。主机需要与本地运行相同的环境，包括 Rust 工具链、C 编译器、CMake，以及测试使用的 Shell 和工具。非交互式 SSH 会话的 `PATH` 中必须能找到 `cargo`（默认不含 rustup 的 `~/.cargo/bin`，请在主机的全局 mise 配置中添加 `[env] _.path = ["~/.cargo/bin"]`）。你的 `GITHUB_TOKEN` 不会传到主机，因此调用 GitHub API 的测试会使用主机自己的令牌。
 
 ### Writing an E2E test {#writing-an-e2e-test}
 
@@ -346,7 +359,9 @@ A dotted 名称（例如 `[task.output]`）会嵌套设置，Rust 字段也采�
 - `default`，或者对没有默认值的设置使用 `optional = true`。`default_docs` 用于说明因平台而异的默认值。
 - `rust_type`、`parse_env` 和 `enum`：分别表示不同于 `type` 所隐含类型的 Rust 类型、环境变量解析器和允许值。
 - `deserialize_with`：来自 `crates/mise-settings` 的自定义反序列化器，例如 `bool_string`。
-- `merge = "append_unique"`：用于 `ListString`，合并所有配置文件中的值并去重，而非采用最近配置文件的值。
+- `merge = "append_unique"`：对于 `ListString`，合并所有配置文件中的值并去重，不再只采用最近文件的值。低优先级文件在前，使用 `"prepend_unique"` 则将高优先级文件放在前面。
+- `merge = "union"`：对于 `SetString`，合并所有配置文件中的值。将该设置置空的文件会清除低优先级文件中的值。
+- `merge = "merge_keys"`：对于 `IndexMap<String, String>`，合并所有配置文件中的键。高优先级文件在前，出现同名键时以该文件为准。
 - `global_only = true`：项目配置不能设置此项。`env_only = true`：只能通过环境变量设置。`rc = true`：`.miserc.toml` 可以设置此项。
 - `hide = true`：不在设置页面中显示此项。
 - `deprecated`、`deprecated_warn_at` 和 `deprecated_remove_at`：用于弃用设置；详见[弃用与破坏性更改](#deprecations-and-breaking-changes)。
@@ -364,7 +379,7 @@ mise run docs:build  # production build that checks every internal link and anch
 
 在 `docs/.vitepress/sidebar.ts` 中添加新页面。移动页面时，需要在 `docs/.vitepress/redirects.mjs` 中添加 `pageRedirects` 条目；将章节移到其他页面时，需要在 `docs/.vitepress/anchor-redirects.mjs` 中添加 `anchorRedirects` 条目。指南中的[移动或重命名页面](https://github.com/jdx/mise/blob/main/docs/README.md#move-or-rename-a-page)一节介绍了标题和标签的处理方式。
 
-修改页面标题、导语或页面列表后，以及执行 rebase 后，都请运行 `mise run render:llms`。它会先构建 mise 并生成 CLI 页面。如果只修改了 Markdown 页面，可通过 `mise exec node -- node docs/.vitepress/llms.ts` 仅重建索引。索引过期会导致 `mise run lint` 失败，`mise run lint-fix` 会重新生成索引。
+更改页面标题、页面的 `description` 或页面列表后运行 `mise run render:llms`，在变基后再次运行。该命令会先构建 mise 并渲染 CLI 页面。如果只改了 Markdown 页面，运行 `mise exec node -- node docs/.vitepress/llms.ts` 可仅写入索引。索引过期时 `mise run lint` 会失败，`mise run lint-fix` 会重写索引。
 
 单元测试 `cargo test -p mise --bin mise docs_commands` 会依据 usage 规范检查 `docs/` 和 `README.md` 中 shell 代码块、未指定语言的代码块及行内代码中的每条 `mise ...` 命令，发现不存在的子命令或参数时会失败。它检查实际调用 `mise` 的命令，包括位于提示符、`sudo` 或 `env` 之后的命令，作为参数传给其他程序的 `mise` 则会跳过。输出代码块请使用 `text` 语言。Windows 上此测试会直接通过，请在 Linux 或 macOS 上运行。以 `mise` 开头但无需输入的文本（例如 mise 打印的消息）需要使用 `<!-- cli: skip -->` 注释。可将它单独放在代码块或标题上方一行，或紧接行内代码放置，中间不留空格。修改 `docs/cli/` 中的页面时，请先修正命令帮助，再运行 `mise run render`。
 
@@ -438,7 +453,7 @@ cargo msrv verify              # the minimum supported Rust version
 
 ## 将工具添加到注册表 {#adding-tools}
 
-新简称仅面向已经广泛使用的工具，通常要求拥有数千个 GitHub stars；大多数提案都会被拒绝。若要申请添加工具，请在 [Discussion](https://github.com/jdx/mise/discussions) 中提出，不要提交 PR。[将工具添加到注册表](/contributing/registry.html)介绍了受欢迎程度门槛、[后端接纳等级](/contributing/registry.html#backend-acceptance-tiers)、条目格式和[工具测试](/contributing/registry.html#tool-testing)。
+新的简写只用于已广泛使用的工具，通常要求至少有 5,000 个 GitHub 星标，大多数提案都会被拒绝。请在[讨论区](https://github.com/jdx/mise/discussions)申请添加新工具，不要提交 PR。[向注册表添加工具](/contributing/registry.html)介绍了流行度要求、[后端接纳等级](/contributing/registry.html#backend-acceptance-tiers)、条目格式和[工具测试](/contributing/registry.html#tool-testing)。
 
 ## 添加后端 {#adding-backends}
 

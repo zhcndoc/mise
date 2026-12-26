@@ -23,7 +23,7 @@ use crate::system::host::{self, BootstrapConfig, ConfigFileView, Host};
 /// `expand_repeat` is off for a body decoded without trusting or evaluating it: expanding
 /// `[bootstrap.repeat]` renders templates. `ctx` is the bootstrap template context of the
 /// config the file was read from when that is not the loaded config, such as one a bootstrap
-/// dry run simulates, so its blocks render with that config's vars.
+/// dry run simulates, so its blocks and dotfile path templates render with that config's vars.
 #[derive(Debug)]
 struct FileView {
     file: Arc<dyn ConfigFile>,
@@ -68,6 +68,9 @@ impl ConfigFileView for FileView {
     fn history_config(&self) -> Option<HistoryTomlConfig> {
         self.file.history_config()
     }
+    fn template_context(&self) -> Option<&tera::Context> {
+        self.ctx.as_deref()
+    }
 }
 
 fn view(file: Arc<dyn ConfigFile>, ctx: Option<Arc<tera::Context>>) -> Arc<dyn ConfigFileView> {
@@ -84,10 +87,18 @@ pub fn view_map(map: &config::ConfigMap) -> host::ConfigMap {
         .collect()
 }
 
+/// [`view_map`] with `ctx` as the template context of every file.
+pub fn view_map_with_ctx(map: &config::ConfigMap, ctx: tera::Context) -> host::ConfigMap {
+    let ctx = Arc::new(ctx);
+    map.iter()
+        .map(|(path, file)| (path.clone(), view(file.clone(), Some(ctx.clone()))))
+        .collect()
+}
+
 /// [`view_map`] for files of `config`. When `config` is not the loaded config, such as one a
 /// bootstrap dry run simulates, each view keeps `config`'s template context for its file, so
 /// a `[bootstrap.repeat]` block renders with the vars `config` declares.
-fn view_map_of(config: &Config, map: &config::ConfigMap) -> host::ConfigMap {
+pub fn view_map_of(config: &Config, map: &config::ConfigMap) -> host::ConfigMap {
     if config::is_loaded() && std::ptr::eq(config, &*Config::get_()) {
         return view_map(map);
     }
@@ -161,6 +172,11 @@ impl BootstrapConfig for Config {
         Ok(view_map(&Config::get_tracked_config_files(self).await?))
     }
 
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(host::ConfigMap, Vec<PathBuf>)> {
+        let tracked = Config::get_tracked_config_files_and_unread(self).await?;
+        Ok((view_map(&tracked.files), tracked.unread))
+    }
+
     fn without_environments(&self, environments: &[String]) -> Arc<dyn BootstrapConfig> {
         Config::without_environments(self, environments)
     }
@@ -170,7 +186,10 @@ pub fn register() {
     host::register(Host {
         config: || Box::pin(async { Ok(Config::get().await? as Arc<dyn BootstrapConfig>) }),
         reload_config: || {
-            Box::pin(async { Ok(Config::reset().await? as Arc<dyn BootstrapConfig>) })
+            Box::pin(async {
+                config::forget_tracked_parses();
+                Ok(Config::reset().await? as Arc<dyn BootstrapConfig>)
+            })
         },
         loaded_config: || config::is_loaded().then(|| Config::get_() as Arc<dyn BootstrapConfig>),
         environments_for_config_path: config::environments_for_config_path,
@@ -188,6 +207,7 @@ pub fn register() {
                 .describe_command)
         },
         mise_env_with_auto: || &crate::env::MISE_ENV_WITH_AUTO,
+        mise_env_for_child: crate::env::mise_env_for_child,
         verify_release_signature: |data, signature| {
             crate::minisign::verify(&crate::minisign::MISE_PUB_KEY, data, signature)
         },

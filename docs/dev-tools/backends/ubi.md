@@ -1,5 +1,5 @@
 ---
-description: "mise 已移除 ubi 后端。请将 ubi: 工具迁移到 github、gitlab 或 http 后端。"
+description: "根据选项映射和行为差异，将已移除的 ubi: 工具迁移到 github、gitlab 或 http 后端。"
 ---
 
 # 迁移出 ubi 后端 <Badge type="danger" text="已移除" /> {#migrating-off-the-ubi-backend}
@@ -36,7 +36,11 @@ ubi:cli/cli: the ubi backend was removed from mise. Use github:cli/cli (gitlab:c
    mise exec -- <command> --version
    ```
 
-   通过注册表名称配置的工具请运行 `mise install --force <tool>`。旧安装位于注册表后端的安装目录中（`gh` 对应 `installs/gh`），省略 `--force` 会使 mise 继续使用 ubi 装在那里的版本。`--force` 只会替换配置选中的版本。ubi 安装在该目录中的其他版本可以用 `mise prune <tool>` 清理，配置仍在使用的版本会保留。prune 无法判断版本来自哪个后端，另一个项目选中的版本会继续使用 ubi 的安装。请在各个使用该工具的项目中移除相应的 `ubi:` 锁文件条目后，再运行 `mise install --force <tool>`。`mise prune --dry-run <tool>` 会列出将删除的内容。
+   对于通过注册表名称（例如 `gh`）配置的工具，旧的安装与注册表后端使用相同的目录（`installs/gh`），因此请使用 `--force` 替换：
+
+   - 在每个使用该工具的项目中，先移除其 `ubi:` 锁定条目，再运行 `mise install --force <tool>`。不加 `--force` 时，mise 会保留 ubi 在该目录中安装的版本。
+   - `--force` 只替换当前生效配置选中的版本，ubi 在该目录中安装的其他版本仍会保留。
+   - 使用 `mise prune --dry-run <tool>` 和 `mise prune <tool>` 预览并移除未使用的版本。清理操作无法区分各版本是由哪个后端安装的，因此会保留其他项目仍在使用的所有版本。
 
 4. 如果使用锁文件，请运行 `mise lock` 为新工具写入条目。`ubi:owner/repo` 工具的旧安装仍保存在 mise 的数据目录中，不再需要时可删除其 `installs/ubi-owner-repo` 目录。
 

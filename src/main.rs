@@ -25,6 +25,12 @@ use mise::*;
 
 mod cli;
 
+// musl's allocator takes about a third of the time of `hook-env` and `env`.
+// glibc's is about as fast as mimalloc for short commands, so it stays.
+#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use crate::ui::multi_progress_report::MultiProgressReport;
 
 #[cfg(test)]
@@ -57,6 +63,10 @@ fn raise_nofile_limit() {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(nix_store, target_os = "linux"))]
+    if let Some(code) = crate::backend::nix_flake::maybe_reap_workers() {
+        return ExitCode::from(code);
+    }
     #[cfg(unix)]
     raise_nofile_limit();
     // First, while this is the only thread and before any command lookup has read it.
@@ -82,6 +92,15 @@ fn main() -> ExitCode {
     // naked-run rewrite / clap parser can claim them.
     let early_args = env::args_safe();
     if let Some(code) = backend::aube_host::try_run_embedded_cli(&early_args) {
+        return exit::status(code);
+    }
+    // A task with `shell = "mise"` runs its script in this binary, started with a private
+    // argument. It needs none of mise's own setup.
+    if let Some(code) = task::builtin_shell::try_run(&early_args) {
+        // A Windows exit code is 32 bits wide, and the task's is passed on whole.
+        #[cfg(windows)]
+        mise::exit::exit_with_windows_status(code as u32);
+        #[cfg(not(windows))]
         return exit::status(code);
     }
     // Before the hook-env fast path: anything that builds an `eyre::Report` there makes eyre

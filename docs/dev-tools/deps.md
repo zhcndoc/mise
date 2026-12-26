@@ -118,6 +118,7 @@ run = "npx prisma generate"
 | `sources`     | string[] | 用于判断新鲜度的文件或 glob 模式。                                          |
 | `outputs`     | string[] | 提供程序保持最新所必须存在的文件或目录。                                    |
 | `run`         | string   | 提供程序过期时要运行的命令。                                                |
+| `skip_if` | 字符串 | 单独决定是否需要执行 `run` 的[检查命令](#skip-if)。 |
 | `env`         | table    | 命令使用的环境变量。                                                        |
 | `dir`         | string   | 源文件、输出和命令所使用的基准目录。                                        |
 | `description` | string   | 输出中显示的描述。                                                          |
@@ -185,6 +186,14 @@ mise run --no-deps build
 mise exec --no-deps -- npm test
 ```
 
+要在每次调用时都跳过它们，请将 [`deps.auto`](/configuration/settings.html#deps.auto) 设为 `false`。在不能更改命令的环境中，例如自动调用 `mise run` 的 CI 作业，可设置 `MISE_DEPS_AUTO=false`：
+
+```sh
+MISE_DEPS_AUTO=false mise run build
+```
+
+即使关闭此设置，`mise deps` 仍会运行提供程序。
+
 ### 过期警告
 
 在[已激活的 shell](/shell-setup.html)中，`auto = true` 的提供程序过期时，mise 会列出提供程序名称和过期原因并发出警告：
@@ -194,6 +203,15 @@ mise WARN  deps: npm (package-lock.json changed); run `mise deps`
 ```
 
 mise 会在进入目录时检查，也会在这些提供程序的 `sources` 变更后的下一个提示符出现时再次检查，例如执行 `git pull` 之后。
+
+要在提供程序持续过期时接收提醒，请将 [`status.deps_stale_reminder`](/configuration/settings.html#status.deps_stale_reminder) 设为一个时间间隔。经过该时长后，警告会在下一次提示符出现时再次显示，直至你运行 `mise deps`：
+
+```toml
+[settings]
+status.deps_stale_reminder = "1h"
+```
+
+此警告从不执行 [`skip_if`](#skip-if) 命令，因此不会列出设置了该命令的提供程序。
 
 要关闭此警告，请将 [`status.show_deps_stale`](/configuration/settings.html#status.show_deps_stale) 设为 `false`：
 
@@ -222,6 +240,26 @@ mise deps install --dry-run
 ```
 
 只有提供程序处于最新状态时，`--explain` 才会以状态码 0 退出。如果提供程序过期或未启用（例如缺少锁文件），则会以非零状态码退出，因此可用于 CI 检查。若要运行因跟踪状态未能发现文件变化的提供程序，请传入 `--force`。
+
+### 用 `skip_if` 调用命令判断 {#skip-if}
+
+如果包管理器比文件更能准确判断是否缺少内容（例如软件包安装在项目之外），请设置 `skip_if`：
+
+```toml
+[deps.bundler]
+auto = true
+skip_if = "bundle check --dry-run"
+```
+
+命令以 0 退出表示提供程序是最新的，其他任何退出状态都表示已过期，mise 会运行该提供程序。判断只依据退出状态，不考虑 `sources`、`outputs`、命令或运行时的更改，也不考虑该提供程序之前是否运行过。因此，已装好所有内容的新工作树会跳过安装，而删除的包会重新安装。
+
+该命令与 `run` 使用相同的 Shell、目录、环境和 `timeout`。它的输出会被丢弃，也不会收到标准输入。命令无法启动、超时或 Shell 本身被信号终止都会报错。如果信号终止的是命令内部的进程，mise 收到的就是 Shell 的退出状态。`--force` 会跳过检查，直接运行提供程序。
+
+设置 `auto = true` 后，每次执行 `mise run` 和 `mise exec` 前都会运行检查，因此请尽量让检查快速完成。`--explain` 和 `--dry-run` 也会运行检查，所以检查应只读取信息，不更改任何内容。
+
+实际运行时，设有 `depends` 的提供程序会等它依赖的提供程序运行完再检查，因此可以依赖它们安装的内容。预览不会运行任何提供程序。如果有依赖项需要运行，`--dry-run` 会将检查留到实际运行时，`--explain` 则按当前文件状态检查。预览也不会安装工具，如果缺少工具，mise 会发出警告，因为安装后检查结果可能不同。
+
+检查被中断（Ctrl-C 或退出状态为 130）时会报错并停止，不会执行 `run`。
 
 ## Monorepo
 
@@ -270,6 +308,216 @@ mise deps remove npm:lodash
 ```
 
 这些命令支持 `npm`、`yarn`、`pnpm`、`bun`、`deno`、`aube`、`dart` 和 `flutter`。它们会先安装 `[tools]` 中缺失的工具，不需要配置 `[deps]` 条目，但如果已配置提供程序的 `dir`，则会使用该目录。其他提供程序请直接运行包管理器，例如 `mise exec -- uv add httpx`。
+
+## 升级项目依赖 {#upgrade}
+
+在锁文件所在目录中运行 `mise deps upgrade`。即使没有 `[deps]` 条目，它也会查找下列各组成对的文件，并在 mise 环境中运行包管理器。如果用到 Bundler、Cargo、Go 或 uv，请先安装。各管理器使用自己的更新策略及发布时间限制。Go 还可能更新清单文件。若要定期以拉取请求的形式接收这些更新，请参见[更新拉取请求](/dev-tools/upgrade-prs.html)。
+
+| 提供程序 | 清单 | 锁文件 | 更新方式 |
+| --------- | ---------------- | ---------------------------------------- | ---------------------- |
+| `bundler` | `Gemfile`        | `Gemfile.lock`                           | `bundle lock --update` |
+| `cargo`   | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`         |
+| `npm` | `package.json` | 下方首个匹配的 JavaScript 锁文件 | 内嵌的 aube |
+| `uv`      | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade`    |
+
+`npm` 提供程序使用 mise 自带的 aube。它会按以下顺序更新首个存在的锁文件，其他文件保持原样。
+
+1. `aube-lock.yaml`
+2. `pnpm-lock.yaml`
+3. `bun.lock`（仅限文本格式）
+4. `yarn.lock`（Classic 或 Berry）
+5. `npm-shrinkwrap.json`
+6. `package-lock.json`
+
+共享的工作区锁文件包含根项目及其成员的依赖。使用 `shared-workspace-lockfile=false` 时，请在每个拥有锁文件的项目中分别运行命令。更新时会禁用生命周期脚本和 pnpmfile 钩子，且不改动 `package.json` 和 `node_modules`。Aube 写入的 npm 锁文件格式为版本 3，pnpm 锁文件格式为版本 9，因此旧文件的格式可能发生变化。提交前请确认客户端支持新格式。例如，npm 6 无法使用 npm v3 锁文件安装。
+
+```sh
+mise deps upgrade --dry-run  # preview matching updates
+mise deps upgrade npm        # update only the JavaScript lockfile
+mise deps upgrade uv         # update only uv.lock
+mise deps upgrade            # update all detected lockfiles
+```
+
+### Go 模块 {#go-modules}
+
+在模块根目录运行 `mise deps upgrade go`，更新包和测试的依赖。Go 可能**同时**更改 `go.mod` 和 `go.sum`，包括 Go 版本和工具链指令。两个文件都必须已存在。mise 运行时会设置 `GOWORK=off` 并清除 `GOFLAGS`，确保只更新一个模块。通过拉取请求升级时，本地 `replace` 指令必须使用指向模块的相对路径，且这些模块的 `go.mod` 文件须已提交到同一仓库。
+
+使用 `mise deps upgrade go --package github.com/google/uuid` 可选择单个模块。此操作会执行 `go get github.com/google/uuid@upgrade`，并允许 Go 按需调整其他模块。重复传入 `--package` 可选择多个模块。
+
+Go 无法强制执行发布时间限制。如果适用的最短发布时间大于零，mise 会在刷新任何项目依赖之前停止。请选择其他提供程序，或用 `mise deps upgrade go --minimum-release-age 0s` 显式禁用此限制。
+
+### Ruby gem {#ruby-gems}
+
+运行 `mise deps upgrade bundler` 可刷新 `Gemfile.lock`，无须安装 gem 或编辑 `Gemfile`。要更新指定的 gem 及其依赖，请使用 `mise deps upgrade bundler --package rake --package rack`。
+
+显式限制发布时间需要支持 `bundle lock --cooldown` 的 Bundler。mise 将等待时间向上取整到整天，冷却期适用哪些源由 Bundler 决定。Gemfile 和 gemspec 都是可执行的 Ruby 代码，因此请只在你信任的项目中运行升级。
+
+对于拉取请求，请先提交本地路径 gem 的 gemspec 及其在 `Gemfile.lock` 中的条目。请使用相对路径和默认的 gemspec 通配模式。提交引入的 Gemfile，并在 `eval_gemfile` 中使用字面量相对路径。这些路径中应避免符号链接。请取消设置 `BUNDLE_APP_CONFIG`，使 Bundler 使用项目配置。
+
+### 提高版本要求 {#raise-version-requirements}
+
+对单个提供程序使用 `--bump`，可以同时修改清单和刷新锁文件。请先预览更改，尤其是跨主版本升级时。
+
+```sh
+mise deps upgrade cargo --bump --dry-run --json
+mise deps upgrade cargo --bump --package phf --package phf_codegen
+mise deps upgrade npm --bump --package typescript --minimum-release-age 7d
+```
+
+mise 会检查工作区成员和根目录。如果 Cargo 中未带运算符的版本要求允许最新稳定版，就保留原写法，否则 mise 会使用兼容的版本系列，例如 `2` 或 `0.5`。npm 的精确版本仍会精确固定。简单的 `^` 和 `~` 范围会保留运算符和精度。复合范围、Git、路径和工作区引用保持不变。如果同一清单中为一个包设置了多个 Cargo 别名，mise 会跳过它。要在整个 npm 工作区提高版本要求，需要共享锁文件。npm 还会检查简单的 overrides 和 resolutions。可用 `--age-exclude NAME` 为个别 crates.io 包设置例外。不带 `--bump` 时，`mise deps upgrade cargo --package serde` 只会刷新锁文件中的该 crate 及必需的传递依赖变更。直接运行 `mise upgrade --deps --bump` 仍只会提高工具的版本要求。
+
+### 限制版本发布时间 {#limit-release-age}
+
+要让新版本先经过一周观察期，请运行 `mise deps upgrade --minimum-release-age 7d`。同一选项也适用于 `mise upgrade --deps`，包括 PR 模式。若不指定此选项，各包管理器将沿用自己的默认值。
+
+- uv 会收到一个绝对的 `--exclude-newer` 日期。内嵌的 aube 以分钟为单位严格执行最短发布时间限制，并向上取整。包管理器的排除项仍然适用。如果现有固定版本发布时间晚于截止时间，两种解析器都可能选择更早的版本。
+- 使用 Cargo 1.97 或更高版本时，mise 会将解析结果写入临时锁文件。它会对照 crates.io 检查新增的注册表条目（包括传递依赖），并在必要时要求 Cargo 用符合条件的版本重新解析。如果重新解析失败、新增外部源无法验证或缺少发布数据，mise 就会保留原有 Cargo.lock 并报告错误。已有的固定版本可以保持不变。
+
+`cargo update` 可能会在不更新任何包的情况下，将某个 crate 从一个已锁定版本切换到另一个已锁定版本。如果 Cargo 仍接受旧的 Cargo.lock，mise 就会保留它，因此这类运行不会创建拉取请求。实际更新时，版本未变的注册表或 Git crate 会保留原来依赖的版本，或采用这些依赖在同一兼容范围内升级到的版本。这需要 Cargo 1.97 或更高版本。
+
+请在工作区根目录运行此命令。即使包管理器实际会更新父级的锁文件，成员目录下仍可能残留旧锁文件。mise 每次更新前都会检查工作区，遇到这种情况会拒绝执行。对于 uv，这需要 `uv workspace dir`。显式升级会为 uv 命令覆盖 `UV_FROZEN`、`UV_LOCKED`、`UV_PROJECT` 和 `UV_WORKING_DIR`。
+
+除非你指定了相应的包管理器，否则命令会跳过缺少配对文件的项。各条命令按顺序执行，首次失败即停止。此前的更改会留在工作树中。更新不会运行安装提供程序或记录安装状态。请等升级完成后再运行 `mise deps`，并确认提供程序目录和所有 uv 环境覆盖项指向同一项目。
+
+要同时更新项目工具和软件包，请使用 `mise upgrade --deps`。添加 `--bump` 还可更新 `mise.toml` 中的工具版本要求。要在项目测试任务通过后将更改放入[同一个 GitHub 拉取请求](/dev-tools/upgrade-prs.html#single-pull-request)：
+
+```sh
+mise upgrade --bump --deps --pr --pr-verify test
+```
+
+### 为单个提供程序创建拉取请求 {#pull-requests}
+
+`mise deps upgrade --pr` 可为任一提供程序创建拉取请求，包括 `docker` 和 `github-actions` 提供程序，也支持 `--bump`。这些操作都不在 `mise upgrade --deps` 的执行范围内。每个提供程序都有自己的 `mise/deps-<provider>` 分支，便于分别合并各项更新：
+
+```sh
+mise deps upgrade github-actions --minimum-release-age 7d --pr
+mise deps upgrade docker --minimum-release-age 7d --pr
+mise deps upgrade cargo --bump --package serde --pr --pr-branch mise/deps-serde
+mise deps upgrade --pr      # every detected lockfile, on mise/deps
+```
+
+提交只包含该更新负责的文件，包括锁文件、自定义提供程序声明的文件、`--bump` 提高版本要求的清单，或 CI 提供程序编辑的工作流、Dockerfile 和 `actions.lock`。如果其他受跟踪文件发生变化，就会停止创建拉取请求。不属于该更新的新文件不会纳入提交。由于 `git status` 无法显示索引中标为 `assume-unchanged` 或 `skip-worktree` 的文件的更改，只要任何文件带有这些标记，命令就会拒绝运行。mise 为更新调用的工具无法读取 GitHub 令牌变量，因此用于发布拉取请求的令牌只由 mise 持有。如果分支已有面向其他基分支的开放拉取请求，mise 会保持该分支不变。使用 `--bump` 或 `docker`、`github-actions` 提供程序时，描述会逐项列出已更新的包或引用，普通锁文件刷新则只列出文件。
+
+与 `mise upgrade --pr` 一样，检出目录会保持原样，后续运行会强制推送分支并更新开放的拉取请求。如果提交的所有更改都已进入基分支，就会关闭拉取请求。对于含有你自己提交的分支，在你删除分支前不会做任何改动。`--pr-base`、`--pr-title` 和 `--pr-verify` 的用法也相同。此命令需要干净的工作树和 GitHub 令牌。要定期更新工具和多个提供程序的依赖，请配合 `mise upgrade --pr` 配置 [`[upgrade_prs]`](/dev-tools/upgrade-prs.html#split-updates-into-groups)。
+
+### Docker 镜像 {#docker-images}
+
+运行 `mise deps upgrade docker` 可固定或刷新 Docker Hub 和 GitHub Container Registry 上公开镜像的摘要。此提供程序需要显式指定，它会查找 Dockerfile 中以字面量指定的 `FROM` 镜像和 `# syntax=` 指令，以及 GitHub 工作流中的作业容器和服务。它会跳过构建阶段、变量和其他注册表。
+
+```sh
+mise deps upgrade docker --dry-run --json
+mise deps upgrade docker --package alpine --bump --minimum-release-age 7d
+mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
+```
+
+默认情况下，mise 会保留标签。在 Docker Hub 上，`--bump` 还可以升级数字段数相同的数字标签，以及代号相同的日期标签。Ubuntu LTS 标签会保持在 LTS 系列内。可多次传入 `--package`，指定镜像名或 `name:tag`，以缩小扫描范围。没有标签的镜像使用 `latest` 解析摘要。
+
+设置了发布时间限制时，mise 会检查 Docker Hub 标签的推送时间或 GitHub 包版本的创建时间。读取 GitHub 包版本可能需要具有包读取权限的令牌。如果 mise 无法验证日期，预览会将更新标记为 `deferred` 并保留当前引用。使用 `--age-exclude` 可豁免特定镜像。
+
+### GitHub Actions
+
+使用 `mise deps upgrade github-actions` 更新 GitHub Actions、可复用工作流和组合操作。此提供程序需要显式指定，它使用 [arbitre](https://github.com/jdx/arbitre) 验证现有固定版本、选择发行版并写入带版本注释的提交 SHA。它遵循项目 `.github/arbitre.yaml`（或 `.github/arbitre.yml`）中的 `update` 策略，如果没有 arbitre 文件，也会读取旧名称 `jactionlint.yaml`。策略文件不能是符号链接。如果在 mise 写入新的固定版本前策略文件发生变化，升级会停止。若仓库跟踪了 `.github/workflows/actions.lock`，mise 还会运行 GitHub 独立提供的 `gh-actions-lock`，在保留 SHA 固定方式的同时刷新并验证该文件。
+
+```sh
+mise use arbitre gh-actions-lock
+mise deps upgrade github-actions --dry-run --json
+mise deps upgrade github-actions --bump --package actions/checkout --minimum-release-age 7d
+```
+
+请在具备 Git 和 GitHub 访问权限的仓库根目录运行。默认情况下，mise 不会在已知的不同主版本间升级。使用 `--bump` 可包含此类更新。重复传入 `--package` 或 `--exclude-package` 并指定准确的操作名称，可缩小更新范围。`--age-exclude owner/repo` 可免除该仓库的冷却期。arbitre 以整天为单位接收发布时间限制，因此 mise 会向上取整。未通过验证的引用会使升级停止。预览在临时仓库中运行解析器，不会修改你的文件。
+
+::: warning
+jactionlint 已更名为 arbitre。如果只安装了 `jactionlint`，mise 仍会运行它并打印弃用警告。请运行 `mise use arbitre` 切换。
+:::
+
+### 升级其他生态系统的依赖 {#upgrade-another-ecosystem}
+
+项目可以注册自己的升级命令。对于依赖声明全部位于 `mix.exs` 的 Mix 项目，将以下内容添加到项目的 `mise.toml` 中，安装 Mix 后运行 `mise deps upgrade hex`。
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+run = "mix deps.update --all"
+```
+
+mise 会在包含所列文件副本的临时目录中，使用 mise 环境运行命令。请用相对于项目根目录的路径列出现有 UTF-8 文件，包括命令读取的所有配置。不接受符号链接。成功后只会复制回这些文件的更改。Shell 变量 `MISE_DEPS_ROOT` 指向实际项目目录，方便定位脚本。请使用可信代码，临时目录不会阻止命令访问其他文件或网络。
+
+升级与安装相互独立。在该项目根目录运行 `mise deps upgrade` 或 `mise upgrade --deps` 时会执行升级，PR 模式也一样，此模式要求已提交所有列出的文件。`--dry-run` 会打印命令。如果自定义的 `yarn`、`pnpm`、`bun` 或 `aube` 升级同时列出了 `package.json` 和检测到的锁文件，就会优先于自动 npm 升级执行。要显式选择内嵌的 aube，请使用 `mise deps upgrade npm`。其他提供程序的文件列表不能重叠。
+
+Shell 刷新无法选择软件包、提高个别版本要求或强制执行发布时间限制。mise 会在运行前拒绝这些选项。要跳过某项自定义升级，请使用项目或全局配置的 `[deps]` 下的 `disable` 列表。升级模板可以使用 `vars`、`env` 和 `get_env`。在发现阶段，mise 会从模板环境中过滤 GitHub 凭据并禁用 `exec()`，试运行时也一样。
+
+### 规划单项升级 {#plan-individual-upgrades}
+
+如果某个生态系统支持选择软件包或按发布日期筛选，请将 `run` 替换为两条命令。两者都在 mise 环境下运行，并通过标准输入接收 JSON 请求。每条命令都从所列文件的全新副本开始执行。本例中的两个脚本由项目提供。
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+plan = 'python3 "$MISE_DEPS_ROOT/scripts/hex.py" plan'
+apply = 'python3 "$MISE_DEPS_ROOT/scripts/hex.py" apply'
+```
+
+运行 `mise deps upgrade hex --bump --package ecto --dry-run --json` 可查看选中的更改。规划程序收到的请求类似如下。
+
+```json
+{
+  "version": 1,
+  "provider": "hex",
+  "files": ["mix.exs", "mix.lock"],
+  "bump": true,
+  "packages": ["ecto"],
+  "cutoff": null,
+  "changes": []
+}
+```
+
+除非 `bump` 为 true，否则规划程序应遵循当前版本要求。`packages` 列表为空表示选择所有包。将 JSON 数组打印到标准输出，将诊断信息发送到标准错误。每个文件与包的组合只能出现一次。当前版本和建议版本均使用字符串。
+
+```json
+[
+  {
+    "path": "mix.exs",
+    "name": "ecto",
+    "from": "~> 3.12",
+    "to": "~> 3.13",
+    "breaking": false,
+    "published_at": "2025-05-01T00:00:00Z"
+  }
+]
+```
+
+mise 按确切包名和包含边界的 `cutoff` 时间戳筛选。如果有截止时间，每项选中的建议都需要 `published_at` 时间戳。`breaking` 默认为 false。提供程序负责判断版本顺序和兼容性，也必须对它执行的所有传递依赖更新强制应用截止时间。
+
+未指定 `--dry-run` 时，mise 会将相同的请求发送给 `apply`，但 `changes` 中只包含选中的建议。请应用这些更改并刷新锁文件，失败时以非零状态退出。如果未选中任何项，mise 就会跳过 `apply`。在 `apply` 执行后，mise 会重新生成计划。如果规划程序对同一文件、包和当前版本再次提出更改，无论建议更新到什么版本，都表示 `apply` 没有完成该更改，更新将失败。因此请根据文件的实际状态生成计划。组合命令 `mise upgrade --deps` 会请求一次 `bump` 为 false 的刷新，PR 模式下也一样。
+
+### 通过插件共享提供程序 {#share-a-provider-as-a-plugin}
+
+已安装的 vfox 插件可以提供相同的两项操作。在项目中通过插件的本地名称进行配置。此示例假定你已安装名为 `mix-updates` 的插件，且它实现了两个钩子。
+
+```toml
+[deps.hex.upgrade]
+files = ["mix.exs", "mix.lock"]
+plugin = "mix-updates"
+```
+
+运行 `mise deps upgrade hex --dry-run --json` 查看建议，然后运行 `mise deps upgrade hex --package ecto` 应用其中一项。mise 不会仅仅因为升级配置提到了某个插件就安装它。
+
+插件会以 Lua 表的形式接收[相同的请求](#plan-individual-upgrades)。各钩子分别在独立进程中运行，使用全新的项目文件副本。请从 `hooks/deps_upgrade_plan.lua` 返回更改数组。空表表示没有需要升级的内容。
+
+```lua
+function PLUGIN:DepsUpgradePlan(ctx)
+    -- Project-specific code reads files and checks the package registry.
+    return require("mix").plan(ctx.files, ctx.bump, ctx.cutoff)
+end
+```
+
+在 `hooks/deps_upgrade_apply.lua` 中只写入选中的更改，解析锁文件并返回 `true`。要中止操作，请抛出错误或返回 `false, message`。此示例假定插件提供自己的 `mix` 模块。
+
+```lua
+function PLUGIN:DepsUpgradeApply(ctx)
+    return require("mix").apply(ctx.changes, ctx.cutoff)
+end
+```
 
 ## 全栈项目示例 {#example-full-stack-project}
 

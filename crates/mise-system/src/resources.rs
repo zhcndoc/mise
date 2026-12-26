@@ -11,18 +11,46 @@ pub use mise_bootstrap::{
     ResourcePlan, serialize_path,
 };
 
+/// Whether `skip = true` is why the plan has no resource `id`.
+fn is_skipped_resource(config: &Config, id: &ResourceId) -> Result<bool> {
+    let path = std::path::Path::new(&id.name);
+    Ok(match id.kind.as_str() {
+        "package" => super::is_skipped_package(config, &id.name),
+        "file" => super::managed_files::skipped_targets(config)?
+            .0
+            .contains(path),
+        "directory" => super::managed_files::skipped_targets(config)?
+            .1
+            .contains(path),
+        "service" | "user-service" => {
+            super::services_common::skipped_service_names(config).contains(&id.name)
+        }
+        "compose" => super::compose::is_skipped(config, &id.name),
+        _ => false,
+    })
+}
+
 /// Build the resource plan currently supported by the provisioning engine.
 /// Other bootstrap sections will move into this graph as resource adapters land.
 ///
 /// `include_firewall = false` leaves the firewall out of the graph entirely,
 /// so a run that skips it never inspects it (which needs elevation).
+/// `include_host = false` leaves out `[bootstrap.settings.host]`, which a run
+/// that skips settings never reads.
 pub async fn plan(
     config: &Config,
     secrets: &super::secrets::SecretValues,
     include_firewall: bool,
+    include_host: bool,
     principals: super::managed_files::PlannedPrincipals,
 ) -> Result<BootstrapPlan> {
     let mut plan = BootstrapPlan::default();
+    // `[bootstrap.settings.host]` runs first. A value mise cannot read or set plans as unknown.
+    if include_host {
+        for status in super::host_settings::status(&super::host_settings::from_config(config)?) {
+            plan.insert(status.plan())?;
+        }
+    }
     let accounts = super::accounts::prepare_requests_from_config(config)?;
     let group_states = accounts
         .groups
@@ -148,8 +176,12 @@ pub async fn plan(
         .iter()
         .map(|directory| (directory.path.clone(), directory.state))
         .collect::<std::collections::HashMap<_, _>>();
-    for directory in &directories {
-        let resource = directory.plan()?;
+    let (file_plans, directory_plans) = super::managed_files::plans(
+        &files,
+        &directories,
+        super::managed_files::ApplyBatches::PerPhase,
+    )?;
+    for (directory, resource) in directories.iter().zip(directory_plans) {
         plan.insert(resource)?;
         plan.add_account_dependencies(
             &ResourceId::new("directory", directory.path.to_string_lossy()),
@@ -178,8 +210,7 @@ pub async fn plan(
             *parent_state,
         )?;
     }
-    for file in files {
-        let resource = file.plan()?;
+    for (file, resource) in files.iter().zip(file_plans) {
         let id = resource.id.clone();
         plan.insert(resource)?;
         plan.add_account_dependencies(
@@ -289,6 +320,10 @@ pub async fn plan(
         }
         for dependency in request.explicit_dependencies() {
             if !plan.contains(dependency) {
+                // nothing is waited for on a resource that `skip = true` leaves out
+                if is_skipped_resource(config, dependency)? {
+                    continue;
+                }
                 bail!(
                     "bootstrap compose project '{}' depends on missing resource '{}'",
                     request.name,
@@ -692,7 +727,8 @@ fn package_resource_state(
                 },
             ),
             #[cfg(unix)]
-            PackageState::InstalledAutoUpdates { version } => (
+            PackageState::InstalledAutoUpdates { version }
+            | PackageState::OptionsMismatch { installed: version } => (
                 format!("installed ({version})"),
                 if supports_remove {
                     ResourceAction::Remove
@@ -725,6 +761,11 @@ fn package_resource_state(
             ResourceAction::Unknown,
         ),
         PackageState::VersionMismatch { installed } => (installed, ResourceAction::Update),
+        #[cfg(unix)]
+        PackageState::OptionsMismatch { installed } => (
+            format!("{installed} (built with other options)"),
+            ResourceAction::Update,
+        ),
         #[cfg(unix)]
         PackageState::Unavailable { reason } => {
             (format!("skipped ({reason})"), ResourceAction::Unknown)

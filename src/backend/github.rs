@@ -26,9 +26,11 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xx::regex;
+
+pub(crate) mod workflow;
 
 #[derive(Debug)]
 pub(crate) struct UnifiedGitBackend {
@@ -89,6 +91,8 @@ fn selection_cutoff(tv: &ToolVersion) -> Option<jiff::Timestamp> {
 struct AssetVerification {
     explicit_pattern: bool,
     additional_overlay: bool,
+    /// The lockfile already vouches for the download, and nothing requires provenance.
+    pinned: bool,
 }
 
 impl AssetVerification {
@@ -96,16 +100,28 @@ impl AssetVerification {
         Self {
             explicit_pattern,
             additional_overlay: false,
+            pinned: false,
         }
     }
 
     const ADDITIONAL: Self = Self {
         explicit_pattern: true,
         additional_overlay: true,
+        pinned: false,
     };
+
+    const fn with_pinned(self, pinned: bool) -> Self {
+        Self { pinned, ..self }
+    }
+
+    /// Whether an install fails when the attestations could not be looked up. For a pinned
+    /// download the lookup is an extra check, which must not keep it from installing offline.
+    fn lookup_failure_is_fatal(&self, expected: Option<&ProvenanceType>, setting: bool) -> bool {
+        expected.is_some() || (setting && !self.pinned)
+    }
 }
 
-const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-assets.toml";
+pub(crate) const ADDITIONAL_ASSETS_STATE_FILENAME: &str = ".mise-additional-assets.toml";
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct AdditionalAssetsInstallState {
@@ -210,6 +226,34 @@ impl<'a> GitBackendOptions<'a> {
 
     fn version_prefix(&self) -> Option<Cow<'a, str>> {
         self.plain_str("version_prefix")
+    }
+
+    /// The GitHub Actions workflow whose artifacts are installed instead of release assets.
+    fn workflow(&self) -> Option<Cow<'a, str>> {
+        self.plain_str("workflow")
+    }
+
+    /// Whether what is downloaded for `target` is a workflow artifact, which may have a zip
+    /// around it. A direct `url` is downloaded instead of one.
+    fn installs_workflow_artifact(&self, target: &PlatformTarget) -> bool {
+        self.workflow().is_some() && self.direct_url_for_target(target).is_none()
+    }
+
+    /// Whether `asset`, the main download or an additional one, is an artifact of the workflow.
+    fn is_workflow_artifact(&self, asset: &ReleaseAsset) -> bool {
+        self.workflow().is_some() && workflow::is_artifact_url(&asset.url)
+    }
+
+    /// How the main download is unpacked when it is a workflow artifact.
+    fn artifact_unwrap(&self) -> workflow::Unwrap {
+        let format = lookup_with_fallback(&self.raw().literal(), "format");
+        workflow::Unwrap {
+            // An unknown one is installed as the file it is, as for a release asset.
+            format: format.map(|format| {
+                file::ExtractionFormat::from_ext(&format).unwrap_or(file::ExtractionFormat::Raw)
+            }),
+            archives_only: false,
+        }
     }
 
     /// The release tags this tool lists. An invalid `version_regex` is an
@@ -440,6 +484,11 @@ impl<'a> GitBackendOptions<'a> {
         if let Some(value) = self.plain_str("version_regex") {
             result.insert("version_regex".to_string(), value.into_owned());
         }
+        for key in WORKFLOW_OPTIONS {
+            if let Some(value) = self.plain_str(key) {
+                result.insert(key.to_string(), value.into_owned());
+            }
+        }
         if let Some(value) = self.asset_pattern_for_target(target) {
             result.insert("asset_pattern".to_string(), value);
         }
@@ -494,6 +543,13 @@ fn locked_provenance_satisfies(
     required.is_none_or(|required| locked == Some(required))
 }
 
+/// Whether an entry `mise lock` wrote without provenance means that `asset` has none. The build of
+/// a workflow artifact can attest the file inside it, whose digest `mise lock` does not know
+/// without downloading it, so the install looks for that itself.
+fn lock_looks_for_provenance(opts: &GitBackendOptions<'_>, asset: &ReleaseAsset) -> bool {
+    !opts.is_workflow_artifact(asset)
+}
+
 /// Fail `mise lock` when verification settled on anything other than the
 /// required provenance (SLSA, or nothing at all).
 fn ensure_required_provenance(
@@ -533,6 +589,19 @@ async fn asset_download(
     let url = asset_download_url(asset).await;
     let headers = headers_for(&url)?;
     Ok((url, headers))
+}
+
+/// `err`, a failed download of `asset`, with the reason when only workflow artifacts have it.
+fn explain_download_error(
+    err: eyre::Report,
+    asset: &ReleaseAsset,
+    opts: &GitBackendOptions<'_>,
+) -> eyre::Report {
+    if workflow::is_artifact_url(&asset.url) {
+        workflow::explain_download_error(err, &asset.name, &opts.api_url())
+    } else {
+        err
+    }
 }
 
 /// Downloads a release's checksum files from where the install download would get
@@ -606,7 +675,7 @@ async fn release_file_url(
 /// `url_api` when a release file is downloaded from it alone: an API URL on a
 /// custom API (GitHub Enterprise, a self-hosted GitLab or Forgejo). The public
 /// forges serve the browser URL first (#14465).
-fn custom_api_download_url(url_api: &str) -> Option<&str> {
+pub(crate) fn custom_api_download_url(url_api: &str) -> Option<&str> {
     (!url_api.is_empty() && !is_public_forge_api_url(url_api)).then_some(url_api)
 }
 
@@ -857,7 +926,7 @@ async fn checksum_of_download(
     headers: &reqwest::header::HeaderMap,
     expected: Option<&str>,
 ) -> Result<String> {
-    let dir = tempfile::tempdir()?;
+    let dir = super::lock_scratch::download_dir()?;
     let path = dir.path().join("artifact");
     HTTP.download_file_with_headers(url, &path, headers, None)
         .await?;
@@ -904,8 +973,14 @@ impl ConfiguredLogins {
         } else {
             self.api.as_ref()
         };
+        // A workflow artifact has only an API URL.
+        let web = if workflow::is_artifact_url(url) && self.direct.is_none() {
+            self.api.as_ref()
+        } else {
+            self.direct.as_ref()
+        };
         (
-            with_configured_login(url, self.direct.as_ref()),
+            with_configured_login(url, web),
             with_configured_login(url_api, api),
         )
     }
@@ -934,7 +1009,11 @@ impl ConfiguredLogins {
     fn locked_additional(&self, url: &str, url_api: &str) -> ReleaseAsset {
         ReleaseAsset {
             name: get_filename_from_url(url),
-            url: url.to_string(),
+            url: if workflow::is_artifact_url(url) {
+                self.additional_api(url)
+            } else {
+                url.to_string()
+            },
             url_api: self.additional_api(url_api),
             digest: None,
             release_tag: None,
@@ -1013,6 +1092,32 @@ fn attestations_supported(api_url: &str) -> bool {
     api_url.trim_end_matches('/') == DEFAULT_GITHUB_API_BASE_URL
 }
 
+/// The files whose GitHub attestation vouches for the download at `path`: the download itself, and
+/// for a workflow artifact with a zip around it, the file inside, which is what a build attests.
+fn attested_files(
+    path: &Path,
+    opts: &GitBackendOptions<'_>,
+    asset: &ReleaseAsset,
+) -> Result<AttestedFiles> {
+    let mut files = vec![path.to_path_buf()];
+    let mut scratch = None;
+    if opts.is_workflow_artifact(asset) {
+        let dir = workflow::scratch_dir(path)?;
+        files.extend(workflow::file_inside(path, dir.path())?);
+        scratch = Some(dir);
+    }
+    Ok(AttestedFiles {
+        files,
+        _scratch: scratch,
+    })
+}
+
+struct AttestedFiles {
+    files: Vec<PathBuf>,
+    /// Holds the file taken out of a workflow artifact.
+    _scratch: Option<tempfile::TempDir>,
+}
+
 fn github_attestations_disabled_for_tool_error(tv: &ToolVersion) -> eyre::Report {
     eyre::eyre!(
         "Lockfile requires github-attestations provenance for {tv} but \
@@ -1029,36 +1134,13 @@ fn slsa_signer_missing_error(tv: &ToolVersion) -> eyre::Report {
     )
 }
 
-/// The name a GitLab release link is downloaded as, which decides how it is
-/// installed. A link's name is free text, such as `for Linux x86_64`, so when it
-/// does not say what kind of file the link is and the file name in its URL does,
-/// the URL's is used. Assets are still matched by the link's name.
-fn gitlab_download_name(link_name: &str, url: &str) -> String {
-    if names_file_type(link_name) {
-        return link_name.to_string();
-    }
-    let url_name = get_filename_from_url(url);
-    if names_file_type(&url_name) {
-        url_name
-    } else {
-        link_name.to_string()
-    }
-}
-
-/// Whether the extension of `name` is an archive, a compressed file, or an
-/// executable that needs its extension to run.
-fn names_file_type(name: &str) -> bool {
-    if file::ExtractionFormat::from_file_name(name) != file::ExtractionFormat::Raw {
-        return true;
-    }
-    Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["exe", "bat", "cmd", "ps1", "sh", "appimage"]
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        })
+/// The name a GitLab or Forgejo asset is downloaded as. `mise lock` names each
+/// locked artifact after the last part of its URL, and a locked install already
+/// does the same (`locked_primary`). Using that name on a first install too
+/// means the install, `mise lock` and a later locked install unpack the same
+/// files. Assets are still matched by the release's own name.
+fn forge_download_name(url: &str) -> String {
+    get_filename_from_url(url)
 }
 
 /// A tool that names its SLSA signer has asked for that check, so a release
@@ -1108,6 +1190,9 @@ fn is_slsa_format_issue(e: &crate::github::sigstore::AttestationError) -> bool {
         _ => false,
     }
 }
+
+/// The options that choose which workflow run is installed, for the github backend only.
+pub(crate) const WORKFLOW_OPTIONS: [&str; 3] = ["workflow", "branch", "artifact_version_regex"];
 
 /// Returns install-time-only option keys for GitHub/GitLab backend.
 pub(crate) fn install_time_option_keys() -> Vec<String> {
@@ -1339,9 +1424,15 @@ fn forgejo_release_has_assets(release: &forgejo::ForgejoRelease) -> bool {
 impl Backend for UnifiedGitBackend {
     /// A release from another host, such as GitHub Enterprise, is not the
     /// public repository of the same name, so it is not looked up.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let raw_opts = tv.request.options();
-        if self.options(&raw_opts).api_url() != self.default_api_url() {
+        let opts = self.options(&raw_opts);
+        // A workflow run's version is not a released one.
+        if opts.api_url() != self.default_api_url() || opts.workflow().is_some() {
             return vec![];
         }
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
@@ -1441,6 +1532,10 @@ impl Backend for UnifiedGitBackend {
         let repo = self.ba.tool_name();
         let raw_opts = self.ba.opts();
         let opts = self.options(&raw_opts);
+        // What releases publish says nothing about workflow artifacts.
+        if opts.workflow().is_some() {
+            return vec![];
+        }
         let api_url = opts.api_url();
 
         // Same `require_assets` this backend's own listing asks for, so the two
@@ -1507,7 +1602,14 @@ impl Backend for UnifiedGitBackend {
     }
 
     fn remote_version_listing_tool_option_keys(&self) -> &'static [&'static str] {
-        &["api_url", "version_prefix", "version_regex"]
+        &[
+            "api_url",
+            "version_prefix",
+            "version_regex",
+            "workflow",
+            "branch",
+            "artifact_version_regex",
+        ]
     }
 
     /// The registry baseline is read straight off the registry entry, not
@@ -1552,7 +1654,9 @@ impl Backend for UnifiedGitBackend {
         let web_url_base = self.web_url_base(&api_url, &repo);
 
         // Get releases with full metadata from GitHub, GitLab, or Forgejo
-        let raw_versions: Vec<VersionInfo> = if self.is_gitlab() {
+        let raw_versions: Vec<VersionInfo> = if let Some(source) = self.workflow_source(&opts)? {
+            source.list_versions().await?
+        } else if self.is_gitlab() {
             gitlab::list_releases_from_url(api_url.as_str(), &repo)
                 .await?
                 .into_iter()
@@ -1640,6 +1744,11 @@ impl Backend for UnifiedGitBackend {
         let api_url = opts.api_url();
         let tags = opts.tag_filter()?;
 
+        // A workflow's runs have no shortcut: the newest one listed is the latest.
+        if opts.workflow().is_some() {
+            return Ok(None);
+        }
+
         // When `prerelease = true`, skip the `/releases/latest` shortcut
         // (which returns whichever release the repo owner marked as "Latest",
         // defaulting to the newest non-prerelease). Returning `None` lets the
@@ -1721,6 +1830,9 @@ impl Backend for UnifiedGitBackend {
         let repo = self.repo();
         let raw_opts = config.get_tool_opts_with_overrides(&self.ba).await?;
         let opts = self.options(&raw_opts);
+        if opts.workflow().is_some() {
+            return Ok(None);
+        }
         let api_url = opts.api_url();
         let version_prefix = opts.version_prefix();
         let tags = opts.tag_filter()?;
@@ -1790,6 +1902,7 @@ impl Backend for UnifiedGitBackend {
         }
         // A locked URL below skips asset selection, where an invalid `libc` would fail.
         opts.libc()?;
+        self.workflow_source(&opts)?;
 
         // Check if URL already exists in lockfile platforms first
         let platform_key = self.get_platform_key();
@@ -1887,10 +2000,10 @@ impl Backend for UnifiedGitBackend {
         _config: &Arc<Config>,
         tv: &ToolVersion,
     ) -> Result<Vec<std::path::PathBuf>> {
-        let raw_opts = tv.request.options();
-        let opts = self.options(&raw_opts);
         let mise_bins_dir = tv.install_path().join(MISE_BINS_DIR);
-        if opts.filter_bins().is_some() || mise_bins_dir.is_dir() {
+        // An install made before `filter_bins` was set has no `.mise-bins`; it keeps its
+        // normal bin paths until it is reinstalled, rather than losing the tool from PATH.
+        if mise_bins_dir.is_dir() {
             return Ok(vec![tv.runtime_path().join(MISE_BINS_DIR)]);
         }
 
@@ -1899,6 +2012,70 @@ impl Backend for UnifiedGitBackend {
             .into_iter()
             .map(|path| runtime_path_for_install_path(tv, path))
             .collect())
+    }
+
+    /// GitHub, GitLab and Forgejo: an install names each download after the
+    /// last part of the URL mise.lock records, so `mise lock` can name it the
+    /// same and unpack it the same.
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    fn unpack_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let Some((main, additional)) = artifacts.split_first() else {
+            bail!("mise.lock records no artifact");
+        };
+        let raw_opts = tv.request.options();
+        let opts = self.options(&raw_opts);
+        let mut tv = tv.clone();
+        tv.install_path = Some(dest.to_path_buf());
+        // The steps `download_and_install` and
+        // `download_verify_and_install_additional_asset` take after their
+        // downloads, in the same order.
+        crate::backend::static_helpers::for_target(target, || {
+            self.install_primary_artifact(&tv, main, &opts, target, None)?;
+            if let Some(bins) = opts.filter_bins() {
+                self.create_symlink_bin_dir(&tv, bins)?;
+            }
+            for artifact in additional {
+                self.install_additional_artifact(dest, artifact, &opts, None)?;
+                if let Some(bins) = opts.filter_bins() {
+                    self.create_symlink_bin_dir(&tv, bins)?;
+                }
+            }
+            eyre::Ok(())
+        })
+    }
+
+    fn artifact_formats(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+    ) -> Vec<file::ExtractionFormat> {
+        let raw_opts = tv.request.options();
+        let opts = self.options(&raw_opts);
+        let opts = opts.raw().literal();
+        crate::backend::static_helpers::for_target(target, || {
+            artifacts
+                .iter()
+                .enumerate()
+                .map(|(index, path)| match index {
+                    // The main artifact, as `install_artifact` reads it.
+                    0 => crate::backend::static_helpers::artifact_format(&opts, path),
+                    // As `install_additional_archive` reads them.
+                    _ => file::ExtractionFormat::from_file_name(
+                        &path.file_name().unwrap_or_default().to_string_lossy(),
+                    ),
+                })
+                .collect()
+        })
     }
 
     fn resolve_lockfile_options(
@@ -1912,6 +2089,7 @@ impl Backend for UnifiedGitBackend {
         // otherwise still match, and the install would reuse its URL.
         opts.libc()?;
         opts.attestations_since()?;
+        self.workflow_source(&opts)?;
         Ok(opts.lockfile_options(target))
     }
 
@@ -2115,11 +2293,17 @@ impl UnifiedGitBackend {
     /// private repository's API asset endpoint needs that token.
     fn lock_download(&self, locked: &ReleaseAsset, api_url: &str) -> Result<LockDownload> {
         let (download_url, download_url_api) = lock_download_urls(locked);
-        let headers = if locked.url_api.is_empty() {
+        // A workflow artifact is downloaded from an API URL alone.
+        let url_api = if workflow::is_artifact_url(&locked.url) {
+            &locked.url
+        } else {
+            &locked.url_api
+        };
+        let headers = if url_api.is_empty() {
             None
         } else {
             Some(crate::lockfile::DownloadHeaders::Client(
-                self.forge_headers(&locked.url_api, api_url)?,
+                self.forge_headers(url_api, api_url)?,
             ))
         };
         Ok((download_url, download_url_api, headers))
@@ -2344,10 +2528,15 @@ impl UnifiedGitBackend {
         let version = &tv.version;
 
         let signer_pinned = settings.slsa && settings.github.slsa && opts.slsa_signer().is_some();
-        let release = match self
-            .release_for_asset(&api_url, &repo, version, opts, asset)
-            .await
-        {
+        let release = if opts.is_workflow_artifact(asset) {
+            // A workflow artifact is in no release, but can have attestations.
+            Ok(None)
+        } else {
+            self.release_for_asset(&api_url, &repo, version, opts, asset)
+                .await
+                .map(Some)
+        };
+        let release = match release {
             Ok(release) => release,
             // A tool that names its SLSA signer keeps that requirement when the
             // release can't be looked up (a direct `url` skips the lookup during
@@ -2411,7 +2600,7 @@ impl UnifiedGitBackend {
         // Check for SLSA provenance from release assets using the same platform-aware
         // picker as install-time verification. This ensures we only record SLSA provenance
         // when a matching provenance file exists for the target platform.
-        if signer_pinned {
+        if signer_pinned && let Some(release) = release {
             let asset_names: Vec<String> = release.assets.iter().map(|a| a.name.clone()).collect();
             // Narrow provenance the same way the binary is narrowed, so a
             // multi-binary release's per-binary provenance files don't
@@ -2463,7 +2652,7 @@ impl UnifiedGitBackend {
     ) -> Result<Option<ProvenanceType>> {
         let repo = self.repo();
         let api_url = opts.api_url();
-        let tmp_dir = tempfile::tempdir()?;
+        let tmp_dir = super::lock_scratch::download_dir()?;
         let filename = get_filename_from_url(&asset.url);
         let artifact_path = tmp_dir.path().join(&filename);
 
@@ -2475,7 +2664,8 @@ impl UnifiedGitBackend {
         let (download_url, headers) =
             asset_download(asset, |url| self.forge_headers(url, &api_url)).await?;
         HTTP.download_file_with_headers(&download_url, &artifact_path, &headers, None)
-            .await?;
+            .await
+            .map_err(|err| explain_download_error(err, asset, opts))?;
 
         if let Some((algorithm, expected)) = asset
             .digest
@@ -2500,17 +2690,27 @@ impl UnifiedGitBackend {
             let parts: Vec<&str> = repo.split('/').collect();
             if parts.len() == 2 {
                 let (owner, repo_name) = (parts[0], parts[1]);
-                match crate::github::sigstore::verify_attestation(
-                    &artifact_path,
-                    owner,
-                    repo_name,
-                    &self.attestation_tags(tv, opts, &api_url, asset, target),
-                    None,
-                    Some(&api_url),
-                    true,
-                )
-                .await
-                {
+                let tags = self.attestation_tags(tv, opts, &api_url, asset, target);
+                let mut verified = Err(crate::github::sigstore::AttestationError::NoAttestations);
+                for file in &attested_files(&artifact_path, opts, asset)?.files {
+                    verified = crate::github::sigstore::verify_attestation(
+                        file,
+                        owner,
+                        repo_name,
+                        &tags,
+                        None,
+                        Some(&api_url),
+                        true,
+                    )
+                    .await;
+                    if !matches!(
+                        verified,
+                        Err(crate::github::sigstore::AttestationError::NoAttestations)
+                    ) {
+                        break;
+                    }
+                }
+                match verified {
                     Ok(true) => {
                         debug!("lock-time GitHub attestations verified for {}", repo);
                         return Ok(Some(ProvenanceType::GithubAttestations));
@@ -2788,7 +2988,8 @@ impl UnifiedGitBackend {
             pinned.as_deref(),
             Some(ctx.pr.as_ref()),
         )
-        .await?;
+        .await
+        .map_err(|err| explain_download_error(err, asset, opts))?;
 
         // Verify and install
         ctx.pr.next_operation();
@@ -2844,11 +3045,13 @@ impl UnifiedGitBackend {
         // `has_lockfile_integrity` also counts a checksum taken from the release API above;
         // only a checksum the lockfile already had, and vouches for, may stand in for
         // verification.
+        let pinned_without_provenance =
+            lockfile_vouches && locked_provenance.is_none() && !force_verify;
         if lockfile_vouches && has_lockfile_integrity && !force_verify {
             // Still check that the recorded provenance type's setting is enabled —
             // disabling a verification setting with a provenance-bearing lockfile is a downgrade.
             self.ensure_provenance_setting_enabled(tv, &platform_key)?;
-        } else if !force_verify && locked_provenance.is_none() && lockfile_vouches {
+        } else if pinned_without_provenance && lock_looks_for_provenance(opts, asset) {
             debug!(
                 "skipping provenance detection for {} \
                  (lockfile has checksum but no provenance)",
@@ -2865,7 +3068,8 @@ impl UnifiedGitBackend {
                     AssetVerification::primary(
                         opts.asset_pattern_for_target(&PlatformTarget::from_current())
                             .is_some(),
-                    ),
+                    )
+                    .with_pinned(pinned_without_provenance),
                 )
                 .await?;
 
@@ -2878,11 +3082,11 @@ impl UnifiedGitBackend {
         }
 
         ctx.pr.next_operation();
-        install_artifact(
+        self.install_primary_artifact(
             tv,
             &file_path,
-            opts.raw(),
-            ArchiveLayout::Guessed,
+            opts,
+            &PlatformTarget::from_current(),
             Some(ctx.pr.as_ref()),
         )?;
 
@@ -2932,7 +3136,8 @@ impl UnifiedGitBackend {
 
         ctx.pr.set_message(format!("download {filename}"));
         HTTP.download_file_with_headers(&url, &file_path, &headers, Some(ctx.pr.as_ref()))
-            .await?;
+            .await
+            .map_err(|err| explain_download_error(err, asset, opts))?;
         ctx.pr.next_operation();
 
         if let Err(err) =
@@ -2963,14 +3168,14 @@ impl UnifiedGitBackend {
         );
         let expected_provenance =
             expected_install_provenance(artifact_info.provenance.clone(), required);
-        if has_lockfile_integrity && !Settings::get().force_provenance_verify() {
+        let force_verify = Settings::get().force_provenance_verify();
+        let pinned_without_provenance =
+            lockfile_vouches && expected_provenance.is_none() && !force_verify;
+        if has_lockfile_integrity && !force_verify {
             if let Some(provenance) = expected_provenance.as_ref() {
                 self.ensure_provenance_type_setting_enabled(tv, opts, provenance)?;
             }
-        } else if !Settings::get().force_provenance_verify()
-            && expected_provenance.is_none()
-            && lockfile_vouches
-        {
+        } else if pinned_without_provenance && lock_looks_for_provenance(opts, asset) {
             debug!(
                 "skipping provenance detection for additional asset {} \
                  (lockfile has checksum but no provenance)",
@@ -2984,7 +3189,7 @@ impl UnifiedGitBackend {
                     &file_path,
                     asset,
                     expected_provenance.as_ref(),
-                    AssetVerification::ADDITIONAL,
+                    AssetVerification::ADDITIONAL.with_pinned(pinned_without_provenance),
                 )
                 .await?;
             if provenance.is_some() {
@@ -3001,7 +3206,12 @@ impl UnifiedGitBackend {
         platform.additional_artifacts[index] = artifact_info;
 
         ctx.pr.next_operation();
-        self.install_additional_archive(&tv.install_path(), &file_path, Some(ctx.pr.as_ref()))?;
+        self.install_additional_artifact(
+            &tv.install_path(),
+            &file_path,
+            opts,
+            Some(ctx.pr.as_ref()),
+        )?;
 
         if let Some(bins) = opts.filter_bins() {
             self.create_symlink_bin_dir(tv, bins)?;
@@ -3044,6 +3254,44 @@ impl UnifiedGitBackend {
         Ok(())
     }
 
+    /// Unpacks the main download into the install directory.
+    fn install_primary_artifact(
+        &self,
+        tv: &ToolVersion,
+        file_path: &Path,
+        opts: &GitBackendOptions<'_>,
+        target: &PlatformTarget,
+        pr: Option<&dyn crate::ui::progress_report::SingleReport>,
+    ) -> Result<()> {
+        if !opts.installs_workflow_artifact(target) {
+            return install_artifact(tv, file_path, opts.raw(), ArchiveLayout::Guessed, pr);
+        }
+        let scratch = workflow::scratch_dir(file_path)?;
+        let content = opts.artifact_unwrap().artifact(file_path, scratch.path())?;
+        install_artifact(tv, &content, opts.raw(), ArchiveLayout::Guessed, pr)
+    }
+
+    /// Unpacks an additional download over what is installed.
+    fn install_additional_artifact(
+        &self,
+        install_path: &Path,
+        file_path: &Path,
+        opts: &GitBackendOptions<'_>,
+        pr: Option<&dyn crate::ui::progress_report::SingleReport>,
+    ) -> Result<()> {
+        if opts.workflow().is_none() {
+            return self.install_additional_archive(install_path, file_path, pr);
+        }
+        // The `format` option is about the main download.
+        let unwrap = workflow::Unwrap {
+            archives_only: true,
+            ..Default::default()
+        };
+        let scratch = workflow::scratch_dir(file_path)?;
+        let content = unwrap.artifact(file_path, scratch.path())?;
+        self.install_additional_archive(install_path, &content, pr)
+    }
+
     fn install_additional_archive(
         &self,
         install_path: &Path,
@@ -3076,15 +3324,16 @@ impl UnifiedGitBackend {
             return Ok(vec![tv.install_path().join(&bin_path)]);
         }
 
+        let exists = crate::backend::static_helpers::exists;
         let bin_path = tv.install_path().join("bin");
-        if bin_path.exists() {
+        if exists(&bin_path) {
             return Ok(vec![bin_path]);
         }
 
         // Check for macOS .app bundle structure at root (happens when auto-strip removed .app wrapper)
         // Look for Contents/MacOS/ which indicates a stripped .app bundle
         let contents_macos = tv.install_path().join("Contents").join("MacOS");
-        if contents_macos.is_dir() {
+        if exists(&contents_macos) && contents_macos.is_dir() {
             return Ok(vec![contents_macos]);
         }
 
@@ -3093,7 +3342,7 @@ impl UnifiedGitBackend {
         if let Ok(entries) = std::fs::read_dir(tv.install_path()) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() && file::is_executable(&path) {
+                if path.is_file() && crate::backend::static_helpers::is_executable(&path) {
                     return Ok(vec![tv.install_path()]);
                 }
             }
@@ -3109,21 +3358,23 @@ impl UnifiedGitBackend {
                     let path_str = path.file_name().unwrap_or_default().to_string_lossy();
                     if path_str.ends_with(".app") {
                         let macos_dir = path.join("Contents").join("MacOS");
-                        if macos_dir.is_dir() {
+                        if exists(&macos_dir) && macos_dir.is_dir() {
                             paths.push(macos_dir);
                             continue;
                         }
                     }
                     // Check for {subdir}/bin
                     let sub_bin_path = path.join("bin");
-                    if sub_bin_path.exists() {
+                    if exists(&sub_bin_path) {
                         paths.push(sub_bin_path);
                     } else {
                         // Check for executables directly in subdir (e.g., tusd_darwin_arm64/tusd)
                         if let Ok(sub_entries) = std::fs::read_dir(&path) {
                             for sub_entry in sub_entries.flatten() {
                                 let sub_path = sub_entry.path();
-                                if sub_path.is_file() && file::is_executable(&sub_path) {
+                                if sub_path.is_file()
+                                    && crate::backend::static_helpers::is_executable(&sub_path)
+                                {
                                     paths.push(path.clone());
                                     break;
                                 }
@@ -3186,6 +3437,12 @@ impl UnifiedGitBackend {
                 digest: None, // Direct URLs don't have API digest
                 release_tag: None,
             });
+        }
+
+        if let Some(source) = self.workflow_source(opts)? {
+            return self
+                .resolve_workflow_artifact(&source, tv, opts, target, asset_pattern)
+                .await;
         }
 
         let version = &tv.version;
@@ -3528,7 +3785,7 @@ impl UnifiedGitBackend {
                 .await?;
 
             return Ok(ReleaseAsset {
-                name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
+                name: forge_download_name(&asset.direct_asset_url),
                 url: asset.direct_asset_url.clone(),
                 url_api: asset.url,
                 digest,
@@ -3566,7 +3823,7 @@ impl UnifiedGitBackend {
             .await?;
 
         Ok(ReleaseAsset {
-            name: gitlab_download_name(&asset.name, &asset.direct_asset_url),
+            name: forge_download_name(&asset.direct_asset_url),
             url: asset.direct_asset_url.clone(),
             url_api: asset.url.clone(),
             digest,
@@ -3645,7 +3902,7 @@ impl UnifiedGitBackend {
                 .await?;
 
             return Ok(ReleaseAsset {
-                name: asset.name,
+                name: forge_download_name(&asset.browser_download_url),
                 url: asset.browser_download_url,
                 url_api: asset_url_api(&asset.uuid),
                 digest,
@@ -3683,7 +3940,7 @@ impl UnifiedGitBackend {
             .await?;
 
         Ok(ReleaseAsset {
-            name: asset.name.clone(),
+            name: forge_download_name(&asset.browser_download_url),
             url: asset.browser_download_url.clone(),
             url_api: asset_url_api(&asset.uuid),
             digest,
@@ -3788,7 +4045,8 @@ impl UnifiedGitBackend {
         asset: &ReleaseAsset,
         target: &PlatformTarget,
     ) -> Vec<String> {
-        if tv.version == "latest" {
+        // A workflow artifact is built from a branch, not a tag.
+        if tv.version == "latest" || opts.is_workflow_artifact(asset) {
             return vec![];
         }
         let repo = self.repo();
@@ -4016,7 +4274,7 @@ impl UnifiedGitBackend {
             let mut found = false;
             for dir in &src_dirs {
                 let src = dir.join(&bin_name);
-                if src.exists() {
+                if crate::backend::static_helpers::exists(&src) {
                     let dst = symlink_dir.join(&bin_name);
                     if !dst.exists() {
                         super::mise_bins::link(&src, &dst)?;
@@ -4173,10 +4431,16 @@ impl UnifiedGitBackend {
         {
             let tags =
                 self.attestation_tags(tv, &opts, &api_url, asset, &PlatformTarget::from_current());
-            match self
-                .try_verify_github_attestations(ctx, tv, file_path, &api_url, &tags)
-                .await
-            {
+            let mut verified = Err(VerificationStatus::NoAttestations);
+            for file in &attested_files(file_path, &opts, asset)?.files {
+                verified = self
+                    .try_verify_github_attestations(ctx, tv, file, &api_url, &tags)
+                    .await;
+                if !matches!(verified, Err(VerificationStatus::NoAttestations)) {
+                    break;
+                }
+            }
+            match verified {
                 Ok(true) => {
                     // Defense-in-depth: verify the result matches the lockfile expectation
                     if let Some(expected) = expected_provenance
@@ -4200,7 +4464,10 @@ impl UnifiedGitBackend {
                     debug!("No GitHub artifact attestations found for {tv}, trying SLSA");
                 }
                 Err(VerificationStatus::ApiError(e)) => {
-                    if expected_provenance.is_some() || settings.provenance_api_failures_fatal {
+                    if verification.lookup_failure_is_fatal(
+                        expected_provenance,
+                        settings.provenance_api_failures_fatal,
+                    ) {
                         return Err(eyre::eyre!(
                             "GitHub artifact attestations verification error for {tv}: {e}"
                         ));
@@ -4481,7 +4748,7 @@ impl UnifiedGitBackend {
         let provenance_path = provenance_dir.path().join("provenance");
 
         ctx.pr
-            .set_message(format!("download {}", provenance_asset.name));
+            .set_message(format!("fetch {}", provenance_asset.name));
         if let Err(e) = HTTP
             .download_file(
                 &provenance_asset.browser_download_url,
@@ -5498,6 +5765,73 @@ mod tests {
         format!("/files/{}-{nanos}-{n}/{file}", std::process::id())
     }
 
+    /// A public github.com release asset is downloaded with the forge
+    /// headers for its API URL, as every install sends them. Those do not keep
+    /// `mise lock` from asking mise-versions for its list; a login or headers
+    /// of an artifact's own do.
+    #[test]
+    fn test_a_public_release_asset_may_be_listed() {
+        use crate::lockfile::generate::may_ask_for_lists;
+        use crate::lockfile::{ArtifactInfo, DownloadHeaders, LoginUrl};
+
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:o/r"));
+        let asset = ReleaseAsset {
+            name: "t.tar.gz".to_string(),
+            url: "https://github.com/o/r/releases/download/v1/t.tar.gz".to_string(),
+            url_api: "https://api.github.com/repos/o/r/releases/assets/1".to_string(),
+            digest: None,
+            release_tag: None,
+        };
+        let (download_url, download_url_api, download_headers) = backend
+            .lock_download(&asset, DEFAULT_GITHUB_API_BASE_URL)
+            .unwrap();
+        assert!(download_headers.is_some());
+        let info = PlatformInfo {
+            url: Some(asset.url.clone()),
+            url_api: Some(asset.url_api.clone()),
+            checksum: Some(format!("sha256:{}", "0".repeat(64))),
+            download_url,
+            download_url_api,
+            download_headers: download_headers.clone(),
+            ..Default::default()
+        };
+        assert!(may_ask_for_lists(&info));
+
+        // An http backend's `headers` option: the artifact may need them.
+        let own_headers = PlatformInfo {
+            url_api: None,
+            ..info.clone()
+        };
+        assert!(!may_ask_for_lists(&own_headers));
+        let plugin = PlatformInfo {
+            download_headers: Some(DownloadHeaders::Plugin(Default::default())),
+            ..info.clone()
+        };
+        assert!(!may_ask_for_lists(&plugin));
+        let login = PlatformInfo {
+            download_url: Some(LoginUrl::new(
+                "https://ci:token@github.com/o/r/releases/download/v1/t.tar.gz",
+            )),
+            ..info.clone()
+        };
+        assert!(!may_ask_for_lists(&login));
+
+        // Additional artifacts follow the same rule.
+        let additional = |url_api: Option<&str>| PlatformInfo {
+            additional_artifacts: vec![ArtifactInfo {
+                url: "https://github.com/o/r/releases/download/v1/extra.tar.gz".to_string(),
+                url_api: url_api.map(str::to_string),
+                download_headers: download_headers.clone(),
+                ..Default::default()
+            }],
+            ..info.clone()
+        };
+        assert!(may_ask_for_lists(&additional(Some(
+            "https://api.github.com/repos/o/r/releases/assets/2"
+        ))));
+        assert!(!may_ask_for_lists(&additional(None)));
+    }
+
     /// `mise lock` checks a replaced weak pin, or completes a checksum, by
     /// downloading the file the install downloads: on a custom API the API
     /// URL, even with no login to add; on github.com the browser URL first.
@@ -5611,6 +5945,67 @@ mod tests {
             required.as_ref()
         ));
         assert!(!locked_provenance_satisfies(None, required.as_ref()));
+    }
+
+    #[test]
+    fn test_attested_files_of_a_workflow_artifact() {
+        use std::io::Write;
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:example/unlisted"));
+        let api = "https://api.github.com/repos/o/r/actions/artifacts/1/zip#extras";
+        let names = |workflow: bool, url: &str, download: &str, inner: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(download);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            zip.start_file(inner, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"x").unwrap();
+            zip.finish().unwrap();
+            let mut raw = ToolVersionOptions::default();
+            if workflow {
+                let file = toml::Value::String("build.yml".into());
+                raw.opts.insert("workflow".into(), file);
+            }
+            // The main download of the tool does not decide about its other ones.
+            let direct = toml::Value::String("https://example.com/tool.tar.gz".into());
+            raw.opts.insert("url".into(), direct);
+            let asset = ReleaseAsset {
+                name: download.into(),
+                url: url.into(),
+                url_api: String::new(),
+                digest: None,
+                release_tag: None,
+            };
+            let files = attested_files(&path, &backend.options(&raw), &asset).unwrap();
+            files
+                .files
+                .iter()
+                .map(|f| f.file_name().unwrap().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(true, api, "extras", "extras.tar.gz"),
+            ["extras", "extras.tar.gz"]
+        );
+        // This zip is what gets unpacked, but the program in it can be what is attested.
+        assert_eq!(names(true, api, "tool.zip", "tool"), ["tool.zip", "tool"]);
+        assert_eq!(names(false, api, "tool.zip", "tool"), ["tool.zip"]);
+        let release = "https://example.com/tool.zip";
+        assert_eq!(names(true, release, "tool.zip", "tool"), ["tool.zip"]);
+    }
+
+    #[test]
+    fn test_attestation_lookup_failure_does_not_block_a_pinned_download() {
+        let required = Some(crate::lockfile::ProvenanceType::GithubAttestations);
+        for verification in [
+            AssetVerification::primary(false),
+            AssetVerification::ADDITIONAL,
+        ] {
+            assert!(verification.lookup_failure_is_fatal(None, true));
+            assert!(!verification.lookup_failure_is_fatal(None, false));
+            let pinned = verification.with_pinned(true);
+            assert!(!pinned.lookup_failure_is_fatal(None, true));
+            assert!(pinned.lookup_failure_is_fatal(required.as_ref(), false));
+        }
     }
 
     #[test]
@@ -7287,32 +7682,34 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
     }
 
     #[test]
-    fn test_gitlab_download_name_follows_url_when_link_name_has_no_file_type() {
-        let base = "https://gitlab.com/o/r/-/releases/1.0/downloads";
-        for (link_name, file, expected) in [
-            ("for Linux x86_64", "tool-linux.tar.gz", "tool-linux.tar.gz"),
-            (
-                "for MacOS x86_64 (tar.gz)",
-                "tool-macos.tar.gz",
-                "tool-macos.tar.gz",
+    fn test_forge_download_name_is_the_url_filename() {
+        let gitlab = "https://gitlab.com/o/r/-/releases/1.0/downloads";
+        assert_eq!(
+            forge_download_name(&format!("{gitlab}/tool-linux.tar.gz")),
+            "tool-linux.tar.gz"
+        );
+        assert_eq!(
+            forge_download_name(&format!("{gitlab}/download.tar.gz")),
+            "download.tar.gz"
+        );
+        assert_eq!(
+            forge_download_name(&format!("{gitlab}/tool-linux-amd64")),
+            "tool-linux-amd64"
+        );
+        assert_eq!(
+            forge_download_name(
+                "https://codeberg.org/o/r/releases/download/v1.0.0/hello-world-1.0.0.tar.gz"
             ),
-            ("for Windows x86_64", "tool.EXE", "tool.EXE"),
-            ("tool 1.2", "tool-1.2.zip", "tool-1.2.zip"),
-            // the link name already says what the file is
-            ("tool.zip", "download.tar.gz", "tool.zip"),
-            // neither does: the link name stays
-            (
-                "binary: Linux amd64",
-                "tool-linux-amd64",
-                "binary: Linux amd64",
-            ),
-            ("for MacOS x86_64", "tool.dmg", "for MacOS x86_64"),
-        ] {
-            assert_eq!(
-                gitlab_download_name(link_name, &format!("{base}/{file}")),
-                expected,
-                "{link_name}"
-            );
+            "hello-world-1.0.0.tar.gz"
+        );
+    }
+
+    #[test]
+    fn gitlab_and_forgejo_record_install_trees() {
+        for full in ["github:o/r", "gitlab:o/r", "forgejo:o/r"] {
+            let backend = UnifiedGitBackend::from_arg(BackendArg::from(full));
+            let tv = crate::backend::static_helpers::test_tool_version(&backend, "1.0.0", &[]);
+            assert!(backend.records_install_tree(&tv), "{full}");
         }
     }
 
@@ -7958,7 +8355,7 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             // Cache-keying: a stale cached filter must never silently override
             // mise.toml, so both keys must be install-time keys for every type
             // (gitlab/forgejo inherit github's list via the routing in mod.rs).
-            let itk = crate::backend::install_time_option_keys_for_type(&backend_type);
+            let itk = crate::backend::option_spec::install_time_option_keys_for_type(&backend_type);
             assert!(
                 itk.contains(&"matching".to_string())
                     && itk.contains(&"matching_regex".to_string()),
@@ -8283,5 +8680,460 @@ platforms.macos-arm64.url = 'https://example.com/{{ version }}/tool-darwin-arm64
             format!("sha256:{}", "b".repeat(64))
         );
         browser.assert_async().await;
+    }
+}
+
+/// `mise lock` takes a tree digest from mise-versions' lists of an artifact's
+/// entries by installing stand-ins with placeholder contents
+/// (`listed_install_tree` in `src/lockfile/generate.rs`). Each case installs a
+/// real artifact and its stand-in with the same code, and the two digests must
+/// agree. For a Windows target, both must also agree with the digest of the
+/// files an install on Windows leaves, which copies what is linked here.
+#[cfg(all(test, unix))]
+mod listed_tree_tests {
+    use super::*;
+    use crate::backend::static_helpers::test_tool_version;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    enum Item<'a> {
+        File(&'a str, &'a [u8], u32),
+        Dir(&'a str),
+        Link(&'a str, &'a str),
+    }
+    use Item::{Dir, File, Link};
+
+    const APPLEDOUBLE: &[u8] = b"\x00\x05\x16\x07appledouble";
+
+    fn tar(items: &[Item]) -> Vec<u8> {
+        let mut builder = jdx_tar::Builder::new(Vec::new());
+        for item in items {
+            match item {
+                File(path, data, mode) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::File);
+                    header.set_mode(*mode);
+                    header.set_size(data.len() as u64);
+                    builder.append_data(&mut header, path, *data).unwrap();
+                }
+                Dir(path) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Directory);
+                    header.set_mode(0o755);
+                    header.set_size(0);
+                    builder
+                        .append_data(&mut header, format!("{path}/"), std::io::empty())
+                        .unwrap();
+                }
+                Link(path, target) => {
+                    let mut header = jdx_tar::Header::new_gnu(jdx_tar::EntryType::Symlink);
+                    header.set_mode(0o777);
+                    header.set_size(0);
+                    builder.append_link(&mut header, path, target).unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn zip(items: &[Item]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for item in items {
+            match item {
+                File(path, data, mode) => {
+                    let options = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .unix_permissions(*mode);
+                    writer.start_file(*path, options).unwrap();
+                    writer.write_all(data).unwrap();
+                }
+                Dir(path) => writer
+                    .add_directory(*path, zip::write::SimpleFileOptions::default())
+                    .unwrap(),
+                Link(path, target) => writer
+                    .add_symlink(*path, *target, zip::write::SimpleFileOptions::default())
+                    .unwrap(),
+            }
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// The digest of `artifacts` (file name, bytes) installed for `target`
+    /// with `options`, from the files and from their stand-ins.
+    fn digests(
+        target: &str,
+        options: &[(&str, &str)],
+        artifacts: &[(&str, Vec<u8>)],
+    ) -> (String, String) {
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        let tv = test_tool_version(&backend, "1.0.0", options);
+        let target = PlatformTarget::new(crate::platform::Platform::parse(target).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let write = |root: &str, index: usize, name: &str, bytes: &[u8]| -> PathBuf {
+            let path = dir.path().join(root).join(index.to_string()).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let real: Vec<PathBuf> = artifacts
+            .iter()
+            .enumerate()
+            .map(|(index, (name, bytes))| write("real", index, name, bytes))
+            .collect();
+        let formats = backend.artifact_formats(&tv, &target, &real);
+        let mut lists = vec![];
+        let mut stand_ins = vec![];
+        for (index, ((name, bytes), format)) in artifacts.iter().zip(formats).enumerate() {
+            let format = mise_archive_list::Format::from_name(&format.to_string()).unwrap();
+            let list = mise_archive_list::list(format, bytes).unwrap();
+            let stand_in = mise_archive_list::stand_in(index, &list).unwrap();
+            stand_ins.push(write("stand-in", index, name, &stand_in));
+            lists.push(list);
+        }
+        let real_dest = dir.path().join("real-install");
+        backend
+            .unpack_artifacts(&tv, &target, &real, &real_dest)
+            .unwrap();
+        let listed_dest = dir.path().join("listed-install");
+        backend
+            .unpack_artifacts(&tv, &target, &stand_ins, &listed_dest)
+            .unwrap();
+        let rule = crate::install_tree::Rule::for_target(&target);
+        (
+            crate::install_tree::digest(&real_dest, rule).unwrap(),
+            crate::install_tree::digest_listed(&listed_dest, &lists, rule).unwrap(),
+        )
+    }
+
+    fn assert_same(target: &str, options: &[(&str, &str)], artifacts: &[(&str, Vec<u8>)]) {
+        let (real, listed) = digests(target, options, artifacts);
+        assert_eq!(real, listed, "{target} {options:?}");
+    }
+
+    fn release() -> Vec<Item<'static>> {
+        vec![
+            Dir("tool-1.0.0"),
+            Dir("tool-1.0.0/bin"),
+            File("tool-1.0.0/bin/tool", b"#!/bin/sh\necho tool\n", 0o755),
+            // The digest records each execute bit, so the stand-ins must
+            // keep the owner's, the group's and everyone else's apart.
+            File("tool-1.0.0/bin/owner-only", b"#!/bin/sh\n", 0o700),
+            File("tool-1.0.0/bin/group-too", b"#!/bin/sh\n", 0o750),
+            File("tool-1.0.0/bin/not-the-owner", b"#!/bin/sh\n", 0o645),
+            File("tool-1.0.0/README.md", b"read me", 0o644),
+            Link("tool-1.0.0/bin/tl", "tool"),
+        ]
+    }
+
+    #[test]
+    fn a_tarball_with_one_top_directory() {
+        let bytes = gz(&tar(&release()));
+        assert_same(
+            "linux-x64",
+            &[],
+            &[("tool-1.0.0-linux-x64.tar.gz", bytes.clone())],
+        );
+        assert_same(
+            "macos-arm64",
+            &[],
+            &[("tool-1.0.0-darwin-arm64.tar.gz", bytes)],
+        );
+    }
+
+    #[test]
+    fn a_zip_holding_a_lone_binary() {
+        let bytes = zip(&[File("tool-linux-amd64", b"\x7fELF binary", 0o755)]);
+        assert_same("linux-x64", &[], &[("tool-linux-amd64.zip", bytes)]);
+    }
+
+    #[test]
+    fn a_zip_with_one_top_directory() {
+        assert_same("windows-x64", &[], &[("tool.zip", zip(&release()))]);
+    }
+
+    #[test]
+    fn a_bare_binary() {
+        assert_same(
+            "linux-x64",
+            &[],
+            &[("tool-linux-amd64", b"\x7fELF".to_vec())],
+        );
+        assert_same(
+            "linux-x64",
+            &[("bin", "tool")],
+            &[("tool-linux-amd64", b"\x7fELF".to_vec())],
+        );
+    }
+
+    #[test]
+    fn a_compressed_binary() {
+        assert_same("linux-x64", &[], &[("tool-linux-amd64.gz", gz(b"\x7fELF"))]);
+    }
+
+    #[test]
+    fn layout_options() {
+        let bytes = gz(&tar(&release()));
+        let artifact = [("tool.tar.gz", bytes)];
+        assert_same("linux-x64", &[("strip_components", "0")], &artifact);
+        assert_same("linux-x64", &[("bin_path", "bin")], &artifact);
+        assert_same("linux-x64", &[("filter_bins", "tool")], &artifact);
+        assert_same(
+            "linux-x64",
+            &[("format", "tar.gz")],
+            &[("tool", artifact[0].1.clone())],
+        );
+    }
+
+    #[test]
+    fn appledouble_sidecars_are_left_out_on_every_target() {
+        let mut items = release();
+        items.push(File("tool-1.0.0/bin/._tool", APPLEDOUBLE, 0o644));
+        // Not a sidecar: no AppleDouble magic.
+        items.push(File("tool-1.0.0/._README.md", b"plain", 0o644));
+        let artifact = [("tool.tar.gz", gz(&tar(&items)))];
+        let (linux, _) = digests("linux-x64", &[], &artifact);
+        let (macos, _) = digests("macos-arm64", &[], &artifact);
+        assert_eq!(linux, macos, "the digest leaves the sidecar out");
+        let mut without = release();
+        without.push(File("tool-1.0.0/._README.md", b"plain", 0o644));
+        let (plain, _) = digests("linux-x64", &[], &[("tool.tar.gz", gz(&tar(&without)))]);
+        assert_eq!(linux, plain, "only the sidecar with the magic is left out");
+        assert_same("linux-x64", &[], &artifact);
+        assert_same("macos-arm64", &[], &artifact);
+    }
+
+    #[test]
+    fn additional_archives() {
+        let extra = gz(&tar(&[
+            Dir("share"),
+            File("share/completions.bash", b"complete -F _tool tool", 0o644),
+        ]));
+        assert_same(
+            "linux-x64",
+            &[],
+            &[
+                ("tool.tar.gz", gz(&tar(&release()))),
+                ("completions.tar.gz", extra),
+            ],
+        );
+    }
+
+    /// A zip made on Windows, which stores no modes.
+    fn dos_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (path, data) in files {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .system(zip::System::Dos);
+            writer.start_file(*path, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    /// The digest of `files` as an install on Windows has them: plain files,
+    /// with no modes and no links.
+    fn as_on_windows(files: &[(&str, &[u8])]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, contents) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        crate::install_tree::digest(dir.path(), crate::install_tree::Rule::Windows).unwrap()
+    }
+
+    /// `mise lock` here lays a Windows artifact out as an install on Windows
+    /// does: the `.mise-bins` entry `filter_bins` makes is a link here and a
+    /// copy there, with a record of the file it came from either way.
+    #[test]
+    fn a_windows_zip_hashes_as_the_files_windows_has() {
+        let artifact = [(
+            "tool-windows-x64.zip",
+            dos_zip(&[
+                ("tool-1.0.0/bin/tool.exe", b"MZ tool"),
+                ("tool-1.0.0/bin/helper.dll", b"MZ dll"),
+                ("tool-1.0.0/README.md", b"read me"),
+            ]),
+        )];
+        let (real, listed) = digests("windows-x64", &[("filter_bins", "tool.exe")], &artifact);
+        assert!(real.starts_with("windows-v1-sha256:"), "{real}");
+        assert_eq!(real, listed);
+        assert_eq!(
+            real,
+            as_on_windows(&[
+                ("bin/tool.exe", b"MZ tool"),
+                ("bin/helper.dll", b"MZ dll"),
+                ("README.md", b"read me"),
+                (".mise-bins/tool.exe", b"MZ tool"),
+                (".mise-bins/.tool.exe.source", b"bin/tool.exe"),
+            ])
+        );
+    }
+
+    /// A tarball with modes and a link, for Windows: neither counts, only the
+    /// contents a copy of the link would have.
+    #[test]
+    fn a_tarball_for_windows_drops_modes_and_follows_links() {
+        let artifact = [("tool-windows-x64.tar.gz", gz(&tar(&release())))];
+        let (real, listed) = digests("windows-x64", &[], &artifact);
+        assert_eq!(real, listed);
+        let tool = &b"#!/bin/sh\necho tool\n"[..];
+        assert_eq!(
+            real,
+            as_on_windows(&[
+                ("bin/tool", tool),
+                ("bin/owner-only", b"#!/bin/sh\n"),
+                ("bin/group-too", b"#!/bin/sh\n"),
+                ("bin/not-the-owner", b"#!/bin/sh\n"),
+                ("README.md", b"read me"),
+                ("bin/tl", tool),
+            ])
+        );
+    }
+
+    /// `bin` keeps a Windows download's `.exe` for a Windows target, on any
+    /// host, as an install on Windows does.
+    #[test]
+    fn bin_keeps_the_exe_for_a_windows_target() {
+        let artifact = [("tool-windows-amd64.exe", b"MZ".to_vec())];
+        let (real, listed) = digests("windows-x64", &[("bin", "tool")], &artifact);
+        assert_eq!(real, listed);
+        assert_eq!(real, as_on_windows(&[("tool.exe", b"MZ")]));
+        let (linux, _) = digests("linux-x64", &[("bin", "tool")], &artifact);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tool"), b"MZ").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(
+            linux,
+            crate::install_tree::digest(dir.path(), crate::install_tree::Rule::Unix).unwrap()
+        );
+    }
+
+    /// For a Windows target, whether a file without an executable extension
+    /// is a program depends on a shebang, which a stand-in does not have, so
+    /// `mise lock` learns that the lists cannot give the digest.
+    #[test]
+    fn a_layout_that_reads_contents_is_noticed() {
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        let tv = test_tool_version(&backend, "1.0.0", &[("bin", "tool")]);
+        let bytes = dos_zip(&[
+            ("tool-1.0.0/bin/tool", b"#!/bin/sh\necho tool\n"),
+            ("tool-1.0.0/README.md", b"read me"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("0/tool.zip");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        for (key, reads) in [("windows-x64", true), ("linux-x64", false)] {
+            let target = PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+            backend
+                .unpack_artifacts(
+                    &tv,
+                    &target,
+                    std::slice::from_ref(&path),
+                    &dir.path().join(key),
+                )
+                .unwrap();
+            assert_eq!(
+                crate::backend::static_helpers::unpack_read_contents(),
+                reads,
+                "{key}"
+            );
+        }
+    }
+
+    /// A `.mise-bins/.<name>.source` the artifact brings is one of its files,
+    /// counted as the list says, unlike the record a Windows install writes.
+    #[test]
+    fn a_source_record_from_the_artifact_counts_as_listed() {
+        let artifact = [(
+            "tool.zip",
+            dos_zip(&[
+                ("tool-1.0.0/bin/tool.exe", b"MZ tool"),
+                (
+                    "tool-1.0.0/.mise-bins/.tool.exe.source",
+                    b"from the archive",
+                ),
+            ]),
+        )];
+        assert_same("windows-x64", &[], &artifact);
+        assert_same("linux-x64", &[], &artifact);
+    }
+
+    /// A file in a zip: its path and contents.
+    type ZipFile<'a> = (&'a str, &'a [u8]);
+
+    /// Windows finds `Bin` when asked for `bin`, and `tool.exe` when asked
+    /// for `TOOL.exe`; Linux does not, so a layout that depends on it is
+    /// noticed, and `mise lock` records no Windows digest for it.
+    #[test]
+    fn a_layout_that_depends_on_case_is_noticed() {
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        // The first ones depend on case, Unicode case too; the rest do not.
+        let cases: [(&[ZipFile], &str); 4] = [
+            (&[("tool-1.0.0/Bin/tool.exe", b"MZ")], "tool.exe"),
+            (&[("tool-1.0.0/bin/tool.exe", b"MZ")], "TOOL.exe"),
+            (&[("tool-1.0.0/bin/Ä.exe", b"MZ")], "ä.exe"),
+            (&[("tool-1.0.0/bin/tool.exe", b"MZ")], "tool.exe"),
+        ];
+        for (index, (files, bins)) in cases.into_iter().enumerate() {
+            let tv = test_tool_version(&backend, "1.0.0", &[("filter_bins", bins)]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("0/tool.zip");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, dos_zip(files)).unwrap();
+            for key in ["windows-x64", "linux-x64"] {
+                let target = PlatformTarget::new(crate::platform::Platform::parse(key).unwrap());
+                backend
+                    .unpack_artifacts(
+                        &tv,
+                        &target,
+                        std::slice::from_ref(&path),
+                        &dir.path().join(key),
+                    )
+                    .unwrap();
+                // A filesystem that ignores case finds the file itself, as
+                // Windows does: nothing is missing, so nothing is noticed.
+                let expected = key == "windows-x64"
+                    && index < 3
+                    && crate::backend::static_helpers::case_sensitive(dir.path());
+                assert_eq!(
+                    crate::backend::static_helpers::unpack_depends_on_case(),
+                    expected,
+                    "{key} {files:?} {bins}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_must_come_from_the_lists() {
+        let bytes = gz(&tar(&release()));
+        let backend = UnifiedGitBackend::from_arg(BackendArg::from("github:test/repo"));
+        let tv = test_tool_version(&backend, "1.0.0", &[]);
+        let target = PlatformTarget::new(crate::platform::Platform::parse("linux-x64").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let list = mise_archive_list::list(mise_archive_list::Format::TarGz, &bytes).unwrap();
+        let path = dir.path().join("0/tool.tar.gz");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Numbered as a second artifact, which no list describes.
+        std::fs::write(&path, mise_archive_list::stand_in(1, &list).unwrap()).unwrap();
+        let dest = dir.path().join("install");
+        backend
+            .unpack_artifacts(&tv, &target, &[path], &dest)
+            .unwrap();
+        let rule = crate::install_tree::Rule::Unix;
+        assert!(crate::install_tree::digest_listed(&dest, &[list], rule).is_err());
     }
 }

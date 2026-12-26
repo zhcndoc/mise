@@ -635,6 +635,77 @@ fn test_extract_archive_folds_appledouble_sidecars_when_stripping() {
     assert!(!dest_dir.join("._data.pak").exists());
 }
 
+/// Off macOS a valid sidecar is removed, so that an unpack leaves the same files there as on
+/// macOS, which folds it into its file.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn test_extract_archive_removes_appledouble_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("bundle.tar");
+    let dest_dir = dir.path().join("out");
+    let mut sidecar = vec![0x00, 0x05, 0x16, 0x07];
+    sidecar.extend(b"xattrs");
+    std::fs::write(&archive_path, appledouble_tar(&sidecar)).unwrap();
+
+    extract_archive(
+        &archive_path,
+        &dest_dir,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(dest_dir.join("pkg/data.pak")).unwrap(),
+        b"data"
+    );
+    assert!(!dest_dir.join("pkg/._data.pak").exists());
+}
+
+/// A sidecar in a directory the archive makes read-only is removed too: directories get their
+/// archived modes only after the sidecars are gone.
+#[test]
+#[cfg(unix)]
+fn test_extract_archive_removes_appledouble_sidecars_in_read_only_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("bundle.tar");
+    let dest_dir = dir.path().join("out");
+    let mut builder = jdx_tar::Builder::new(Vec::new());
+    let mut header = jdx_tar::Header::new_gnu(EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o555);
+    builder
+        .append_data(&mut header, "pkg/", std::io::empty())
+        .unwrap();
+    let mut sidecar = vec![0x00, 0x05, 0x16, 0x07];
+    sidecar.extend(b"xattrs");
+    for (name, contents) in [("pkg/data.pak", &b"data"[..]), ("pkg/._data.pak", &sidecar)] {
+        let mut header = jdx_tar::Header::new_gnu(EntryType::File);
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, name, contents).unwrap();
+    }
+    std::fs::write(&archive_path, builder.into_inner().unwrap()).unwrap();
+
+    extract_archive(
+        &archive_path,
+        &dest_dir,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    let pkg = dest_dir.join("pkg");
+    let mode = std::fs::metadata(&pkg).unwrap().permissions().mode() & 0o777;
+    // Writable again so that the temporary directory can be removed.
+    std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(mode, 0o555);
+    assert_eq!(std::fs::read(pkg.join("data.pak")).unwrap(), b"data");
+    assert!(!pkg.join("._data.pak").exists());
+}
+
 #[test]
 fn test_extract_archive_keeps_files_that_are_not_appledouble() {
     let dir = tempfile::tempdir().unwrap();
@@ -905,6 +976,64 @@ fn test_extract_limit_follows_the_input_size_and_the_setting() {
     let limit = extract_limit(&path);
     crate::testing::reset_settings(None);
     assert_eq!(limit.unwrap(), u64::MAX);
+}
+
+#[test]
+fn test_extract_limit_is_shared_by_its_readers() {
+    let read = |limit: &mut ExtractLimit, len| {
+        std::io::copy(
+            &mut limit.reader(std::io::repeat(0).take(len)),
+            &mut std::io::sink(),
+        )
+    };
+
+    let mut limit = ExtractLimit::of(10);
+    assert_eq!(read(&mut limit, 6).unwrap(), 6);
+    assert_eq!(read(&mut limit, 4).unwrap(), 4);
+    // Neither reader is over the limit alone.
+    let err = read(&mut limit, 1).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unpacked size exceeds 10 bytes, the limit set by the extract_max_ratio setting"
+    );
+
+    // Bytes counted without a reader draw on the same limit.
+    let mut limit = ExtractLimit::of(10);
+    limit.take(4).unwrap();
+    assert_eq!(read(&mut limit, 6).unwrap(), 6);
+    let err = limit.take(1).unwrap_err();
+    assert!(err.to_string().contains("exceeds 10 bytes"), "{err}");
+}
+
+#[test]
+fn test_extract_limit_for_inputs_is_that_of_their_combined_size() {
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["a.tar.gz", "b.tar.gz"].map(|name| dir.path().join(name));
+    for path in &paths {
+        File::create(path)
+            .unwrap()
+            .set_len(EXTRACT_MIN_LIMIT)
+            .unwrap();
+    }
+    let read = |limit: &mut ExtractLimit, len| {
+        std::io::copy(
+            &mut limit.reader(std::io::repeat(0).take(len)),
+            &mut std::io::sink(),
+        )
+    };
+
+    let mut limit = ExtractLimit::for_inputs(&paths).unwrap();
+    read(&mut limit, 200 * EXTRACT_MIN_LIMIT).unwrap();
+    assert!(read(&mut limit, 1).is_err());
+
+    // Small archives share one minimum, however many there are.
+    for path in &paths {
+        File::create(path).unwrap();
+    }
+    let mut limit = ExtractLimit::for_inputs(&paths).unwrap();
+    read(&mut limit, EXTRACT_MIN_LIMIT).unwrap();
+    assert!(read(&mut limit, 1).is_err());
 }
 
 /// One byte more of zeroes than a small download may unpack to.
@@ -1436,4 +1565,334 @@ fn test_untar_error_names_the_hard_link_that_failed() {
         err.contains("hard link pkg/libexec/tool -> pkg/bin/missing"),
         "{err}"
     );
+}
+
+fn unavailable(links: &[(&str, &str)]) -> UnavailableSymlinks {
+    links
+        .iter()
+        .map(|(path, target)| {
+            let key = windows_name_key(Path::new(path)).unwrap();
+            (key, (PathBuf::from(path), PathBuf::from(target)))
+        })
+        .collect()
+}
+
+/// A symlink Windows refuses to make becomes a copy of the file it names when that is a file
+/// in the archive, and is left out otherwise.
+#[test]
+fn test_unavailable_symlinks_are_copied_from_files_in_the_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(root.join("bin/real.exe"), "program").unwrap();
+    fs::write(tmp.path().join("outside"), "secret").unwrap();
+    let links = unavailable(&[
+        ("bin/foo.exe", "real.exe"),
+        ("bin/sub/bar.exe", "../real.exe"),
+        ("alias.exe", "bin/./real.exe"),
+        ("bin/dir", "."),
+        ("bin/missing", "nothing.exe"),
+        ("bin/up", "../../outside"),
+        ("bin/abs", "/etc/passwd"),
+        ("loop-a", "loop-b"),
+        ("loop-b", "loop-a"),
+    ]);
+    copy_unavailable_symlinks(&root, &links, u64::MAX).unwrap();
+    for copy in ["bin/foo.exe", "bin/sub/bar.exe", "alias.exe"] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            "program",
+            "{copy}"
+        );
+    }
+    for missing in [
+        "bin/dir",
+        "bin/missing",
+        "bin/up",
+        "bin/abs",
+        "loop-a",
+        "loop-b",
+    ] {
+        assert!(
+            fs::symlink_metadata(root.join(missing)).is_err(),
+            "{missing}"
+        );
+    }
+}
+
+/// A link to another unavailable link is copied from the file that one names, in either
+/// order, and not from a file the other link replaces.
+#[test]
+fn test_unavailable_symlink_chains_are_copied_from_their_last_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("real.exe"), "new").unwrap();
+    // An earlier entry left a file at `b.exe`, which the link at `b.exe` replaces.
+    fs::write(root.join("b.exe"), "old").unwrap();
+    let links = unavailable(&[
+        ("a.exe", "b.exe"),
+        ("b.exe", "c.exe"),
+        ("c.exe", "real.exe"),
+    ]);
+    copy_unavailable_symlinks(root, &links, u64::MAX).unwrap();
+    for copy in ["a.exe", "b.exe", "c.exe"] {
+        assert_eq!(
+            fs::read_to_string(root.join(copy)).unwrap(),
+            "new",
+            "{copy}"
+        );
+    }
+}
+
+/// A long chain is followed once, not once per link.
+#[test]
+fn test_a_long_unavailable_symlink_chain_is_followed_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("end"), "").unwrap();
+    let names: Vec<(String, String)> = (0..2000)
+        .map(|i| {
+            (
+                format!("l{i}"),
+                if i == 1999 {
+                    "end".into()
+                } else {
+                    format!("l{}", i + 1)
+                },
+            )
+        })
+        .collect();
+    let pairs: Vec<(&str, &str)> = names
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let links = unavailable(&pairs);
+    let mut sources = HashMap::new();
+    for key in links.keys() {
+        assert_eq!(
+            link_source(&links, key, &mut sources),
+            Some(PathBuf::from("end"))
+        );
+    }
+    assert_eq!(sources.len(), 2000);
+}
+
+/// Copies past the limit fail the extraction rather than leave a program out.
+#[test]
+fn test_unavailable_symlink_copies_past_the_limit_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("real.exe"), "0123456789").unwrap();
+    let links = unavailable(&[("a.exe", "real.exe"), ("b.exe", "real.exe")]);
+    assert!(copy_unavailable_symlinks(root, &links, 15).is_err());
+}
+
+/// A later entry drops a queued link at its path, in any case, or at a directory above it.
+#[test]
+fn test_later_entries_replace_unavailable_symlinks() {
+    let mut links = unavailable(&[
+        ("bin/tool.exe", "old.exe"),
+        ("lib", "other"),
+        ("bin/other.exe", "old.exe"),
+    ]);
+    forget_replaced_symlinks(&mut links, Path::new("./bin/Tool.exe"));
+    forget_replaced_symlinks(&mut links, Path::new("lib/x.dll"));
+    let left: Vec<&PathBuf> = links.values().map(|(path, _)| path).collect();
+    assert_eq!(left, vec![&PathBuf::from("bin/other.exe")]);
+}
+
+/// Names are compared as NTFS compares them.
+#[test]
+fn test_windows_name_key() {
+    let key = |path: &str| windows_name_key(Path::new(path));
+    assert_eq!(key("./bin/Tool.exe"), key("bin/tool.exe"));
+    assert_eq!(key("bin/ς.exe"), key("bin/σ.exe"));
+    assert_ne!(key("ß"), key("SS"));
+    assert_eq!(key("../x"), None);
+}
+
+#[test]
+fn test_resolve_in_archive() {
+    let resolve = |dir: &str, target: &str| resolve_in_archive(Path::new(dir), Path::new(target));
+    assert_eq!(resolve("a/b", "../c"), Some(PathBuf::from("a/c")));
+    assert_eq!(resolve("", "./c"), Some(PathBuf::from("c")));
+    assert_eq!(resolve("a", "../../c"), None);
+    assert_eq!(resolve("a", "/c"), None);
+}
+
+#[test]
+fn test_macos_package_formats() -> Result<()> {
+    for (name, format) in [
+        ("tool-macos.dmg", ExtractionFormat::Dmg),
+        ("Tool.PKG", ExtractionFormat::Pkg),
+    ] {
+        assert_eq!(ExtractionFormat::from_file_name(name), format);
+        assert!(format.is_archive());
+        assert!(format.is_macos_package());
+        // Neither is inspected, so a lone `.app` is never stripped away.
+        assert!(!should_strip_components(Path::new(name), format)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_extract_archive_refuses_macos_packages_it_cannot_unpack() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("dest");
+    for format in [ExtractionFormat::Dmg, ExtractionFormat::Pkg] {
+        let archive = tmp.path().join(format!("tool.{format}"));
+        let strip = ExtractOptions {
+            strip_components: 1,
+            ..Default::default()
+        };
+        let err = extract_archive(&archive, &dest, format, &strip).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("strip_components is not supported for .{format} files")
+        );
+        if cfg!(not(target_os = "macos")) {
+            let err =
+                extract_archive(&archive, &dest, format, &ExtractOptions::default()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("a .{format} file can only be unpacked on macOS")
+            );
+        }
+    }
+    assert!(!dest.exists());
+}
+
+#[test]
+fn test_tree_extract_limit_counts_files_outside_the_skipped_entries() {
+    // Another test turns the limit off for a moment.
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.dmg");
+    fs::write(&archive, b"x").unwrap();
+    let tree = dir.path().join("volume");
+    fs::create_dir_all(tree.join(".Trashes")).unwrap();
+    // One byte over `EXTRACT_MIN_LIMIT` in tests.
+    let big = vec![0; 256 * 1024 + 1];
+    fs::write(tree.join(".Trashes").join("big"), &big).unwrap();
+    ensure_tree_within_extract_limit(&archive, &tree, &[".Trashes"]).unwrap();
+    fs::write(tree.join("tool"), &big).unwrap();
+    let err = ensure_tree_within_extract_limit(&archive, &tree, &[".Trashes"]).unwrap_err();
+    assert!(err.to_string().contains("extract_max_ratio"), "{err:#}");
+}
+
+/// Packs `root` into the installer package `pkg`.
+#[cfg(target_os = "macos")]
+fn pkgbuild(root: &Path, pkg: &Path) {
+    let status = std::process::Command::new("pkgbuild")
+        .args([
+            "--quiet",
+            "--identifier",
+            "dev.jdx.mise.test",
+            "--version",
+            "1",
+        ])
+        .arg("--root")
+        .arg(root)
+        .arg(pkg)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A package holding one file, `Payload/tool`, built with `pkgbuild`.
+#[cfg(target_os = "macos")]
+fn build_test_pkg(dir: &Path) -> std::path::PathBuf {
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("tool"), "tool").unwrap();
+    let epoch = std::time::UNIX_EPOCH;
+    set_times(&root.join("tool"), Some(epoch), Some(epoch)).unwrap();
+    let pkg = dir.join("tool.pkg");
+    pkgbuild(&root, &pkg);
+    pkg
+}
+
+#[cfg(target_os = "macos")]
+fn unpack_test_pkg(pkg: &Path, dest: &Path, preserve_mtime: bool) {
+    let opts = ExtractOptions {
+        preserve_mtime,
+        ..Default::default()
+    };
+    extract_archive(pkg, dest, ExtractionFormat::Pkg, &opts).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.join("Payload").join("tool")).unwrap(),
+        "tool"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_unpacks_into_a_missing_or_empty_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = build_test_pkg(dir.path());
+    unpack_test_pkg(&pkg, &dir.path().join("missing"), true);
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    unpack_test_pkg(&pkg, &empty, true);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_unpacks_over_files_and_resets_their_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = build_test_pkg(dir.path());
+    let dest = dir.path().join("populated");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("kept"), "kept").unwrap();
+    unpack_test_pkg(&pkg, &dest, false);
+    assert_eq!(fs::read_to_string(dest.join("kept")).unwrap(), "kept");
+    let modified = fs::metadata(dest.join("Payload").join("tool"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(modified > std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_contained_copy_does_not_write_through_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    let from = dir.path().join("from");
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("tool"), "tool").unwrap();
+    let to = dir.path().join("to");
+    fs::create_dir(&to).unwrap();
+    std::os::unix::fs::symlink(outside.join("file"), to.join("tool")).unwrap();
+    let copy = || copy_dir_all_preserve_symlinks_skipping(&from, &to, &[], false, None, true);
+
+    copy().unwrap();
+    assert!(!to.join("tool").is_symlink());
+    assert_eq!(fs::read_to_string(to.join("tool")).unwrap(), "tool");
+
+    fs::create_dir(from.join("lib")).unwrap();
+    fs::write(from.join("lib").join("file"), "tool").unwrap();
+    std::os::unix::fs::symlink(&outside, to.join("lib")).unwrap();
+    let err = copy().unwrap_err();
+    assert!(err.to_string().contains("refusing to write"), "{err:#}");
+    assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "outside");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_pkg_over_the_size_limit_fails() {
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    // Zeroes pack to almost nothing, so the limit stays near its minimum.
+    fs::write(root.join("big"), vec![0; 16 * 1024 * 1024]).unwrap();
+    let pkg = dir.path().join("big.pkg");
+    pkgbuild(&root, &pkg);
+    let opts = ExtractOptions::default();
+    let err =
+        extract_archive(&pkg, &dir.path().join("out"), ExtractionFormat::Pkg, &opts).unwrap_err();
+    assert!(err.to_string().contains("extract_max_ratio"), "{err:#}");
 }

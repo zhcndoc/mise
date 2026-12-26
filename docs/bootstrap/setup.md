@@ -184,10 +184,10 @@ mise 会列出要恢复的文件并恢复它们，然后根据恢复的配置运
 
 对于文件配置无法覆盖的操作（例如安装 shell 插件或修复权限），请将其放入共享配置的 `[tasks.bootstrap]`：
 
-~~~toml
+```toml
 [tasks.bootstrap]
 run = "install -d -m 700 ~/.ssh"
-~~~
+```
 
 文件恢复后，接入流程会运行此任务；之后每次运行 `mise bootstrap` 时也会再次运行，因此请确保重复执行不会产生问题。
 
@@ -201,16 +201,16 @@ the setup from <url> is paused; nothing was bootstrapped.
 
 列出待处理文件，然后采用所有文件的仓库版本：
 
-~~~sh
+```sh
 mise dot status
 mise dot pull --take-remote-all
-~~~
+```
 
 要预先选择此行为，请使用 `--take-remote-all`：
 
-~~~sh
+```sh
 mise bootstrap --adopt you/setup --take-remote-all
-~~~
+```
 
 mise 会先保存每个将被替换的版本，因此 `mise dot undo` 可以撤销整次 pull。你为最后一个文件作出决定后，同一条 `pull` 命令会写入其余跟踪文件。然后运行 `mise bootstrap`，完成 dotfiles 以外的配置，例如工具和服务。
 
@@ -220,10 +220,9 @@ mise 会先保存每个将被替换的版本，因此 `mise dot undo` 可以撤�
 mise dot pull --take-remote ~/.zshrc
 ```
 
-如果要保留这台机器上的文件版本，请先保存它。`--keep-local` 会发布这台机器已保存的版本；新机器目前尚无已保存版本：
+要保留本机的文件版本，请通过 `--keep-local` 指定该文件。新机器还没有自己的历史记录，因此 mise 会保留文件原样，将它保存到接管的历史之上，并在下次 `mise dot sync` 时共享：
 
 ```sh
-mise dot save ~/.zshrc
 mise dot pull --keep-local ~/.zshrc
 ```
 
@@ -233,15 +232,31 @@ mise dot pull --keep-local ~/.zshrc
 mise dot pull --take-remote-all --keep-local ~/.zshrc
 ```
 
-如果在运行 `mise bootstrap --adopt` 前将冲突文件移到其他位置，就无需作出上述选择，因为 mise 会直接写入缺失的文件。
-
-如果这台机器已有自己的历史记录（例如在共享前跟踪了相同文件），由于两份历史彼此无关，接入流程会停止。`--replace-history` 会丢弃本机历史并采用仓库历史。存在差异的文件仍需作出选择，因此请同时使用 `--take-remote-all`：
+接管时也可以预先指定同样的选择。此时 `--keep-local` 必须与 `--take-remote-all` 配合使用，因为接管时不能留下未决定如何处理的文件：
 
 ```sh
-mise bootstrap --adopt you/setup --replace-history --take-remote-all
+mise bootstrap --adopt you/setup --take-remote-all --keep-local ~/.zshrc
 ```
 
-mise 会先在接入的历史上保存即将替换的版本，因此 `mise dot undo` 可以恢复这些版本。`--force-dotfiles` 与此无关：它适用于 `[dotfiles]` 的链接和复制目标，不影响共享历史。
+要通过脚本找出存在差异的文件，请以 JSON 格式预览接管操作。因冲突而等待处理的每个路径都会标记为 `conflict` 类型，其他预览信息会写到标准错误：
+
+```sh
+mise bootstrap --adopt you/setup --dry-run --json | jq -r '.paths[] | select(.conflict) | .path'
+```
+
+对于已连接的机器，`mise dot pull --dry-run --json` 会打印相同的计划。
+
+如果在运行 `mise bootstrap --adopt` 前将冲突文件移到其他位置，就无需作出上述选择，因为 mise 会直接写入缺失的文件。
+
+如果本机已有自己的历史，例如共享文件之前本机已经跟踪了相同的文件，接管会因两份历史互不相关而停止。`--replace-history` 会丢弃本机历史，采用仓库的历史。存在差异的文件仍需决定如何处理，因此请同时使用 `--take-remote-all`，并对要保留的文件指定 `--keep-local`：
+
+```sh
+mise bootstrap --adopt you/setup --replace-history --take-remote-all --keep-local ~/.zshrc
+```
+
+省略 `--keep-local` 即可对所有存在差异的文件采用仓库版本。
+
+mise 会先将要替换的版本保存到接管的历史之上，以便使用 `mise dot undo` 还原。保留的文件也会保存到这里，并在下次 `mise dot sync` 时共享。`--force-dotfiles` 与此无关，它适用于 `[dotfiles]` 的链接和复制目标，不影响共享历史。
 
 ### 检查连接
 

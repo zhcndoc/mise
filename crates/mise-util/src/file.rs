@@ -18,7 +18,7 @@ use eyre::bail;
 use eyre::{Context, Result};
 use flate2::read::GzDecoder;
 use itertools::Itertools;
-use jdx_tar::{Archive, EntryType, UnpackOptions};
+use jdx_tar::{Archive, EntryType, SkipReason, UnpackOptions};
 use path_absolutize::Absolutize;
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock as Lazy;
@@ -199,7 +199,7 @@ fn remove_dir_all_restoring_owner_access(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn restore_owner_access(path: &Path) -> Result<()> {
+pub fn restore_owner_access(path: &Path) -> Result<()> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -350,6 +350,23 @@ pub fn remove_file<P: AsRef<Path>>(path: P) -> Result<()> {
     let path = path.as_ref();
     trace!("rm {}", display_path(path));
     fs::remove_file(path).wrap_err_with(|| format!("failed rm: {}", display_path(path)))
+}
+
+/// Like [`remove_file`], but a file that is not there is not an error.
+///
+/// Only the removal's own result is consulted, so a file another process writes
+/// to the path just afterwards does not turn this into a failure. Windows
+/// denies access to a file that another process is still removing, so that is
+/// retried until the file is gone.
+pub fn remove_file_if_exists<P: AsRef<Path>>(path: P) -> Result<()> {
+    let path = path.as_ref();
+    trace!("rm {}", display_path(path));
+    match retry_transient_lock(|| fs::remove_file(path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).wrap_err_with(|| format!("failed rm: {}", display_path(path)))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub async fn remove_file_async_if_exists<P: AsRef<Path>>(path: P) -> Result<()> {
@@ -545,17 +562,22 @@ pub fn hard_link_or_copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> Resu
 }
 
 pub fn copy_dir_all_preserve_symlinks(from: &Path, to: &Path) -> Result<()> {
-    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None)
+    copy_dir_all_preserve_symlinks_skipping(from, to, &[], false, None, false)
 }
 
 /// Copies `from` into `to` like [`copy_dir_all_preserve_symlinks`], without
 /// descending into top-level entries of `from` named in `skip_top_level`.
+///
+/// With `contained`, nothing is written through a link found in `to`: a file
+/// replaces it, and a directory fails. Such a link may predate the copy, or be
+/// one `from` holds under a name that differs only in case.
 fn copy_dir_all_preserve_symlinks_skipping(
     from: &Path,
     to: &Path,
     skip_top_level: &[&str],
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] preserve_directory_xattrs: bool,
     progress: Option<(&dyn SingleReport, &str)>,
+    contained: bool,
 ) -> Result<()> {
     trace!("cp -a {} {}", from.display(), to.display());
     let permissions = fs::metadata(from)?.permissions();
@@ -588,7 +610,16 @@ fn copy_dir_all_preserve_symlinks_skipping(
         let entry = entry?;
         let relative = entry.path().strip_prefix(from)?;
         let dest = to.join(relative);
+        // Parents come before their children, so checking each entry as it
+        // is reached covers every directory on the way to it.
+        let dest_is_link = contained && dest.is_symlink();
         if entry.file_type().is_dir() {
+            if dest_is_link {
+                bail!(
+                    "refusing to write through the link at {}",
+                    display_path(&dest)
+                );
+            }
             create_dir_all(&dest)?;
             #[cfg(target_os = "macos")]
             if preserve_directory_xattrs {
@@ -599,13 +630,17 @@ fn copy_dir_all_preserve_symlinks_skipping(
                     )
                 })?;
             }
-            directory_permissions.push((dest, entry.metadata()?.permissions()));
+            // walkdir's own `Permissions` type cannot be applied with `fs::set_permissions`.
+            directory_permissions.push((dest, fs::symlink_metadata(entry.path())?.permissions()));
         } else if entry.file_type().is_symlink() {
             create_dir_all(dest.parent().unwrap())?;
             make_symlink(&fs::read_link(entry.path())?, &dest)?;
         } else if entry.file_type().is_file() {
             create_dir_all(dest.parent().unwrap())?;
-            copy(entry.path(), &dest)?;
+            if dest_is_link {
+                fs::remove_file(&dest)?;
+            }
+            copy_tree_file(entry.path(), &dest)?;
             if let Some((pr, _)) = progress {
                 pr.inc(entry.metadata()?.len());
             }
@@ -619,9 +654,67 @@ fn copy_dir_all_preserve_symlinks_skipping(
     Ok(())
 }
 
+/// Copies one file of a tree copy. On macOS `fs::copy` runs `fcopyfile(COPYFILE_ALL)`, which
+/// copies the `UF_COMPRESSED` flag along with decompressed data. For a file stored with APFS/HFS+
+/// compression, such as `Keka.app/Contents/MacOS/keka7zz`, that leaves a corrupt file that fails
+/// every read with `Attribute not found` (and that `ditto` silently drops). Copy the data first,
+/// then the metadata, so the flag is only set for data that is actually compressed.
+#[cfg(target_os = "macos")]
+pub fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
+    use std::ffi::CString;
+
+    let c_from = CString::new(from.as_os_str().as_bytes())?;
+    let c_to = CString::new(to.as_os_str().as_bytes())?;
+    // A clone shares the source's blocks and metadata, so it is cheap and keeps compression
+    // intact. It only works for a new destination on the same APFS volume; otherwise fall back.
+    // SAFETY: both paths are NUL-terminated and outlive the call, and a null state is allowed.
+    let cloned = unsafe {
+        nix::libc::copyfile(
+            c_from.as_ptr(),
+            c_to.as_ptr(),
+            std::ptr::null_mut(),
+            nix::libc::COPYFILE_ACL
+                | nix::libc::COPYFILE_STAT
+                | nix::libc::COPYFILE_XATTR
+                | nix::libc::COPYFILE_DATA
+                | nix::libc::COPYFILE_CLONE_FORCE,
+        )
+    } == 0;
+    if cloned {
+        return Ok(());
+    }
+    let steps = [
+        nix::libc::COPYFILE_DATA,
+        nix::libc::COPYFILE_ACL | nix::libc::COPYFILE_STAT | nix::libc::COPYFILE_XATTR,
+    ];
+    for flags in steps {
+        // SAFETY: both paths are NUL-terminated and outlive the call, and a null state is allowed.
+        let result = unsafe {
+            nix::libc::copyfile(c_from.as_ptr(), c_to.as_ptr(), std::ptr::null_mut(), flags)
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error()).wrap_err_with(|| {
+                format!(
+                    "failed copy: {} -> {}",
+                    display_path(from),
+                    display_path(to)
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn copy_tree_file(from: &Path, to: &Path) -> Result<()> {
+    copy(from, to)
+}
+
 /// The total size of the regular files in `entries`. Only sizes a progress bar, so
 /// an entry that cannot be read counts as empty and is left for the copy to report.
-fn regular_file_bytes(entries: impl Iterator<Item = walkdir::Result<walkdir::DirEntry>>) -> u64 {
+fn regular_file_bytes(
+    entries: impl Iterator<Item = Result<walkdir::DirEntry, walkdir::Error>>,
+) -> u64 {
     entries
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file())
@@ -681,8 +774,8 @@ pub fn prepare_atomic_write<P: AsRef<Path>, C: AsRef<[u8]>>(
 
 /// Writes a complete replacement beside `path`, then renames it into place without syncing
 /// either. A crash of this process never leaves a partial file, but a power loss can lose the
-/// write. For derived files written in bulk, which `sync_filesystem` then makes durable at
-/// once on Linux: syncing each one costs a journal commit per file.
+/// write. For derived files written in bulk, which [`sync_files`] then makes durable together
+/// on Linux: syncing each one as it is written costs a journal commit per file.
 pub fn write_atomic_unsynced<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<()> {
     let path = path.as_ref();
     trace!("write_atomic_unsynced {}", display_path(path));
@@ -691,18 +784,94 @@ pub fn write_atomic_unsynced<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: 
         .wrap_err_with(|| format!("failed atomic write: {}", display_path(&prepared.target)))
 }
 
-/// Makes every write on the filesystem holding `path` durable, for a batch written with
-/// [`write_atomic_unsynced`]. Only Linux can flush one filesystem and wait for it: elsewhere
-/// `sync()` may return before the writes reach the disk, so a batch syncs each file instead.
+/// How many files [`sync_files`] syncs at once. The threads only wait, and the more syncs are in
+/// flight, the more of them share one journal commit and one device flush: 8000 files on an idle
+/// ext4 NVMe disk took 4.4s on 16 threads, 2.3s on 64 and 0.8s on 256.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn sync_filesystem<P: AsRef<Path>>(path: P) -> Result<()> {
-    let path = path.as_ref();
-    trace!("sync filesystem of {}", display_path(path));
-    let dir = File::open(path)
-        .wrap_err_with(|| format!("failed to open dir for sync: {}", display_path(path)))?;
-    nix::unistd::syncfs(&dir)
-        .wrap_err_with(|| format!("failed to sync filesystem of {}", display_path(path)))
+const SYNC_THREADS: usize = 256;
+
+/// Makes a batch of files written with [`write_atomic_unsynced`] durable: each file, then the
+/// directories that hold them.
+///
+/// **Writeback of every file is started before any of them is synced, and the syncs run
+/// [`SYNC_THREADS`] at a time.** Syncing new files one after another costs a journal commit
+/// apiece, since each sync allocates that file's blocks in a transaction of its own: about 10ms
+/// a file on ext4. Started together, the allocations share a transaction, and concurrent syncs
+/// share the commit and the device flush each one would otherwise wait for alone: about 0.1ms a
+/// file.
+///
+/// It syncs only these files. `syncfs` is a single call, but it waits for every dirty page on
+/// the filesystem, whoever wrote it, which is minutes beside a build.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn sync_files<P: AsRef<Path> + Sync>(paths: &[P]) -> Result<()> {
+    sync_files_on(SYNC_THREADS, paths)
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sync_files_on<P: AsRef<Path> + Sync>(threads: usize, paths: &[P]) -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+
+    if paths.is_empty() {
+        return Ok(());
+    }
+    trace!("sync {} files", paths.len());
+    for path in paths {
+        start_writeback(path.as_ref());
+    }
+    let next = AtomicUsize::new(0);
+    let sync_remaining = || -> Result<()> {
+        while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let path = path.as_ref();
+            File::open(path)
+                .and_then(|file| file.sync_all())
+                .wrap_err_with(|| format!("failed to sync {}", display_path(path)))?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        // a thread that cannot start leaves its share to the others
+        let workers: Vec<_> = (1..paths.len().min(threads))
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, sync_remaining)
+                    .ok()
+            })
+            .collect();
+        let mut result = sync_remaining();
+        for worker in workers {
+            let synced = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            result = result.and(synced);
+        }
+        result
+    })?;
+    let dirs: BTreeSet<&Path> = paths
+        .iter()
+        .filter_map(|path| path.as_ref().parent())
+        .collect();
+    for dir in dirs {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Asks the kernel to start writing `path`'s data without waiting for it. Only a hint, so a
+/// failure is ignored: the sync that follows is what makes the file durable.
+#[cfg(target_os = "linux")]
+fn start_writeback(path: &Path) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    // SAFETY: the descriptor is open for the whole call, which takes no pointers.
+    unsafe {
+        nix::libc::sync_file_range(file.as_raw_fd(), 0, 0, nix::libc::SYNC_FILE_RANGE_WRITE);
+    }
+}
+
+/// libc has no `sync_file_range` there; the syncs still share their commits.
+#[cfg(target_os = "android")]
+fn start_writeback(_path: &Path) {}
 
 fn prepare_replacement<C: AsRef<[u8]>>(path: &Path, contents: C) -> Result<PreparedAtomicWrite> {
     let target = atomic_write_target(path)?;
@@ -948,7 +1117,6 @@ pub async fn read_config_to_string_async<P: AsRef<Path>>(path: P) -> Result<Stri
 }
 
 /// The bytes of a UTF-8 byte-order mark, as [`decode_text`] matches them below.
-#[cfg(windows)]
 pub const UTF8_BOM_BYTES: [u8; 3] = [0xef, 0xbb, 0xbf];
 
 /// `s` without a leading UTF-8 byte-order mark.
@@ -1493,6 +1661,213 @@ pub fn make_symlink(target: &Path, link: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((target.to_path_buf(), link.to_path_buf()))
 }
 
+/// Recreates a symlink the user made, keeping `target` as recorded.
+///
+/// [`make_symlink`] is for mise's own directory links: on Windows it writes a junction, which
+/// can only point at a directory and resolves a relative target against the current directory.
+/// This writes a symbolic link instead. Nothing may exist at `link`.
+#[cfg(unix)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    make_symlink(target, link)?;
+    Ok(())
+}
+
+/// Windows links are typed: a directory link when `target` is a directory now, else a file
+/// link. A caller that may write the target afterwards calls [`retype_symlink`] once it has.
+#[cfg(windows)]
+pub fn restore_symlink(target: &Path, link: &Path) -> Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    // Windows does not resolve a relative link target written with `/`
+    let target = PathBuf::from(target.to_string_lossy().replace('/', "\\"));
+    let is_dir = resolve_relative_link_target(link, target.clone()).is_dir();
+    let result = if is_dir {
+        symlink_dir(&target, link)
+    } else {
+        symlink_file(&target, link)
+    };
+    let Err(err) = result else {
+        return Ok(());
+    };
+    let denied = err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32);
+    // an absolute directory target reads back the same from a junction, which needs no privilege
+    if denied && is_dir && target.is_absolute() && !is_unc_path(&target) {
+        make_symlink(&target, link)?;
+        return Ok(());
+    }
+    let hint = if denied {
+        ". Creating symlinks on Windows requires Developer Mode or an elevated shell"
+    } else {
+        ""
+    };
+    Err(err).wrap_err_with(|| {
+        format!(
+            "failed to link {} to {}{hint}",
+            display_path(link),
+            display_path(&target)
+        )
+    })
+}
+
+/// Puts a link to `target` at `link`, replacing a file or link there. The new link is made
+/// beside `link` first, so a failure to create it leaves what was there, and a process that
+/// stops between removing and renaming leaves a trace: see [`symlink_was_interrupted`].
+pub fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
+    let before = fs::read_link(link).ok();
+    let staged = unused_staged_symlink_path(link);
+    restore_symlink(target, &staged)?;
+    // only now: an earlier trace must outlast a failure to make this one
+    for earlier in staged_symlinks(link) {
+        if earlier != staged {
+            let _ = remove_symlink_or_junction(&earlier);
+        }
+    }
+    let replaced = (|| {
+        // the path is opened again below: keep a link that has changed since
+        if fs::read_link(link).ok() != before {
+            bail!("link changed while being recreated: {}", display_path(link));
+        }
+        // Windows cannot rename over a directory link, nor a directory link over a file
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            let staged_is_dir = fs::symlink_metadata(&staged)?.file_type().is_symlink_dir();
+            if let Ok(meta) = fs::symlink_metadata(link) {
+                if meta.is_symlink() {
+                    remove_symlink_or_junction(link)?;
+                } else if staged_is_dir && meta.is_file() {
+                    remove_file(link)?;
+                }
+            }
+        }
+        rename(&staged, link)
+            .wrap_err_with(|| format!("failed to recreate link: {}", display_path(link)))
+    })();
+    if replaced.is_err() {
+        // put back what was there, so that recovery still finds the prior state; a path left
+        // empty keeps the staged link as the trace
+        let kept = fs::symlink_metadata(link).is_ok()
+            || before
+                .as_deref()
+                .is_some_and(|before| restore_symlink(before, link).is_ok());
+        if kept {
+            remove_staged_symlinks(link);
+        }
+    }
+    replaced
+}
+
+// a hash, not the name itself: a name near the length limit leaves no room to add to it
+fn staged_symlink_prefix(link: &Path) -> String {
+    let name = crate::hash::hash_to_str(&link.file_name());
+    format!(".mise-link-{name}-")
+}
+
+/// Where this process first tries to make the replacement for `link`.
+pub fn staged_symlink_path(link: &Path) -> PathBuf {
+    numbered_staged_symlink_path(link, std::process::id())
+}
+
+fn numbered_staged_symlink_path(link: &Path, number: u32) -> PathBuf {
+    link.with_file_name(format!("{}{number}", staged_symlink_prefix(link)))
+}
+
+fn unused_staged_symlink_path(link: &Path) -> PathBuf {
+    let mut number = std::process::id();
+    loop {
+        let path = numbered_staged_symlink_path(link, number);
+        if fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+        number = number.wrapping_add(1);
+    }
+}
+
+fn staged_symlinks(link: &Path) -> Vec<PathBuf> {
+    let prefix = staged_symlink_prefix(link);
+    let Some(entries) = link.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .is_some_and(|number| number.parse::<u32>().is_ok())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Fails when a link to `target` cannot be made at `link`, by making one beside it. For a
+/// caller that has to clear the way first.
+pub fn check_symlink_creation(target: &Path, link: &Path) -> Result<()> {
+    // not a staged name: a probe left behind must not look like an interrupted replacement
+    let prefix = staged_symlink_prefix(link);
+    let probe = link.with_file_name(format!("{prefix}probe-{}", std::process::id()));
+    restore_symlink(target, &probe)?;
+    remove_symlink_or_junction(&probe)?;
+    Ok(())
+}
+
+/// Whether [`replace_symlink`] stopped partway through replacing `link`, which tells a path it
+/// left empty from one that was deleted.
+pub fn symlink_was_interrupted(link: &Path) -> bool {
+    !staged_symlinks(link).is_empty()
+}
+
+/// Removes what an interrupted [`replace_symlink`] left beside `link`.
+pub fn remove_staged_symlinks(link: &Path) {
+    for staged in staged_symlinks(link) {
+        let _ = remove_symlink_or_junction(&staged);
+    }
+}
+
+/// Recreates the link at `link` when its kind no longer suits its target: one written before
+/// the directory it points at is a file link, which Windows cannot traverse. Does nothing for
+/// anything else, a missing target included.
+#[cfg(windows)]
+pub fn retype_symlink(link: &Path) -> Result<()> {
+    if symlink_needs_retype(link) {
+        let target = fs::read_link(link)
+            .wrap_err_with(|| format!("failed to read link: {}", display_path(link)))?;
+        replace_symlink(&target, link)?;
+    } else if symlink_was_interrupted(link) && fs::symlink_metadata(link).is_err() {
+        // an earlier attempt failed, which a later pass must not take for success
+        bail!("link was left missing: {}", display_path(link));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn retype_symlink(_link: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Whether [`retype_symlink`] would recreate `link`.
+#[cfg(windows)]
+pub fn symlink_needs_retype(link: &Path) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+
+    let Ok(file_type) = fs::symlink_metadata(link).map(|meta| meta.file_type()) else {
+        return false;
+    };
+    if !file_type.is_symlink() {
+        return false;
+    }
+    fs::read_link(link)
+        .and_then(|target| fs::metadata(resolve_relative_link_target(link, target)))
+        .is_ok_and(|meta| meta.is_dir() != file_type.is_symlink_dir())
+}
+
+#[cfg(unix)]
+pub fn symlink_needs_retype(_link: &Path) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub fn make_symlink_or_file(target: &Path, link: &Path) -> Result<()> {
     trace!("ln -sf {} {}", target.display(), link.display());
@@ -1960,7 +2335,7 @@ fn remove_open_link(file: File) -> std::io::Result<()> {
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
     };
 
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let removed = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -2029,7 +2404,9 @@ pub fn make_executable_hint(path: &Path) -> String {
     )
 }
 
-#[cfg(windows)]
+/// Whether `path` has one of the extensions `windows_executable_extensions`
+/// lists, which [`is_executable`] counts as executable on Windows. On every
+/// host, so that `mise lock` can lay out a Windows install as Windows would.
 pub fn has_known_executable_extension(path: &Path) -> bool {
     path.extension().map_or(
         Settings::get()
@@ -2058,7 +2435,6 @@ pub fn has_known_executable_extension(path: &Path) -> bool {
 /// available instead. A UTF-16 mark is deliberately not accepted: no interpreter mise dispatches
 /// to can run a UTF-16 script, so treating one as a task would only trade silence for a
 /// confusing failure at exec time.
-#[cfg(windows)]
 pub fn has_shebang(path: &Path) -> bool {
     std::fs::File::open(path)
         .and_then(|f| {
@@ -2484,6 +2860,9 @@ pub fn canonicalize_or_self(path: &Path) -> PathBuf {
     canonicalize_cached(path).unwrap_or_else(|| path.to_path_buf())
 }
 
+/// How the shell scripts that mise writes as shims begin.
+pub const GENERATED_SHELL_SHIM_HEADER: &str = "#!/bin/sh\n# mise generated shim\n";
+
 /// Returns true if `path` is one of mise's shim directories.
 ///
 /// The configured user and system shim directories qualify. An active shim outside these
@@ -2576,7 +2955,16 @@ pub fn path_env_without_shims() -> std::ffi::OsString {
 /// subprocess receives a custom env map (e.g. `PRISTINE_ENV`) rather
 /// than inheriting the current process's PATH.
 pub fn strip_shims_from_path(path_val: &str) -> String {
-    let filtered = env::split_paths(path_val).filter(|p| !is_mise_dispatch_dir(p));
+    strip_dispatch_dirs_in(path_val, None)
+}
+
+/// [`strip_shims_from_path`] for a subprocess known to run in `cwd`.
+pub fn strip_shims_from_path_in(path_val: &str, cwd: &Path) -> String {
+    strip_dispatch_dirs_in(path_val, Some(cwd))
+}
+
+fn strip_dispatch_dirs_in(path_val: &str, cwd: Option<&Path>) -> String {
+    let filtered = env::split_paths(path_val).filter(|p| !is_dispatch_dir_from(p, cwd));
     std::env::join_paths(filtered)
         .unwrap_or_else(|_| std::ffi::OsString::from(path_val))
         .to_string_lossy()
@@ -2612,20 +3000,133 @@ pub fn is_command_wrapper_dir(path: &Path) -> bool {
         )
 }
 
+/// Returns true if a command found in `path` would re-enter mise: a shim directory or the
+/// command wrapper directory. Use it to build the `PATH` of a subprocess.
+///
+/// This includes the shim directory of another data directory. Overriding `MISE_DATA_DIR`
+/// moves the configured shim directory, but the one already on `PATH` stays there, and its
+/// shims would start this mise again, each from a new child process.
 pub fn is_mise_dispatch_dir(path: &Path) -> bool {
-    is_mise_shims_dir(path) || is_command_wrapper_dir(path)
+    is_dispatch_dir_from(path, None)
+}
+
+/// [`is_mise_dispatch_dir`] for a command that this process looks up itself, which searches a
+/// relative `PATH` entry from its own directory.
+pub fn is_mise_dispatch_dir_here(path: &Path) -> bool {
+    is_dispatch_dir_from(path, Some(Path::new(".")))
+}
+
+/// [`is_mise_dispatch_dir`] for a subprocess that runs in `cwd`, where that is known. A relative
+/// `PATH` entry is looked up from the subprocess's directory, so without it there is nothing to
+/// judge such an entry by.
+fn is_dispatch_dir_from(path: &Path, cwd: Option<&Path>) -> bool {
+    is_mise_shims_dir(path) || is_command_wrapper_dir(path) || is_other_shims_dir(path, cwd)
+}
+
+/// Whether `path` is a mise shim directory that the settings do not name, judged by what it
+/// holds. Only a directory called `shims` is looked into: mise's shims can also be in a shared
+/// directory such as `~/.local/bin`, which must not be removed from `PATH` as a whole.
+///
+/// Other version managers have large `shims` directories, so each is read once per process.
+fn is_other_shims_dir(path: &Path, cwd: Option<&Path>) -> bool {
+    static CACHE: Lazy<Mutex<HashMap<PathBuf, bool>>> = Lazy::new(Default::default);
+    let path = replace_path(path);
+    // `paths_eq` ignores case where the filesystem does by default.
+    let named_shims = |name| paths_eq(Path::new(name), Path::new("shims"));
+    if !path.file_name().is_some_and(named_shims) {
+        return false;
+    }
+    let path = match cwd {
+        Some(cwd) => cwd.join(&path),
+        None => path,
+    };
+    // Joining a relative `cwd` leaves it relative to this process's directory.
+    if cwd.is_none() && path.is_relative() {
+        return false;
+    }
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    if let Some(&holds_shims) = CACHE.lock().unwrap().get(&path) {
+        return holds_shims;
+    }
+    let holds_shims = holds_mise_shims(&path);
+    CACHE.lock().unwrap().insert(path, holds_shims);
+    holds_shims
+}
+
+fn holds_mise_shims(dir: &Path) -> bool {
+    // Windows shims are copies or scripts rather than symlinks, so go by the marker that
+    // mise writes beside them.
+    if cfg!(windows) {
+        return dir.join(".mode").is_file();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mise_bin = canonicalize_or_self(&env::MISE_BIN);
+    // Shims share a target, so each target is resolved once.
+    let mut other_targets = HashSet::new();
+    entries.flatten().any(|entry| {
+        let shim = entry.path();
+        match fs::read_link(&shim) {
+            // A shim of another mise install, or one whose mise is gone, is still named so.
+            Ok(target) if target.file_name().is_some_and(|name| name == "mise") => true,
+            Ok(target) => other_targets.insert(target) && canonicalize_or_self(&shim) == mise_bin,
+            // Plugin shims are scripts.
+            Err(_) => entry.file_type().is_ok_and(|kind| kind.is_file()) && is_shim_script(&shim),
+        }
+    })
+}
+
+fn is_shim_script(path: &Path) -> bool {
+    // Plenty for a shim, and a bound on what is read from another tool's shims.
+    let mut contents = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(4096).read_to_end(&mut contents))
+        .is_ok_and(|_| is_generated_shell_shim(&contents))
+}
+
+/// Whether `contents` is a shell script that mise, now or before its shims had a header, wrote
+/// as a shim.
+pub fn is_generated_shell_shim(contents: &[u8]) -> bool {
+    contents.starts_with(GENERATED_SHELL_SHIM_HEADER.as_bytes()) || is_legacy_plugin_shim(contents)
+}
+
+fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
+    let Ok(contents) = std::str::from_utf8(contents) else {
+        return false;
+    };
+    let mut lines = contents.lines();
+    lines.next() == Some("#!/bin/sh")
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("export ASDF_DATA_DIR=") && line.len() > 21)
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("export PATH=\"") && line.ends_with(":$PATH\""))
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("mise x -- ") && line.ends_with(" \"$@\""))
+        && lines.next().is_none()
 }
 
 /// returns the first executable in PATH, excluding the mise shim directories
 /// use this for internal tool lookups to avoid recursive shim invocations
 /// (shims call `mise exec`, which would re-enter the same code path)
 pub fn which_no_shims<P: AsRef<Path>>(name: P) -> Option<PathBuf> {
-    let name = name.as_ref();
+    which_all_no_shims(name).next()
+}
+
+/// [`which_no_shims`] for every match, in `PATH` order, for a caller that may
+/// have to pass one over.
+pub fn which_all_no_shims<P: AsRef<Path>>(name: P) -> impl Iterator<Item = PathBuf> {
+    let name = name.as_ref().to_path_buf();
     // Telling whether a directory is one of mise's resolves it, so that is asked only of a
     // directory that holds the command, not of every `PATH` entry.
-    env::PATH_NON_PRISTINE.iter().find_map(|path| {
-        let bin = path.join(name);
-        (is_executable(&bin) && !is_mise_dispatch_dir(path)).then_some(bin)
+    env::PATH_NON_PRISTINE.iter().filter_map(move |path| {
+        let bin = path.join(&name);
+        (is_executable(&bin) && !is_mise_dispatch_dir_here(path)).then_some(bin)
     })
 }
 
@@ -2678,7 +3179,7 @@ pub fn extract_limit(input: &Path) -> Result<u64> {
 }
 
 /// [`extract_limit`] for `size` bytes of input.
-fn extract_limit_for_size(size: u64) -> u64 {
+pub(crate) fn extract_limit_for_size(size: u64) -> u64 {
     let ratio = Settings::get().extract_max_ratio;
     if ratio <= 0 {
         return u64::MAX;
@@ -2719,6 +3220,72 @@ pub fn extract_limit_error(limit: u64) -> std::io::Error {
     std::io::Error::other(format!(
         "unpacked size exceeds {limit} bytes, the limit set by the extract_max_ratio setting"
     ))
+}
+
+/// One [`extract_limit`] for code that decodes archives itself instead of
+/// unpacking them through this module: everything read through
+/// [`Self::reader`] counts against it. Archives whose number their source
+/// chooses, such as the layers of an image or the packages of a conda
+/// environment, share the limit of a single archive of their combined size,
+/// like the archives of an [`ExtractBudget`].
+#[derive(Debug, Clone)]
+pub struct ExtractLimit {
+    limit: u64,
+    remaining: u64,
+}
+
+impl ExtractLimit {
+    /// The limit for the archives at `inputs` together.
+    pub fn for_inputs<P: AsRef<Path>>(inputs: impl IntoIterator<Item = P>) -> Result<Self> {
+        let mut size = 0u64;
+        for input in inputs {
+            size = size.saturating_add(input.as_ref().metadata()?.len());
+        }
+        Ok(Self::of(extract_limit_for_size(size)))
+    }
+
+    /// A limit of `limit` bytes, whatever the setting and the size of the
+    /// archives.
+    pub fn of(limit: u64) -> Self {
+        Self {
+            limit,
+            remaining: limit,
+        }
+    }
+
+    /// `decoder`, failing once it and the readers before it have produced
+    /// more than the limit.
+    pub fn reader<R: Read>(&mut self, decoder: R) -> ExtractLimitReader<'_, R> {
+        ExtractLimitReader {
+            inner: decoder,
+            limit: self,
+        }
+    }
+
+    /// Counts `bytes` that are about to be written, and fails if that takes
+    /// what was counted so far over the limit.
+    pub fn take(&mut self, bytes: u64) -> std::io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| extract_limit_error(self.limit))?;
+        Ok(())
+    }
+}
+
+/// See [`ExtractLimit::reader`].
+#[derive(Debug)]
+pub struct ExtractLimitReader<'a, R> {
+    inner: R,
+    limit: &'a mut ExtractLimit,
+}
+
+impl<R: Read> Read for ExtractLimitReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.limit.take(n as u64)?;
+        Ok(n)
+    }
 }
 
 /// Fails once more than `remaining` bytes have been read from `inner`.
@@ -2885,6 +3452,12 @@ pub enum ExtractionFormat {
     /// A Windows Installer package, unpacked as `msiexec /a` lays it out.
     #[strum(serialize = "msi")]
     Msi,
+    /// A macOS disk image, unpacked as what the mounted volume holds.
+    #[strum(serialize = "dmg")]
+    Dmg,
+    /// A macOS installer package, expanded without installing it.
+    #[strum(serialize = "pkg")]
+    Pkg,
     #[strum(serialize = "raw")]
     Raw,
 }
@@ -2959,6 +3532,12 @@ impl ExtractionFormat {
                     | ExtractionFormat::Rar
                     | ExtractionFormat::Msi
             )
+            || self.is_macos_package()
+    }
+
+    /// A format only macOS's own tools can unpack.
+    pub fn is_macos_package(&self) -> bool {
+        matches!(self, ExtractionFormat::Dmg | ExtractionFormat::Pkg)
     }
 
     pub fn is_tar_archive(&self) -> bool {
@@ -3029,6 +3608,9 @@ pub fn extract_archive(
         ExtractionFormat::Zip => unzip(archive, dest, opts),
         ExtractionFormat::SevenZip => un7z(archive, dest, opts),
         ExtractionFormat::Msi => msi_package::unmsi(archive, dest, opts),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            unpack_macos_package(archive, dest, format, opts)
+        }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz
         | ExtractionFormat::Bz2
@@ -3040,6 +3622,111 @@ pub fn extract_archive(
         }
         ExtractionFormat::Rar => bail!("rar format not supported"),
     }
+}
+
+/// Unpacks a `.dmg` or `.pkg` into `dest`, which may already hold files.
+fn unpack_macos_package(
+    archive: &Path,
+    dest: &Path,
+    format: ExtractionFormat,
+    opts: &ExtractOptions,
+) -> Result<()> {
+    if opts.strip_components > 0 {
+        bail!("strip_components is not supported for .{format} files");
+    }
+    if !cfg!(target_os = "macos") {
+        bail!("a .{format} file can only be unpacked on macOS");
+    }
+    if let Some(pr) = opts.pr {
+        pr.set_message(format!(
+            "extract {}",
+            archive.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    if format == ExtractionFormat::Dmg {
+        create_dir_all(dest)?;
+        un_dmg_detaching_with(
+            archive,
+            dest,
+            opts.pr,
+            diskutil_replaces_hdiutil_detach(),
+            true,
+        )?;
+    } else {
+        unpack_pkg(archive, dest)?;
+    }
+    if !opts.preserve_mtime {
+        reset_dir_mtime_to_now(dest)?;
+    }
+    Ok(())
+}
+
+/// Expands the `.pkg` at `archive` into `dest`, which may already hold files.
+fn unpack_pkg(archive: &Path, dest: &Path) -> Result<()> {
+    // `pkgutil` creates its destination and refuses one that exists.
+    if dest.exists() && fs::read_dir(dest)?.next().is_none() {
+        fs::remove_dir(dest)?;
+    }
+    if !dest.exists() {
+        return un_pkg_within_limit(archive, dest);
+    }
+    let tmp = tempfile::TempDir::new_in(dest.parent().unwrap_or(dest))?;
+    let expanded = tmp.path().join("pkg");
+    un_pkg_within_limit(archive, &expanded)?;
+    copy_dir_all_preserve_symlinks_skipping(&expanded, dest, &[], true, None, true)
+}
+
+/// [`un_pkg`], stopped once `dest` outgrows what `archive` may unpack to.
+/// `pkgutil` writes the files itself, so they are measured while it runs, and it
+/// may get somewhat past the limit before it is stopped.
+fn un_pkg_within_limit(archive: &Path, dest: &Path) -> Result<()> {
+    let limit = extract_limit(archive)?;
+    debug!(
+        "pkgutil --expand-full {} {}",
+        archive.display(),
+        dest.display()
+    );
+    run_blocking(|| -> Result<()> {
+        let pkgutil = cmd!("pkgutil", "--expand-full", archive, dest).start()?;
+        while pkgutil.try_wait()?.is_none() {
+            let started = std::time::Instant::now();
+            // Files come and go under the walk, so what cannot be read is
+            // left for the check of the finished tree.
+            if regular_file_bytes(WalkDir::new(dest).into_iter()) > limit {
+                pkgutil.kill()?;
+                // Nothing may still be writing when the caller cleans up. The
+                // wait reports the kill as a failure, which the limit explains.
+                let _ = pkgutil.wait();
+                return Err(extract_limit_error(limit).into());
+            }
+            // A big tree takes a while to walk: do not spend the time on that.
+            let pause = (started.elapsed() * 4).max(Duration::from_millis(50));
+            std::thread::sleep(pause);
+        }
+        Ok(())
+    })?;
+    ensure_tree_within_extract_limit(archive, dest, &[])
+}
+
+/// Fails when the files of `tree`, apart from the entries at its root named in
+/// `skip`, take more than `archive` may unpack to. For the formats that mise
+/// cannot meter while they are written.
+fn ensure_tree_within_extract_limit(archive: &Path, tree: &Path, skip: &[&str]) -> Result<()> {
+    let mut limit = ExtractLimit::for_inputs([archive])?;
+    let entries = WalkDir::new(tree).into_iter().filter_entry(|entry| {
+        entry.depth() != 1
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| skip.contains(&name))
+    });
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            limit.take(entry.metadata()?.len())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn untar(
@@ -3070,15 +3757,9 @@ pub fn untar(
         let tar = open_tar(format, archive)?;
         create_dir_all(dest).wrap_err_with(err)?;
         let copy_limit = extract_limit(archive)?;
-        let saw_appledouble =
-            unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
-        // Before stripping, which unwraps a top-level directory away from its `._<dir>` sidecar.
-        #[cfg(target_os = "macos")]
-        if saw_appledouble {
-            merge_appledouble_files(dest).wrap_err_with(err)?;
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = saw_appledouble;
+        // AppleDouble sidecars are dealt with in there, before stripping, which unwraps a
+        // top-level directory away from its `._<dir>` sidecar.
+        unpack_tar(tar, dest, opts.preserve_mtime, true, copy_limit).wrap_err_with(err)?;
         strip_archive_path_components(dest, opts.strip_components).wrap_err_with(|| {
             format!(
                 "failed to strip path components from tar archive: {}",
@@ -3090,8 +3771,10 @@ pub fn untar(
 
 /// Unpacks the tar stream `tar` into `dest` one entry at a time, so that a failure names the
 /// entry, and so that a hard link the filesystem refuses can be written as a copy of its
-/// target, as Android requires of unprivileged apps such as Termux. Returns whether the
-/// archive holds an AppleDouble sidecar.
+/// target, as Android requires of unprivileged apps such as Termux. A symlink Windows refuses
+/// to make without privileges becomes a copy of the file it names, too
+/// (`copy_unavailable_symlinks`). AppleDouble sidecars are
+/// folded in or removed (`merge_appledouble_files`). Returns whether the archive holds one.
 ///
 /// Without `try_hard_links`, every hard link is written as a copy, which lets tests run that
 /// fallback on a filesystem that allows links.
@@ -3112,6 +3795,7 @@ fn unpack_tar<R: Read>(
     let root = fs::canonicalize(dest)?;
     let mut saw_appledouble = false;
     let mut copied = 0u64;
+    let mut unavailable_symlinks = UnavailableSymlinks::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -3119,10 +3803,21 @@ fn unpack_tar<R: Read>(
         if is_appledouble_name(&path) {
             saw_appledouble = true;
         }
+        forget_replaced_symlinks(&mut unavailable_symlinks, &path);
         if entry.entry_type() != EntryType::Hardlink {
-            unpacker
+            let summary = unpacker
                 .unpack(&mut entry)
                 .wrap_err_with(|| format!("extract {}", path.display()))?;
+            if summary
+                .skipped
+                .iter()
+                .any(|skipped| matches!(skipped.reason, SkipReason::SymlinkUnavailable))
+            {
+                let target = entry.header().link_name().map(|t| t.into_owned());
+                if let (Some(target), Some(key)) = (target, windows_name_key(&path)) {
+                    unavailable_symlinks.insert(key, (path, target));
+                }
+            }
             continue;
         }
         let target = entry
@@ -3159,8 +3854,162 @@ fn unpack_tar<R: Read>(
                 })?,
         );
     }
+    // After every entry, since a link may name a file later in the archive.
+    copy_unavailable_symlinks(
+        &root,
+        &unavailable_symlinks,
+        copy_limit.saturating_sub(copied),
+    )?;
+    // While every directory is still writable: finishing gives directories their archived
+    // modes, and a sidecar in a read-only one could no longer be removed.
+    if saw_appledouble {
+        merge_appledouble_files(dest)?;
+    }
     unpacker.finish()?;
     Ok(saw_appledouble)
+}
+
+/// Symlinks Windows refused to make without privileges, by the name Windows gives their path
+/// ([`windows_name_key`]), each with its archive path and link target. A later entry at the
+/// same path drops its link, as it would replace a link made.
+type UnavailableSymlinks = HashMap<String, (PathBuf, PathBuf)>;
+
+/// Drops the queued links a later entry at `path` replaces, as it would replace links made:
+/// one at `path`, and one at a directory above it, which the entry makes a directory.
+fn forget_replaced_symlinks(links: &mut UnavailableSymlinks, path: &Path) {
+    if links.is_empty() {
+        return;
+    }
+    let Ok(relative) = archive_relative_path(path) else {
+        return;
+    };
+    for replaced in relative.ancestors() {
+        if let Some(key) = windows_name_key(replaced) {
+            links.remove(&key);
+        }
+    }
+}
+
+/// The archive path `path` as Windows compares names, ignoring case, so that two spellings
+/// of one file are one key. `None` for a path that escapes the archive.
+fn windows_name_key(path: &Path) -> Option<String> {
+    let relative = archive_relative_path(path).ok()?;
+    Some(
+        relative
+            .to_string_lossy()
+            .chars()
+            .map(simple_uppercase)
+            .collect(),
+    )
+}
+
+/// `c` in upper case when that is one character, as NTFS compares names: by a table that
+/// maps each character to one, so `ς` and `σ` are both `Σ` while `ß` stays `ß`.
+fn simple_uppercase(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) => upper,
+        _ => c,
+    }
+}
+
+/// Writes, for each symlink in `links`, a copy of the file it links to, when that is a regular
+/// file inside the archive. The install then holds the file the program behind the link would
+/// run, and the files `mise lock` counts for it on any host, where such a link counts as a
+/// copy of its target (`crate::install_tree` in mise). A link to another such link is copied
+/// from the file that one names, whatever their order in the archive and whatever file was at
+/// its path before. A link to a directory, to nothing, out of the archive or round in a circle
+/// stays missing, as before; mise records no Windows digest for one. A copy that fails, or
+/// would take the copies past `limit` bytes in all, fails the extraction, as a refused hard
+/// link's copy does.
+fn copy_unavailable_symlinks(root: &Path, links: &UnavailableSymlinks, limit: u64) -> Result<()> {
+    let mut sources = HashMap::new();
+    let mut copied = 0u64;
+    let mut keys: Vec<&String> = links.keys().collect();
+    keys.sort();
+    for key in keys {
+        let (path, target) = &links[key];
+        let source = link_source(links, key, &mut sources).filter(|source| {
+            check_archive_parents(root, source, false).is_ok()
+                && fs::symlink_metadata(root.join(source)).is_ok_and(|meta| meta.is_file())
+        });
+        let Some(source) = source else {
+            debug!(
+                "symlink {} -> {} is unavailable and names no file in the archive to copy",
+                path.display(),
+                target.display()
+            );
+            continue;
+        };
+        let n = copy_hard_link_target(root, path, &source, limit.saturating_sub(copied))
+            .wrap_err_with(|| {
+                format!(
+                    "symlink {} -> {}: Windows does not allow it here, and copying the file it names instead failed",
+                    path.display(),
+                    target.display()
+                )
+            })?;
+        copied = copied.saturating_add(n);
+    }
+    Ok(())
+}
+
+/// The archive path of the file the queued link at `key` stands for: its target, or, when
+/// that is another queued link, the file that one stands for. `None` for a target out of the
+/// archive or a circle of links. `sources` keeps each link's answer, so a chain is followed
+/// once however many links share it.
+fn link_source(
+    links: &UnavailableSymlinks,
+    key: &str,
+    sources: &mut HashMap<String, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = key.to_string();
+    let source = loop {
+        if let Some(known) = sources.get(&current) {
+            break known.clone();
+        }
+        if !seen.insert(current.clone()) {
+            break None;
+        }
+        let (path, target) = &links[&current];
+        chain.push(current.clone());
+        let Some(next) = path
+            .parent()
+            .and_then(|parent| resolve_in_archive(parent, target))
+        else {
+            break None;
+        };
+        match windows_name_key(&next) {
+            Some(next_key) if links.contains_key(&next_key) => current = next_key,
+            _ => break Some(next),
+        }
+    };
+    for link in chain {
+        sources.insert(link, source.clone());
+    }
+    source
+}
+
+/// The archive path a symlink in the archive directory `dir` names by `target`, resolving `.`
+/// and `..` by their names. `None` for an absolute target or one that climbs out of the
+/// archive.
+fn resolve_in_archive(dir: &Path, target: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in dir.components().chain(target.components()) {
+        match component {
+            std::path::Component::Normal(part) => resolved.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
 }
 
 /// Whether `err`, from making a hard link, says the filesystem or the platform does not allow
@@ -3284,11 +4133,20 @@ fn copy_hard_link_target(
         .write(true)
         .create_new(true)
         .open(&output)?;
-    let copied = std::io::copy(&mut (&mut source_file).take(limit), &mut output_file)?;
-    let meta = source_file.metadata()?;
-    output_file.set_permissions(meta.permissions())?;
-    output_file.set_modified(meta.modified()?)?;
-    Ok(copied)
+    let result = (|| {
+        let copied = std::io::copy(&mut (&mut source_file).take(limit), &mut output_file)?;
+        let meta = source_file.metadata()?;
+        output_file.set_permissions(meta.permissions())?;
+        output_file.set_modified(meta.modified()?)?;
+        Ok(copied)
+    })();
+    // A copy that failed partway is not left behind, where another copy could take it for
+    // the whole file. Closed first: Windows does not remove an open file.
+    drop(output_file);
+    if result.is_err() {
+        let _ = fs::remove_file(&output);
+    }
+    result
 }
 
 /// Whether `path` names an AppleDouble sidecar (`._<name>`), which bsdtar on macOS writes to
@@ -3301,24 +4159,38 @@ fn is_appledouble_name(path: &Path) -> bool {
         .is_some_and(|described| !matches!(described, "" | "." | ".."))
 }
 
-/// Folds each AppleDouble sidecar under `dir` into the file it describes and removes it, as
-/// macOS `tar` does. Left as plain files, the sidecars are extra files inside a signed bundle,
-/// which invalidates its seal so that macOS kills the binary on launch. A sidecar that is not
-/// valid AppleDouble, or that has no file to describe, is left alone.
-#[cfg(target_os = "macos")]
-fn merge_appledouble_files(dir: &Path) -> Result<()> {
-    use std::ffi::CString;
+thread_local! {
+    static MERGE_APPLEDOUBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
 
+/// Run `f`, whose tar extractions on this thread remove AppleDouble sidecars on macOS too, as
+/// they do elsewhere, instead of folding them into the files they describe. For unpacking an
+/// artifact only to take its digest: folding them in would apply a stand-in's made-up
+/// attributes, and the digest does not hold attributes anyway.
+pub fn without_appledouble_merge<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MERGE_APPLEDOUBLE.set(self.0);
+        }
+    }
+    let _restore = Restore(MERGE_APPLEDOUBLE.replace(false));
+    f()
+}
+
+/// The AppleDouble sidecars under `dir`, each with the file it describes: files named
+/// `._<name>` next to an existing `<name>` that start with the AppleDouble magic number. A
+/// file that is not valid AppleDouble, or that has no file to describe, is not one. A
+/// directory that cannot be listed is passed over rather than failing the unpack.
+fn appledouble_sidecars(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
     // AppleDouble magic number, big endian.
     const MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
     let mut sidecars = vec![];
-    for entry in WalkDir::new(dir) {
-        let entry = entry?;
-        if entry.file_type().is_file() && is_appledouble_name(entry.path()) {
-            sidecars.push(entry.into_path());
+    for entry in WalkDir::new(dir).into_iter().filter_map(|entry| entry.ok()) {
+        if !entry.file_type().is_file() || !is_appledouble_name(entry.path()) {
+            continue;
         }
-    }
-    for sidecar in sidecars {
+        let sidecar = entry.into_path();
         let name = sidecar.file_name().unwrap().to_string_lossy();
         let target = sidecar.with_file_name(&name[2..]);
         if target.symlink_metadata().is_err() {
@@ -3332,6 +4204,42 @@ fn merge_appledouble_files(dir: &Path) -> Result<()> {
         {
             continue;
         }
+        sidecars.push((sidecar, target));
+    }
+    Ok(sidecars)
+}
+
+/// Removes each AppleDouble sidecar under `dir`, as macOS `tar` does after folding it into the
+/// file it describes. Elsewhere the sidecars carry nothing a tool reads, and removing them
+/// makes an unpack leave the same files on every OS, which `mise.lock` install digests rely
+/// on.
+fn remove_appledouble_files(dir: &Path) -> Result<()> {
+    for (sidecar, _) in appledouble_sidecars(dir)? {
+        if let Err(e) = remove_file(&sidecar) {
+            warn!("failed to remove {}: {e:#}", display_path(&sidecar));
+        }
+    }
+    Ok(())
+}
+
+/// Off macOS the sidecars are removed: see [`remove_appledouble_files`].
+#[cfg(not(target_os = "macos"))]
+fn merge_appledouble_files(dir: &Path) -> Result<()> {
+    remove_appledouble_files(dir)
+}
+
+/// Folds each AppleDouble sidecar under `dir` into the file it describes and removes it, as
+/// macOS `tar` does. Left as plain files, the sidecars are extra files inside a signed bundle,
+/// which invalidates its seal so that macOS kills the binary on launch. A sidecar that cannot
+/// be folded in is removed all the same, so that an unpack leaves the same files on every OS.
+#[cfg(target_os = "macos")]
+fn merge_appledouble_files(dir: &Path) -> Result<()> {
+    use std::ffi::CString;
+
+    if !MERGE_APPLEDOUBLE.get() {
+        return remove_appledouble_files(dir);
+    }
+    for (sidecar, target) in appledouble_sidecars(dir)? {
         let from = CString::new(sidecar.as_os_str().as_bytes())?;
         let to = CString::new(target.as_os_str().as_bytes())?;
         let flags = nix::libc::COPYFILE_UNPACK
@@ -3348,7 +4256,6 @@ fn merge_appledouble_files(dir: &Path) -> Result<()> {
                 display_path(&target),
                 std::io::Error::last_os_error()
             );
-            continue;
         }
         if let Err(e) = remove_file(&sidecar) {
             warn!("failed to remove {}: {e:#}", display_path(&sidecar));
@@ -3385,6 +4292,7 @@ fn open_tar(format: ExtractionFormat, archive: &Path) -> Result<Box<dyn std::io:
         ExtractionFormat::SevenZip => bail!("7z format not supported"),
         ExtractionFormat::Rar => bail!("rar format not supported"),
         ExtractionFormat::Msi => bail!("msi format not supported"),
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => bail!("{format} is not a tar archive"),
     };
     Ok(Box::new(LimitedReader::for_input(archive, tar)?))
 }
@@ -3656,10 +4564,37 @@ const DMG_VOLUME_METADATA: &[&str] = &[
     ".HFS+ Private Data\r",
 ];
 
-fn copy_dmg_volume(volume: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+fn copy_dmg_volume(
+    volume: &Path,
+    dest: &Path,
+    pr: Option<&dyn SingleReport>,
+    tool_archive: bool,
+) -> Result<()> {
     // App bundles are directories and cask preflight can rely on their xattrs.
     let progress = pr.map(|pr| (pr, "from disk image"));
-    copy_dir_all_preserve_symlinks_skipping(volume, dest, DMG_VOLUME_METADATA, true, progress)
+    let links = if tool_archive {
+        absolute_root_links(volume)?
+    } else {
+        vec![]
+    };
+    let mut skip = DMG_VOLUME_METADATA.to_vec();
+    skip.extend(links.iter().map(String::as_str));
+    copy_dir_all_preserve_symlinks_skipping(volume, dest, &skip, true, progress, tool_archive)
+}
+
+/// The names of the links at the root of `dir` that point to an absolute path.
+fn absolute_root_links(dir: &Path) -> Result<Vec<String>> {
+    let mut names = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_symlink()
+            && fs::read_link(entry.path())?.has_root()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(target_os = "macos")]
@@ -3773,7 +4708,7 @@ fn detach_stale_dmg(archive: &Path, use_diskutil: bool) {
 }
 
 pub fn un_dmg(archive: &Path, dest: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
-    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach())
+    un_dmg_detaching_with(archive, dest, pr, diskutil_replaces_hdiutil_detach(), false)
 }
 
 fn un_dmg_detaching_with(
@@ -3781,6 +4716,9 @@ fn un_dmg_detaching_with(
     dest: &Path,
     pr: Option<&dyn SingleReport>,
     use_diskutil: bool,
+    // Unpacking a tool: the size limit applies, and the links out of the image
+    // that its window shows, such as `Applications`, stay behind.
+    tool_archive: bool,
 ) -> Result<()> {
     debug!(
         "hdiutil attach -quiet -nobrowse -mountpoint {} {}",
@@ -3817,7 +4755,13 @@ fn un_dmg_detaching_with(
         // answer directly so unattended installs do not wait for terminal input.
         .stdin_bytes("Y\n")
         .run()?;
-        let copy_result = copy_dmg_volume(tmp.path(), dest, pr);
+        let copy_result = if tool_archive {
+            // Before anything is copied out of the image.
+            ensure_tree_within_extract_limit(archive, tmp.path(), DMG_VOLUME_METADATA)
+                .and_then(|()| copy_dmg_volume(tmp.path(), dest, pr, true))
+        } else {
+            copy_dmg_volume(tmp.path(), dest, pr, false)
+        };
         let detach_result = detach_dmg(tmp.path().as_os_str(), false, use_diskutil);
         match (copy_result, detach_result) {
             (Err(copy_err), Err(detach_err)) => Err(copy_err)
@@ -4795,6 +5739,9 @@ pub fn inspect_7z_contents(archive: &Path) -> Result<Vec<(String, bool)>> {
 /// Determines if strip_components=1 should be applied based on archive structure
 pub fn should_strip_components(archive: &Path, format: ExtractionFormat) -> Result<bool> {
     let top_level_entries = match format {
+        // A lone directory here is an `.app` bundle or a package component,
+        // which keeps its name.
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => return Ok(false),
         ExtractionFormat::Zip => inspect_zip_contents(archive)?,
         ExtractionFormat::SevenZip => inspect_7z_contents(archive)?,
         ExtractionFormat::Msi => msi_package::inspect_msi_contents(archive)?,
@@ -4863,6 +5810,9 @@ pub fn archive_content_files(
         }
         ExtractionFormat::Msi => {
             bail!("content-level SLSA verification does not support msi packages")
+        }
+        ExtractionFormat::Dmg | ExtractionFormat::Pkg => {
+            bail!("content-level SLSA verification does not support .{format} files")
         }
         ExtractionFormat::Gz
         | ExtractionFormat::Xz

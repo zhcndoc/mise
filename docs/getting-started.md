@@ -138,13 +138,13 @@ echo '~/.local/bin/mise activate fish | source' >> ~/.config/fish/config.fish
 ```
 
 ```powershell [PowerShell]
-if (-not (Test-Path $PROFILE)) { New-Item -ItemType File -Path $PROFILE -Force | Out-Null }
-Add-Content $PROFILE '(&mise activate pwsh) | Out-String | Invoke-Expression'
+if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) { New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null }
+Add-Content $PROFILE.CurrentUserAllHosts "`n(&mise activate pwsh) | Out-String | Invoke-Expression"
 ```
 
 :::
 
-如果通过包管理器安装了 mise，请将 `~/.local/bin/mise` 替换为 `mise`。使用 Homebrew 时，fish 会自动启用 mise，无需执行此步骤。[Shell 设置](/shell-setup.html)还介绍了 Nushell、Xonsh、Elvish、Git Bash 和 cmd.exe，并提供了重复运行也不会重复添加语句的命令。
+如果通过包管理器安装了 mise，请用 `mise` 替换 `~/.local/bin/mise`。对于 Homebrew 安装，fish 无须此步骤即可激活 mise。在 PowerShell 中，所有自定义 `prompt` 函数都应在激活语句之前定义，即使分布于多个配置文件中也一样，否则会替换 mise 的提示符包装函数。[Shell 设置](/shell-setup.html)介绍了 Nushell、Xonsh、Elvish、Git Bash 和 cmd.exe，还提供了重复执行也不会添加重复内容的 Bash、Zsh 和 Fish 配置命令。
 
 打开新的终端，分别在项目目录内外检查 Node.js 版本：
 

@@ -1,6 +1,6 @@
 // How the mise.toml reference groups its top-level sections, and the guide that explains
 // each one. The page and its Markdown copy both read this; the keys themselves come from
-// schema/mise.json. A section missing here is listed under "Other", so a new top-level key
+// schema/mise.json. A section missing here is listed under "其他", so a new top-level key
 // still shows up, but give it a group and a guide.
 
 export type Guide = { text: string; link: string };
@@ -10,7 +10,14 @@ export type Group = { title: string; sections: string[] };
 export const groups: Group[] = [
   {
     title: "工具",
-    sections: ["tools", "tool_alias", "tool_config", "plugins", "wrappers"],
+    sections: [
+      "tools",
+      "tool_alias",
+      "tool_config",
+      "plugins",
+      "wrappers",
+      "upgrade_prs",
+    ],
   },
   {
     title: "环境",
@@ -111,6 +118,10 @@ export const guides: Record<string, Guide> = {
     link: "/configuration.html#tool-config",
   },
   tools: { text: "开发工具", link: "/dev-tools/" },
+  upgrade_prs: {
+    text: "更新拉取请求",
+    link: "/dev-tools/upgrade-prs.html#split-updates-into-groups",
+  },
   vars: { text: "配置变量", link: "/configuration/vars.html" },
   watch_files: { text: "钩子", link: "/hooks.html" },
   wrappers: {
@@ -122,7 +133,7 @@ export const guides: Record<string, Guide> = {
 type Named = { path: string; deprecated: boolean };
 
 // `keys` in the groups above, with deprecated sections in a group of their own at the end
-// and any section no group names under "Other".
+// and any section no group names under "其他".
 export function grouped<K extends Named>(
   keys: K[],
 ): { title: string; keys: K[] }[] {
@@ -166,6 +177,14 @@ const keyGuides: Record<string, Guide> = {
   "tools.<tool>.postinstall": {
     text: "工具 postinstall 命令",
     link: "/dev-tools/tool-options.html#tool-postinstall-commands",
+  },
+  "tools.<tool>.preuninstall": {
+    text: "工具卸载命令",
+    link: "/dev-tools/tool-options.html#tool-uninstall-commands",
+  },
+  "tools.<tool>.postuninstall": {
+    text: "工具卸载命令",
+    link: "/dev-tools/tool-options.html#tool-uninstall-commands",
   },
   "tools.<tool>.install_env": {
     text: "工具选项中的变量",
@@ -344,6 +363,34 @@ const keyGuides: Record<string, Guide> = {
   "oci.copy": {
     text: "将文件复制到镜像",
     link: "/dev-tools/mise-oci.html#copy-files-into-the-image",
+  },
+  "upgrade_prs.minimum_release_age": {
+    text: "发布后经过的时间",
+    link: "/dev-tools/upgrade-prs.html#release-age",
+  },
+  "upgrade_prs.commit_message": {
+    text: "提交消息",
+    link: "/dev-tools/upgrade-prs.html#commit-messages",
+  },
+  "upgrade_prs.fixup_authors": {
+    text: "让 CI 作业修复拉取请求",
+    link: "/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request",
+  },
+  "upgrade_prs.automerge": {
+    text: "自动合并",
+    link: "/dev-tools/upgrade-prs.html#auto-merge",
+  },
+  "upgrade_prs.groups.<key>.minimum_release_age": {
+    text: "发布后经过的时间",
+    link: "/dev-tools/upgrade-prs.html#release-age",
+  },
+  "upgrade_prs.groups.<key>.commit_message": {
+    text: "提交消息",
+    link: "/dev-tools/upgrade-prs.html#commit-messages",
+  },
+  "upgrade_prs.groups.<key>.automerge": {
+    text: "自动合并",
+    link: "/dev-tools/upgrade-prs.html#auto-merge",
   },
 };
 

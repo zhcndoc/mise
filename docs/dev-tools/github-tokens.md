@@ -45,7 +45,7 @@ github.com: ghp_…1234 (source: GITHUB_TOKEN)
 
 ### 环境变量
 
-每种代码托管服务都会按[优先级表](#token-priority)中第 1、2 行的顺序读取变量。Enterprise 变量仅适用于 `github.com`、`gitlab.com` 和 `codeberg.org` 以外的主机；其他变量适用于所有主机，包括未设置 Enterprise 变量时的 Enterprise 主机。mise 本身不会读取 `GH_TOKEN`，但可以通过 `gh auth token` [凭据命令](#credential-command)读取。工具安装时，也可以通过该工具的 `install_env` 设置这些变量。
+每个提供程序按顺序读取[优先级表](#token-priority)第 1 行和第 2 行中的变量。Enterprise 变量只适用于 github.com、gitlab.com 和 codeberg.org 以外的主机。其他变量适用于所有主机，包括未设置 Enterprise 变量时的企业主机。唯一的例外是 mise 自行导出为 `GITHUB_TOKEN` 的[原生 OAuth](#native-github-oauth) 令牌，mise 只将其用于签发该令牌的主机。mise 本身不会读取 `GH_TOKEN`，但 `gh auth token` [凭据命令](#credential-command)可以读取。工具的 `install_env` 也可以在安装该工具时设置这些变量。
 
 ### 令牌文件
 
@@ -137,6 +137,8 @@ credential_command = "/path/printed/by/mise-which/ghtkn get -m 1h"
 
 `mise which` 返回某个已安装版本目录中的路径，因此升级 ghtkn 后需要更新该设置；也可以在 mise 之外安装 ghtkn。不要让该命令运行 `mise exec` 或其他可能需要 GitHub 访问权限才能安装 ghtkn 的操作，否则 mise 获取令牌时可能陷入循环。请使用 `mise token github` 检查结果。
 
+<a id="native-github-oauth"></a>
+
 ### 原生 GitHub OAuth
 
 mise 可以直接通过 GitHub OAuth 设备流程创建短期有效的 GitHub App 用户访问令牌，无需个人访问令牌、应用私钥或密钥，也无需外部命令。创建一个启用了设备流程的 GitHub App，然后配置其 client ID 并授权一次：
@@ -159,6 +161,17 @@ mise exec -- gh pr list
 ```
 
 该 shell 中运行的每个程序，包括项目任务和脚本，都可以读取导出的令牌。mise 的 `[env]` 中设置的值优先，但 shell 中已有的值（例如个人 `GITHUB_TOKEN`）会被替换。可将 [`github.oauth_export_env`](/configuration/settings.html#github.oauth_export_env) 设置为其他变量名（例如 `GH_TOKEN`），或设为 `""`，以保留 shell 中原有的值并仅将令牌用于 mise。导出令牌不会配置 Git 凭据助手或 Cargo registry 身份验证。
+
+对于自己的请求，mise 会将导出的令牌限定在对应主机上。在该 Shell 中、通过 `mise exec` 或在任务中运行的 mise 只会将它发送给 `github.oauth_api_url` 指定的主机。查找其他 GitHub 主机的凭据时，会视为该变量未导出。GitHub Enterprise 主机会使用其 `github_tokens.toml`、gh 或凭据命令提供的令牌，或 mise 替换之前 Shell 中的 `GITHUB_TOKEN`，绝不会使用 github.com 的 OAuth 令牌。`mise token github` 会将导出的令牌显示为 `GitHub OAuth`：
+
+```text
+$ mise token github
+github.com: ghu_…1234 (source: GitHub OAuth)
+$ mise token github github.mycompany.com
+github.mycompany.com: (none)
+```
+
+mise 通过一同设置的 `__MISE_GITHUB_OAUTH_EXPORT` 变量识别自己导出的令牌。它包含变量名、主机和令牌的 SHA-256 哈希值，不含令牌本身。如果你自行将变量改为其他值，就会重新被视为你自己的令牌，适用于所有主机。其他程序不读取该标记。对于 `gh` 或脚本，导出的变量就是普通的 `GITHUB_TOKEN`。当 mise 只传递部分环境时，例如执行 `mise env --redacted` 或使用设置了 `deny_env` 的沙箱时，标记会与令牌一起传递。如果你自行将令牌复制到其他环境，请一并复制标记，以保留主机限制。
 
 `mise token github --oauth --raw` 会输出令牌，供需要令牌值的命令使用。如果将令牌复制到 `MISE_GITHUB_TOKEN`，此后该变量的优先级会高于 OAuth。
 
@@ -235,6 +248,8 @@ mise 会按以下顺序检查来源，并使用找到的第一个令牌：
 | 7     | 启用时使用 `git credential fill`                                  | 启用时使用 `git credential fill`                             | 启用时使用 `git credential fill`                                |
 
 如果优先级较高的来源提供了错误或过期的令牌，后续来源中可用的令牌也会被遮蔽，因为 mise 找到第一个令牌后就会停止查找。
+
+如果 mise 用第 1 行和第 2 行中的某个变量导出了[原生 OAuth](#native-github-oauth) 令牌，该变量在此处仅对 `github.oauth_api_url` 指定的主机生效。对于其他主机，mise 会跳过它，继续向下查找。
 
 令牌按主机查找。`api.github.com` 和 `raw.githubusercontent.com` 使用 `github.com` 的令牌，因此令牌文件和 CLI 登录都应以 `github.com` 为键。GitLab 和 Forgejo 令牌只会发送到工具 `api_url` 的源站。GitHub Enterprise Server 仅会在该源站下的 `/api/v3` URL 中收到 GitHub 令牌，或在 [`github.enterprise_hosts`](#enterprise-hosts) 中列出的主机上收到令牌。
 

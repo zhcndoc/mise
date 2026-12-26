@@ -65,11 +65,14 @@ sets it:
 6. 系统配置 `/etc/mise/config.toml` 中的 `[settings]`
 7. 默认值
 
-[`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes) is the
-exception: it combines the lists from every config file, and its environment
-variable replaces the combined list. In
-[safe mode](/security.html#safe-mode), mise ignores `[settings]` in project
-config.
+少数设置会跨配置文件合并。对这些设置而言，环境变量仍会替换合并后的值：
+
+- [`idiomatic_version_file_enable_tools`](/configuration/settings.html#idiomatic_version_file_enable_tools) 合并所有文件中的列表。空列表会清除所有较低优先级文件中的工具。
+- [`minimum_release_age_excludes`](/configuration/settings.html#minimum_release_age_excludes) 合并所有文件中的列表。
+- [`aqua.registries`](/dev-tools/backends/aqua.html#aqua.registries) 合并列表，并优先搜索较高优先级文件中的注册表。
+- [`url_replacements`](/configuration/settings.html#url_replacements) 合并规则。较高优先级文件的规则先应用，遇到相同的键时以该文件为准。
+
+在[安全模式](/security.html#safe-mode)下，mise 会忽略项目配置中的 `[settings]`。
 
 ## Settings with restricted locations
 

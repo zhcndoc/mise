@@ -41,7 +41,7 @@ mise 不接受外部拉取请求。要提议添加工具，请发起 [Discussion
 
 <span id="guidelines-and-requirements"></span>
 
-注册表只收录已经广泛使用的工具。通常需要数千个 GitHub Star、持续维护，以及作者自己项目之外的实际使用案例。个人、内部、小众或人气较低的工具，以及分叉项目，都不符合门槛。安装器可用或测试通过还不够。@jdx 不会逐一解释某个工具未获收录的原因。
+注册表只收录已经广泛使用的工具。通常要求至少有 5,000 个 GitHub 星标、仍在积极维护，且在作者自己的项目以外有实际用户。个人工具、内部工具、小众或使用者少的工具以及 fork 均不符合要求。仅有可用的安装程序或测试通过并不足够。@jdx 不会解释某个工具未获接纳的原因。
 
 提议新增条目前请查询最新数据，并放入 Discussion 或拉取请求的描述中：
 
@@ -98,19 +98,24 @@ os = ["linux", "macos"]
 test = { cmd = "your-tool --version", expected = "{{version}}" }
 url = "https://your-tool.dev"
 version_order = "semver"
+
+[completions]
+your-tool = "your-tool completion {shell}"
 ```
 
 | 键                | 必填            | 含义                                                                                                 |
 | ----------------- | --------------- | ---------------------------------------------------------------------------------------------------- |
 | `backends`        | 是              | 按优先级排列的后端；参阅[后端条目](#backend-entries)                                                |
 | `version_order`   | 是              | `semver` 或 `source`；参阅[版本排序](#version-order)                                                  |
+| `version_aliases` | 否 | 版本名称到实际含义的映射，例如 `stable = "latest"` |
 | `description`     | 建议填写        | 一行说明，显示在 `mise search` 和[注册表页面](/registry.html)                                       |
 | `test`            | 新条目必填      | 安装检查；参阅[工具测试](#tool-testing)                                                              |
 | `bins`            | 通常需要        | 可执行文件名称，用于在工具安装前创建 shims；参阅[可执行文件](#executables)                           |
+| `completions` | 否 | 工具的命令如何输出 Shell 补全脚本，参见[补全](#completions) |
 | `aliases`         | 否              | 解析到此条目的其他名称                                                                             |
 | `os`              | 否              | 工具支持的操作系统（`linux`、`macos`、`windows`）；mise 会在其他系统上跳过该工具                    |
 | `url`             | 否              | 后端无法推断链接或推断错误时使用的项目主页                                                         |
-| `deprecated`      | 否              | 不应继续使用此工具的原因及替代方案；mise 安装工具时会发出警告                                       |
+| `deprecated` | 否 | 不应再使用该工具的原因以及替代方案，参见[已弃用的工具](#deprecated-tools) |
 | `idiomatic_files` | 否              | 工具读取的版本文件；参阅[惯用版本文件](#idiomatic-version-files)                                     |
 | `detect`          | 否              | 当前目录存在这些文件时，交互式 `mise edit` 会自动添加该工具                                          |
 | `overrides`       | 否              | 该工具的可执行文件在 `PATH` 上会覆盖的其他工具，例如 `npm` 会覆盖随 `node` 捆绑的 npm              |
@@ -174,13 +179,46 @@ url = "https://teamwork-graph.atlassian.com/cli/twg-windows-x64-v{{ version }}.e
 
 如果 `aqua` 排在首位，构建过程会从 aqua 注册表的文件元数据中获取命令名称。列表正确时无需设置 `bins`。如果该简写需要不同的命令集合（例如只有后备后端才提供的命令），则应设置此项。
 
+### 补全 {#completions}
+
+如果工具可以输出自己的 Shell 补全脚本，请设置 `completions`。每个键是该工具的一条命令，值是输出脚本的命令行，其中 `{shell}` 代表 `bash`、`zsh`、`fish` 或 `powershell`：
+
+<!-- schema: skip -->
+
+```toml
+[completions]
+uv = "uv generate-shell-completion {shell}"
+uvx = "uvx --generate-shell-completion {shell}"
+```
+
+如果命令不支持为全部四种 Shell 输出脚本，请列出支持的 Shell：
+
+<!-- schema: skip -->
+
+```toml
+[completions]
+bat = { run = "bat --completion {shell}", shells = ["bash", "zsh", "fish"] }
+```
+
+对于通过简写安装该工具的用户，mise 会将此条目用作默认的 [`[completions]` 声明](/dev-tools/packslip-resources.html#registry-completions)，并在 Shell 为工具提供补全时在用户机器上运行命令。因此，命令行必须以该工具自身的某个可执行文件开头，不接受 Shell 语法（mise 会将其拆分成单词，不经过 Shell 就直接运行），并且只应输出脚本，不应访问网络或写入文件。如果工具没有这样的命令，或脚本必须在工具另行安装其他内容后才能使用，请省略此键。
+
+请填写最新发行版接受的命令行。条目不与版本范围绑定。遇到缺少该命令的旧版本时，mise 会发现没有脚本，转由 Shell 原有的机制处理补全。
+
+[`mise test-tool`](#tool-testing) 会针对表中每条命令声称支持的每种 Shell 执行该命令。只有每次都能输出对应 Shell 的补全脚本，测试才会通过，因此条目不能指定工具没有的子命令或不支持的 Shell。
+
 ### 项目 URL {#project-url}
 
-注册表页面会将工具名称链接到从首个可推断 URL 的后端获取的项目地址：对于 `aqua`、`github` 等后端，链接指向代码仓库；对于 `npm`、`cargo` 等包注册表，链接指向软件包页面。`http` 和 `packslip` 无法推断 URL。如果没有后端能提供链接，或推断出的链接错误（例如工具从 monorepo 发布），请设置 `url`。此值必须是主页或仓库地址，不能是下载 URL。`mise tool` 和 `mise registry --json` 也会显示此值。
+注册表页面和 `mise search` 会为每个工具链接项目 URL，地址从首个能提供链接的后端推断。对于 `aqua`、`github` 等后端，使用仓库地址。对于 `packslip`，使用仓库或供应商的主机地址。对于 `npm`、`cargo` 等包注册表，使用包页面。无法从 `http`、`s3` 以及按主机名命名的 `aqua` 包（例如 `aqua:oracle.com/sqlcl`）推断 URL。如果没有后端能提供链接，或链接有误（例如从 monorepo 发布的工具），请设置 `url`。它必须指向主页或仓库，不能是下载地址。`mise tool` 和 `mise registry --json` 仅显示 `url`。
 
 ### 已弃用工具 {#deprecated-tools}
 
-将 `deprecated` 设为不应继续使用该工具的原因及替代方案，例如上游已替换其 CLI。该条目仍可用，但 mise 每次安装工具时都会显示此消息作为警告。
+将 `deprecated` 设为不应再使用某个工具的原因和推荐的替代方案，例如上游替换了 CLI，或废弃的项目已有持续维护的 fork 接手。该条目仍可使用。mise 安装工具时会将此消息显示为警告。如果配置已经请求该工具，`mise doctor` 和 `mise outdated` 也会显示警告。`mise tool <tool>` 会以 `Deprecated:` 显示这条消息。
+
+<!-- schema: skip -->
+
+```toml
+deprecated = "arbitre is an actively maintained fork of actionlint with upstream fixes merged. Run `mise use arbitre` instead."
+```
 
 ## 后端最低版本 {#minimum-backend-versions}
 
@@ -219,6 +257,21 @@ version_order = "semver"
 最高版本不包含在范围内，其规则与 `min_version` 相同。只要 `min_version` 更低，同一后端可以同时设置两者。在此示例中，`tool@1` 和 `tool@1.9.9` 会选择 `tool-legacy`，而 `tool@2` 和 `tool@2.0.0` 会选择 `tool-next`。完全处于边界版本及以上的前缀（例如 `2`）会跳过此后端；跨越边界的前缀则继续使用优先级较高的后端。边界版本的预发行版排序低于该版本，因此精确请求 `tool@2.0.0-rc.1` 会选择 `tool-legacy`，而前缀 `2` 仍会选择 `tool-next`。
 
 `mise ls-remote tool` 会列出每个版本范围，并从对应后端获取版本：1.x 来自 `tool-legacy`，2.x 及更高版本来自 `tool-next`。如果某个后端列出的版本超出自身范围，该版本会被排除，因为安装时会选择另一个后端。仅设置 `min_version` 时也遵循相同规则：hk 的 1.58.1 及更高版本来自 packslip，更早的版本来自 aqua。指定某个范围内的版本前缀（例如 `mise ls-remote tool 1`）时，只会列出该范围对应后端提供的版本。
+
+如果工具不应超过某个发行版，例如更名之前以旧名称发布的最后一个版本，请在每个后端设置相同的 `max_version`。所有后端均不提供大于或等于此值的版本，因此即使上游最新版本更高，`latest`、`mise ls-remote` 和 `mise outdated` 也只会使用低于上限的版本。`tool@3` 会报错“none of its backends ... are supported”，以免安装未经注册表认可的发行版：
+
+<!-- schema: skip -->
+
+```toml
+backends = [
+  { full = "aqua:example/tool", max_version = "3.0.0" },
+  { full = "github:example/tool", max_version = "3.0.0" },
+]
+bins = ["tool"]
+version_order = "semver"
+```
+
+如果某个后端列出的版本高于其 `max_version`（或低于 `min_version`），该版本绝不会被选作 `latest`。mise 会选择该后端范围内的最新发行版。这只适用于注册表简写。显式指定的后端标识符或 `MISE_BACKENDS_<TOOL>` 覆盖项不受此限制，即使覆盖项指定的是条目中已列出的后端。
 
 锁文件中记录的后端只会继续用于其支持的版本。如果锁文件记录了 `tool-legacy`，而配置改为 `tool@2`，mise 会选择 `tool-next`，不会向旧版后端请求其并未发布的发行版。
 
@@ -352,6 +405,8 @@ test = { cmd = "your-tool --version", expected = "your-tool {{version}}" }
 [`mise test-tool`](/cli/test-tool.html) 会在关闭[最低发行间隔](/configuration/settings.html#minimum_release_age)的情况下安装该工具的最新版本。它会在工具的可执行文件中查找 `cmd` 的第一个词，并使用 `sh -c`（Windows 上使用 `cmd /C`）运行命令，同时将标准错误合并到标准输出。命令以 0 状态退出且输出包含 `expected` 时，测试通过。
 
 `expected` 是普通子字符串，不是模式。mise 会先将其作为模板渲染，<code v-pre>{{version}}</code> 会被替换为已安装的版本，而不是通配符。如果命令会输出该版本，请使用 <code v-pre>{{version}}</code>；否则应选取输出中的其他稳定内容。
+
+如果条目包含 [`completions`](#completions)，测试还会针对列出的每种 Shell 执行相应命令。任何一条命令以非零状态退出或输出的不是相应 Shell 的补全脚本，都会导致测试失败。
 
 如果 `cmd` 需要将其他由 mise 管理的工具加入 `PATH`，请在 `tools` 中列出它们。这些工具仅供 `mise test-tool` 使用，不会改变目标工具的安装方式。
 

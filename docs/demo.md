@@ -5,7 +5,9 @@ socialDescription: "观看 mise 运行一次性命令、安装全局工具并按
 
 # 演示
 
-这段录像展示了如何用 `mise exec` 运行一次性命令、用 `mise use --global` 安装全局工具，以及如何在全局默认值与项目的 Node.js 版本之间切换。视频录于 2025 年 3 月，用的是 Node.js 22 和 23。下方文字记录采用较新版本，因此版本和输出与视频略有不同。
+观看如何使用 `mise exec` 执行一次性命令、用 `mise use --global` 安装全局工具，以及在全局默认版本和项目版本之间切换 Node.js。更多功能演示请参见 [mise 首页](/)。
+
+下方的终端视频录制于 2025 年 3 月，使用 Node.js 22 和 23。[分步解说](#transcript)使用当前的工具版本（`node@26` 和 `pnpm@10`），因此版本号和输出与录制内容不同。
 
 <video style="max-width: 100%; height: auto;" controls="controls" src="./tapes/demo.mp4" />
 

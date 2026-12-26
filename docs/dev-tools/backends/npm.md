@@ -52,6 +52,8 @@ mise use 'npm:git+https://github.com/owner/repo'
 mise use 'npm:github:owner/repo@v1.2.0'
 ```
 
+在项目配置中，如果版本可能是提交 ID 或拉取请求的引用，就需要[信任](/security.html#git-refs)，因为它可能指向从未有人在该仓库中发布的代码。
+
 对于私有仓库，请将凭据保存在 Git 的凭据助手中，避免写进 URL。mise 记录工具及 `mise.lock` 旁的依赖图时会去掉 URL 凭据，但安装目录中的 `package.json` 和 `aube-lock.yaml` 会保留安装所用的 URL，包括其中的凭据。
 
 ### 从 tarball URL 安装
@@ -111,8 +113,7 @@ mise lock --bump npm:prettier
 
 ## 最短发行等待时间 {#minimum-release-age}
 
-mise 会将 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 同时
-应用于工具及其依赖项。内置 aube 会自行处理此设置。如果某个工具没有启用此设置（值为零、被排除或指定了精确版本），也不会应用 aube 默认的 24 小时限制。对于已锁定的依赖关系图，等待时间门槛只在解析依赖关系图时生效；安装时会重放已提交的依赖项。
+mise 会将 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 同时应用于工具及其依赖。内嵌的 aube 自行处理这一限制，如果工具关闭了该设置（值为零或工具已被排除），就不会施加限制，也不会使用 aube 自身默认的 24 小时限制。指定确切版本时，该版本本身不会被过滤，但其依赖仍受时间限制。对于已锁定的依赖图，时间限制在解析依赖图时生效，安装时直接重现已提交的依赖。
 
 外部安装程序必须使用支持 mise 所传标志的版本：
 
@@ -141,20 +142,17 @@ mise 会将 [`minimum_release_age`](/configuration/settings.html#minimum_release
 [安装程序](#choosing-an-installer)：
 
 | 安装程序                | 未设置 `allow_builds`                      | `allow_builds = ["pkg"]`                    | `allow_builds = true`             |
-| ----------------------- | ----------------------------------------- | ------------------------------------------- | --------------------------------- |
+| ----------------------- | ------------------------------------------ | ---------------------------------------------- | -------------------------------------- |
 | 内置 aube（默认）       | 不运行依赖项脚本                          | 写入安装目录的 `aube.allowBuilds`            | 运行所有依赖项脚本                |
 | `aube_cli`              | mise 传入 `--ignore-scripts`              | `--allow-build=<pkg>`                       | `--dangerously-allow-all-builds`  |
 | `pnpm` 10.4 或更高版本  | 使用 pnpm 默认行为；pnpm 10 会跳过脚本    | `--allow-build=<pkg>`                       | `--dangerously-allow-all-builds`  |
 | `npm` 11.16 或更高版本  | mise 传入 `--ignore-scripts=true`         | `--allow-scripts=<pkg>`                     | `--dangerously-allow-all-scripts` |
 | 较旧版 `npm`            | mise 传入 `--ignore-scripts=true`         | 不支持；mise 会发出警告                     | 不支持；mise 会发出警告           |
-| `bun`                  | Bun 会跳过不受信任依赖项的脚本             | 忽略                                       | 忽略                              |
+| `bun` | mise 写入空的 `trustedDependencies` | 写入安装目录的 `trustedDependencies` | 安装后运行 `bun pm trust --all` |
 
-对某个安装程序的批准不会改变其他安装程序的行为。使用 npm 11.16 或更高版本时，如果设置了
-`allow_builds`，mise 会移除 `--ignore-scripts=true`，因为 npm 的 `ignore-scripts` 设置会
-覆盖允许列表。使用较旧版 npm 时，请升级 npm、改用 aube 或 pnpm，或者通过
-`npm_args = "--ignore-scripts=false"` 接受此次安装中的所有脚本。mise 使用 Bun 全局安装，
-不会写入 Bun 的 `trustedDependencies` 列表；若要信任所有脚本，请传入
-`bun_args = "--trust"`。
+对一个安装器的授权不会改变其他安装器的行为。使用 npm 11.16 或更高版本时，如果设置了 `allow_builds`，mise 会移除 `--ignore-scripts=true`，因为 npm 的 `ignore-scripts` 设置会覆盖允许列表。使用旧版 npm 时，请升级 npm、切换到 aube 或 pnpm，或通过 `npm_args = "--ignore-scripts=false"` 允许安装过程中的所有脚本。
+
+Bun 从安装目录的 `package.json` 中读取 `trustedDependencies`。除非设置 `allow_builds = true`，否则 mise 总会写入该列表，因此 Bun [默认信任的包](https://bun.com/docs/install/lifecycle)（如 `argon2` 和 `node-pty`）也需要你批准后才能运行脚本。Bun 无法在安装过程中信任所有包，因此设置 `allow_builds = true` 时，mise 会在安装完成后运行 `bun pm trust --all`。
 
 使用 pnpm 时，请通过 `allow_builds` 配置批准，不要在 `postinstall` 钩子中运行
 `pnpm approve-builds`：全局选项 `approve-builds -g` 仅存在于 pnpm 10.4 至 10.x，并已在
@@ -305,10 +303,10 @@ Socket 未将 mise 或 aube 列为受支持的软件包管理器，因此不保�
 | ---------------- | ------------------------------------------------- | ---------------------------- |
 | `auto`（默认）   | 内置 aube；`npm.shell_out = true` 时使用 npm          | 仅使用 npm 时需要        |
 | `aube`           | 内置 aube                                            | 否                       |
-| `aube_cli`       | `aube add --global`                                  | `aube`                   |
-| `pnpm`           | pnpm                                                 | `pnpm`                   |
-| `bun`            | Bun                                                  | `bun`                    |
-| `npm`            | npm                                                  | `npm`                    |
+| `aube_cli`       | `aube add --global`                               | `aube`                       |
+| `pnpm`           | pnpm                                              | `pnpm`                       |
+| `bun`            | Bun                                               | `bun`                        |
+| `npm`            | npm                                               | `npm`                        |
 
 例如：
 
@@ -320,6 +318,10 @@ npm.package_manager = "pnpm"
 安装时，显式指定的安装程序优先于 `npm.shell_out`。`pnpm_args` 等安装程序专属选项只会应用于
 当前选定的安装程序。
 
+如果工具本身就是配置的安装器，例如在 `npm.package_manager = "pnpm"` 下安装 `npm:pnpm`，mise 会优先使用自身垫片之外的该安装器副本，否则使用垫片之外的 npm。如果该副本为 pnpm 11 或更高版本，由于它拒绝添加 pnpm 自身，也会由 npm 安装 `npm:pnpm`。pnpm 添加自身和 npm 执行上述各类安装时都会从文件系统根目录运行，以免任何项目的 `packageManager` 决定它们的版本。请为 `pnpm_args` 或 `npm_args` 中的路径使用绝对路径。
+
+npm 默认跳过安装脚本，而 `npm:bun` 和 pnpm 12 需要运行 `postinstall`。如果 `package.json` 中的 `packageManager` 已通过校验和固定，就已经批准了该脚本，这需要 npm 11.16 或更高版本。否则，请在工具上设置 `allow_builds = true`，旧版 npm 则使用 `npm_args = "--ignore-scripts=false"`。
+
 ## 工具选项 {#tool-options}
 
 可以在 `[tools]` 中的工具条目里设置这些选项，也可以像
@@ -327,8 +329,8 @@ npm.package_manager = "pnpm"
 [工具选项](/dev-tools/tool-options.html)。
 
 | 选项                    | 适用的安装程序                                      | 说明                                                                                                                                 |
-| ----------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `allow_builds`          | 内置 aube、`aube_cli`、pnpm、npm 11.16 或更高版本   | 批准运行依赖项构建脚本；参见[构建脚本](#build-scripts-and-supply-chain-checks)                                                |
+| ----------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `allow_builds` | 内嵌的 aube、`aube_cli`、pnpm、Bun、npm 11.16 或更高版本 | 批准依赖的构建脚本，参见[构建脚本](#build-scripts-and-supply-chain-checks) |
 | `trust_policy_excludes` | 内置 aube、`aube_cli`                               | 将已审核的软件包排除在信任策略之外；参见[信任策略](#trust-policy)                                                               |
 | `allow_low_downloads`   | 内置 aube、`aube_cli`                               | 批准所请求的软件包通过声誉检查；参见[低下载量和新软件包](#low-download-and-new-packages)                                     |
 | `allow_exotic_deps`     | 内置 aube、`aube_cli`                               | 允许从注册表之外获取依赖项；参见[注册表外依赖项](#dependencies-from-outside-the-registry)                                       |

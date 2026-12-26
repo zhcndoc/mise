@@ -10,6 +10,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct PathEnv {
+    /// Directories of an explicitly selected environment that goes above everything mise
+    /// composes, such as a flake development shell's. They lead the PATH, ahead of the
+    /// command wrappers.
+    lead: Vec<PathBuf>,
     /// The command-wrapper directory, when [`Self::add_command_wrappers`] put it there. It leads
     /// the PATH, ahead of `pre`.
     wrappers: Vec<PathBuf>,
@@ -17,7 +21,6 @@ pub struct PathEnv {
     mise: Vec<PathBuf>,
     marked: Vec<PathBuf>,
     post: Vec<PathBuf>,
-    seen_shims: bool,
 }
 
 impl Default for PathEnv {
@@ -29,23 +32,49 @@ impl Default for PathEnv {
 impl PathEnv {
     pub fn new() -> Self {
         Self {
+            lead: Vec::new(),
             wrappers: Vec::new(),
             pre: Vec::new(),
             mise: Vec::new(),
             marked: Vec::new(),
             post: Vec::new(),
-            seen_shims: false,
         }
     }
 
     /// A PATH mise built for a child process, to add more directories to. The command-wrapper
     /// directory keeps the lead it has there: what [`Self::add`] adds goes behind it, even when
-    /// that PATH has no shims directory to mark where mise's entries end.
+    /// that PATH has no shims directory to mark where mise's entries end. A wrapper directory
+    /// that does not lead the PATH is treated as an inherited entry.
     pub fn from_child_path(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self::from_child_path_with_leading(paths, std::iter::empty())
+    }
+
+    /// Like [`Self::from_child_path`], when an explicit leading layer (such as a flake
+    /// development shell) was placed ahead of the command wrappers by [`Self::add_leading`].
+    /// Only entries matching `leading` at the front of `paths` are kept in the leading tier;
+    /// a non-leading wrapper directory is still treated as an inherited entry.
+    pub fn from_child_path_with_leading(
+        paths: impl IntoIterator<Item = PathBuf>,
+        leading: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let mut seen = HashSet::new();
+        let expected_lead: Vec<PathBuf> = leading
+            .into_iter()
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
         let mut paths = paths.into_iter().peekable();
+        let mut lead = Vec::new();
+        for expected in &expected_lead {
+            if let Some(matched) = paths.next_if(|p| p == expected) {
+                lead.push(matched);
+            } else {
+                break;
+            }
+        }
         // Exact match: mise wrote this entry from the same value.
         let wrappers = paths.next_if(|path| *path == *dirs::COMMAND_WRAPPERS);
         let mut path_env = Self::from_iter(paths);
+        path_env.lead = lead;
         path_env.wrappers.extend(wrappers);
         path_env
     }
@@ -71,6 +100,12 @@ impl PathEnv {
         self.wrappers.push(dirs::COMMAND_WRAPPERS.clone());
     }
 
+    /// Put a directory at the very head of the PATH, ahead of the command wrappers and every
+    /// inherited entry: for an environment the user selected explicitly as the top layer.
+    pub fn add_leading(&mut self, path: PathBuf) {
+        self.lead.push(path);
+    }
+
     /// First occurrence wins; later exact duplicates are dropped. A later duplicate of
     /// an earlier PATH entry can never win a lookup, so removing it changes nothing for
     /// resolution — but it keeps stale copies left by a previous activation (a session
@@ -84,8 +119,9 @@ impl PathEnv {
     /// user-owned duplicates there are preserved exactly as written.
     pub fn to_vec(&self) -> Vec<PathBuf> {
         let mut seen = HashSet::new();
-        self.wrappers
+        self.lead
             .iter()
+            .chain(self.wrappers.iter())
             .chain(self.pre.iter())
             .chain(self.mise.iter())
             .chain(self.post.iter())
@@ -105,8 +141,9 @@ impl PathEnv {
     /// in the result, so a directory mise moved forward is still reported.
     pub fn managed_entries(&self) -> Vec<PathBuf> {
         let managed: HashSet<&PathBuf> = self
-            .wrappers
+            .lead
             .iter()
+            .chain(self.wrappers.iter())
             .chain(self.mise.iter())
             .chain(self.marked.iter())
             .collect();
@@ -131,28 +168,29 @@ impl Display for PathEnv {
 
 impl FromIterator<PathBuf> for PathEnv {
     fn from_iter<T: IntoIterator<Item = PathBuf>>(paths: T) -> Self {
-        let settings = Settings::get();
-
-        let mut path_env = Self::new();
-        let shims = crate::file::ShimsDirs::current();
-
-        for path in paths {
-            if path_env.seen_shims {
-                path_env.post.push(path);
-            } else if !settings.activate_aggressive && shims.contains(&path) {
-                path_env.seen_shims = true;
-                path_env.post.push(path);
-            } else {
-                path_env.pre.push(path);
-            }
+        let mut post: Vec<PathBuf> = paths.into_iter().collect();
+        let pre = post.drain(..entries_ahead_of_mise(&post)).collect();
+        Self {
+            pre,
+            post,
+            ..Self::new()
         }
-        if !path_env.seen_shims {
-            path_env.post = path_env.pre;
-            path_env.pre = Vec::new();
-        }
-
-        path_env
     }
+}
+
+/// How many leading entries of an inherited PATH [`PathEnv::from_iter`] keeps ahead of the
+/// directories mise adds: the ones before the first mise shims directory, which the user put
+/// ahead of mise on purpose. Every later entry, and every entry of a PATH with no shims
+/// directory (or with `activate_aggressive`), goes behind them.
+pub fn entries_ahead_of_mise(paths: &[PathBuf]) -> usize {
+    if Settings::get().activate_aggressive {
+        return 0;
+    }
+    let shims = crate::file::ShimsDirs::current();
+    paths
+        .iter()
+        .position(|path| shims.contains(path))
+        .unwrap_or(0)
 }
 
 impl PathEnv {
@@ -306,6 +344,18 @@ mod dedup_tests {
     use super::*;
 
     #[test]
+    fn leading_entries_go_ahead_of_the_wrappers_and_the_inherited_path() {
+        let mut path_env = PathEnv::from_iter(["/usr/bin", "/shell/bin"].map(PathBuf::from));
+        path_env.add_command_wrappers();
+        path_env.add("/tool".into());
+        path_env.add_leading("/shell/bin".into());
+        let mut expected = vec![PathBuf::from("/shell/bin"), dirs::COMMAND_WRAPPERS.clone()];
+        expected.extend(["/tool", "/usr/bin"].map(PathBuf::from));
+        assert_eq!(path_env.to_vec(), expected);
+        assert_eq!(path_env.managed_entries()[0], PathBuf::from("/shell/bin"));
+    }
+
+    #[test]
     fn to_vec_drops_later_exact_duplicates() {
         // The reactivation residue shape from #5397: a stale copy of a mise-managed dir
         // sits in the inherited PATH (post), and mise adds a fresh copy (mise). The fresh
@@ -390,5 +440,34 @@ mod tests {
         // lengthened after a collision
         assert!(is_installation_name("node-k7m3q2vdab"));
         assert!(!is_installation_name("-k7m3q2vd"));
+    }
+
+    #[test]
+    fn from_child_path_preserves_leading_and_wrapper_tiers() {
+        let flake = PathBuf::from("/flake/bin");
+        let wrappers = dirs::COMMAND_WRAPPERS.clone();
+        let task_dir = PathBuf::from("/task/bin");
+        let system = PathBuf::from("/usr/bin");
+
+        let mut path_env = PathEnv::from_child_path_with_leading(
+            [flake.clone(), wrappers.clone(), system.clone()],
+            [flake.clone()],
+        );
+        path_env.add(task_dir.clone());
+        assert_eq!(
+            path_env.to_vec(),
+            vec![flake, wrappers.clone(), task_dir.clone(), system.clone()],
+            "leading flake entries and wrappers must stay ahead of task _.path additions"
+        );
+
+        // Without an explicit leading layer, a non-leading wrapper directory is inherited.
+        let mut inherited =
+            PathEnv::from_child_path([system.clone(), wrappers.clone(), PathBuf::from("/bin")]);
+        inherited.add(task_dir.clone());
+        assert_eq!(
+            inherited.to_vec(),
+            vec![task_dir, system, wrappers, PathBuf::from("/bin")],
+            "inherited entries before a non-leading wrapper must not become a leading tier"
+        );
     }
 }

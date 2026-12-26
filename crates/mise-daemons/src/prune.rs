@@ -234,7 +234,10 @@ pub fn scan(base: &Path) -> Result<Vec<Entry>> {
             }
         };
         match serde_json::from_slice::<State>(&bytes) {
-            Ok(state) => entries.push(Entry { dir, state }),
+            Ok(mut state) => {
+                super::runtime::disown_claimed(base, &dir, &mut state);
+                entries.push(Entry { dir, state });
+            }
             Err(err) => warn!(
                 "cannot understand {}, so it will not be pruned: {err}",
                 display_path(&path)
@@ -375,7 +378,7 @@ pub async fn remove(entry: &Entry, runtime: Option<&Runtime>) -> Result<Outcome>
         // declared has to be accounted for: a supervisor that crashed can leave
         // a database running, and not every database writes a lock file to find
         // it by. Redis, for one, does not.
-        for id in &entry.state.ids {
+        for id in entry.state.ids.iter().chain(&entry.state.claimed) {
             if let Err(err) = confirm_stopped(runtime, cwd, id, supervisor_up).await {
                 warn!("keeping {}: {err:#}", display_path(cwd));
                 return Ok(Outcome::Kept);
@@ -510,7 +513,17 @@ fn names_something_unknown(stderr: &str) -> bool {
 /// .../db.sock" says something is missing and carries the short name of
 /// `ns/db` in the path, and a daemon whose socket has gone is unreachable
 /// rather than stopped.
-fn names_this_as_unknown(stderr: &str, id: &str) -> bool {
+pub(crate) fn names_this_as_unknown(stderr: &str, id: &str) -> bool {
+    // pitchfork wraps a long message at 80 columns, inside the id or the phrase
+    // itself, so the exact sentence is also looked for with the layout removed.
+    let unwrapped: String = stderr
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '│')
+        .collect();
+    if unwrapped.contains(&format!("daemon{}notfound", id.to_lowercase())) {
+        return true;
+    }
     if !names_something_unknown(stderr) {
         return false;
     }
@@ -1194,6 +1207,11 @@ mod tests {
         // an answer when it is written where the daemon belongs.
         assert!(names_this_as_unknown("no such daemon: db", "ns/db"));
         assert!(names_this_as_unknown("Daemon db not found", "ns/db"));
+        // As pitchfork wraps it when the id is long.
+        assert!(names_this_as_unknown(
+            "Error:   × Daemon project-9c0d443b0b2247f6/some-very-\n  │ long-name not\n  │ found\n",
+            "project-9c0d443b0b2247f6/some-very-long-name"
+        ));
         // The same name somewhere else in the sentence is not.
         assert!(!names_this_as_unknown(
             "daemon supervisor: no such db file",

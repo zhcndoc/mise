@@ -19,12 +19,14 @@ use crate::toolset::{ToolRequest, ToolVersion};
 use crate::ui::progress_report::SingleReport;
 use crate::{env, file, gpg, hash, http, plugins};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, ensure};
+use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jiff::SignedDuration;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 use tempfile::tempdir_in;
 use tokio::sync::Mutex;
 use url::Url;
@@ -40,10 +42,81 @@ enum FetchOutcome {
     NotFound,
 }
 
+/// How long a failed publish-time lookup answers for the same URL. A process
+/// that outlives it asks again, so one network error does not leave the release
+/// unchecked from then on.
+const FAILED_LOOKUP_TTL: Duration = Duration::from_secs(60);
+
+/// Recent publish-time lookup failures by URL, with when each happened.
+#[derive(Default)]
+struct FailedLookups(HashMap<String, (Instant, String)>);
+
+impl FailedLookups {
+    fn record(&mut self, url: String, error: String, now: Instant) {
+        self.0.insert(url, (now, error));
+    }
+
+    fn recent(&self, url: &str, now: Instant) -> Option<&str> {
+        self.0
+            .get(url)
+            .filter(|(at, _)| now.duration_since(*at) < FAILED_LOOKUP_TTL)
+            .map(|(_, error)| error.as_str())
+    }
+}
+
 impl NodePlugin {
     pub(super) fn new() -> Self {
         Self {
             ba: plugins::core::new_backend_arg("node").into(),
+        }
+    }
+
+    /// When `version` was published: the `Last-Modified` of its
+    /// `SHASUMS256.txt`, which is written as the release is promoted. A publish
+    /// time never changes, so it is read once and cached.
+    async fn published_at(&self, version: &str) -> Result<String> {
+        static FAILED: LazyLock<std::sync::Mutex<FailedLookups>> = LazyLock::new(Default::default);
+        let mirror = Settings::get().node.mirror_url();
+        let url = mirror.join(&format!("v{version}/SHASUMS256.txt"))?;
+        let cache = CacheManagerBuilder::new(
+            self.ba
+                .cache_path()
+                .join("published_at")
+                .join(hash::hash_to_str(&url.as_str())),
+        )
+        .build::<String>();
+        if let Ok(published) = cache.get_cached() {
+            return Ok(published);
+        }
+        // A host that cannot answer is not asked again right away, however many
+        // times the command resolves node.
+        if let Some(err) = FAILED.lock().unwrap().recent(url.as_str(), Instant::now()) {
+            bail!("{err}");
+        }
+        let published = async {
+            let response = HTTP_FETCH.head(url.clone()).await?;
+            let header = response
+                .headers()
+                .get(reqwest::header::LAST_MODIFIED)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| eyre!("no Last-Modified header for SHASUMS256.txt of {version}"))?;
+            parse_http_date(header)
+        }
+        .await;
+        match published {
+            Ok(published) => {
+                if let Err(err) = cache.write(&published) {
+                    debug!("failed to cache the publish time of node@{version}: {err:#}");
+                }
+                Ok(published)
+            }
+            Err(err) => {
+                FAILED
+                    .lock()
+                    .unwrap()
+                    .record(url.to_string(), format!("{err:#}"), Instant::now());
+                Err(err)
+            }
         }
     }
 
@@ -114,17 +187,11 @@ impl NodePlugin {
     ) -> Result<()> {
         match self
             .fetch_binary(ctx, tv, opts, || {
-                file::untar(
+                unpack_binary(
                     &opts.binary_tarball_path,
                     &opts.install_path,
-                    ExtractionFormat::TarGz,
-                    &ExtractOptions {
-                        strip_components: 1,
-                        pr: Some(ctx.pr.as_ref()),
-                        ..Default::default()
-                    },
-                )?;
-                Ok(())
+                    Some(ctx.pr.as_ref()),
+                )
             })
             .await?
         {
@@ -526,10 +593,7 @@ impl NodePlugin {
     }
 
     fn install_npm_shim(&self, tv: &ToolVersion) -> Result<()> {
-        file::remove_file(self.npm_path(tv)).ok();
-        file::write(self.npm_path(tv), include_str!("assets/node_npm_shim"))?;
-        file::make_executable(self.npm_path(tv))?;
-        Ok(())
+        write_npm_shim(&self.npm_path(tv))
     }
 
     fn enable_default_corepack_shims(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> Result<()> {
@@ -710,6 +774,20 @@ impl Backend for NodePlugin {
             .rev()
             .collect();
         Ok(versions)
+    }
+
+    /// index.json's `date` is the day of the oldest file in the release's
+    /// directory, which for a security release can be days before it went out.
+    fn max_publish_delay(&self) -> Option<SignedDuration> {
+        Some(SignedDuration::from_hours(30 * 24))
+    }
+
+    async fn fetch_version_created_at(
+        &self,
+        _config: &Arc<Config>,
+        version: &str,
+    ) -> Result<Option<String>> {
+        self.published_at(version).await.map(Some)
     }
 
     fn get_aliases(&self) -> Result<BTreeMap<String, String>> {
@@ -925,6 +1003,82 @@ impl Backend for NodePlugin {
         }
 
         Ok(opts)
+    }
+
+    /// A precompiled node is an archive unpacked into the install, with mise's
+    /// `bin/npm` wrapper in place of npm's link (`node.npm_shim`). A source
+    /// build records no tree ([`crate::install_tree::built`]).
+    fn records_install_tree(&self, _tv: &ToolVersion) -> bool {
+        true
+    }
+
+    /// Corepack's shims and default packages are added to the install by
+    /// running node and npm, which `mise lock` cannot do for another platform.
+    fn install_tree_skipped(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        let node = &Settings::get().node;
+        if node.corepack {
+            Some("node.corepack adds files to it")
+        } else if plugins::core::lists_default_packages(node.default_packages_file()) {
+            Some("node.default_packages_file adds packages to it")
+        } else {
+            None
+        }
+    }
+
+    /// The install is npm's global prefix: `npm install --global` puts its
+    /// packages in it, and a reinstall would delete them.
+    fn install_tree_unchecked(&self, _tv: &ToolVersion) -> Option<&'static str> {
+        Some("`npm install --global` writes packages into it")
+    }
+
+    fn install_tree_settings(&self) -> BTreeMap<String, String> {
+        let mut settings = BTreeMap::new();
+        if !Settings::get().node.npm_shim {
+            settings.insert("node.npm_shim".to_string(), "false".to_string());
+        }
+        settings
+    }
+
+    /// Only from the default mirror: one the user configured is not sent.
+    fn lists_artifacts(&self, _tv: &ToolVersion) -> bool {
+        Settings::get().node.mirror_url().as_str() == DEFAULT_NODE_MIRROR_URL
+    }
+
+    fn unpack_artifacts(
+        &self,
+        tv: &ToolVersion,
+        target: &PlatformTarget,
+        artifacts: &[PathBuf],
+        dest: &Path,
+    ) -> Result<()> {
+        let [tarball] = artifacts else {
+            bail!("mise.lock records {} artifacts for node", artifacts.len());
+        };
+        if target.os_name() == "windows" {
+            // As `extract_zip` does: the zip's one directory becomes the
+            // install, and mise adds no `bin/npm` wrapper on Windows.
+            return unpack_windows_zip(
+                tarball,
+                &self.build_platform_slug(&tv.version, target),
+                dest,
+            );
+        }
+        // As `install_precompiled` and `install_version_` do.
+        unpack_binary(tarball, dest, None)?;
+        if Settings::get().node.npm_shim {
+            write_npm_shim(&dest.join("bin").join("npm"))?;
+        }
+        Ok(())
+    }
+
+    /// The `bin/npm` wrapper is mise's, not the archive's.
+    fn digest_listed_tree(
+        &self,
+        dest: &Path,
+        lists: &[mise_archive_list::ArchiveList],
+        rule: crate::install_tree::Rule,
+    ) -> Result<String> {
+        crate::install_tree::digest_listed_with_local_files(dest, lists, rule)
     }
 
     /// The lockfile options say which node is downloaded or built. Two settings also change
@@ -1300,6 +1454,48 @@ impl BuildOpts {
     }
 }
 
+/// Unpack a precompiled node archive (not Windows') into `install_path`.
+fn unpack_binary(tarball: &Path, install_path: &Path, pr: Option<&dyn SingleReport>) -> Result<()> {
+    file::untar(
+        tarball,
+        install_path,
+        ExtractionFormat::TarGz,
+        &ExtractOptions {
+            strip_components: 1,
+            pr,
+            ..Default::default()
+        },
+    )
+}
+
+/// Unpack node's Windows zip into `install_path` as [`Node::extract_zip`] does:
+/// its one top-level directory, named `slug`, becomes the install.
+fn unpack_windows_zip(zip: &Path, slug: &str, install_path: &Path) -> Result<()> {
+    let parent = install_path
+        .parent()
+        .ok_or_else(|| eyre::eyre!("{} has no parent", install_path.display()))?;
+    let tmp_extract_path = tempdir_in(parent)?;
+    file::unzip(zip, tmp_extract_path.path(), &Default::default())?;
+    file::remove_all(install_path)?;
+    file::rename(tmp_extract_path.path().join(slug), install_path)?;
+    Ok(())
+}
+
+/// Replace node's `bin/npm` link with mise's wrapper (`node.npm_shim`).
+fn write_npm_shim(npm: &Path) -> Result<()> {
+    file::remove_file(npm).ok();
+    file::write(npm, include_str!("assets/node_npm_shim"))?;
+    file::make_executable(npm)?;
+    Ok(())
+}
+
+fn parse_http_date(date: &str) -> Result<String> {
+    let timestamp = jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(date)
+        .wrap_err_with(|| format!("invalid Last-Modified header: {date}"))?;
+    Ok(timestamp.to_string())
+}
+
 /// `nodejs.org/dist` does not host musl tarballs; they live at unofficial-builds.
 /// When a filename references a musl artifact and the user has not explicitly set
 /// `node.mirror_url`, route URL construction (and the matching `SHASUMS256.txt`)
@@ -1489,6 +1685,89 @@ mod tests {
     use crate::config::settings::{SettingsNode, SettingsPartial};
     use crate::toolset::ToolSource;
     use confique::Layer;
+
+    fn node_tv(backend: &NodePlugin) -> ToolVersion {
+        let request = ToolRequest::new(backend.ba().clone(), "22.12.0", ToolSource::Unknown)
+            .expect("valid node request");
+        ToolVersion::new(request, "22.12.0".to_string())
+    }
+
+    /// A tree is recorded unless a setting makes the install add files by
+    /// running node, and never checked: `npm install --global` writes into it.
+    #[test]
+    fn install_trees_are_recorded_but_not_checked() {
+        let _guard = crate::test::SettingsGuard::lock();
+        Settings::reset(Some(SettingsPartial::empty()));
+        let backend = NodePlugin::new();
+        let tv = node_tv(&backend);
+        assert!(backend.records_install_tree(&tv));
+        assert!(backend.install_tree_skipped(&tv).is_none());
+        assert!(backend.install_tree_unchecked(&tv).is_some());
+
+        let mut settings = SettingsPartial::empty();
+        settings.node.corepack = Some(true);
+        Settings::reset(Some(settings));
+        assert!(backend.install_tree_skipped(&tv).is_some());
+
+        let packages = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(packages.path(), "# none yet\n\n").unwrap();
+        let mut settings = SettingsPartial::empty();
+        settings.node.default_packages_file = Some(packages.path().to_path_buf());
+        Settings::reset(Some(settings.clone()));
+        assert!(backend.install_tree_skipped(&tv).is_none());
+        std::fs::write(packages.path(), "typescript\n").unwrap();
+        assert!(backend.install_tree_skipped(&tv).is_some());
+    }
+
+    /// The `bin/npm` wrapper is in the tree, so turning it off makes another.
+    #[test]
+    fn npm_shim_off_takes_part_in_the_tree_fingerprint() {
+        let _guard = crate::test::SettingsGuard::lock();
+        Settings::reset(Some(SettingsPartial::empty()));
+        let backend = NodePlugin::new();
+        assert!(backend.install_tree_settings().is_empty());
+        let mut settings = SettingsPartial::empty();
+        settings.node.npm_shim = Some(false);
+        Settings::reset(Some(settings));
+        assert_eq!(
+            backend.install_tree_settings(),
+            BTreeMap::from([("node.npm_shim".to_string(), "false".to_string())])
+        );
+    }
+
+    #[test]
+    fn artifacts_are_listed_only_from_the_default_mirror() {
+        let _guard = crate::test::SettingsGuard::lock();
+        Settings::reset(Some(SettingsPartial::empty()));
+        let backend = NodePlugin::new();
+        let tv = node_tv(&backend);
+        if std::env::var_os("NODE_BUILD_MIRROR_URL").is_none() {
+            assert!(backend.lists_artifacts(&tv));
+        }
+        let mut settings = SettingsPartial::empty();
+        settings.node.mirror_url = Some("https://corp.example/node/".to_string());
+        Settings::reset(Some(settings));
+        assert!(!backend.lists_artifacts(&tv));
+    }
+
+    #[test]
+    fn test_failed_lookup_expires() {
+        let mut failed = FailedLookups::default();
+        let at = Instant::now();
+        failed.record("url".into(), "unreachable".into(), at);
+        assert_eq!(failed.recent("url", at), Some("unreachable"));
+        assert_eq!(failed.recent("other", at), None);
+        assert_eq!(failed.recent("url", at + FAILED_LOOKUP_TTL), None);
+    }
+
+    #[test]
+    fn test_parse_http_date() {
+        assert_eq!(
+            parse_http_date("Wed, 09 Dec 2026 08:23:29 GMT").unwrap(),
+            "2026-12-09T08:23:29Z"
+        );
+        assert!(parse_http_date("yesterday").is_err());
+    }
 
     #[test]
     fn build_opts_trace_leaves_out_the_mirror_login() {

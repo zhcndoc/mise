@@ -1,13 +1,15 @@
 use crate::args::ToolArg;
+use crate::backend::Backend;
 use crate::cmd::cmd;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::registry::{REGISTRY, RegistryTool};
 use crate::tera::{contains_template_syntax, get_tera, render_str};
-use crate::toolset::{InstallOptions, ToolRequest, ToolRequestSet, ToolsetBuilder};
+use crate::toolset::{InstallOptions, ToolRequest, ToolRequestSet, ToolVersion, ToolsetBuilder};
 use crate::ui::time;
 use crate::{dirs, env, file};
 use eyre::{Result, bail, eyre};
+use mise_util::env_diff::EnvMap;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::{collections::BTreeSet, sync::Arc};
@@ -25,10 +27,13 @@ use tokio::task::JoinSet;
 /// from scratch. To keep your installs and caches, run it with throwaway
 /// MISE_DATA_DIR and MISE_CACHE_DIR directories.
 ///
-/// Registry tools with no `test` entry, or that registry/ marks as unsupported
-/// on this OS, are skipped without output, and the command still exits 0. Pass
-/// --include-non-defined to run `<tool> --version` for tools with no `test`
-/// entry.
+/// An entry's `completions` are checked as well: each command has to print a
+/// completion script for each shell it lists.
+///
+/// Registry tools with neither a `test` entry nor `completions`, or that
+/// registry/ marks as unsupported on this OS or platform, are skipped without
+/// output, and the command still exits 0. Pass --include-non-defined to run
+/// `<tool> --version` for tools with no `test` entry.
 #[derive(Debug, Clone, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -88,7 +93,8 @@ impl TestTool {
         let target_tools = self.get_target_tools(&config).await?;
         let mut targets = vec![];
         for (i, (tool, rt)) in target_tools.into_iter().enumerate() {
-            if !should_test_registry_tool(rt) {
+            let configured = configured_platform_support(&config, &tool, rt);
+            if !should_test_registry_tool(rt, configured) {
                 continue;
             }
             if *env::TEST_TRANCHE_COUNT > 0 && (i % *env::TEST_TRANCHE_COUNT) != *env::TEST_TRANCHE
@@ -97,16 +103,19 @@ impl TestTool {
             }
             let (cmd, expected, tools) = if let Some(test) = rt.test.as_ref() {
                 (
-                    test.cmd.to_string(),
+                    Some(test.cmd.to_string()),
                     test.expected.to_string(),
                     test.tools.iter().map(|tool| tool.to_string()).collect(),
                 )
             } else if self.include_non_defined {
                 (
-                    format!("{} --version", tool.short),
+                    Some(format!("{} --version", tool.short)),
                     "__TODO__".to_string(),
                     vec![],
                 )
+            } else if !rt.completions.is_empty() {
+                // No `test` to run, but the completion commands still have to work.
+                (None, String::new(), vec![])
             } else {
                 continue;
             };
@@ -182,7 +191,7 @@ impl TestTool {
                     .test(
                         &config,
                         &target.tool,
-                        &target.cmd,
+                        target.cmd.as_deref(),
                         &target.expected,
                         &target.tools,
                     )
@@ -388,7 +397,7 @@ impl TestTool {
         &self,
         config: &Arc<Config>,
         tool: &ToolArg,
-        cmd: &str,
+        cmd: Option<&str>,
         expected: &str,
         test_tools: &[String],
     ) -> Result<String> {
@@ -447,10 +456,36 @@ impl TestTool {
         )?;
         let backend = tv.backend()?;
         let env = ts.env_with_path(&config).await?;
+        let stdout = match cmd {
+            Some(cmd) => {
+                self.run_test_command(&config, &backend, &tv, &env, cmd, expected)
+                    .await?
+            }
+            None => String::new(),
+        };
+        // The entry's `completions` are commands mise runs for users of the tool, so each
+        // has to print a completion script for every shell it claims.
+        for line in crate::tool_completions::check_registry(&config, &backend, &tv, &env).await? {
+            info!("$ {line}");
+        }
+        Ok(stdout.trim_end().to_string())
+    }
+
+    /// Runs `cmd`, the `test` command of the registry entry of `tv`'s tool, and returns
+    /// its output, which has to contain `expected`.
+    async fn run_test_command(
+        &self,
+        config: &Arc<Config>,
+        backend: &Arc<dyn Backend>,
+        tv: &ToolVersion,
+        env: &EnvMap,
+        cmd: &str,
+        expected: &str,
+    ) -> Result<String> {
         let mut which_parts = cmd.split_whitespace().collect::<Vec<_>>();
         let cmd = which_parts.remove(0);
         let mut which_cmd = backend
-            .which(&config, &tv, cmd)
+            .which(config, tv, cmd)
             .await?
             .unwrap_or(PathBuf::from(cmd));
         if cfg!(windows) && which_cmd == Path::new("which") {
@@ -480,7 +515,7 @@ impl TestTool {
                             info!("command output:\n{stdout}");
                         }
                     }
-                    let bin_dirs = backend.list_bin_paths(&config, &tv).await?;
+                    let bin_dirs = backend.list_bin_paths(config, tv).await?;
                     for bin_dir in &bin_dirs {
                         let bins = file::ls(bin_dir)?
                             .into_iter()
@@ -513,7 +548,7 @@ impl TestTool {
                 "expected output not found: {expected}, got: {clean_stdout}"
             ));
         }
-        Ok(stdout.trim_end().to_string())
+        Ok(stdout)
     }
 }
 
@@ -521,14 +556,47 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
     version.ok_or_else(|| eyre!("no versions found for {tool}"))
 }
 
-fn should_test_registry_tool(tool: &RegistryTool) -> bool {
-    tool.is_supported_os()
+/// Whether the backend that config or the environment gives `tool` serves
+/// this OS and platform, or `None` when `tool` stays on `rt`'s registry
+/// backends. An alias to another registry tool goes by that tool's support; a
+/// backend override or plugin URL replaces `rt`'s backends, so only `rt`'s OS
+/// limit still applies.
+fn configured_platform_support(config: &Config, tool: &ToolArg, rt: &RegistryTool) -> Option<bool> {
+    if let Some(target) = tool
+        .ba
+        .aliased_registry_short()
+        .and_then(|name| REGISTRY.get(name.as_str()))
+    {
+        return Some(target.is_supported_os() && target.is_supported_platform());
+    }
+    let configured = |short: &str| {
+        config
+            .all_aliases
+            .get(short)
+            .is_some_and(|a| a.backend.is_some())
+            || config.repo_urls.contains_key(short)
+    };
+    // `tool.short` is already normalized the way backend resolution reads it
+    // (`nodejs` is `node`), and an installed plugin takes precedence over the
+    // registry's backends just as it does at install time.
+    (tool.ba.has_env_backend_override()
+        || configured(&tool.short)
+        || crate::args::plugin_overrides_registry(&tool.short))
+    .then(|| rt.is_supported_os())
+}
+
+/// `configured` is what [`configured_platform_support`] found; without it the
+/// registry tool's own OS and platform limits decide.
+fn should_test_registry_tool(tool: &RegistryTool, configured: Option<bool>) -> bool {
+    configured.unwrap_or_else(|| tool.is_supported_os() && tool.is_supported_platform())
 }
 
 struct TestToolTarget {
     index: usize,
     tool: ToolArg,
-    cmd: String,
+    /// The entry's `test` command, or `None` for an entry that has only `completions`
+    /// to check.
+    cmd: Option<String>,
     expected: String,
     tools: Vec<String>,
 }
@@ -557,6 +625,22 @@ mod tests {
     fn unsupported_os_registry_tool_is_skipped() {
         let tool = REGISTRY.get("figma-export").unwrap();
 
-        assert_eq!(should_test_registry_tool(tool), cfg!(target_os = "macos"));
+        assert_eq!(
+            should_test_registry_tool(tool, None),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn registry_tool_without_a_backend_for_this_platform_is_skipped() {
+        // blaze lists linux and macos, but publishes arm64 builds only.
+        let tool = REGISTRY.get("blaze").unwrap();
+        let arm64 = cfg!(target_arch = "aarch64");
+        let os = cfg!(any(target_os = "linux", target_os = "macos"));
+
+        assert_eq!(should_test_registry_tool(tool, None), os && arm64);
+        // A backend configured for blaze replaces the registry's platforms.
+        assert!(should_test_registry_tool(tool, Some(true)));
+        assert!(!should_test_registry_tool(tool, Some(false)));
     }
 }

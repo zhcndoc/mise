@@ -535,7 +535,7 @@ impl SandboxConfig {
 
     /// Whether `filter_env` lets the variable `key` through: always without `deny_env`,
     /// otherwise only the essential keys, `cache_env` and `allow_env`/`pass_through_env`
-    /// patterns.
+    /// patterns. (`filter_env` also keeps the marker of a GitHub OAuth token it let through.)
     pub fn keeps_env_key(&self, key: &str) -> bool {
         if !self.effective_deny_env() {
             return true;
@@ -601,6 +601,9 @@ impl SandboxConfig {
                 filtered.insert(key.to_string(), val);
             }
         }
+        // An allowed variable that holds the GitHub OAuth token mise exported
+        // stays bound to its host for a mise the sandboxed command runs.
+        crate::github::oauth::keep_export_marker(env, &mut filtered);
         filtered
     }
 
@@ -645,10 +648,40 @@ impl SandboxConfig {
         }
     }
 
+    /// What the kernel opens for execution to start `program`, which is what
+    /// `deny_process` permits: the file itself and, for a dynamic executable,
+    /// the loader its header names. The loader can be run by hand to start
+    /// another program, which still replaces this process: it stays in the
+    /// sandbox and under the seccomp filter that refuses new processes.
+    ///
+    /// Empty without `deny_process`, which leaves the program unread. With it
+    /// the file is read, so call this before forking, not in `pre_exec`.
+    /// `current_dir` is the one the program will be started in, which a
+    /// relative `program` is found from. The rules are added after the change
+    /// of directory, so the path itself is returned as given.
+    ///
+    /// `program` has to be a path: a bare name is not looked up on `PATH`, so
+    /// under `deny_process` the file the lookup finds is not permitted to run.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn launch_executables(
+        &self,
+        program: &std::path::Path,
+        current_dir: Option<&std::path::Path>,
+    ) -> Vec<std::path::PathBuf> {
+        if !self.deny_process {
+            return Vec::new();
+        }
+        let file = current_dir.map_or_else(|| program.to_path_buf(), |dir| dir.join(program));
+        std::iter::once(program.to_path_buf())
+            .chain(crate::elf::interpreter(&file))
+            .collect()
+    }
+
     #[cfg(target_os = "linux")]
     fn apply_linux(&self, program: &str) -> eyre::Result<()> {
         if self.needs_landlock() {
-            landlock::apply_landlock(self, Some(std::path::Path::new(program)))?;
+            let executables = self.launch_executables(std::path::Path::new(program), None);
+            landlock::apply_landlock(self, &executables)?;
         }
         // the filter also refuses terminal input injection, which every sandbox needs
         if self.restricts_more_than_env() {
@@ -730,22 +763,38 @@ pub fn landlock_check(config: &SandboxConfig) -> eyre::Result<()> {
 #[cfg(target_os = "linux")]
 pub fn landlock_apply(
     config: &SandboxConfig,
-    initial_program: &std::path::Path,
+    executables: &[std::path::PathBuf],
 ) -> eyre::Result<()> {
-    landlock::apply_landlock(config, Some(initial_program))
+    landlock::apply_landlock(config, executables)
 }
 
 /// Apply the seccomp filter: terminal input injection always, network and processes as asked (Linux only).
 #[cfg(target_os = "linux")]
 pub fn seccomp_apply(config: &SandboxConfig) -> eyre::Result<()> {
-    let network = if config.effective_deny_net() {
+    seccomp::apply_seccomp_filter(seccomp_network_policy(config), config.deny_process)
+}
+
+/// The filters `seccomp_apply` would install, built ahead of a fork so that
+/// `pre_exec` only has to install them.
+#[cfg(target_os = "linux")]
+pub(crate) fn seccomp_build(config: &SandboxConfig) -> eyre::Result<Vec<seccompiler::BpfProgram>> {
+    seccomp::build_filters(seccomp_network_policy(config), config.deny_process)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn seccomp_install(filters: &[seccompiler::BpfProgram]) -> eyre::Result<()> {
+    seccomp::install_filters(filters)
+}
+
+#[cfg(target_os = "linux")]
+fn seccomp_network_policy(config: &SandboxConfig) -> seccomp::NetworkPolicy {
+    if config.effective_deny_net() {
         seccomp::NetworkPolicy::Blocked
     } else if !config.allow_connect_port.is_empty() {
         seccomp::NetworkPolicy::TcpOnly
     } else {
         seccomp::NetworkPolicy::Unrestricted
-    };
-    seccomp::apply_seccomp_filter(network, config.deny_process)
+    }
 }
 
 /// Generate a macOS Seatbelt profile string (macOS only).
@@ -1176,6 +1225,59 @@ mod tests {
     fn test_env_pattern_matches_star_only() {
         assert!(env_pattern_matches("*", "ANYTHING"));
         assert!(env_pattern_matches("*", ""));
+    }
+
+    /// An allowed variable that holds the GitHub OAuth token mise exported takes
+    /// its marker along, so a mise inside the sandbox still knows the token is
+    /// for one host. The marker never passes on its own.
+    #[test]
+    fn test_filter_env_keeps_the_oauth_export_marker_with_its_token() {
+        use crate::github::oauth::{EXPORT_MARKER_ENV, test_support::insert_export};
+
+        let mut env = BTreeMap::new();
+        insert_export(&mut env, "GITHUB_TOKEN", "api.github.com", "ghu-token");
+        assert!(env.contains_key(EXPORT_MARKER_ENV));
+
+        let allow = SandboxConfig {
+            deny_env: true,
+            allow_env: vec!["GITHUB_TOKEN".to_string()],
+            ..Default::default()
+        };
+        let filtered = allow.filter_env(&env);
+        assert_eq!(
+            filtered.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghu-token")
+        );
+        assert_eq!(filtered.get(EXPORT_MARKER_ENV), env.get(EXPORT_MARKER_ENV));
+
+        let deny = SandboxConfig {
+            deny_env: true,
+            ..Default::default()
+        };
+        let filtered = deny.filter_env(&env);
+        assert!(!filtered.contains_key("GITHUB_TOKEN"));
+        assert!(!filtered.contains_key(EXPORT_MARKER_ENV));
+
+        // Two exports under different names: each allowed one keeps its binding.
+        insert_export(
+            &mut env,
+            "MISE_GITHUB_TOKEN",
+            "github.mycompany.com",
+            "ghu-other",
+        );
+        let both = SandboxConfig {
+            deny_env: true,
+            allow_env: vec!["GITHUB_TOKEN".to_string(), "MISE_GITHUB_TOKEN".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            both.filter_env(&env).get(EXPORT_MARKER_ENV),
+            env.get(EXPORT_MARKER_ENV)
+        );
+        let one = allow.filter_env(&env);
+        let marker = one.get(EXPORT_MARKER_ENV).expect("the marker is kept");
+        assert!(marker.ends_with(":GITHUB_TOKEN:api.github.com"), "{marker}");
+        assert!(!marker.contains("MISE_GITHUB_TOKEN"), "{marker}");
     }
 
     #[test]

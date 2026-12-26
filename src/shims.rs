@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
+use crate::backend::backend_type::BackendType;
 use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
-use crate::file::display_path;
+use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
 use crate::toolset::{ToolSource, ToolVersion, ToolVersionList, Toolset};
 use crate::{backend, dirs, env, fake_asdf, file};
@@ -27,7 +28,6 @@ const NATIVE_SHIM_MARKER: &[u8] = include_bytes!("assets/native-shim-marker");
 /// so the scan in `native_shim_version` cannot drift from what the shim carries.
 #[cfg(any(windows, test))]
 const NATIVE_SHIM_VERSION_PREFIX: &str = include_str!("assets/native-shim-version-prefix");
-const GENERATED_SHELL_SHIM_HEADER: &str = "#!/bin/sh\n# mise generated shim\n";
 #[cfg(any(windows, test))]
 const GENERATED_WINDOWS_CMD_SHIM_HEADER: &str = "@echo off\r\nrem mise generated shim\r\n";
 #[cfg(any(windows, test))]
@@ -58,24 +58,51 @@ fn parse_active_wrappers(value: &str) -> Vec<String> {
 
 /// Whether the command wrapper for `name` is already running in this process tree.
 pub fn is_active_command_wrapper(name: &str) -> bool {
-    env::var(ACTIVE_WRAPPERS_ENV).is_ok_and(|value| {
-        parse_active_wrappers(&value)
-            .iter()
-            .any(|active| same_command_name(active, name))
-    })
+    env::var(ACTIVE_WRAPPERS_ENV).is_ok_and(|value| lists_command_wrapper(&value, name))
+}
+
+/// Whether `value`, an `ACTIVE_WRAPPERS_ENV` value, names the wrapper for `name`.
+pub fn lists_command_wrapper(value: &str, name: &str) -> bool {
+    parse_active_wrappers(value)
+        .iter()
+        .any(|active| same_command_name(active, name))
+}
+
+/// The entry `ACTIVE_WRAPPERS_ENV` also holds for a running wrapper whose command is its own name.
+/// A wrapper's name holds no `/`, so it matches none.
+fn self_wrapper_entry(name: &str) -> String {
+    format!("/{name}")
+}
+
+/// Whether a wrapper for `name` that runs `name` itself is running in this process tree. That was
+/// decided when it was started: its `command` may render differently in what it starts.
+pub fn is_active_self_wrapper(name: &str) -> bool {
+    is_active_command_wrapper(&self_wrapper_entry(name))
+}
+
+/// Whether the wrapper for `name` runs `name` itself: on Windows also as `name.exe`.
+pub fn is_self_command(command: &str, name: &str) -> bool {
+    same_command_name(command_name_without_exe_suffix(command), name)
 }
 
 /// `wrapper_env` plus `name` in the active wrappers, for the command the wrapper runs. The value
 /// is sorted and holds no PID, so it is the same for every run of a wrapped command.
 pub fn with_active_command_wrapper(
     name: &str,
+    command: &str,
     mut wrapper_env: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut active = env::var(ACTIVE_WRAPPERS_ENV)
         .map(|value| parse_active_wrappers(&value))
         .unwrap_or_default();
-    if !active.iter().any(|active| same_command_name(active, name)) {
-        active.push(name.to_string());
+    let own_entry = is_self_command(command, name).then(|| self_wrapper_entry(name));
+    for entry in std::iter::once(name.to_string()).chain(own_entry) {
+        if !active
+            .iter()
+            .any(|active| same_command_name(active, &entry))
+        {
+            active.push(entry);
+        }
     }
     active.sort();
     wrapper_env.insert(
@@ -374,6 +401,24 @@ fn write_bootstrap_shims(
             return Err(err);
         }
     }
+
+    // Marks the directory as mise's for a process whose settings do not name it (see
+    // `file::is_mise_dispatch_dir`). `.version` is left to reshim, which rebuilds by it.
+    // Only a directory called `shims` is looked into, and a marker anywhere else would keep an
+    // emptied wrapper directory from being removed.
+    #[cfg(windows)]
+    {
+        let named_shims = shims_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("shims"));
+        let mode = shims_dir.join(".mode");
+        if named_shims
+            && !mode.exists()
+            && let Err(err) = file::write(&mode, &*effective_shim_mode(mise_bin))
+        {
+            debug!("failed to write {}: {err:#}", display_path(&mode));
+        }
+    }
     Ok(None)
 }
 
@@ -393,7 +438,8 @@ fn has_stale_windows_shim_variants(shims_dir: &Path, desired: &BTreeSet<String>)
     // sees a dangling symlink that `exists` does not.
     stale_windows_shim_variants(desired).any(|variant| {
         let path = shims_dir.join(variant);
-        path.symlink_metadata().is_ok() || old_shim_path(&path).symlink_metadata().is_ok()
+        path.symlink_metadata().is_ok()
+            || (0..OLD_SHIM_GENERATIONS).any(|n| old_shim_path(&path, n).symlink_metadata().is_ok())
     })
 }
 
@@ -422,7 +468,8 @@ fn stale_windows_shim_variants(desired: &BTreeSet<String>) -> impl Iterator<Item
 #[cfg(windows)]
 fn remove_stale_windows_shim_variants(shims_dir: &Path, desired: &BTreeSet<String>) -> Result<()> {
     for variant in stale_windows_shim_variants(desired) {
-        remove_shim_with_rename_fallback(&shims_dir.join(variant))?;
+        // A held variant must not fail the `mise x`, task or shim that got here.
+        remove_wrapper_unless_locked(&shims_dir.join(variant))?;
     }
     Ok(())
 }
@@ -578,6 +625,7 @@ pub async fn reshim_for(
         &mise_bin,
         scope,
         &shims_to_stage,
+        &desired,
         &shim_mode,
         shim_version,
     )
@@ -593,7 +641,8 @@ pub async fn reshim_for(
     )?;
 
     if matches!(requested_scope, ShimScope::User | ShimScope::Both) {
-        sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild).await?;
+        let mode_marker = shims_dir.join(".mode");
+        sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild, &mode_marker).await?;
     }
 
     Ok(())
@@ -603,7 +652,8 @@ async fn stage_shim_farm(
     shims_dir: &Path,
     mise_bin: &Path,
     scope: ShimScope,
-    desired: &BTreeSet<String>,
+    to_stage: &BTreeSet<String>,
+    desired: &HashSet<String>,
     shim_mode: &str,
     shim_version: &str,
 ) -> Result<tempfile::TempDir> {
@@ -617,10 +667,10 @@ async fn stage_shim_farm(
             )
         })?;
     write_shim_metadata(staging.path(), shim_mode, shim_version)?;
-    for shim in desired {
+    for shim in to_stage {
         add_shim(mise_bin, &staging.path().join(shim), shim)?;
     }
-    add_plugin_shims(staging.path(), scope).await?;
+    add_plugin_shims(staging.path(), scope, desired).await?;
     Ok(staging)
 }
 
@@ -635,42 +685,80 @@ fn write_shim_metadata(shims_dir: &Path, shim_mode: &str, shim_version: &str) ->
     Ok(())
 }
 
-async fn add_plugin_shims(shims_dir: &Path, scope: ShimScope) -> Result<()> {
+/// The launchers reshim publishes for plugins' own `shims/`, as (shim name, script to run).
+///
+/// A plugin keeps them while no version of it is installed, unless the name is in `desired`
+/// because another tool provides it: that name gets an ordinary mise shim instead.
+fn plugin_launchers(scope: ShimScope, desired: &HashSet<String>) -> Result<Vec<(String, PathBuf)>> {
+    let mut launchers = Vec::new();
     if !matches!(scope, ShimScope::User | ShimScope::Both) {
-        return Ok(());
+        return Ok(launchers);
     }
-    let mut jset = JoinSet::new();
-    let excluded = Settings::get().shims.exclude.clone();
-    // A plugin of a tool that `enable_tools` or `disable_tools` excludes keeps its shims, as
+    let excluded = &Settings::get().shims.exclude;
+    let desired: HashSet<String> = desired.iter().map(|name| shim_name_key(name)).collect();
+    // A plugin of a tool that a tool or backend filter excludes keeps its shims, as
     // other excluded tools do (see `get_desired_shims`).
+    // One name can list two backends, the recorded one and the replacement a backend filter
+    // resolves it to. Both are looked at, and the launchers written once.
     let plugins = backend::list()
         .into_iter()
-        .chain(backend::list_installed_excluded_by_tool_filters())
-        // A backend resolved earlier in this process can be cached in both lists, and two
-        // tasks writing the same plugin's shims would race.
-        .unique_by(|plugin| plugin.id().to_string());
-    for plugin in plugins {
-        let shims_dir = shims_dir.to_path_buf();
-        let excluded = excluded.clone();
-        jset.spawn(async move {
-            let Some(plugin_shims) = plugin_shims_dir(&dirs::PLUGINS, plugin.id()) else {
-                return Ok(());
-            };
-            if let Ok(files) = plugin_shims.read_dir() {
-                for bin in files {
-                    let bin = bin?;
-                    let bin_name = bin.file_name().into_string().unwrap();
-                    // Plugins publish straight into the shim farm without going through
-                    // get_desired_shims, so an excluded name would reappear on reshim.
-                    if shim_name_excluded(&excluded, &bin_name) {
-                        continue;
-                    }
-                    let symlink_path = shims_dir.join(bin_name);
-                    make_shim(&bin.path(), &symlink_path).await?;
-                }
-            }
-            Ok(())
+        .chain(backend::list_installed_excluded_by_settings())
+        .into_group_map_by(|plugin| plugin.id().to_string());
+    for (id, backends) in plugins {
+        let Some(plugin_shims) = plugin_shims_dir(&dirs::PLUGINS, &id) else {
+            continue;
+        };
+        let Ok(files) = plugin_shims.read_dir() else {
+            continue;
+        };
+        // Versions another backend installed under the same name are not the plugin's.
+        let installed = backends.iter().any(|backend| {
+            matches!(backend.get_type(), BackendType::Asdf | BackendType::Vfox)
+                && has_installed_version(backend.as_ref())
         });
+        for bin in files {
+            let bin = bin?;
+            let Ok(bin_name) = bin.file_name().into_string() else {
+                continue;
+            };
+            // Plugins publish straight into the shim farm without going through
+            // get_desired_shims, so an excluded name would reappear on reshim.
+            if shim_name_excluded(excluded, &bin_name)
+                || (!installed && desired.contains(&shim_name_key(&bin_name)))
+            {
+                continue;
+            }
+            launchers.push((bin_name, bin.path()));
+        }
+    }
+    Ok(launchers)
+}
+
+/// Whether any version listed for `backend` is really there. The listing keeps a `mise link`
+/// whose target is gone, so that it can still be seen and uninstalled.
+///
+/// A listed name is a directory name, not a version request (`system` or `a:b` are only names
+/// here), so it is looked up as it is.
+fn has_installed_version(backend: &dyn Backend) -> bool {
+    let ba = backend.ba();
+    backend.list_installed_versions().iter().any(|v| {
+        crate::install_layout::resolver::physical_dir(ba, v)
+            .unwrap_or_else(|| {
+                env::find_in_shared_installs(ba.installs_path().join(v), &ba.tool_dir_name(), v)
+            })
+            .exists()
+    })
+}
+
+async fn add_plugin_shims(
+    shims_dir: &Path,
+    scope: ShimScope,
+    desired: &HashSet<String>,
+) -> Result<()> {
+    let mut jset = JoinSet::new();
+    for (bin_name, target) in plugin_launchers(scope, desired)? {
+        let symlink_path = shims_dir.join(bin_name);
+        jset.spawn(async move { make_shim(&target, &symlink_path).await });
     }
     jset.join_all()
         .await
@@ -719,7 +807,35 @@ fn publish_staged_shim_farm(
             .filter_map(|entry| entry.file_name().into_string().ok())
             .map(shim_filename_key),
     );
-    for entry in entries {
+    let metadata_start = entries.partition_point(|entry| !is_hidden_shim_name(&entry.file_name()));
+    let metadata = entries.split_off(metadata_start);
+    // Windows can refuse to replace or delete a shim another process holds.
+    // That must not keep the other shims from being published.
+    let mut skipped = false;
+    let mut remove_unless_locked = |path: &Path| -> Result<bool> {
+        match remove_shim_with_rename_fallback(path) {
+            Ok(()) => Ok(true),
+            Err(err) if cfg!(windows) && is_windows_lock_error(&err) => {
+                let system = dirs::system_shims();
+                let flags = if file::storage_paths_eq(shims_dir, &system)
+                    && !file::storage_paths_eq(&dirs::shims(), &system)
+                {
+                    "--system --force"
+                } else {
+                    "--force"
+                };
+                warn!("{err:#}. Close any process using it, then run `mise reshim {flags}`.");
+                skipped = true;
+                // Written now so that a later failure cannot leave the old
+                // markers in charge. No shim mode has this name, so the next
+                // reshim rebuilds the farm.
+                file::write(shims_dir.join(".mode"), "incomplete")?;
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    };
+    for entry in &entries {
         let source = entry.path();
         let destination = shims_dir.join(entry.file_name());
         let destination_exists = destination.exists() || destination.is_symlink();
@@ -741,8 +857,8 @@ fn publish_staged_shim_farm(
             );
             continue;
         }
-        if cfg!(windows) && destination_exists {
-            remove_shim_with_rename_fallback(&destination)?;
+        if cfg!(windows) && destination_exists && !remove_unless_locked(&destination)? {
+            continue;
         }
         // Rename replaces a same-named file atomically. A publication error
         // therefore leaves that live shim untouched; an interrupted rebuild can
@@ -763,10 +879,20 @@ fn publish_staged_shim_farm(
         let path = shims_dir.join(shim);
         if prune_unmanaged || prune_entries.contains(shim) {
             if cfg!(windows) {
-                remove_shim_with_rename_fallback(&path)?;
+                remove_unless_locked(&path)?;
             } else {
                 file::remove_all(&path)?;
             }
+        }
+    }
+    if !skipped {
+        for entry in &metadata {
+            let destination = shims_dir.join(entry.file_name());
+            if cfg!(windows) && destination.exists() {
+                remove_shim_with_rename_fallback(&destination)?;
+            }
+            fs::rename(entry.path(), &destination)
+                .wrap_err_with(|| format!("failed to publish {}", display_path(&destination)))?;
         }
     }
 
@@ -984,28 +1110,6 @@ fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-fn is_generated_shell_shim(contents: &[u8]) -> bool {
-    contents.starts_with(GENERATED_SHELL_SHIM_HEADER.as_bytes()) || is_legacy_plugin_shim(contents)
-}
-
-fn is_legacy_plugin_shim(contents: &[u8]) -> bool {
-    let Ok(contents) = std::str::from_utf8(contents) else {
-        return false;
-    };
-    let mut lines = contents.lines();
-    lines.next() == Some("#!/bin/sh")
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("export ASDF_DATA_DIR=") && line.len() > 21)
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("export PATH=\"") && line.ends_with(":$PATH\""))
-        && lines
-            .next()
-            .is_some_and(|line| line.starts_with("mise x -- ") && line.ends_with(" \"$@\""))
-        && lines.next().is_none()
-}
-
 #[cfg(any(windows, test))]
 fn has_mise_native_shim_fingerprint(contents: &[u8]) -> bool {
     bytes_contain(contents, NATIVE_SHIM_MARKER)
@@ -1194,6 +1298,7 @@ async fn sync_command_wrapper_shims(
     ts: &Toolset,
     mise_bin: &Path,
     force: bool,
+    mode_marker: &Path,
 ) -> Result<()> {
     let mut wrappers = load_command_wrappers(
         &config.config_files,
@@ -1267,7 +1372,12 @@ async fn sync_command_wrapper_shims(
             let publish = || fs::rename(&source, &destination);
             let mut published = publish();
             if published.is_err() && cfg!(windows) && destination.exists() {
-                remove_shim_with_rename_fallback(&destination)?;
+                if !remove_wrapper_unless_locked(&destination)? {
+                    // The stale wrapper stays, so only a rebuild replaces it. Record
+                    // that now, before a later wrapper can fail.
+                    file::write(mode_marker, "incomplete")?;
+                    continue;
+                }
                 published = publish();
             }
             published.wrap_err_with(|| {
@@ -1298,7 +1408,7 @@ async fn sync_command_wrapper_shims(
     for shim in actual.difference(&desired) {
         let path = wrappers_dir.join(shim);
         if cfg!(windows) {
-            remove_shim_with_rename_fallback(&path)?;
+            remove_wrapper_unless_locked(&path)?;
         } else {
             file::remove_all(&path)?;
         }
@@ -1462,25 +1572,46 @@ fn snap_mise_bin(mise_bin: &Path, snap: &Path) -> Option<PathBuf> {
     Some(snap_mount.join("current").join(relative))
 }
 
+/// Removes a Windows command wrapper. One that another process holds is left in place with a
+/// warning, returning `false`, so that the other wrappers are still handled.
+fn remove_wrapper_unless_locked(path: &Path) -> Result<bool> {
+    match remove_shim_with_rename_fallback(path) {
+        Ok(()) => Ok(true),
+        Err(err) if cfg!(windows) && is_windows_lock_error(&err) => {
+            warn!("{err:#}. Close any process using it, then run `mise reshim --force`.");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Remove a single shim file. On Windows, if deletion fails (e.g. because the
 /// `.exe` is locked by another process), rename it to `<name>.old` so the path
-/// is freed for a new shim. The `.old` file will be cleaned up on the next
-/// reshim or when the lock is released.
+/// is freed for a new shim. Old copies are cleaned up the next time the shim is
+/// replaced, once nothing holds them.
 fn remove_shim_with_rename_fallback(path: &Path) -> Result<()> {
-    // First, try to clean up any leftover .old files from a previous run.
+    // First, try to clean up any leftover .old files from previous runs.
     // Unguarded, so a dangling `.old` link goes too.
-    let old_path = old_shim_path(path);
-    let _ = fs::remove_file(&old_path); // best-effort
+    let mut free_old_path = None;
+    for generation in 0..OLD_SHIM_GENERATIONS {
+        let old_path = old_shim_path(path, generation);
+        let _ = fs::remove_file(&old_path); // best-effort
+        if free_old_path.is_none() && old_path.symlink_metadata().is_err() {
+            free_old_path = Some(old_path);
+        }
+    }
 
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32)) => {
-            // ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32): file is
-            // locked by another process, rename it instead.
+        Err(e) if cfg!(windows) && is_lock_os_error(&e) => {
+            // The file is locked by another process, rename it instead.
             trace!(
                 "cannot delete locked shim {}, renaming to .old",
                 display_path(path)
             );
+            // An earlier copy that is still running keeps its name, so
+            // each update takes the first name nothing holds.
+            let old_path = free_old_path.unwrap_or_else(|| old_shim_path(path, 0));
             fs::rename(path, &old_path).wrap_err_with(|| {
                 format!(
                     "failed to rename locked shim {} to {}",
@@ -1495,8 +1626,29 @@ fn remove_shim_with_rename_fallback(path: &Path) -> Result<()> {
     }
 }
 
-fn old_shim_path(path: &Path) -> PathBuf {
+/// ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32): Windows' answers
+/// for a file another process holds.
+fn is_lock_os_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+fn is_windows_lock_error(err: &eyre::Report) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(is_lock_os_error)
+}
+
+/// How many copies of one shim can be held open by processes at once.
+const OLD_SHIM_GENERATIONS: u32 = 10;
+
+/// `<name>.old`, then `<name>.mise-1.old`, `<name>.mise-2.old`, ... The numbered
+/// names carry `mise` so that cleanup in a shared directory cannot match another
+/// owner's file.
+fn old_shim_path(path: &Path, generation: u32) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
+    if generation > 0 {
+        name.push(format!(".mise-{generation}"));
+    }
     name.push(".old");
     path.with_file_name(name)
 }
@@ -1880,7 +2032,23 @@ pub async fn get_shim_diffs(
         get_actual_shims(mise_bin, shims_dir),
         get_desired_shims(config, mise_bin, toolset, scope, strict_lazy_bins)
     );
-    let (actual_shims, desired_shims) = (actual_shims?, desired_shims?);
+    let (mut actual_shims, desired_shims) = (actual_shims?, desired_shims?);
+    // A plugin launcher that reshim would no longer publish is not the shim its name needs.
+    let launchers: HashSet<String> = plugin_launchers(scope, &desired_shims)?
+        .into_iter()
+        .map(|(name, _)| shim_name_key(&name))
+        .collect();
+    let stale: Vec<String> = desired_shims
+        .iter()
+        .filter(|name| {
+            !launchers.contains(&shim_name_key(name)) && is_plugin_launcher(&shims_dir.join(name))
+        })
+        .cloned()
+        .collect();
+    for name in stale {
+        actual_shims.current.remove(&name);
+        actual_shims.dedicated_present.remove(&name);
+    }
     let (missing, extra) = calculate_shim_diffs(
         &actual_shims,
         &desired_shims,
@@ -2047,11 +2215,11 @@ async fn get_desired_shims(
     let _mise_bin = mise_bin; // used on Windows only
     let mut shims = HashSet::new();
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
-    // `enable_tools` and `disable_tools` narrow what this process uses, often only through an
-    // environment variable, but the shims directory serves every process. A tool they exclude
+    // `enable_tools`, `disable_tools`, `enable_backends` and `disable_backends` narrow what
+    // this process uses, but the shims directory serves every process. A tool they exclude
     // keeps its shims while it is installed, as another project's tools do (#14277, #16069).
     let mut installed = toolset.list_installed_versions(config).await?;
-    installed.extend(toolset.list_installed_versions_excluded_by_tool_filters()?);
+    installed.extend(toolset.list_installed_versions_excluded_by_settings()?);
     for (t, tv) in installed {
         // The listing names the user's copy of a version installed in both
         // directories, and the system shims still need its system copy.
@@ -2167,7 +2335,6 @@ async fn get_desired_shims(
             let Some(request) = request else { continue };
             if request.is_os_supported()
                 && (global_alias || !request.ignored_in_safe_mode())
-                && !crate::backend::is_disabled_backend_type(&request.ba().backend_type())
                 && let Ok(backend) = request.backend()
             {
                 let tv = ToolVersion::new(request.clone(), request.version());
@@ -2178,8 +2345,6 @@ async fn get_desired_shims(
     for (t, tv) in path_versions {
         if !matches!(tv.request, crate::toolset::ToolRequest::Path { .. })
             || !shim_scope_contains_request(scope, &tv.request)
-            // The current toolset is not filtered by `disable_backends`.
-            || crate::backend::is_disabled_backend_type(&tv.request.ba().backend_type())
         {
             continue;
         }
@@ -2345,6 +2510,16 @@ fn plugin_shim_contents(data_dir: &Path, fake_asdf_dir: &Path, target: &Path) ->
     )
 }
 
+/// Whether `path` is a launcher written by [`make_shim`].
+fn is_plugin_launcher(path: &Path) -> bool {
+    !path.is_symlink()
+        && path.is_file()
+        && read_file_prefix(path).is_ok_and(|contents| {
+            is_generated_shell_shim(&contents)
+                && String::from_utf8_lossy(&contents).contains("export ASDF_DATA_DIR=")
+        })
+}
+
 async fn make_shim(target: &Path, shim: &Path) -> Result<()> {
     file::remove_file_async_if_exists(shim).await?;
     file::write_async(
@@ -2505,10 +2680,11 @@ async fn reentered_wrapper_message(config: &Arc<Config>, ts: &Toolset, bin_name:
 fn preferred_installed_version(tvs: &[ToolVersion]) -> Option<&ToolVersion> {
     let first = tvs.first()?;
     let same_tool = tvs.iter().filter(|tv| tv.ba() == first.ba()).collect_vec();
-    let latest = first
-        .backend()
-        .ok()
-        .and_then(|b| b.latest_installed_version(None).ok().flatten());
+    let latest = first.backend().ok().and_then(|b| {
+        b.latest_installed_version_for(None, &first.request.options())
+            .ok()
+            .flatten()
+    });
     latest
         .and_then(|v| {
             same_tool
@@ -2551,7 +2727,9 @@ pub async fn installed_fallback_bin(
     shim_name: &str,
     bin_name: &str,
 ) -> Result<Option<PathBuf>> {
-    if !Settings::get().shims.fallback_to_installed {
+    // `task_config.project_tools_only` leaves out what the project does not declare, installed
+    // or not.
+    if !Settings::get().shims.fallback_to_installed || ts.project_tools_only {
         return Ok(None);
     }
     // A configured tool that is named like the command owns it, even when its version is missing
@@ -3023,13 +3201,118 @@ mod tests {
         assert!(!shim_name_excluded(&excluded, "pythonx"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_wrapper_is_left_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let wrapper = temp.path().join("foo.exe");
+        std::fs::write(&wrapper, "old").unwrap();
+        let held = hold(&wrapper);
+        assert!(!remove_wrapper_unless_locked(&wrapper).unwrap());
+        assert!(wrapper.exists());
+        drop(held);
+        assert!(remove_wrapper_unless_locked(&wrapper).unwrap());
+        assert!(!wrapper.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_stale_wrapper_variant_does_not_fail_bootstrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let locked = temp.path().join("foo");
+        let free = temp.path().join("foo.cmd");
+        std::fs::write(&locked, "old").unwrap();
+        std::fs::write(&free, "old").unwrap();
+        let _held = hold(&locked);
+        let desired = BTreeSet::from(["foo.exe".to_string()]);
+
+        remove_stale_windows_shim_variants(temp.path(), &desired).unwrap();
+
+        assert!(locked.exists());
+        assert!(!free.exists());
+    }
+
     #[test]
     fn locked_windows_shims_get_distinct_old_paths() {
-        assert_eq!(old_shim_path(Path::new("foo")), PathBuf::from("foo.old"));
+        assert_eq!(old_shim_path(Path::new("foo"), 0), PathBuf::from("foo.old"));
         assert_eq!(
-            old_shim_path(Path::new("foo.cmd")),
+            old_shim_path(Path::new("foo.cmd"), 0),
             PathBuf::from("foo.cmd.old")
         );
+        assert_eq!(
+            old_shim_path(Path::new("foo.exe"), 2),
+            PathBuf::from("foo.exe.mise-2.old")
+        );
+    }
+
+    /// Open `path` the way a running executable is held: readable, but neither
+    /// deletable nor renamable.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_shim_does_not_block_the_other_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let shims = dir.path();
+        let staging = tempfile::tempdir_in(shims).unwrap();
+        for (name, contents) in [("a.exe", "new"), ("b.exe", "new"), (".version", "2")] {
+            std::fs::write(staging.path().join(name), contents).unwrap();
+        }
+        std::fs::write(shims.join("a.exe"), "old").unwrap();
+        std::fs::write(shims.join(".version"), "1").unwrap();
+        let _held = hold(&shims.join("a.exe"));
+
+        publish_staged_shim_farm(
+            shims,
+            Path::new("mise.exe"),
+            staging,
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            true,
+        )
+        .unwrap();
+
+        let read = |name: &str| std::fs::read_to_string(shims.join(name)).unwrap();
+        assert_eq!(read("a.exe"), "old");
+        assert_eq!(read("b.exe"), "new");
+        // the next reshim rebuilds whatever the settings are then
+        assert_eq!(read(".mode"), "incomplete");
+        assert_eq!(read(".version"), "1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_old_copy_does_not_block_removing_a_locked_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("a.exe");
+        let ping = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/ping.exe");
+        std::fs::copy(ping, &shim).unwrap();
+        std::fs::write(old_shim_path(&shim, 0), "").unwrap();
+        let _held = hold(&old_shim_path(&shim, 0));
+        // a running executable can be renamed but not deleted
+        let mut child = std::process::Command::new(&shim)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let result = remove_shim_with_rename_fallback(&shim);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        result.unwrap();
+        assert!(!shim.exists());
+        assert!(old_shim_path(&shim, 1).exists());
     }
 
     #[cfg(windows)]

@@ -13,7 +13,6 @@ import { fileURLToPath } from "node:url";
 import type MarkdownIt from "markdown-it";
 import { defineConfig } from "vitepress";
 import { sidebar } from "./sidebar";
-import { referenceKeys, referenceMarkdown } from "../config-reference.data";
 import { pageRedirects, redirectStub, stubFile } from "./redirects.mjs";
 import { releaseNotesPlugin } from "@jdxcode/docs-releases/vitepress";
 import {
@@ -35,6 +34,9 @@ if (!versionMatch) {
 }
 const latestVersion = versionMatch?.[1] ?? "0.0.0";
 const siteUrl = "https://mise.zhcndoc.com";
+// Vite's default browser targets make esbuild lower destructuring, which
+// esbuild 0.28 refuses to do for the older browsers in that list.
+const esbuildTarget = "es2022";
 // Keep in sync with --vp-c-brand-1 in theme/custom.css and theme_color in
 // public/site.webmanifest so browser chrome matches the installed-app chrome.
 const brandColor = "#8B2252";
@@ -198,7 +200,9 @@ export default withMermaid(
     description: siteDescription,
     lang: "zh-CN",
     // The contributor guide in docs/README.md is for GitHub, not the site.
-    srcExclude: ["README.md"],
+    // public/ holds Markdown that is served as it is (the mise.toml reference
+    // written by reference-md.ts), not pages.
+    srcExclude: ["README.md", "public/**"],
     lastUpdated: true,
     appearance: true,
     mermaid: {},
@@ -369,7 +373,16 @@ export default withMermaid(
     },
     vite: {
       build: {
-        target: "es2022",
+        target: esbuildTarget,
+      },
+      // The dev server pre-bundles dependencies with its own target, which
+      // does not follow build.target.
+      optimizeDeps: {
+        esbuildOptions: { target: esbuildTarget },
+        // withMermaid includes mermaid's CommonJS dependencies by bare name,
+        // which do not resolve from here in an isolated node_modules. Unbundled,
+        // they have no default export and every page fails to load.
+        include: ["vitepress-plugin-mermaid > mermaid"],
       },
       optimizeDeps: {
         esbuildOptions: {
@@ -613,6 +626,18 @@ export default withMermaid(
           title: "Sitemap",
         },
       ]);
+      // The page as Markdown, which crates/mise-agent-docs writes next to it.
+      // The home page has none: it is a layout, not text.
+      if (!["index.md", "404.md"].includes(pageData.relativePath)) {
+        pageData.frontmatter.head.push([
+          "link",
+          {
+            rel: "alternate",
+            type: "text/markdown",
+            href: `/${pageData.relativePath}`,
+          },
+        ]);
+      }
     },
     transformHtml(code) {
       return code.replace(
@@ -623,15 +648,6 @@ export default withMermaid(
     buildEnd(siteConfig) {
       assertNoEmptyDocPages(siteConfig.outDir);
       writeRedirectStubs(siteConfig.outDir);
-      // The mise.toml reference page shows most keys only once its script runs;
-      // these files have all of them as plain Markdown.
-      for (const [path, content] of referenceMarkdown(
-        referenceKeys((s) => s),
-      )) {
-        const file = join(siteConfig.outDir, path);
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, content);
-      }
     },
   }),
 );

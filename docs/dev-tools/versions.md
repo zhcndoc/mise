@@ -46,7 +46,7 @@ Go releases before 1.21 were named `1.20`, then `1.20.1`, so `go = "1.20"`
 selects the `1.20` release itself. `go = "prefix:1.20"` selects the newest
 1.20.x release instead.
 
-`ref:<REF>` 可从分支、标签或提交构建。`tag:`、`branch:` 和 `rev:` 显式指定引用类型。支持情况取决于后端。来自 Git 的 npm 包支持全部四种，来自 Git 的 cargo 包支持 `tag:`、`branch:` 和 `rev:`，`spm` 包支持 `ref:` 和 `rev:`，插件则支持各自实现的引用。Python 和 Erlang 核心工具不支持从引用构建。`ref:` 或 `rev:` 可以指定托管平台提供的任意提交，包括来自 fork 的拉取请求，因此项目配置使用它们时[需要信任](/security.html#what-needs-trust)。
+`ref:<REF>` 根据分支、标签或提交构建。`tag:`、`branch:` 和 `rev:` 显式指定引用类型。具体支持情况取决于后端。来自 Git 的 npm 包支持全部四种写法，来自 Git 的 cargo 包支持 `tag:`、`branch:` 和 `rev:` 但不支持 `ref:`，`spm` 包支持 `ref:` 和 `rev:`，插件则支持自身实现的引用类型。Python 和 Erlang 核心工具不支持从引用构建。`ref:` 或 `rev:` 引用可以指定托管平台提供的任何提交，包括来自 fork 的拉取请求，因此使用此类引用的项目配置[需要信任](/security.html#what-needs-trust)。对于[从 Git 安装的 npm 或 PyPI 工具](/security.html#git-refs)，不带前缀的提交 ID 同样需要信任。
 
 `path:<PATH>` uses a directory you built or installed elsewhere, such as a
 Homebrew keg (`path:/opt/homebrew/opt/node@24`). `~/` expands to your home
@@ -189,11 +189,7 @@ mise settings add idiomatic_version_file_enable_tools node
 
 ### Enable idiomatic version files {#enabling-idiomatic-version-files}
 
-[`idiomatic_version_file_enable_tools`](/configuration/settings.html#idiomatic_version_file_enable_tools)
-列出 mise 会读取其惯用版本文件的工具。默认列表为空，原因见
-[讨论 #4345](https://github.com/jdx/mise/discussions/4345)。若要停止读取某个工具的文件，
-例如让 uv 管理 `.python-version`，请从全局配置的列表中移除该工具，或运行
-`mise settings unset idiomatic_version_file_enable_tools` 清空列表。
+[`idiomatic_version_file_enable_tools`](/configuration/settings.html#idiomatic_version_file_enable_tools) 列出 mise 应读取哪些工具的惯用版本文件。该列表默认为空，原因参见[讨论 #4345](https://github.com/jdx/mise/discussions/4345)。各个配置文件中的列表会合并，因此项目可以在父级和全局配置启用的工具之外再添加工具。要停止读取某个工具的惯用版本文件，例如 `.python-version` 由 uv 管理时，请从所有列出该工具的列表中移除它。要在某个项目中重新开始配置，请将该项目的列表设为 `[]`。
 
 若要关闭某个文件，同时保留该工具的其他文件，请将 `tool:filename` 项添加到
 [`idiomatic_version_file_disable_files`](/configuration/settings.html#idiomatic_version_file_disable_files).

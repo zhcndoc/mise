@@ -19,6 +19,7 @@ use crate::hash::hash_to_str;
 use crate::http::HTTP_FETCH;
 use crate::install_before::release_age_list_window_for_cutoff;
 use crate::install_context::InstallContext;
+use crate::install_layout::resolver::redact_credentials;
 use crate::plugins::is_python_prerelease;
 use crate::semver::semver_is_older_than;
 use crate::timeout;
@@ -30,6 +31,7 @@ use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
+use lock::ToolIndex;
 use regex::Regex;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
@@ -43,6 +45,7 @@ use versions::Versioning;
 use xx::regex;
 
 const UV_EXCLUDE_NEWER_VERSION: &str = "0.2.22";
+const UV_EXCLUDE_NEWER_OPT_OUT_VERSION: &str = "0.9.25";
 const UV_WITH_EXECUTABLES_FROM_VERSION: &str = "0.8.5";
 
 /// A portable, mise-owned CPython selector for one PyPI tool.
@@ -53,7 +56,7 @@ pub(crate) enum SelectedPython {
 }
 
 impl SelectedPython {
-    fn parse(value: &str) -> Result<Self> {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
         let parts = value.split('.').collect::<Vec<_>>();
         let numeric = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit());
         match parts.as_slice() {
@@ -67,6 +70,14 @@ impl SelectedPython {
                 "python must be a numeric CPython minor (for example 3.12) or exact patch (for example 3.12.12)"
             ),
         }
+    }
+
+    pub(crate) fn request(&self, source: crate::toolset::ToolSource) -> Result<ToolRequest> {
+        ToolRequest::new(
+            Arc::new(BackendArg::from("python")),
+            self.request_version(),
+            source,
+        )
     }
 
     pub(crate) fn request_version(&self) -> &str {
@@ -90,6 +101,42 @@ impl SelectedPython {
 #[derive(Debug)]
 pub struct PIPXBackend {
     ba: Arc<BackendArg>,
+}
+
+/// Gives an entry that names no registry the tool's `registry_url`, along with
+/// its `registry_index` unless the entry sets its own.
+fn inherit_registry(entry: &mut ToolVersionOptions, tool: &ToolVersionOptions) {
+    let Some(url) = tool.opts.get("registry_url") else {
+        return;
+    };
+    entry.opts.insert("registry_url".to_string(), url.clone());
+    if let Some(mode) = tool.opts.get("registry_index") {
+        entry
+            .opts
+            .entry("registry_index".to_string())
+            .or_insert_with(|| mode.clone());
+    }
+}
+
+/// Lays the options of a request over the ones the config lookup found for it.
+/// Those are the first entry's when several entries share a selector, so a
+/// registry the request names does not keep their `registry_index`.
+fn apply_request_options(found: &mut ToolVersionOptions, request: &ToolVersionOptions) {
+    if request.opts.contains_key("registry_url") {
+        found.opts.shift_remove("registry_index");
+    }
+    found.apply_overrides(request);
+}
+
+/// The `UV_INDEX` a uv command for `tv` starts with: the tool's `install_env`
+/// decides, else `configured` from the config's environment, else mise's own.
+fn uv_index_of(tv: &ToolVersion, configured: Option<&String>) -> Option<String> {
+    match tv.install_env().get("UV_INDEX") {
+        Some(value) => value.clone().into_string(),
+        None => configured
+            .cloned()
+            .or_else(|| std::env::var("UV_INDEX").ok()),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -481,6 +528,71 @@ impl<'a> PipxOptions<'a> {
 /// Build the dependency request for an explicitly selected interpreter.  This
 /// keeps the request anchored to the PyPI tool's source, so its lockfile is
 /// consulted instead of whichever Python happens to be active in the shell.
+/// `index` with the HTTP Basic login that `http.credentials` holds for its host, written as
+/// the URL's user and password, for a uv process that is given the index through its
+/// environment. The environment is the child's own: the URL is never logged or written to a
+/// file, and a password already in `index` is left as it is.
+pub(crate) fn index_with_login(index: &str) -> String {
+    let Ok(mut url) = url::Url::parse(index) else {
+        return index.to_string();
+    };
+    let Some((login, password)) = mise_util::http_credentials::basic_login(&url) else {
+        return index.to_string();
+    };
+    // uv decodes the user and password it reads from a URL, and the URL setters leave a `%`
+    // as it is, so a literal one is written as `%25` to come back out unchanged.
+    let login = login.replace('%', "%25");
+    let password = password.replace('%', "%25");
+    if url.set_username(&login).is_err() || url.set_password(Some(&password)).is_err() {
+        return index.to_string();
+    }
+    url.into()
+}
+
+/// The `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` variables uv reads for the named indexes
+/// (`(name, url)` pairs) of a tool's `indexes` option, from the HTTP Basic login
+/// `http.credentials` holds for each URL's host. An index URL there cannot carry a login, so
+/// this is how uv gets one. `already_set` says whether a variable is set some other way (the
+/// environment, `install_env`): an operator's own choice is left alone. Names that uv would
+/// read as the same variable (`a-b` and `a_b`) get none, so a login never reaches an index it
+/// was not written for.
+pub(crate) fn named_index_login_env(
+    indexes: &[(&str, &str)],
+    already_set: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let slot = |name: &str| name.to_ascii_uppercase().replace('-', "_");
+    let mut env = vec![];
+    for (name, url) in indexes {
+        let slot_name = slot(name);
+        if indexes
+            .iter()
+            .filter(|(other, _)| slot(other) == slot_name)
+            .count()
+            > 1
+        {
+            warn_once!(
+                "not passing an http.credentials login to uv for the index {name}: another index of this tool has a name uv reads as the same variable, UV_INDEX_{slot_name}_*"
+            );
+            continue;
+        }
+        let Ok(url) = url::Url::parse(url) else {
+            continue;
+        };
+        let (username_key, password_key) = (
+            format!("UV_INDEX_{slot_name}_USERNAME"),
+            format!("UV_INDEX_{slot_name}_PASSWORD"),
+        );
+        if already_set(&username_key) || already_set(&password_key) {
+            continue;
+        }
+        if let Some((login, password)) = mise_util::http_credentials::basic_login(&url) {
+            env.push((username_key, login));
+            env.push((password_key, password));
+        }
+    }
+    env
+}
+
 pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRequest>> {
     if request.ba().backend_type() != BackendType::Pipx {
         return Ok(None);
@@ -491,11 +603,7 @@ pub fn selected_python_dependency(request: &ToolRequest) -> Result<Option<ToolRe
     let Some(selector) = options.selected_python()? else {
         return Ok(None);
     };
-    let mut dependency = ToolRequest::new(
-        Arc::new(BackendArg::from("python")),
-        selector.request_version(),
-        request.source().clone(),
-    )?;
+    let mut dependency = selector.request(request.source().clone())?;
     dependency.set_lockfile_scope(request.lockfile_scope().clone());
     Ok(Some(dependency))
 }
@@ -596,7 +704,7 @@ impl Backend for PIPXBackend {
             return self.validate_uv_lock(tv, lock.load()?);
         }
         if self.uv_lock_allowed(tv) && self.uv_graph_required(config, tv)? {
-            return Err(self.missing_uv_graph_error(tv));
+            return Err(self.missing_uv_graph_error(config, tv));
         }
         Ok(())
     }
@@ -604,7 +712,11 @@ impl Backend for PIPXBackend {
     /// A package from another index than PyPI is not the PyPI package of the
     /// same name, so it has no known advisory source. A git install is looked
     /// up by its repository either way.
-    async fn advisory_queries(&self, tv: &ToolVersion) -> Vec<crate::audit::AdvisoryQuery> {
+    async fn advisory_queries(
+        &self,
+        _config: &Arc<Config>,
+        tv: &ToolVersion,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
         let Ok(config) = Config::get().await else {
             return vec![];
         };
@@ -848,9 +960,13 @@ impl Backend for PIPXBackend {
             tv.uv_lock = Some(lock);
         } else if self.uv_lock_allowed(&tv) && self.uv_graph_required(&ctx.config, &tv)? {
             if ctx.locked {
-                return Err(self.missing_uv_graph_error(&tv));
+                return Err(self.missing_uv_graph_error(&ctx.config, &tv));
             }
-            if ctx.dry_run {
+            // Index sources reach uv only through a graph.
+            if ctx.dry_run
+                || (tv.rebuild_without_uv_graph
+                    && !PipxOptions::new(&request_options).has_index_options())
+            {
                 return Ok(tv);
             }
             if !self.uv_lock_options_supported(&tv) {
@@ -873,10 +989,19 @@ impl Backend for PIPXBackend {
             match self.resolve_uv_lock(&ctx.config, &tv).await {
                 Ok(lock) => tv.uv_lock = Some(lock),
                 Err(error) => {
+                    // `indexes` and `sources` have no version-only install, so the
+                    // refusal of one follows.
+                    let index_options = PipxOptions::new(&request_options).has_index_options();
+                    let next = if index_options {
+                        ""
+                    } else {
+                        "; installing with version-only resolution"
+                    };
                     warn!(
-                        "{} dependency graph unavailable; installing with version-only resolution: {error}",
+                        "{} dependency graph unavailable{next}: {error}",
                         self.ba.short
                     );
+                    tv.uv_graph_unavailable = !index_options;
                     return Ok(tv);
                 }
             }
@@ -906,6 +1031,7 @@ impl Backend for PIPXBackend {
                 );
                 tv.uv_lock = None;
                 tv.uv_python = None;
+                tv.uv_graph_unavailable = !PipxOptions::new(&request_options).has_index_options();
             }
         }
         reset_selected_python_install_path(&mut tv)?;
@@ -926,7 +1052,7 @@ impl Backend for PIPXBackend {
                 // No interpreter to replay the graph with: an install made from the
                 // version alone is as good as it gets, so do not retry it every time.
                 let locked = config
-                    .invocation_locked_for(tv.request.source(), Settings::get().locked)
+                    .invocation_locked_for_request(&tv.request, Settings::get().locked)
                     || tv.request.tool_config_locked(config, true);
                 return Ok(!selected_python
                     && !locked
@@ -934,11 +1060,16 @@ impl Backend for PIPXBackend {
             }
         } else if self.uv_lock_allowed(tv) {
             let graph_required = self.uv_graph_required(config, tv)?;
-            let locked = config.invocation_locked_for(tv.request.source(), Settings::get().locked)
+            let locked = config.invocation_locked_for_request(&tv.request, Settings::get().locked)
                 || tv.request.tool_config_locked(config, true);
             if graph_required {
+                // A version-only install does not stand in for one that is about
+                // to be locked with a graph: the lockfile would then name an
+                // installation that does not exist.
                 if !selected_python
                     && !locked
+                    && (tv.uv_graph_unavailable
+                        || !crate::lockfile::generation_will_lock_graph(config, tv)?)
                     && self.is_version_installed(config, tv, check_symlink)
                 {
                     return Ok(true);
@@ -1077,6 +1208,27 @@ impl Backend for PIPXBackend {
             }
         }
 
+        let installer_args = if uv_program.is_some() {
+            options.uvx_args()
+        } else {
+            options.pipx_args()
+        };
+        let tool_index = self
+            .version_only_tool_index(&ctx.config, &tv, installer_args)
+            .await?;
+        // pip has no notion of a first index: given two, it takes the newest
+        // version either one has, which is not what `priority` promises.
+        if uv_program.is_none()
+            && tool_index
+                .as_ref()
+                .is_some_and(ToolIndex::has_other_fallback)
+        {
+            bail!(
+                "{} sets registry_index = \"priority\", which pipx cannot apply; install it with uv, or name the indexes in pipx_args",
+                self.ba.short
+            );
+        }
+
         let request = self.tool_name().parse::<PipxRequest>()?;
         if let PipxRequest::Pypi(package) = &request {
             validate_pypi_version(package, &tv.version)?;
@@ -1099,6 +1251,26 @@ impl Backend for PIPXBackend {
             )
             .await?;
             cmd = cmd.args(Self::uv_exclude_newer_args(ctx.before_date));
+            if let Some(index) = &tool_index {
+                cmd = index.configure_uv(cmd);
+                // As when locking, a release the tool's registry does not date is
+                // not held back by the cutoff that already let mise select it.
+                if ctx.before_date.is_some() {
+                    let exemption = self.uv_exempt_undated_release(&ctx.config, &tv).await;
+                    if !exemption.is_empty() && self.uv_can_exempt_package(ctx).await {
+                        let env = ctx.ts.env_with_path_without_tools(&ctx.config).await?;
+                        let uv_index = uv_index_of(&tv, env.get("UV_INDEX"));
+                        cmd = index.exempt(cmd, exemption, uv_index.as_deref());
+                    }
+                }
+            } else {
+                cmd = cmd.env("UV_INDEX", index_with_login(&Self::get_index_url()?));
+            }
+            // The index URL names at most a user, so uv needs the setting mise reads the
+            // password with.
+            if keyring::enabled() {
+                cmd = cmd.env("UV_KEYRING_PROVIDER", "subprocess");
+            }
             cmd = cmd.args(options.uv_install_args()?);
             let user_args = match options.uvx_args() {
                 Some(args) => shell_words::split(args)?,
@@ -1117,13 +1289,19 @@ impl Backend for PIPXBackend {
             cmd = cmd.args(user_args);
             cmd.execute()?;
         } else {
+            #[cfg(unix)]
+            close_to_other_accounts(&tv)?;
+
             // pipx forwards install `--pip-args` into shared-library bootstrap
             // (`pip install --upgrade pip>=23.1`), not just the package install. When mise
             // passes `--uploaded-prior-to`, bootstrap pip from ensurepip may not understand
             // that flag (see pypa/pipx#544). Run upgrade-shared without release-age flags
             // first so shared pip is valid; the subsequent install's shared_libs.create()
             // then no-ops and `--uploaded-prior-to` applies only to the package install.
-            if ctx.before_date.is_some() {
+            //
+            // It also keeps pip coming from the global index when the tool has its own
+            // registry: that one serves the tool, and may not host pip at all.
+            if ctx.before_date.is_some() || tool_index.is_some() {
                 ctx.pr.set_message("pipx upgrade-shared".to_string());
                 if let Err(err) = async {
                     Self::pipx_cmd(
@@ -1155,6 +1333,9 @@ impl Backend for PIPXBackend {
                 ctx.pr.as_ref(),
             )
             .await?;
+            if let Some(index) = &tool_index {
+                cmd = cmd.env("PIP_INDEX_URL", &index.url);
+            }
             cmd = cmd.args(Self::pip_uploaded_prior_to_args(ctx.before_date));
             if let Some((python, _)) = &tv.uv_python {
                 cmd = cmd.arg("--python").arg(python);
@@ -1174,6 +1355,8 @@ impl Backend for PIPXBackend {
                         self.ba()
                     );
                 }
+                #[cfg(unix)]
+                warn_about_shared_write_access(&tv.install_path());
                 return Err(err);
             }
         }
@@ -1225,6 +1408,21 @@ impl Backend for PIPXBackend {
         {
             options.insert("pypi.registry".to_string(), registry.clone());
         }
+        // A later entry installs from the first entry's registry, so that one is
+        // part of what it is, under the keys it would have if the entry named it.
+        let own = tv.request.options().literal();
+        if PipxOptions::new(&own).registry_url().is_none() {
+            let mut inherited = own;
+            inherit_registry(
+                &mut inherited,
+                &Config::installed_tool_opts(&self.ba).literal(),
+            );
+            for (key, value) in inherited.opts_as_strings() {
+                if matches!(key.as_str(), "registry_url" | "registry_index") {
+                    options.entry(key).or_insert(value);
+                }
+            }
+        }
         options
     }
 }
@@ -1249,6 +1447,16 @@ pub(crate) fn normalize_package_name(name: &str) -> String {
         }
     }
     normalized
+}
+
+fn validate_registry_url(registry_url: &str) -> Result<()> {
+    let re = Regex::new(r"^(http|https)://.*\{\}.*$").unwrap();
+    if !re.is_match(registry_url) {
+        return Err(eyre!(
+            "Registry URL must be a valid URL and contain a {{}} placeholder"
+        ));
+    }
+    Ok(())
 }
 
 /// The `pypi.registry_url` default: PyPI itself.
@@ -1617,43 +1825,14 @@ impl PIPXBackend {
         .build()
     }
 
+    /// The simple index that installs take from `pypi.registry_url`. Dependency
+    /// locking converts the setting the same way, so the two ask one index.
     fn get_index_url() -> eyre::Result<String> {
-        let registry_url = Settings::get()
-            .pypi
-            .registry_url
-            .clone()
-            .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_string());
-
-        // Remove {} placeholders and trailing slashes
-        let mut url = registry_url
-            .replace("{}", "")
-            .trim_end_matches('/')
-            .to_string();
-
-        // Handle different URL formats and convert to simple format
-        if url.contains("pypi.org") {
-            // For pypi.org, convert any format to simple format
-            if url.contains("/pypi/") {
-                // Replace /pypi/*/json or /pypi/*/simple with /simple
-                let re = Regex::new(r"/pypi/[^/]*/(?:json|simple)$").unwrap();
-                url = re.replace(&url, "/simple").to_string();
-            } else if !url.ends_with("/simple") {
-                // If it's pypi.org but doesn't already end with /simple, make it /simple
-                let base_url = url.split("/simple").next().unwrap_or(&url);
-                url = format!("{}/simple", base_url.trim_end_matches('/'));
-            }
-        } else {
-            // For custom registries, ensure they end with /simple
-            if url.ends_with("/json") {
-                // Replace /json with /simple
-                url = url.replace("/json", "/simple");
-            } else if !url.ends_with("/simple") {
-                // If it doesn't end with /simple, append it
-                url = format!("{url}/simple");
-            }
-        }
-
-        debug!("Converted registry URL to index URL: {}", url);
+        let url = lock::uv_index_url(&lock::global_registry_url())?;
+        debug!(
+            "Converted registry URL to index URL: {}",
+            redact_credentials(&url)
+        );
         Ok(url)
     }
 
@@ -1662,60 +1841,137 @@ impl PIPXBackend {
             .get_tool_opts_with_overrides(&self.ba)
             .await?
             .literal();
-        let options = PipxOptions::new(&raw_options);
-        let registry_url = options
-            .registry_url()
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                Settings::get()
-                    .pypi
-                    .registry_url
-                    .clone()
-                    .unwrap_or_else(|| "https://pypi.org/pypi/{}/json".to_string())
-            });
+        Self::registry_url_or_global(PipxOptions::new(&raw_options).registry_url())
+    }
 
-        debug!("Pipx registry URL: {}", registry_url);
-
-        let re = Regex::new(r"^(http|https)://.*\{\}.*$").unwrap();
-
-        if !re.is_match(&registry_url) {
-            return Err(eyre!(
-                "Registry URL must be a valid URL and contain a {{}} placeholder"
-            ));
+    /// The `registry_url` of one version of a tool, and whether its
+    /// `registry_index` is `priority`: those of the version's config entry, under
+    /// the ones the request itself carries, which a task tool declares nowhere
+    /// else. An entry that names no registry takes the one from the tool's first
+    /// entry, which is where its versions are listed, under its own
+    /// `registry_index` if it sets one.
+    async fn get_request_registry(
+        &self,
+        config: &Arc<Config>,
+        request: &ToolRequest,
+    ) -> Result<(Option<String>, bool)> {
+        let mut own = config.get_tool_opts_for_request(&self.ba, request).await?;
+        apply_request_options(&mut own, &request.options());
+        let mut raw_options = own.literal();
+        if PipxOptions::new(&raw_options).registry_url().is_none() {
+            let tool = config.get_tool_opts_with_overrides(&self.ba).await?;
+            inherit_registry(&mut raw_options, &tool.literal());
         }
+        let options = PipxOptions::new(&raw_options);
+        let registry_url = options.registry_url().map(str::to_owned);
+        if let Some(url) = &registry_url {
+            validate_registry_url(url)?;
+        }
+        // `priority` ranks a tool's registry above the global index, so without one it
+        // asks for nothing.
+        let priority = options.registry_index_priority()? && registry_url.is_some();
+        Ok((registry_url, priority))
+    }
+
+    fn registry_url_or_global(own: Option<&str>) -> Result<String> {
+        let registry_url = own.map(str::to_owned).unwrap_or_else(|| {
+            Settings::get()
+                .pypi
+                .registry_url
+                .clone()
+                .unwrap_or_else(|| "https://pypi.org/pypi/{}/json".to_string())
+        });
+
+        debug!("Pipx registry URL: {}", redact_credentials(&registry_url));
+        validate_registry_url(&registry_url)?;
 
         Ok(registry_url)
     }
 
+    /// The indexes a version-only install takes from the tool's own `registry_url`,
+    /// or `None` to install from `pypi.registry_url`. A tool that sets `uvx_args`
+    /// (`pipx_args` for pipx) names its indexes there, and adding the registry as
+    /// the default index would take PyPI away from those that only add to it.
+    async fn version_only_tool_index(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        installer_args: Option<&str>,
+    ) -> Result<Option<ToolIndex>> {
+        if installer_args.is_some_and(|args| !args.trim().is_empty()) {
+            return Ok(None);
+        }
+        let (Some(registry_url), priority) = self.get_request_registry(config, &tv.request).await?
+        else {
+            return Ok(None);
+        };
+        ToolIndex::new(&registry_url, priority).map(Some)
+    }
+
+    /// Bring `pipx:`/`pypi:` environments up to date after a Python upgrade.
+    ///
+    /// An environment made from a uv graph is named by that graph and the
+    /// interpreter it was built with, so it is never rebuilt in place. When a
+    /// configured version is missing for the new interpreter, it is built from
+    /// what the lockfile records. Other environments are reinstalled where they
+    /// are, without resolving a graph.
     pub async fn reinstall_all(
         config: &Arc<Config>,
         invocation_locked: bool,
         use_locked_version: bool,
     ) -> Result<()> {
         let ts = Arc::new(ToolsetBuilder::new().build(config).await?);
-        let pipx_tools = ts
+        let installed = ts
             .list_installed_versions(config)
             .await?
             .into_iter()
             .filter(|(b, _tv)| b.ba().backend_type() == BackendType::Pipx)
             .collect_vec();
-        for (b, tv) in pipx_tools {
-            let locked = config.invocation_locked_for(tv.request.source(), invocation_locked)
+        let missing = ts
+            .list_current_versions()
+            .into_iter()
+            .filter(|(b, tv)| {
+                b.ba().backend_type() == BackendType::Pipx
+                    && tv.uv_install_identity().is_some()
+                    && installed.iter().any(|(other, old)| {
+                        other.ba() == b.ba()
+                            && old.uv_install_path_version().unwrap_or(&old.version) == tv.version
+                    })
+                    && !b.is_version_installed(config, tv, true)
+            })
+            .map(|(b, mut tv)| {
+                tv.rebuild_without_uv_graph = true;
+                (b, tv, false)
+            })
+            .collect_vec();
+        let rebuild = installed.into_iter().filter_map(|(b, mut tv)| {
+            let has_graph = tv.uv_lock.is_some()
+                || tv.uv_install_path_version().is_some()
+                || tv.install_path().join(".mise-uv/uv.lock").exists();
+            tv.rebuild_without_uv_graph = true;
+            (!has_graph).then_some((b, tv, true))
+        });
+        for (b, tv, force) in missing.into_iter().chain(rebuild) {
+            let locked = config.invocation_locked_for_request(&tv.request, invocation_locked)
                 || tv.request.tool_config_locked(config, use_locked_version);
+            let style = tv.style();
             let ctx = InstallContext {
                 config: config.clone(),
                 ts: ts.clone(),
                 pr: MultiProgressReport::get()
-                    .add(&format!("reinstalling {}", tv.style()))
+                    .add(&format!("reinstalling {style}"))
                     .into(),
-                force: true,
+                force,
                 dry_run: false,
                 explicit_yes: false,
                 locked,
+                verify: false,
                 before_date: None,
                 dependency_context: Default::default(),
             };
-            b.install_version(ctx, tv).await?;
+            if let Err(err) = b.install_version(ctx, tv).await {
+                warn!("failed to reinstall {style}: {err:#}");
+            }
         }
         Ok(())
     }
@@ -1751,7 +2007,6 @@ impl PIPXBackend {
             .env_values(tv.install_env())
             .env("UV_TOOL_DIR", tv.install_path())
             .env("UV_TOOL_BIN_DIR", tv.install_path().join("bin"))
-            .env("UV_INDEX", Self::get_index_url()?)
             // `uv tool install` takes a path as well as a requirement and resolves it from its
             // working directory, and a shim can start this install inside an untrusted project.
             .current_dir(tv.install_path())
@@ -1776,6 +2031,10 @@ impl PIPXBackend {
         for arg in args {
             cmd = cmd.arg(arg);
         }
+        // pipx refuses to use what other accounts can write to, and under a umask
+        // like Ubuntu's 002 the directories it creates would be exactly that.
+        #[cfg(unix)]
+        let cmd = cmd.mask_umask(0o022);
         cmd.with_pr(pr)
             .envs(ts.env_with_path_without_tools(config).await?)
             .env_values(tv.install_env())
@@ -1816,6 +2075,26 @@ impl PIPXBackend {
                 self.ba.short, version, UV_EXCLUDE_NEWER_VERSION,
             );
         }
+    }
+
+    /// Whether uv takes `--exclude-newer-package <name>=false`. An older one would
+    /// fail on the argument, so it keeps the cutoff instead.
+    async fn uv_can_exempt_package(&self, ctx: &InstallContext) -> bool {
+        let Some(version) =
+            crate::backend::semver_version_from_toolsets_or_path(self, &ctx.config, &ctx.ts, "uv")
+                .await
+        else {
+            return true;
+        };
+        let older =
+            semver_is_older_than(&version, UV_EXCLUDE_NEWER_OPT_OUT_VERSION).unwrap_or(false);
+        if older {
+            warn!(
+                "{} has a release with no upload time, which only uv@{} or newer can exempt from minimum_release_age, but uv@{version} is installed",
+                self.ba.short, UV_EXCLUDE_NEWER_OPT_OUT_VERSION
+            );
+        }
+        !older
     }
 
     async fn ensure_uv_supports_expose(
@@ -2191,6 +2470,74 @@ fn ensure_minor_version_symlink(installs_dir: &Path, full_version_path: &Path) -
     Ok(())
 }
 
+/// Take group and other write access off the directories mise made for this tool
+/// alone, which pipx would otherwise reject. Directories other tools share, such
+/// as the installs directory, keep the permissions the user gave them.
+#[cfg(unix)]
+fn close_to_other_accounts(tv: &ToolVersion) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install_path = tv.install_path();
+    // The legacy layout, `--shared` and `--system` have a directory for the tool
+    // above the version. The parent of an `install-into` destination is the
+    // user's, and the identity layout's is shared, whatever either is called.
+    let tool_dir = install_path.parent().filter(|parent| {
+        !tv.install_path_is_exact
+            && !crate::install_layout::resolver::is_primary_install(&install_path)
+            && parent.file_name() == Some(tv.ba().tool_dir_name().as_ref())
+    });
+    for dir in tool_dir.into_iter().chain([install_path.as_path()]) {
+        let mode = dir.metadata()?.permissions().mode();
+        if mode & 0o022 != 0
+            && let Err(err) =
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & !0o022))
+        {
+            debug!(
+                "failed to remove write access from {}: {err}",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The directories on the way to `path` that group or others can write to. A
+/// sticky directory does not count: it protects what others own in it.
+#[cfg(unix)]
+fn shared_write_ancestors(path: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .skip(1)
+        .filter(|dir| {
+            dir.metadata().is_ok_and(|metadata| {
+                let mode = metadata.permissions().mode();
+                mode & 0o022 != 0 && mode & 0o1000 == 0
+            })
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Explain a failed `pipx install` that pipx's permission check may be behind.
+/// mise leaves these directories alone, so the user has to change them.
+#[cfg(unix)]
+fn warn_about_shared_write_access(install_path: &Path) {
+    // Outermost first, the order they are read in a path.
+    let dirs = shared_write_ancestors(install_path)
+        .iter()
+        .rev()
+        .map(|dir| shell_words::quote(&dir.to_string_lossy()).into_owned())
+        .join(" ");
+    if !dirs.is_empty() {
+        warn!(
+            "pipx may refuse to install below a directory that group or others can write to. \
+             If that is why it failed, run:\n  chmod g-w,o-w {dirs}"
+        );
+    }
+}
+
 /// The directories under an install path that may hold a virtualenv. uv and pipx
 /// name the venv after the Python distribution, which the tool name doesn't
 /// reliably give (`o/repo#subdirectory=cli` builds `cli-dist`). Each install path
@@ -2367,7 +2714,8 @@ fn stamp_pep440_prerelease(mut version: VersionInfo) -> VersionInfo {
 mod tests {
     use super::{
         GitSource, PIPXBackend, PipxOptions, PipxRequest, PypiPackage, PypiRelease, SelectedPython,
-        UV_EXCLUDE_NEWER_VERSION, is_pypi_index, uv_args_select_python, validate_pypi_version,
+        UV_EXCLUDE_NEWER_VERSION, apply_request_options, inherit_registry, is_pypi_index,
+        uv_args_select_python, validate_pypi_version,
     };
 
     #[test]
@@ -2549,6 +2897,7 @@ mod tests {
             dry_run: false,
             explicit_yes: true,
             locked: false,
+            verify: false,
             before_date: None,
             dependency_context: Default::default(),
         }
@@ -3100,6 +3449,111 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
         registry.assert_async().await;
     }
 
+    /// uv gets an index's `http.credentials` login through its own environment: as
+    /// the user and password of the index URL, or as `UV_INDEX_<NAME>_*` for a named index.
+    #[cfg(unix)]
+    #[test]
+    fn uv_index_takes_the_http_credentials_login() {
+        use super::{index_with_login, named_index_login_env};
+        use crate::config::settings::SettingsPartial;
+        use crate::config::{Settings, SettingsExt};
+        use confique::Layer;
+        use mise_settings::{HttpCredential, HttpCredentialScheme};
+
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut partial = SettingsPartial::empty();
+        partial.http.credentials = Some(IndexMap::from([
+            (
+                "uv-basic.example.test".to_string(),
+                HttpCredential {
+                    command: Some("printf 'alice:p@ss/w:rd'".to_string()),
+                    scheme: Some(HttpCredentialScheme::Basic),
+                    ..Default::default()
+                },
+            ),
+            (
+                "uv-percent.example.test".to_string(),
+                HttpCredential {
+                    command: Some("printf 'bob:p%%40ss'".to_string()),
+                    scheme: Some(HttpCredentialScheme::Basic),
+                    ..Default::default()
+                },
+            ),
+            (
+                "uv-bearer.example.test".to_string(),
+                HttpCredential {
+                    command: Some("printf token".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        Settings::reset(Some(partial));
+
+        assert_eq!(
+            index_with_login("https://uv-basic.example.test/pypi/simple/"),
+            "https://alice:p%40ss%2Fw%3Ard@uv-basic.example.test/pypi/simple/"
+        );
+        // a literal `%` in the password reaches uv as a `%`, which decodes the URL's login
+        let with_percent =
+            url::Url::parse(&index_with_login("https://uv-percent.example.test/simple/")).unwrap();
+        assert_eq!(
+            urlencoding::decode(with_percent.password().unwrap()).unwrap(),
+            "p%40ss"
+        );
+        // a URL that names the entry's user gets its password
+        assert_eq!(
+            index_with_login("https://alice@uv-basic.example.test/simple/"),
+            "https://alice:p%40ss%2Fw%3Ard@uv-basic.example.test/simple/"
+        );
+        // no entry, a bearer credential, and a login already in the URL stay as they are
+        for url in [
+            "https://pypi.org/simple/",
+            "https://uv-bearer.example.test/simple/",
+            "https://bob:secret@uv-basic.example.test/simple/",
+        ] {
+            assert_eq!(index_with_login(url), url);
+        }
+
+        let none_set = |_: &str| false;
+        assert_eq!(
+            named_index_login_env(
+                &[("my-private", "https://uv-basic.example.test/simple")],
+                none_set
+            ),
+            [
+                (
+                    "UV_INDEX_MY_PRIVATE_USERNAME".to_string(),
+                    "alice".to_string()
+                ),
+                (
+                    "UV_INDEX_MY_PRIVATE_PASSWORD".to_string(),
+                    "p@ss/w:rd".to_string()
+                ),
+            ]
+        );
+        assert!(named_index_login_env(&[("x", "https://pypi.org/simple")], none_set).is_empty());
+        // an operator's own variable wins
+        assert!(
+            named_index_login_env(
+                &[("my-private", "https://uv-basic.example.test/simple")],
+                |key| key == "UV_INDEX_MY_PRIVATE_PASSWORD"
+            )
+            .is_empty()
+        );
+        // names uv reads as one variable get no login
+        assert!(
+            named_index_login_env(
+                &[
+                    ("a-b", "https://uv-basic.example.test/one"),
+                    ("a_b", "https://elsewhere.example.test/two"),
+                ],
+                none_set
+            )
+            .is_empty()
+        );
+        Settings::reset(None);
+    }
+
     /// Only a dated latest release is kept for the window, and only under a
     /// cutoff.
     #[test]
@@ -3376,6 +3830,61 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
         );
     }
 
+    fn string_options(pairs: &[(&str, &str)]) -> ToolVersionOptions {
+        let mut options = ToolVersionOptions::default();
+        for (key, value) in pairs {
+            options
+                .opts
+                .insert(key.to_string(), toml::Value::String(value.to_string()));
+        }
+        options
+    }
+
+    #[test]
+    fn a_registry_the_request_names_does_not_borrow_an_index_mode() {
+        let first = string_options(&[
+            ("registry_url", "https://one.example.com/simple/{}/"),
+            ("registry_index", "priority"),
+        ]);
+        let other = "https://two.example.com/simple/{}/";
+
+        let mut found = first.clone();
+        apply_request_options(&mut found, &string_options(&[("registry_url", other)]));
+        assert_eq!(PipxOptions::new(&found).registry_url(), Some(other));
+        assert!(!PipxOptions::new(&found).registry_index_priority().unwrap());
+
+        let own = string_options(&[("registry_url", other), ("registry_index", "priority")]);
+        let mut found = first.clone();
+        apply_request_options(&mut found, &own);
+        assert!(PipxOptions::new(&found).registry_index_priority().unwrap());
+
+        let mut found = first;
+        apply_request_options(&mut found, &string_options(&[]));
+        assert!(PipxOptions::new(&found).registry_index_priority().unwrap());
+    }
+
+    #[test]
+    fn an_entry_inherits_the_registry_but_keeps_its_own_index_mode() {
+        let options = string_options;
+        let url = "https://packages.example.com/simple/{}/";
+        let tool = options(&[("registry_url", url), ("registry_index", "priority")]);
+
+        let mut entry = options(&[]);
+        inherit_registry(&mut entry, &tool);
+        assert_eq!(PipxOptions::new(&entry).registry_url(), Some(url));
+        assert!(PipxOptions::new(&entry).registry_index_priority().unwrap());
+
+        let mut entry = options(&[("registry_index", "default")]);
+        inherit_registry(&mut entry, &tool);
+        assert_eq!(PipxOptions::new(&entry).registry_url(), Some(url));
+        assert!(!PipxOptions::new(&entry).registry_index_priority().unwrap());
+
+        let mut entry = options(&[("registry_index", "priority")]);
+        inherit_registry(&mut entry, &options(&[]));
+        assert_eq!(PipxOptions::new(&entry).registry_url(), None);
+        assert!(PipxOptions::new(&entry).registry_index_priority().unwrap());
+    }
+
     #[test]
     fn test_extras_accepts_string_or_array() {
         let mut string_opts = ToolVersionOptions::default();
@@ -3624,6 +4133,66 @@ cccccccccccccccccccccccccccccccccccccccc\trefs/heads/main\n";
             internal,
             identity(Some("https://pypi.other.example/simple/{}/"))
         );
+        Settings::reset(None);
+    }
+
+    #[test]
+    fn installs_and_locking_derive_the_same_index_from_the_global_registry() {
+        use crate::config::settings::SettingsPartial;
+        use crate::config::{Settings, SettingsExt};
+        use confique::Layer;
+
+        let _settings = crate::test::SettingsGuard::lock();
+        for (registry, index) in [
+            // PyPI
+            ("https://pypi.org/pypi/{}/json", "https://pypi.org/simple/"),
+            ("https://pypi.org/simple/{}/", "https://pypi.org/simple/"),
+            // JSON API templates
+            (
+                "https://packages.example.com/pypi/{}/json",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://packages.example.com/pypi/{}/json/",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://packages.example.com/pypi/{}/json?token=x",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/pypi/{}/json",
+                "https://artifactory.example.com/artifactory/api/pypi/pypi-remote/simple/",
+            ),
+            (
+                "https://nexus.example.com/repository/pypi-proxy/pypi/{}/json",
+                "https://nexus.example.com/repository/pypi-proxy/simple/",
+            ),
+            // simple-index templates
+            (
+                "https://packages.example.com/simple/{}/",
+                "https://packages.example.com/simple/",
+            ),
+            (
+                "https://devpi.example.com/root/pypi/+simple/{}/",
+                "https://devpi.example.com/root/pypi/+simple/",
+            ),
+            (
+                "https://packages.example.com/index/{}",
+                "https://packages.example.com/index/",
+            ),
+            // not a template: still read as the root above `simple`
+            (
+                "https://packages.example.com/root",
+                "https://packages.example.com/root/simple/",
+            ),
+        ] {
+            let mut partial = SettingsPartial::empty();
+            partial.pypi.registry_url = Some(registry.to_string());
+            Settings::reset(Some(partial));
+            assert_eq!(PIPXBackend::get_index_url().unwrap(), index, "{registry}");
+            assert_eq!(super::lock::uv_index_url(registry).unwrap(), index);
+        }
         Settings::reset(None);
     }
 

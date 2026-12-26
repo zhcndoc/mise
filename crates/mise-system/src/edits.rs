@@ -250,6 +250,7 @@ pub fn matches_target(req: &EditRequest, filters: &[String]) -> bool {
 pub fn edits_from_config(config: &Config) -> Result<Vec<EditRequest>> {
     let mut composed: IndexMap<String, EditRequest> = IndexMap::new();
     let selection = crate::dotfile_groups::selection(&config.config_files());
+    crate::files::reset_template_errors();
     for config_files in config.bootstrap_config_maps() {
         // an edit a group declares applies only while its group is selected,
         // so a deselected group's edit takes no part in the conflict checks
@@ -279,6 +280,7 @@ pub fn edits_from_config(config: &Config) -> Result<Vec<EditRequest>> {
             composed.insert(key, request);
         }
     }
+    crate::files::check_template_errors(config)?;
     let edits = composed.into_values().collect::<Vec<_>>();
     // every command that applies or reports edits loads them here, so the
     // contradiction is refused before either kind of entry is applied
@@ -304,20 +306,54 @@ fn edit_requests_match(config: &Config, first: &EditRequest, second: &EditReques
 
 pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditRequest> {
     let mut merged: IndexMap<String, EditRequest> = IndexMap::new();
+    // sources that did not render, until a more local layer replaces the edit
+    let mut unrendered: IndexMap<String, String> = IndexMap::new();
+    let edit_key = |path: &Path, id: &str| format!("{}\u{0}{}", path.display(), id);
     // config_files is ordered local -> global; reverse for global -> local
     for (cf_path, cf) in config_files.iter().rev() {
         let base = cf_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let Some(dotfiles) = cf.dotfiles_config() else {
             continue;
         };
+        let vars = crate::files::path_vars(cf.as_ref(), cf_path);
+        let origin = ResourceOrigin {
+            config: cf_path.clone(),
+            config_root: cf.config_root(),
+            environment: crate::host::environments_for_config_path(cf_path),
+            source: None,
+        };
         for (path_and_id, value) in dotfiles.0 {
-            let Some(entry) = edit_entry_from_toml(&path_and_id, value) else {
+            let Some(mut entry) = edit_entry_from_toml(&path_and_id, value) else {
                 continue;
             };
+            if let EditTomlEntry::Table(table) = &mut entry
+                && let Some(source) = &mut table.source
+            {
+                match crate::files::render_source(source, &origin, &vars) {
+                    Ok(rendered) => *source = rendered,
+                    Err(err) => {
+                        let message = format!(
+                            "[dotfiles].\"{path_and_id}\" in {}: {err}",
+                            cf_path.display_user()
+                        );
+                        warn!("{message}, ignoring entry");
+                        match split_edit_key(&path_and_id) {
+                            Some((path_raw, id)) => {
+                                unrendered
+                                    .insert(edit_key(&file::replace_path(&path_raw), &id), message);
+                            }
+                            None => crate::files::record_template_error(None, message),
+                        }
+                        continue;
+                    }
+                }
+            }
             match split_edit_key(&path_and_id) {
                 Some((path_raw, id)) => match resolve_entry(&path_raw, id, entry, &base, cf_path) {
                     Ok(req) => {
-                        merged.insert(format!("{}\u{0}{}", req.path.display(), req.id), req);
+                        let key = edit_key(&req.path, &req.id);
+                        unrendered.shift_remove(&key);
+                        merged.insert(key, req);
                     }
                     Err(err) => warn!("[dotfiles]: {err}"),
                 },
@@ -326,6 +362,9 @@ pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditReque
                 ),
             }
         }
+    }
+    for message in unrendered.into_values() {
+        crate::files::record_template_error(None, message);
     }
     merged.into_values().collect()
 }
@@ -375,7 +414,7 @@ pub(crate) fn group_edit(
     config_path: &Path,
 ) -> Result<EditRequest> {
     if let Some(table) = value.as_table() {
-        let is_merge = table.contains_key("merge");
+        let is_merge = crate::files::is_edit_merge(table);
         // a merge may set the mode of a target it creates
         for key in WHOLE_FILE_KEYS {
             if table.contains_key(key) && !(is_merge && key == "permissions") {
@@ -426,7 +465,7 @@ pub(crate) fn validate_incoming_merge(
 
 fn edit_entry_from_toml(path_and_id: &str, value: toml::Value) -> Option<EditTomlEntry> {
     match &value {
-        toml::Value::Table(table) if table.contains_key("merge") => {
+        toml::Value::Table(table) if crate::files::is_edit_merge(table) => {
             // a merge edits one structured file, so every key that shapes a
             // whole-file entry is a mistake worth naming, not silently dropped
             for key in merge_rejected_keys() {

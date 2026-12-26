@@ -198,9 +198,9 @@ pub struct Built {
     pub ports: IndexMap<String, PortClaim>,
     /// Host directory mounted at `data_mount`.
     pub data_dir: Option<PathBuf>,
-    /// Values for `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the named
-    /// ports in `ready_cmd` and `health_cmd`.
-    pub probe_vars: IndexMap<String, String>,
+    /// Values for `{{ image }}`, `{{ container }}`, `{{ runtime }}`, `{{ port }}`
+    /// and the named ports in `init`, `ready_cmd` and `health_cmd`.
+    pub template_vars: IndexMap<String, String>,
 }
 
 /// Remove the container keys from `table`. `None` means the daemon is not a
@@ -240,6 +240,11 @@ pub fn take(name: &str, table: &mut toml::Table) -> Result<Option<Decl>> {
         };
         for (key, value) in declared {
             validate_port_name(name, key)?;
+            // Only a container has `{{ image }}`, which a port of that name would
+            // shadow, as `__mise_image` would the checked value of a templated one.
+            if key == "image" || key == "__mise_image" {
+                bail!("[daemons.{name}].ports.{key}: a container's port cannot be named {key}");
+            }
             // `http` and `http_port` are exported as the same variable.
             let var = crate::presets::named_port_var("DAEMON", key);
             if let Some(other) = ports
@@ -405,6 +410,8 @@ pub struct Context<'a> {
     pub runtime_env: Option<String>,
     /// Where `data_mount` is stored when `data_dir` is not set.
     pub default_data_dir: PathBuf,
+    /// The steps that run before the container, as written.
+    pub init: &'a [String],
 }
 
 /// The container's name: unique per project checkout and daemon, and stable, so
@@ -441,6 +448,7 @@ impl Decl {
             env,
             runtime_env,
             default_data_dir,
+            init,
         } = cx;
         let container = container_name(namespace, name);
         let mut publish = Vec::new();
@@ -569,6 +577,7 @@ impl Decl {
         // Flags above are ours; what follows is the user's, and never a flag with a value.
         let ours = args.len();
         args.extend(self.runtime_args.iter().cloned());
+        let image_at = args.len();
         args.push(self.image.clone());
         if cfg!(windows) {
             if let Some(command) = &self.command {
@@ -581,12 +590,18 @@ impl Decl {
                 args,
             };
             let program = self.runtime.probe_program(runtime_env);
-            let mut probe_vars = probe_vars(&container, quote_for_cmd(&program), claim, &named);
+            let mut template_vars = template_vars(
+                &self.image,
+                &container,
+                quote_for_cmd(&program),
+                claim,
+                &named,
+            );
             // An argv probe's `sh -c` script is read by sh, not by cmd.
-            probe_vars.insert(RUNTIME_FOR_SH.to_string(), quote(&program));
+            template_vars.insert(RUNTIME_FOR_SH.to_string(), quote(&program));
             return Ok(Built {
                 run: launch.command_line(&mise_util::env::MISE_BIN.to_string_lossy())?,
-                probe_vars,
+                template_vars,
                 ports: named,
                 data_dir,
             });
@@ -601,7 +616,16 @@ impl Decl {
                 _ => run.push(quote(word)),
             }
         }
-        run.extend(args[ours..].iter().map(quote));
+        // When `init` checks a templated image, the container runs the value that
+        // was checked, not a second reading of the template.
+        let checked = is_templated_and_used(&self.image, init);
+        for (index, word) in args.iter().enumerate().skip(ours) {
+            run.push(if checked && index == image_at {
+                "{{ __mise_image | quote }}".to_string()
+            } else {
+                quote(word)
+            });
+        }
         match &self.command {
             Some(Command::Line(line)) => run.push(line.clone()),
             Some(Command::Argv(argv)) => run.extend(argv.iter().map(quote)),
@@ -623,20 +647,28 @@ impl Decl {
 
         Ok(Built {
             run: script,
-            probe_vars: probe_vars(&container, self.runtime.shell_expr().into(), claim, &named),
+            template_vars: template_vars(
+                &self.image,
+                &container,
+                self.runtime.shell_expr().into(),
+                claim,
+                &named,
+            ),
             ports: named,
             data_dir,
         })
     }
 }
 
-fn probe_vars(
+fn template_vars(
+    image: &str,
     container: &str,
     runtime: String,
     claim: Option<PortClaim>,
     named: &IndexMap<String, PortClaim>,
 ) -> IndexMap<String, String> {
     let mut vars = IndexMap::new();
+    vars.insert("image".to_string(), image.to_string());
     vars.insert("container".to_string(), container.to_string());
     vars.insert("runtime".to_string(), runtime);
     if let Some(claim) = claim {
@@ -931,9 +963,127 @@ fn shell_script_index(args: &[&str]) -> Option<usize> {
 static RUNTIME_VARIABLE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*runtime\s*\}\}").unwrap());
 
-/// Fill in `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the named ports in
-/// `ready_cmd` and `health_cmd`: the container name and the runtime are not known
-/// when the configuration is written. Any other `{{ ... }}`, such as pitchfork's
+/// Fill the same variables as [`render_probes`] into `init` steps, which are shell
+/// commands run before the container starts.
+pub fn render_init(
+    name: &str,
+    steps: &mut Vec<String>,
+    vars: &IndexMap<String, String>,
+) -> Result<()> {
+    let guard = image_guard(steps, vars);
+    for step in steps.iter_mut() {
+        check_shell_image(name, "init", step, vars)?;
+        // With a guard, the steps use the value it has rendered and checked.
+        if guard.is_some() {
+            *step = IMAGE_VARIABLE
+                .replace_all(step, regex::NoExpand("{{ __mise_image }}"))
+                .into_owned();
+        }
+        substitute_str(step, vars);
+    }
+    if let Some(guard) = guard {
+        steps.insert(0, guard);
+    }
+    Ok(())
+}
+
+/// Whether `init` uses an image that is itself a template.
+pub fn needs_image_guard(steps: &[String], vars: &IndexMap<String, String>) -> bool {
+    vars.get("image")
+        .is_some_and(|image| is_templated_and_used(image, steps))
+}
+
+fn is_templated_and_used(image: &str, steps: &[String]) -> bool {
+    IMAGE_TEMPLATE.is_match(image) && steps.iter().any(|step| IMAGE_VARIABLE.is_match(step))
+}
+
+/// The value of a templated image is known only once the daemon starts, so a step
+/// ahead of the ones that use it stops the start unless it is one line of the
+/// characters of a reference. The step renders it once into `__mise_image`, which
+/// the steps after it use, so they get the value that was checked. pitchfork has
+/// no `quote` filter, so it leaves the command to `mise x`, whose filter quotes
+/// the value: whatever it holds, the check reads it as one word. The message has
+/// no doubled braces, which would be rendered too.
+fn image_guard(steps: &[String], vars: &IndexMap<String, String>) -> Option<String> {
+    if !needs_image_guard(steps, vars) {
+        return None;
+    }
+    let image = vars.get("image")?;
+    // REFERENCE, for awk, where a `/` ends the pattern.
+    let reference = REFERENCE.as_str().replace('/', r"\/");
+    Some(format!(
+        "{{% set __mise_image %}}{image}{{% endset %}}{{ printf '%s\\n' {{{{ __mise_image | quote }}}} | awk 'NR > 1 || !/{reference}/ || /^$/ || /^-/ {{ bad = 1 }} END {{ exit bad }}' || {{ echo 'mise: the image rendered to nothing, a flag, or characters a shell would read as syntax' >&2; exit 1; }}; }}"
+    ))
+}
+
+/// The characters of an image reference, whose registry may be a bracketed IPv6
+/// address.
+static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^(\[[0-9A-Fa-f:.]+\])?[A-Za-z0-9._/:@-]*$").unwrap()
+});
+
+/// The characters of [`REFERENCE`], in any order.
+static REFERENCE_FRAGMENTS: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^[A-Za-z0-9._/:@\[\]-]*$").unwrap());
+
+static IMAGE_VARIABLE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*image\s*\}\}").unwrap());
+
+/// The expressions and tags of an image that is itself a template.
+static IMAGE_TEMPLATE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)\{\{.*?\}\}|\{%.*?%\}").unwrap());
+
+/// `{{ image }}` is substituted into text a shell may read, so there the image must
+/// be nothing but the characters of an image reference.
+///
+/// An image that is itself a template, such as `{{ vars.db_image }}`, is rendered
+/// when the daemon starts, along with `run`, which `init` is part of. So `init`
+/// takes the template as written: the text around its expressions is checked here,
+/// and the rendered value by [`image_guard`]. Probes are rendered by pitchfork, which has no `[vars]`.
+fn check_shell_image(
+    name: &str,
+    key: &str,
+    text: &str,
+    vars: &IndexMap<String, String>,
+) -> Result<()> {
+    if !IMAGE_VARIABLE.is_match(text) {
+        return Ok(());
+    }
+    let Some(image) = vars.get("image") else {
+        return Ok(());
+    };
+    let literal = IMAGE_TEMPLATE.replace_all(image, "");
+    if literal != image.as_str() {
+        if key != "init" {
+            bail!(
+                "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, a template that is rendered only for run and init"
+            );
+        }
+        // cmd.exe runs init there, and cannot check the rendered value.
+        if cfg!(windows) {
+            bail!(
+                "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, a template, on Windows"
+            );
+        }
+    }
+    // The text around a template's expressions is only part of a reference, such
+    // as the brackets around an IPv6 address: the guard checks the whole.
+    let pattern = if literal == image.as_str() {
+        &REFERENCE
+    } else {
+        &REFERENCE_FRAGMENTS
+    };
+    if !pattern.is_match(&literal) {
+        bail!(
+            "[daemons.{name}].{key}: {{{{ image }}}} cannot be used with image {image:?}, which has characters a shell would read as syntax"
+        );
+    }
+    Ok(())
+}
+
+/// Fill in `{{ image }}`, `{{ container }}`, `{{ runtime }}`, `{{ port }}` and the
+/// named ports in `ready_cmd` and `health_cmd`: the container name and the runtime
+/// are not known when the configuration is written. Any other `{{ ... }}`, such as pitchfork's
 /// `{{ name }}`, is left for pitchfork.
 pub fn render_probes(
     name: &str,
@@ -944,6 +1094,14 @@ pub fn render_probes(
         let Some(command) = super::presets::probe_command(table, key) else {
             continue;
         };
+        let texts: Vec<&str> = match &*command {
+            toml::Value::String(text) => vec![text],
+            toml::Value::Array(items) => items.iter().filter_map(toml::Value::as_str).collect(),
+            _ => vec![],
+        };
+        for text in texts {
+            check_shell_image(name, key, text, vars)?;
+        }
         // `runtime` is a shell expression, and an argv probe runs without a shell:
         // only the script of `sh -c "..."` evaluates it, anywhere else it would reach
         // a program as a literal name.
@@ -973,21 +1131,31 @@ pub fn render_probes(
 }
 
 fn substitute(value: &mut toml::Value, vars: &IndexMap<String, String>) {
-    static VARIABLE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*(\w+)\s*\}\}").unwrap());
     match value {
-        toml::Value::String(text) => {
-            *text = VARIABLE
-                .replace_all(text, |caps: &regex::Captures<'_>| {
-                    vars.get(&caps[1])
-                        .cloned()
-                        .unwrap_or_else(|| caps[0].to_string())
-                })
-                .into_owned();
-        }
+        toml::Value::String(text) => substitute_str(text, vars),
         toml::Value::Array(items) => items.iter_mut().for_each(|item| substitute(item, vars)),
         _ => {}
     }
+}
+
+fn substitute_str(text: &mut String, vars: &IndexMap<String, String>) {
+    // One pass, so that text filled in is never read as a placeholder.
+    static VARIABLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""\{\{\s*runtime\s*\}\}"|\{\{\s*(\w+)\s*\}\}"#).unwrap()
+    });
+    // On Windows a runtime with a space comes quoted, and quoting it again, as
+    // Unix needs, would end the quotes. The written pair is the one to keep.
+    *text = VARIABLE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let found = match (caps.get(1), vars.get("runtime")) {
+                (Some(name), _) => vars.get(name.as_str()).cloned(),
+                (None, Some(runtime)) if runtime.starts_with('"') => Some(runtime.clone()),
+                (None, Some(runtime)) => Some(format!("\"{runtime}\"")),
+                (None, None) => None,
+            };
+            found.unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned();
 }
 
 #[cfg(test)]
@@ -1008,6 +1176,7 @@ mod tests {
             env: vec![],
             runtime_env: None,
             default_data_dir: PathBuf::from("/state/data/db"),
+            init: &[],
         }
     }
 
@@ -1453,7 +1622,7 @@ mod tests {
             "ready_cmd = \"{{ runtime }} exec {{ container }} true {{ port }} {{ http }} {{ name }}\"\nhealth_cmd = [\"c\", \"{{ container }}\"]",
         )
         .unwrap();
-        render_probes("db", &mut table, &built.probe_vars).unwrap();
+        render_probes("db", &mut table, &built.template_vars).unwrap();
         let ready = table["ready_cmd"].as_str().unwrap();
         assert!(ready.contains(" exec mise-proj-abc-db-"), "{ready}");
         // Pitchfork's own variables are left for pitchfork.
@@ -1468,7 +1637,7 @@ mod tests {
         // An argv probe has no shell to evaluate the runtime expression.
         let mut argv: toml::Table =
             toml::from_str("ready_cmd = [\"{{ runtime }}\", \"exec\"]").unwrap();
-        let err = render_probes("db", &mut argv, &built.probe_vars)
+        let err = render_probes("db", &mut argv, &built.template_vars)
             .unwrap_err()
             .to_string();
         assert!(err.contains("shell expression"), "{err}");
@@ -1479,23 +1648,116 @@ mod tests {
             "[\"/bin/sh\", \"-c\", \"{{ runtime }} exec\"]",
         ] {
             let mut table: toml::Table = toml::from_str(&format!("ready_cmd = {shell}")).unwrap();
-            render_probes("db", &mut table, &built.probe_vars).unwrap();
+            render_probes("db", &mut table, &built.template_vars).unwrap();
         }
         // Nor as an argument of another program, which gets it as a literal name.
         let mut timeout: toml::Table =
             toml::from_str("ready_cmd = [\"timeout\", \"5\", \"{{ runtime }}\", \"exec\"]")
                 .unwrap();
-        assert!(render_probes("db", &mut timeout, &built.probe_vars).is_err());
+        assert!(render_probes("db", &mut timeout, &built.template_vars).is_err());
         // Inside a shell it is evaluated, so that form is fine.
         let mut shell: toml::Table =
             toml::from_str("ready_cmd = [\"sh\", \"-c\", \"{{ runtime }} exec {{ container }}\"]")
                 .unwrap();
-        render_probes("db", &mut shell, &built.probe_vars).unwrap();
+        render_probes("db", &mut shell, &built.template_vars).unwrap();
         assert!(
             shell["ready_cmd"][2]
                 .as_str()
                 .unwrap()
                 .contains(" exec mise-proj-abc-db-")
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_stops_a_rendered_image_a_shell_would_read_as_syntax() {
+        let vars = IndexMap::from([("image".to_string(), "{{ vars.image }}".to_string())]);
+        let mut steps = vec!["test {{ image }} = \"$EXPECTED\"".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        let init = steps.join(" && ");
+        // Render it as `mise x` does at start, and run what comes out.
+        let mut tera = mise_util::tera::get_tera(None);
+        let mut passes = |value: &str| {
+            let mut ctx = tera::Context::new();
+            ctx.insert("vars", &IndexMap::from([("image", value)]));
+            let script = mise_util::tera::render_str(&mut tera, &init, &ctx).unwrap();
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env("EXPECTED", value)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(passes("ghcr.io/a/b_c:1.2@sha256:ab"));
+        assert!(passes("[::1]:5000/team/db:3"));
+        assert!(!passes("db:1'; exit 0; '"));
+        assert!(!passes("db 1"));
+        assert!(!passes("db:1\nMISE_IMAGE_END\nexit 0"));
+        assert!(!passes("$(exit 0)"));
+        assert!(!passes(""));
+        assert!(!passes("--privileged"));
+    }
+
+    #[test]
+    fn init_is_substituted_as_written_and_a_shell_image_is_checked() {
+        let runtime = "${MISE_CONTAINER_RUNTIME:-docker}";
+        let mut vars = IndexMap::from([("runtime".to_string(), runtime.to_string())]);
+        let mut steps = vec!["\"{{ runtime }}\" ps && {{runtime}} ls".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(steps[0], format!("\"{runtime}\" ps && {runtime} ls"));
+
+        vars.insert("image".into(), "redis; rm -rf x".into());
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        assert!(render_init("db", &mut steps, &vars).is_err());
+        let mut probe: toml::Table = toml::from_str("ready_cmd = 'x {{image}}'").unwrap();
+        assert!(render_probes("db", &mut probe, &vars).is_err());
+        vars.insert("image".into(), "ghcr.io/a/b_c:1.2@sha256:ab".into());
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(steps[0], "docker pull ghcr.io/a/b_c:1.2@sha256:ab");
+
+        vars.insert("image".into(), "[::1]:5000/team/db:3".into());
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(steps[0], "docker pull [::1]:5000/team/db:3");
+
+        // A templated image reaches init as written, to be rendered with `run`.
+        vars.insert(
+            "image".into(),
+            "{{ vars.registry }}/db:{{ vars.tag }}".into(),
+        );
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        if cfg!(windows) {
+            assert!(render_init("db", &mut steps, &vars).is_err());
+        } else {
+            render_init("db", &mut steps, &vars).unwrap();
+            assert!(
+                steps[0].starts_with(
+                    "{% set __mise_image %}{{ vars.registry }}/db:{{ vars.tag }}{% endset %}"
+                ),
+                "{}",
+                steps[0]
+            );
+            assert_eq!(steps[1], "docker pull {{ __mise_image }}");
+            vars.insert("image".into(), "[{{ vars.registry }}]:5000/db".into());
+            let mut steps = vec!["docker pull {{ image }}".to_string()];
+            render_init("db", &mut steps, &vars).unwrap();
+        }
+        let mut probe: toml::Table = toml::from_str("ready_cmd = 'x {{image}}'").unwrap();
+        assert!(render_probes("db", &mut probe, &vars).is_err());
+
+        // The text around the expressions is still checked.
+        vars.insert("image".into(), "{{ vars.db_image }}; rm -rf x".into());
+        let mut steps = vec!["docker pull {{ image }}".to_string()];
+        assert!(render_init("db", &mut steps, &vars).is_err());
+
+        // A runtime that comes quoted, as on Windows, is not quoted twice.
+        vars.insert("runtime".into(), "\"C:\\a b\\docker.exe\"".into());
+        let mut steps = vec!["\"{{ runtime }}\" ps && {{ runtime }} ls".to_string()];
+        render_init("db", &mut steps, &vars).unwrap();
+        assert_eq!(
+            steps[0],
+            "\"C:\\a b\\docker.exe\" ps && \"C:\\a b\\docker.exe\" ls"
         );
     }
 }

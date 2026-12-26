@@ -1,15 +1,18 @@
+use std::sync::atomic::Ordering;
+
 use eyre::{Result, bail};
 
 use crate::config::Config;
 use crate::deps::{DepsEngine, DepsOptions, DepsProviderApplicability, DepsStepResult};
-use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{InstallOptions, ResolveOptions, Toolset, ToolsetBuilder};
 
 /// Install project dependencies
 ///
 /// Runs each provider whose inputs changed or whose outputs are missing. Pass
 /// PROVIDER to run only that one, --force to run regardless, or
 /// `--explain PROVIDER` to see why it would or would not run. With --explain,
-/// mise runs nothing and exits non-zero unless the provider is fresh.
+/// the only thing mise runs is the provider's `skip_if` check, if it has one, and
+/// it exits non-zero unless the provider is fresh.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
@@ -33,7 +36,7 @@ pub(crate) struct DepsInstall {
     #[usage(long, short)]
     pub force: bool,
 
-    /// Show which providers would run, without running them
+    /// Show which providers would run, without running them; `skip_if` checks still run
     #[usage(long, short = 'n')]
     pub dry_run: bool,
 
@@ -61,8 +64,8 @@ pub(crate) struct DepsInstall {
 impl DepsInstall {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let monorepo_union = if self.monorepo {
-            Some(config.monorepo_union().await?)
+        let mut monorepo_union = if self.monorepo {
+            Some(config.monorepo_union_to_settle().await?)
         } else {
             None
         };
@@ -104,6 +107,26 @@ impl DepsInstall {
             Some(union) => config.with_config_files(union.config_files.clone()),
             None => config.clone(),
         };
+        if let Some(union) = &mut monorepo_union {
+            // Which version a request is, and so what it shares, is up to its backend.
+            if union.has_other_backends() && !self.explain {
+                union
+                    .ensure_plugins_installed(&install_config, self.dry_run)
+                    .await?;
+            }
+            union
+                .settle_backends(
+                    &install_config,
+                    &crate::config::SettleOptions {
+                        resolve: ResolveOptions::without_lockfile_warnings(),
+                        installing: true,
+                        keeps_installed: true,
+                        destination: None,
+                    },
+                    &mut [],
+                )
+                .await?;
+        }
         let mut ts = match &monorepo_union {
             Some(union) => {
                 let mut ts: Toolset = union.tool_request_set.clone().into();
@@ -119,16 +142,39 @@ impl DepsInstall {
         };
 
         if self.explain {
-            let env = ts.env_with_path(&install_config).await?;
+            // Explaining runs the provider's `skip_if`, so an exclusion must stop it.
+            if let Some(id) = self.provider.as_ref().filter(|id| skip.contains(id)) {
+                bail!("cannot explain provider '{id}': it is excluded by --skip");
+            }
+            let asks_skip_if = self
+                .provider
+                .as_deref()
+                .and_then(|id| engine.find_provider(id))
+                .is_some_and(|p| {
+                    p.skip_if().is_some()
+                        && p.applicability() == DepsProviderApplicability::Applicable
+                });
+            if asks_skip_if {
+                engine
+                    .warn_if_skip_if_lacks_tools(&install_config, &ts)
+                    .await;
+            }
+            let (env, env_remove) = ts.env_with_path_and_removals(&install_config).await?;
             return Self::explain_provider(
                 &engine,
                 self.provider.as_deref().expect("provider checked above"),
                 &env,
-            );
+                &env_remove,
+            )
+            .await;
         }
 
         let install_opts = InstallOptions {
             missing_args_only: false,
+            settled_versions: monorepo_union
+                .as_ref()
+                .map(|union| union.settled_versions())
+                .unwrap_or_default(),
             dry_run: self.dry_run,
             ..Default::default()
         };
@@ -148,7 +194,15 @@ impl DepsInstall {
             ..Default::default()
         };
 
-        let result = engine.run(opts).await?;
+        let asked_skip_if = opts.asked_skip_if.clone();
+        let result = engine.run(opts).await;
+        // Before the `?`: a check that fails still needs the warning.
+        if self.dry_run && asked_skip_if.load(Ordering::Relaxed) {
+            engine
+                .warn_if_skip_if_lacks_tools(&install_config, &ts)
+                .await;
+        }
+        let result = result?;
 
         // Report results
         for step in &result.steps {
@@ -178,10 +232,11 @@ impl DepsInstall {
         Ok(())
     }
 
-    fn explain_provider(
+    async fn explain_provider(
         engine: &DepsEngine,
         provider_id: &str,
         effective_env: &std::collections::BTreeMap<String, String>,
+        env_remove: &std::collections::BTreeSet<String>,
     ) -> Result<()> {
         let Some(provider) = engine.find_provider(provider_id) else {
             let available = engine
@@ -228,19 +283,42 @@ impl DepsInstall {
             }
         }
 
+        // Rendered once, so the check printed is the check that runs: a template can
+        // differ between renders. Inactive providers are not rendered here, since
+        // their templates may not resolve.
+        let rendered = match &applicability {
+            DepsProviderApplicability::Applicable => Some(provider.rendered(effective_env)?),
+            DepsProviderApplicability::Inactive(_) => None,
+        };
+
         // Command
-        if let Ok(cmd) = provider.install_command_with_env(effective_env) {
+        let cmd = match &rendered {
+            Some(rendered) => rendered.install_command(),
+            None => provider.install_command_with_env(effective_env),
+        };
+        if let Ok(cmd) = cmd {
             miseprintln!("Command: {}", cmd.description);
+        }
+        if let Some(skip_if) = rendered.as_ref().and_then(|p| p.skip_if()) {
+            miseprintln!("Skip if: {skip_if}");
         }
 
         // Verdict
         miseprintln!("");
-        if let DepsProviderApplicability::Inactive(reason) = applicability {
-            miseprintln!("Status: inactive ({reason})");
-            bail!("provider '{}' is inactive: {reason}", provider.id());
-        }
+        let rendered = match (rendered, applicability) {
+            (Some(rendered), _) => rendered,
+            (None, DepsProviderApplicability::Inactive(reason)) => {
+                miseprintln!("Status: inactive ({reason})");
+                bail!("provider '{}' is inactive: {reason}", provider.id());
+            }
+            (None, DepsProviderApplicability::Applicable) => {
+                bail!("provider '{}' was not rendered", provider.id())
+            }
+        };
 
-        let freshness = engine.check_provider_freshness(provider, effective_env)?;
+        let freshness = engine
+            .check_provider_freshness(rendered.as_ref(), effective_env, env_remove)
+            .await?;
         if freshness.is_fresh() {
             miseprintln!("Status: fresh ({})", freshness.reason());
         } else {

@@ -7,7 +7,7 @@ socialDescription: "在 bash、zsh、fish、PowerShell、Nushell、Xonsh 或 Elv
 
 Shell 激活会在交互式 Shell 中安装钩子，使当前项目的工具加入 `PATH`，并在切换目录或显示提示符时设置对应的环境变量。不会读取 Shell 启动文件的编辑器和其他程序可以改用 shims；脚本和 CI 则可直接调用 `mise exec` 或 `mise run`，无需启用激活。[Shims](/dev-tools/shims.html#overview)对比了这三种方式。
 
-将一条激活语句添加到所用 Shell 的启动文件中，然后打开新终端。Bash、Zsh、Fish 和 PowerShell 的示例会先检查该语句，因此重复运行不会添加第二个钩子。Nushell、Xonsh 和 Elvish 需要手动将语句添加到对应文件。
+请在你使用的每种 Shell 的启动文件中添加一行激活命令，然后打开新终端。Bash、Zsh 和 Fish 示例会先检查该行是否存在，因此重复运行不会重复添加钩子。PowerShell 示例不会检查，请只运行一次。对于 Nushell、Xonsh 和 Elvish，请自行将相应命令添加到文件中。
 
 ## 开始之前 {#before-you-start}
 
@@ -51,19 +51,22 @@ set -Ux MISE_FISH_AUTO_ACTIVATE 0
 
 ## PowerShell {#powershell}
 
-`$PROFILE` 是当前 PowerShell 主机所使用的配置文件。以下命令会在文件不存在时创建它，并且只添加一次激活语句：
+`$PROFILE.CurrentUserAllHosts` 是所有 PowerShell 宿主（控制台、VS Code、ISE）都会加载的当前用户配置文件。以下命令会在文件不存在时创建它，并添加激活命令：
 
 ```powershell
-if (-not (Test-Path $PROFILE)) {
-    New-Item -ItemType File -Path $PROFILE -Force | Out-Null
+if (-not (Test-Path $PROFILE.CurrentUserAllHosts)) {
+    New-Item -ItemType File -Path $PROFILE.CurrentUserAllHosts -Force | Out-Null
 }
-$activation = '(&mise activate pwsh) | Out-String | Invoke-Expression'
-if (-not (Select-String -Path $PROFILE -SimpleMatch $activation -Quiet)) {
-    Add-Content $PROFILE $activation
-}
+Add-Content $PROFILE.CurrentUserAllHosts "`n(&mise activate pwsh) | Out-String | Invoke-Expression"
 ```
 
-不同的终端、编辑器和 PowerShell 版本可能使用不同的配置文件，详见 [PowerShell 配置文件](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles)。
+只需运行一次，因为每次运行都会追加一行。如果 `$PROFILE.CurrentUserAllHosts` 中已有激活命令，请跳过。
+
+如果你按照旧版说明将激活命令添加到了 `$PROFILE`，请在每个做过此操作的宿主中（控制台、VS Code）运行 `$PROFILE`，并从输出的每个文件中删除该行，以免重复激活 mise。
+
+Windows PowerShell 5.1 和 PowerShell 7 各自使用独立的配置文件目录，因此请分别运行，参见 [PowerShell 配置文件](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_profiles)。
+
+如果你定义了自己的 `prompt` 函数，请将它放在激活命令之前，以便 mise 包装它。之后定义的 `prompt`（例如在宿主专用的 `$PROFILE` 中定义的函数）会替换 mise 的包装函数，导致 Windows PowerShell 5.1 在启动后不再更新环境。
 
 只有 PowerShell 7 及更新版本会在切换目录时更新环境。Windows PowerShell 5.1 会在下一个提示符出现时更新，并在启动时显示警告；将 `$env:MISE_PWSH_CHPWD_WARNING` 设为 `0` 可隐藏该警告。
 
@@ -118,17 +121,33 @@ PowerShell 使用上文的 [PowerShell](#powershell) 激活语句。
 
 原生 Windows 版 mise 也可以在 Git Bash、MSYS2 和 Cygwin 中激活 Bash、Zsh 与 Fish：将对应 Shell 的语句添加到它的启动文件中。mise 会在执行语句时检测运行环境，并按该环境要求的格式写入 `PATH`，因此不要在 PowerShell 中生成脚本，再到其他 Shell 中加载。有关这些 Shell 的路径转换，请参阅[故障排除](/troubleshooting.html#cygwin)。
 
-cmd.exe 无法启用激活。请改为将 shims 目录加入当前用户的 `Path`，然后打开新窗口：
+cmd.exe 不支持激活。请改为将垫片目录添加到用户的 `Path`。下面的命令会向 mise 查询该目录的位置，因此会遵循 [`MISE_DATA_DIR`](#windows-data-dir) 和 [`MISE_SHIMS_DIR`](/configuration/settings.html#shims_dir)。请在 PowerShell 中运行，然后打开新窗口：
 
 ```powershell
-$shims = "$env:LOCALAPPDATA\mise\shims"
+$report = mise doctor --json | ConvertFrom-Json
+$shims = $report.dirs.shims
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($userPath -split ';') -notcontains $shims) {
+# doctor leaves these keys out when something fails to load
+$unloaded = 'paths', 'env_files', 'settings' | Where-Object { -not ($report -and $report.PSObject.Properties[$_]) }
+if (-not $shims -or $shims.Contains('[redacted]') -or $unloaded) {
+  Write-Error 'mise did not report a usable shims directory; Path was not changed. Run mise doctor to see why.'
+} elseif (($userPath -split ';') -notcontains $shims) {
   [Environment]::SetEnvironmentVariable('Path', "$shims;$userPath", 'User')
 }
 ```
 
 Shims 不会在 Shell 本身设置 `[env]` 变量，详见 [Shims 与 PATH](/dev-tools/shims.html#shims-vs-path)。
+
+### 将工具存放到其他驱动器 {#windows-data-dir}
+
+无论以何种方式安装 mise 本身，mise 都会将工具安装在 `%LOCALAPPDATA%\mise` 下。若要改用其他位置，请先将 `MISE_DATA_DIR` 设为用户环境变量，再将垫片目录添加到 `Path`：
+
+```powershell
+[Environment]::SetEnvironmentVariable('MISE_DATA_DIR', 'D:\mise', 'User')
+$env:MISE_DATA_DIR = 'D:\mise'
+```
+
+请打开新窗口，使其他程序能看到该变量。此操作不会移动已安装的工具。请在每个需要使用其工具的项目中运行 `mise install`，因为它只会安装当前目录的配置所请求的工具。如果已将旧的垫片目录添加到用户 `Path` 中，请先移除旧目录，再重新运行上面的命令添加新目录。
 
 ## 其他 Shell {#other-shells}
 
@@ -181,7 +200,7 @@ mise completion nu --install
 mise completion powershell --install
 # writes ~/.config/powershell/completions/mise.ps1
 # (on Windows, %LOCALAPPDATA%\PowerShell\completions\mise.ps1)
-# and prints the line to add to $PROFILE
+# and prints the line to add to $PROFILE.CurrentUserAllHosts
 ```
 
 :::
@@ -204,7 +223,7 @@ fpath=(~/.zfunc $fpath)
 autoload -Uz compinit && compinit
 ```
 
-这些脚本用于补全 mise 自身的命令。通过 packslip 后端安装的命令，请参阅[工具补全和技能](/dev-tools/packslip-resources.html)。
+这些脚本为 mise 自身提供补全。关于 mise 安装的工具所提供的命令，请参见[工具补全和技能](/dev-tools/packslip-resources.html#completions)。
 
 ## 验证配置 {#verify}
 

@@ -279,9 +279,7 @@ fn listed(
 
 #[test]
 fn test_newest_stable_if_fresh() {
-    let now = chrono::DateTime::parse_from_rfc3339("2026-10-14T12:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let now: jiff::Timestamp = "2026-10-14T12:00:00Z".parse().unwrap();
     let hour = std::time::Duration::from_secs(3600);
     let releases = [
         ("v1.38.0-alpha.1", true),
@@ -320,6 +318,7 @@ async fn test_stale_copy_stands_in_while_mise_versions_is_unavailable() {
         Err(crate::versions_host::VersionsHostUnavailable {
             status,
             message: "mise-versions answered".to_string(),
+            html_body: false,
         }
         .into())
     };

@@ -28,14 +28,26 @@ impl AurManager {
     }
 }
 
-fn install_args(pkgs: &[PackageRequest], opts: &InstallOpts) -> Vec<String> {
+fn install_args(
+    pkgs: &[PackageRequest],
+    opts: &InstallOpts,
+    full_upgrade: bool,
+    sudo_flags: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "-S".to_string(),
         "--aur".to_string(),
         "--noconfirm".to_string(),
     ];
-    if opts.update {
+    // With a full upgrade, `pacman -Syu` has already synced the databases.
+    // yay passes `--refresh` on to the install of repository dependencies,
+    // which would sync them again.
+    if opts.update && !full_upgrade {
         args.push("--refresh".to_string());
+    }
+    // before `--`, which ends option parsing: what follows it is a package name
+    if let Some(flags) = sudo_flags {
+        args.extend(["--sudoflags".to_string(), flags.to_string()]);
     }
     args.push("--".to_string());
     args.extend(pkgs.iter().map(|pkg| pkg.name.clone()));
@@ -119,6 +131,12 @@ async fn resolve_foreign_packages(
 }
 
 async fn foreign_packages() -> Result<String> {
+    Ok(query_foreign_packages().await?.0)
+}
+
+/// `pacman -Qm`, with what it printed to stderr. pacman succeeds when a sync
+/// database is missing or broken, and only says so there.
+pub(super) async fn query_foreign_packages() -> Result<(String, String)> {
     let args = ["-Qm"];
     debug!("$ pacman {}", args.join(" "));
     let output = tokio::process::Command::new("pacman")
@@ -136,7 +154,7 @@ async fn foreign_packages() -> Result<String> {
     if !output.status.success() && !no_foreign_packages {
         bail!("pacman -Qm failed: {}", stderr.trim());
     }
-    Ok(stdout.into_owned())
+    Ok((stdout.into_owned(), stderr.into_owned()))
 }
 
 #[async_trait(?Send)]
@@ -183,23 +201,46 @@ impl SystemPackageManager for AurManager {
         let helper = self
             .helper()
             .ok_or_else(|| eyre::eyre!(self.unavailable_reason()))?;
-        let args = install_args(pkgs, opts);
+        super::pacman::check_upgrade_not_failed()?;
+        let full_upgrade = super::pacman::full_upgrade_enabled();
+        // Upgrade repository packages with pacman itself: a helper's `-Syu`
+        // would also upgrade AUR packages that are not configured.
+        let upgrade_first = full_upgrade && (opts.update || super::pacman::dbs_missing());
+        let args = install_args(pkgs, opts, full_upgrade, mise_ui::sudo::helper_sudo_flags());
         let command = std::iter::once(helper.to_string())
             .chain(args.iter().cloned())
             .collect::<Vec<_>>();
         if opts.dry_run {
+            if upgrade_first {
+                super::pacman::full_upgrade(opts)?;
+            }
             miseprintln!("{}", shell_words::join(command));
             return Ok(());
         }
         if mise_ui::sudo::is_root() {
             bail!("AUR packages cannot be built as root; run mise as a non-root user");
         }
-        mise_ui::sudo::ensure_sudo_available(&shell_words::join(&command))?;
+        // the manual retry the check suggests must not carry the no-prompt sudo flags
+        let manual = std::iter::once(helper.to_string())
+            .chain(install_args(pkgs, opts, full_upgrade, None))
+            .collect::<Vec<_>>();
+        let mut manual = shell_words::join(&manual);
+        if upgrade_first {
+            manual = format!("sudo pacman -Syu && {manual}");
+        }
+        mise_ui::sudo::ensure_sudo_available(&manual)?;
+        if upgrade_first {
+            super::pacman::full_upgrade(opts)?;
+        }
         let mut runner = CmdLineRunner::new(helper);
         for arg in &args {
             runner = runner.arg(arg);
         }
         runner.raw(true).execute()
+    }
+
+    fn upgrade_declined(&self) -> bool {
+        super::pacman::upgrade_declined()
     }
 
     async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
@@ -223,7 +264,7 @@ impl SystemPackageManager for AurManager {
             &InstallOpts {
                 dry_run: opts.dry_run,
                 update: true,
-                ask: false,
+                ask: opts.ask,
             },
         )
         .await
@@ -249,7 +290,7 @@ mod tests {
             req("google-chrome", None),
             req("visual-studio-code-bin", None),
         ];
-        let args = install_args(&pkgs, &InstallOpts::default());
+        let args = install_args(&pkgs, &InstallOpts::default(), false, None);
         assert_eq!(
             args,
             vec![
@@ -264,6 +305,24 @@ mod tests {
     }
 
     #[test]
+    fn test_install_args_put_sudo_flags_before_the_separator() {
+        let pkgs = vec![req("google-chrome", None)];
+        let args = install_args(&pkgs, &InstallOpts::default(), false, Some("-n"));
+        assert_eq!(
+            args,
+            vec![
+                "-S",
+                "--aur",
+                "--noconfirm",
+                "--sudoflags",
+                "-n",
+                "--",
+                "google-chrome"
+            ]
+        );
+    }
+
+    #[test]
     fn test_install_args_update_refreshes_metadata() {
         let pkgs = vec![req("google-chrome", None)];
         let args = install_args(
@@ -273,6 +332,8 @@ mod tests {
                 update: true,
                 ask: false,
             },
+            false,
+            None,
         );
         assert_eq!(
             args,
@@ -285,6 +346,17 @@ mod tests {
                 "google-chrome"
             ]
         );
+    }
+
+    #[test]
+    fn test_install_args_full_upgrade_neither_refreshes_nor_upgrades() {
+        let pkgs = vec![req("google-chrome", None)];
+        let opts = InstallOpts {
+            update: true,
+            ..Default::default()
+        };
+        let args = install_args(&pkgs, &opts, true, None);
+        assert_eq!(args, ["-S", "--aur", "--noconfirm", "--", "google-chrome"]);
     }
 
     #[test]

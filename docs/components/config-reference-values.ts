@@ -18,7 +18,11 @@ export const values: Record<string, string> = {
   "skills.<key>.source": '"github:vercel-labs/agent-skills"',
   "skills.<key>.path": '"skills/web-design-guidelines"',
   "skills.<key>.ref": '"main"',
+  "skills.<key>.exclude": '["scripts/**"]',
   "skills.<key>.patches": '["patches/web-design-guidelines.patch"]',
+  "skills.<key>.frontmatter": "{ disable-model-invocation = true }",
+  "skills.<key>.frontmatter_remove": '["allowed-tools"]',
+  "skills.<key>.dirs": '[".claude/skills"]',
 
   // ---------------------------------------------------------------- tools
   "tools.<tool>.ref": '"main"',
@@ -53,6 +57,9 @@ export const values: Record<string, string> = {
   "tools.<*:…>.version_regex": '"v?(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)"',
   "tools.<*:…>.version_json_path": '".[].version"',
   "tools.<*:…>.version_expr": '"versions"',
+  "tools.<github:…>.workflow": '"build.yml"',
+  "tools.<github:…>.branch": '"main"',
+  "tools.<github:…>.artifact_version_regex": '"^tool-(\\\\d[^-]*)-"',
   "tools.<github:…>.github_attestations": "true",
   "tools.<github:…>.attestations_since": '"1.2.0"',
   "tools.<github:…>.slsa_signer_identity":
@@ -189,6 +196,8 @@ export const values: Record<string, string> = {
   "tasks.<name>.depends_post": '["notify"]',
   "tasks.<name>.wait_for": '["lint"]',
   "tasks.<name>.outputs": '["dist/**/*"]',
+  "tasks.<name>.shard": '["tests/**/*.test.ts"]',
+  "tasks.<name>.enable_tools": '["shellcheck"]',
   "tasks.<name>.daemons": '["postgres"]',
   "tasks.<name>.secrets": '["DEPLOY_KEY"]',
   "tasks.<name>.deny_net": "true",
@@ -247,8 +256,28 @@ export const values: Record<string, string> = {
   "wrappers.<command>.args": '["--locked"]',
   "wrappers.<command>.env": '{ CARGO_TERM_COLOR = "always" }',
   "wrappers.<command>.env.<NAME>": '"always"',
+  "completions.<key>.run": '"kubectl completion {shell}"',
+  "completions.<key>.shells": '["bash", "zsh", "fish"]',
+  "completions.<key>.env": '{ _APM_COMPLETE = "{shell}_source" }',
+  "completions.<key>.env.<NAME>": '"{shell}_source"',
   "plugins.<name>": '"https://github.com/my-org/asdf-my-tool"',
   "secrets.fnox.profile": '"production"',
+
+  // ---------------------------------------------------------------- upgrade pull requests
+  "upgrade_prs.minimum_release_age": '"7d"',
+  "upgrade_prs.commit_message": '"build(deps): {{ summary }}"',
+  "upgrade_prs.fixup_authors":
+    '["123456+relock-bot[bot]@users.noreply.github.com"]',
+  "upgrade_prs.groups.<key>.commit_message": '"fix(deps): {{ summary }}"',
+  "upgrade_prs.groups.<key>.tools": '["node", "python"]',
+  "upgrade_prs.groups.<key>.exclude_tools": '["node"]',
+  "upgrade_prs.groups.<key>.minimum_release_age": '"0s"',
+  "upgrade_prs.groups.<key>.age_exclude": '["serde"]',
+  "upgrade_prs.groups.<key>.exclude_paths": '["benchmarks/Dockerfile"]',
+  "upgrade_prs.groups.<key>.verify": '"test"',
+  "upgrade_prs.groups.<key>.exclude_packages": '["actions/checkout"]',
+  "upgrade_prs.groups.<key>.source_urls": '["https://github.com/jdx/*"]',
+  "upgrade_prs.groups.<key>.<key>": '["serde", "serde_*"]',
 
   // ---------------------------------------------------------------- monorepo
   "monorepo.path_aliases.<key>": '"projects/frontend"',
@@ -262,6 +291,20 @@ export const values: Record<string, string> = {
   "monorepo.projects.<key>.depends_remove": '["packages/legacy"]',
 
   // ---------------------------------------------------------------- project services
+  "deps.yarn.upgrade.files": '["package.json", "yarn.lock"]',
+  "deps.yarn.upgrade.plugin": '"mix-updates"',
+  "deps.yarn.upgrade.plan": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py plan"',
+  "deps.yarn.upgrade.apply": '"python3 $MISE_DEPS_ROOT/scripts/yarn.py apply"',
+  "deps.yarn.upgrade.run": '"yarn upgrade"',
+  "deps.yarn.run": '"yarn install --immutable"',
+  "deps.yarn.sources": '["package.json", "yarn.lock"]',
+  "deps.yarn.outputs": '[".yarn/install-state.gz"]',
+  "deps.yarn.env": '{ NODE_ENV = "development" }',
+  "deps.yarn.env.<NAME>": '"development"',
+  "deps.yarn.dir": '"web"',
+  "deps.yarn.description": '"Install the web dependencies"',
+  "deps.yarn.depends": '["uv"]',
+  "deps.yarn.timeout": '"5m"',
   "deps.npm.run": '"npm ci"',
   "deps.npm.sources": '["package.json", "package-lock.json"]',
   "deps.npm.outputs": '["node_modules/.package-lock.json"]',
@@ -292,6 +335,7 @@ export const values: Record<string, string> = {
     '{ "org.opencontainers.image.source" = "https://github.com/my-org/my-app" }',
   "oci.labels.<key>": '"https://github.com/my-org/my-app"',
   "daemon_groups.<name>.daemons": '["postgres", "redis"]',
+  "daemons_settings.label": '"my-system"',
   "daemons_settings.namespace": '"my-app"',
   "daemons_settings.namespace_per_worktree": "false",
   "daemons.<name>.init": '"createdb app || true"',
@@ -504,6 +548,9 @@ export const values: Record<string, string> = {
     "repos.<key>.filter": '"blob:none"',
     "repos.<key>.depth": "1",
     "repos.<key>.submodules": "true",
+    "repos.<key>.bare": "true",
+    "repos.<key>.config":
+      '["remote.origin.fetch=+refs/heads/*:refs/remotes/origin/*"]',
     "settings.macos.dock.apps":
       '["/Applications/Safari.app", "~/Applications/Zed.app"]',
     "settings.macos.dock.autohide_delay": "0",
@@ -552,7 +599,11 @@ export const values: Record<string, string> = {
     "macos.launchd.agents.<key>.start_calendar_interval.day": "1",
     "macos.launchd.agents.<key>.start_calendar_interval.weekday": "1",
     "macos.launchd.agents.<key>.start_calendar_interval.month": "6",
+    "macos.launchd.agents.<key>.start_on_mount": "true",
     "macos.launchd.agents.<key>.queue_directories": '["~/Queue"]',
+    "macos.launchd.agents.<key>.keep_alive_path_state":
+      '{ "~/.local/state/watch/active" = true }',
+    "macos.launchd.agents.<key>.keep_alive_path_state.<key>": "true",
     "macos.launchd.agents.<key>.environment":
       '{ PATH = "/usr/local/bin:/usr/bin" }',
     "macos.launchd.agents.<key>.environment.<key>": '"/usr/local/bin:/usr/bin"',
@@ -566,6 +617,9 @@ export const values: Record<string, string> = {
     "macos.launchd.daemons.<name>.program": '"/opt/runner/run.sh"',
     "macos.launchd.daemons.<name>.args": '["--once"]',
     "macos.launchd.daemons.<name>.queue_directories": '["/var/spool/runner"]',
+    "macos.launchd.daemons.<name>.keep_alive_path_state":
+      '{ "/opt/runner/.runner" = true }',
+    "macos.launchd.daemons.<name>.keep_alive_path_state.<key>": "true",
     "macos.launchd.daemons.<name>.environment": '{ HOME = "/opt/runner/home" }',
     "macos.launchd.daemons.<name>.environment.<key>": '"/opt/runner/home"',
     "macos.launchd.daemons.<name>.working_directory": '"/opt/runner"',
@@ -660,6 +714,7 @@ export const values: Record<string, string> = {
     "secrets.<key>.env": '"GITHUB_TOKEN"',
     "secrets.<key>.description": '"Token for cloning private repositories"',
     "secrets.<key>.allow_empty": "true",
+    "secrets.<key>.fnox": '"GITHUB_TOKEN"',
     "groups.<key>.state": '"present"',
     "groups.<key>.gid": "1500",
     "groups.<key>.system": "true",
@@ -675,6 +730,12 @@ export const values: Record<string, string> = {
     "users.<key>.create_home": "true",
     "users.<key>.move_home": "true",
     "users.<key>.remove_home": "true",
+    "users.<key>.subuids": "{ start = 1000000, count = 2097152 }",
+    "users.<key>.subuids.start": "1000000",
+    "users.<key>.subuids.count": "2097152",
+    "users.<key>.subgids": "{ start = 1000000, count = 2097152 }",
+    "users.<key>.subgids.start": "1000000",
+    "users.<key>.subgids.count": "2097152",
   }),
 };
 

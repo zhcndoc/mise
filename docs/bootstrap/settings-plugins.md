@@ -37,9 +37,9 @@ mise would set desk: appearance.blur false -> true
 mise would set desk: appearance.blur_strength 2 -> 4
 ```
 
-如果某个值与配置不一致，例如有人在程序自身的设置中改动了它，或插件无法运行，那么 `mise bootstrap settings status --missing` 会以状态码 1 退出。为其他操作系统编写的插件配置部分会列为已跳过，但不会计入错误，因此一份配置可以包含各个平台的设置。目前 `mise bootstrap status` 和 `mise bootstrap plan` 尚不检查设置是否漂移，因此请使用此命令检测。
+如果某个值与配置不同（例如有人在程序自身设置中改动了它），或某个插件无法运行，`mise bootstrap settings status --missing` 会以状态码 1 退出。为其他操作系统设计的插件对应的配置节会列为已跳过，不计入差异，因此一份配置可以包含所有平台的设置。`mise bootstrap status` 和 `mise bootstrap plan` 只检查内置的 [`host` 节](/bootstrap/host.html)，不检查插件或 Git 设置，因此请用此命令检测这些偏差。
 
-`[bootstrap.settings.macos]` 是内置配置节，用于声明由 `macos-defaults` 部分应用的 [macOS 偏好设置](/bootstrap/macos-defaults.html)。`[bootstrap.settings.git]` 也是内置配置节，用于设置 [Git 全局配置](/bootstrap/git-config.html)中的键，由 `settings` 部分像处理插件配置一样应用。这两节都是正式功能，插件不能使用 `macos` 或 `git` 作为名称。
+`[bootstrap.settings.macos]` 是内置配置，包含由 `macos-defaults` 部分应用的 [macOS 偏好设置](/bootstrap/macos-defaults.html)。`[bootstrap.settings.git]` 也是内置配置，保存[全局 Git 配置](/bootstrap/git-config.html)的键，由 `settings` 部分像处理插件配置节一样应用。`[bootstrap.settings.host]` 同样是内置配置，包含机器的[主机名和时区](/bootstrap/host.html)，由 `settings` 部分在运行开始时应用。这些功能均已脱离实验阶段。插件不能命名为 `macos`、`git` 或 `host`。
 
 不同配置文件中的配置部分会按键合并，并遵循其余 `[bootstrap]` 配置的优先级：更靠近项目的文件中的值优先。`desk_plugin` 和 `desk-plugin` 会被视为同一个插件，因此两种写法对应的配置也会合并。`appearance = { blur = true }` 和 `"appearance.blur" = true` 会设置同一个键。当 mise 读取多个互相独立的配置根目录时，它们不能为同一个键设置不同的值；出现这种情况时，mise 会拒绝应用设置。
 

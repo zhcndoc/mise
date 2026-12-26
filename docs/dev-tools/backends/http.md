@@ -265,7 +265,7 @@ version_date_next_expr = 'fromJSON(body).nextPageToken != nil ? split(url, "&pag
 version_date_expr = 'map(flatten(map(bodies, { fromJSON(#).items })), { [split(#.name, "/")[1], #.timeCreated] })'
 ```
 
-`version_date_url` 和 `version_date_next_expr` 都必须与 `version_date_expr` 一起使用，三者发出的请求都会携带与 `version_list_url` 相同的 `headers`。
+`version_date_url` 和 `version_date_next_expr` 要求设置 `version_date_expr`。与 `version_list_url` 一样，获取 `version_date_url` 时也会使用工具的 [`headers`](#headers)。
 
 ### `version_order` {#version-order}
 
@@ -380,10 +380,7 @@ URL 中的凭据不会写入 `mise.lock`：userinfo（`https://user:token@host/.
 
 ### `headers`
 
-下载请求，以及 [`version_list_url`](#version-list-url) 和
-[`checksum_url`](#checksum-url) 请求所需的额外标头。服务器要求 Bearer 令牌
-（例如 `ghcr.io` 上的 OCI blob）或 API 密钥标头
-（例如 Artifactory）时可使用此选项。标头值支持模板，因此可以从环境变量中读取密钥：
+下载以及请求 [`version_list_url`](#version-list-url)、[`version_date_url`](#version-date-expr) 和 [`checksum_url`](#checksum-url) 时使用的额外请求头。可用于需要 Bearer 令牌的服务器（例如 `ghcr.io` 上的 OCI blob），或需要 API 密钥请求头的服务器（例如 Artifactory）。值支持模板，因此可以从环境中获取密钥：
 
 ```toml
 [tools."http:polaris"]
@@ -398,9 +395,22 @@ macos-arm64 = { url = "https://ghcr.io/v2/acme/polaris/blobs/sha256:...", format
 
 mise 会在调试输出中脱敏 header 值，且不会将其与安装信息一起记录。header 不会改变工具的安装位置。`headers` 条目会替换 mise 原本要发送到同一主机的任何令牌。
 
-mise 只会向 `url` 中的主机发送标头。如果服务器重定向到其他主机、端口或协议，mise 会在
-重定向链的后续请求中移除所有标头；GHCR 的签名 blob URL 需要这种行为。同源重定向则会
-保留标头。
+mise 会将这些请求头发送到工具设置的每个 URL，包括 `url`、`version_list_url`、`version_date_url` 和 `checksum_url`，无论它们分别位于哪台主机。服务器重定向到不同的主机、端口或协议时，mise 会在后续重定向链中丢弃所有这些请求头，这正是 GHCR 的签名 blob URL 所需要的行为。同源重定向会保留请求头。
+
+#### 用于注册表工具 {#headers-registry}
+
+通过该后端安装的[注册表](/registry.html)工具（例如 `sentinel`）自带 URL。如果只设置 `headers`，请求头就会发送到这些 URL。如果还设置了 URL 选项，请求头就用于你指定的 URL。仍由注册表提供的 URL 只有在协议、主机和端口均与你指定的某个 URL 相同时，才会收到这些请求头。
+
+```toml
+[tools.sentinel]
+version = "latest"
+url = 'https://mirror.corp.example/sentinel_{{ version }}_{{ os(macos="darwin") }}_{{ arch(x64="amd64") }}.zip'
+headers = { Authorization = "Bearer {{ env.MIRROR_TOKEN }}" }
+```
+
+这里，从 `mirror.corp.example` 下载时会携带令牌。版本列表、发布日期和校验和仍来自注册表中 `releases.hashicorp.com` 和 `api.releases.hashicorp.com` 上的 URL，这些请求不会携带额外请求头。如果也想从镜像读取这些内容，请设置 `version_list_url`、`version_date_url` 和 `checksum_url`。设置 `MISE_DEBUG=1` 后，mise 会记录每个未发送这些请求头的请求。
+
+有些注册表条目按平台设置 `url`。即使添加了顶层 `url`，下载时仍会使用平台专属地址，因此不会携带你的请求头。请设置 `platforms.<os>-<arch>.url` 来替换该地址。
 
 ### `headers_forward` {#headers-forward}
 
@@ -456,6 +466,28 @@ strip_components = 1
 未设置 `strip_components` 和 `bin_path` 时，如果归档只含一个顶层目录且不含文件，mise
 会自动移除一层目录。ripgrep 归档就是这种结构：
 `ripgrep-14.1.1-x86_64-unknown-linux-musl/rg`。
+
+### macOS 磁盘映像和安装包 {#dmg-pkg}
+
+在 macOS 上，mise 会像解压归档文件一样展开 `.dmg` 或 `.pkg`。它不会向 `/Applications` 或系统中的其他位置安装任何内容，也不会运行安装脚本。
+
+- mise 会挂载 `.dmg`，将其中的文件复制到工具目录，并在映像附带许可协议时接受该协议。映像顶层指向绝对路径的链接（例如用于将应用拖入的 `Applications` 链接）会被忽略。
+- `.pkg` 会通过 `pkgutil --expand-full` 展开，文件位于 `Payload` 目录下。对于单个包，该目录位于顶层，对于组合包，各个包的对应目录为 `<name>.pkg/Payload`。请将 `bin_path` 设为可执行文件所在的目录。
+
+```toml
+[tools."http:my-tool"]
+version = "1.0.0"
+platforms.macos-arm64.url = "https://example.com/releases/my-tool-1.0.0.pkg"
+platforms.macos-arm64.bin_path = "Payload"
+```
+
+对于 `http` 和 `s3`，只有在未设置 `bin_path`、顶层和下一层均没有名为 `bin` 的条目，且顶层没有可执行文件时，才会将应用的 `Contents/MacOS` 加入 `PATH`。其他情况下请设置 `bin_path`。
+
+与其他归档文件一样，[`extract_max_ratio`](/configuration/settings.html#extract_max_ratio) 限制解包后的大小。`github`、`gitlab`、`forgejo`、`http` 和 `s3` 都会拒绝指向安装目录外部的链接。
+
+`strip_components` 不适用于这两种格式。在 Linux 或 Windows 上安装它们会失败。若要原样保留下载的文件，例如在 `postinstall` 脚本中自行运行安装器，请设置 `format = "raw"`。
+
+`github`、`gitlab`、`forgejo`、`s3` 和 `aqua` 后端也能解包这两种格式。自动选择资源时不会选中 `.dmg` 或 `.pkg`，因此对于 `github`、`gitlab` 和 `forgejo`，请通过 `asset_pattern` 指定文件。`s3` 会下载配置的 `url`，`aqua` 会下载注册表指定的文件。
 
 ### Windows Installer 软件包 {#msi}
 

@@ -136,6 +136,8 @@ environment_file = ["{{ config_root }}/.env"]
 
 不同配置会按照单元名称在[配置层级](/configuration.html#configuration-hierarchy)中合并。更靠近项目的配置会整体替换同名声明；mise 不会跨文件合并各个键。验证失败或模板渲染失败的单元会发出警告并跳过，其他单元仍会继续应用。
 
+要让继承的单元保持原样，请设置 [`skip = true`](/bootstrap.html#skip)。
+
 如果某个条目从服务变为定时器，或从定时器变为服务，apply 会停止、禁用并删除旧单元。mise 只管理 `~/.config/systemd/user` 中名称以 `dev.mise.` 开头的单元文件。
 
 ## 移除单元

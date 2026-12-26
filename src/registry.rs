@@ -130,8 +130,14 @@ pub struct RegistryTool {
     /// suggested replacement, shown as a warning when the tool is installed.
     pub deprecated: Option<&'static str>,
     pub(crate) version_order: VersionOrder,
+    /// Names a version can be requested by, mapped to the version they stand
+    /// for, such as `stable = "latest"`
+    pub version_aliases: &'static [(&'static str, &'static str)],
     pub backends: &'static [RegistryBackend],
     pub bins: &'static [&'static str],
+    /// How the tool's commands print their completion scripts: what `[completions]` would
+    /// declare for them, used where no config and no packslip release says otherwise.
+    pub completions: &'static [RegistryCompletion],
     #[allow(unused)]
     pub aliases: &'static [&'static str],
     pub overrides: &'static [&'static str],
@@ -154,6 +160,29 @@ impl RegistryIdiomaticFile {
         self.version_regex.is_some()
             || self.version_json_path.is_some()
             || self.version_expr.is_some()
+    }
+}
+
+/// The command line that prints the completion script of one of a tool's commands.
+#[derive(Debug, Clone)]
+pub struct RegistryCompletion {
+    /// The command that is completed.
+    pub command: &'static str,
+    /// The command line, in which `{shell}` stands for the shell.
+    pub run: &'static str,
+    /// The shells it prints a script for; all of them when empty.
+    pub shells: &'static [&'static str],
+}
+
+impl RegistryCompletion {
+    /// Whether this prints a script for `shell`, one of
+    /// [`mise_config::completions::SHELLS`].
+    pub fn covers(&self, shell: &str) -> bool {
+        if self.shells.is_empty() {
+            mise_config::completions::SHELLS.contains(&shell)
+        } else {
+            self.shells.contains(&shell)
+        }
     }
 }
 
@@ -539,6 +568,23 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         }
     }
 
+    let version_aliases = table
+        .get("version_aliases")
+        .map(|value| {
+            value
+                .as_table()
+                .ok_or_else(|| eyre::eyre!("version_aliases must be a table"))?
+                .iter()
+                .map(|(from, to)| {
+                    let to = to
+                        .as_str()
+                        .ok_or_else(|| eyre::eyre!("version_aliases must contain only strings"))?;
+                    Ok((leak_string(from.to_string()), leak_string(to.to_string())))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     let aliases = string_array(table.get("aliases"), "aliases")?;
     let bins = if table.contains_key("bins") {
         string_array(table.get("bins"), "bins")?
@@ -587,6 +633,7 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         })
         .transpose()?;
     let test = table.get("test").map(parse_registry_test).transpose()?;
+    let completions = parse_registry_completions(table.get("completions"))?;
 
     let tool = RegistryTool {
         short: leak_string(short.to_string()),
@@ -594,8 +641,10 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         url,
         deprecated,
         version_order,
+        version_aliases: leak_vec(version_aliases),
         backends: leak_vec(backends),
         bins: leak_vec(bins),
+        completions: leak_vec(completions),
         aliases: leak_vec(aliases),
         overrides: leak_vec(overrides),
         test: Box::leak(Box::new(test)),
@@ -759,6 +808,70 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
     }
 }
 
+/// The `completions` of a registry entry, under the rules `registry_completions` in `build.rs`
+/// applies to the baked registry.
+fn parse_registry_completions(value: Option<&toml::Value>) -> Result<Vec<RegistryCompletion>> {
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    value
+        .as_table()
+        .ok_or_else(|| eyre::eyre!("completions must be a table keyed by command"))?
+        .iter()
+        .map(|(command, value)| {
+            ensure!(
+                mise_config::completions::is_command_name(command),
+                "completions.{command}: not the name of a command"
+            );
+            let (run, shells) = match value {
+                toml::Value::String(run) => (run.as_str(), vec![]),
+                toml::Value::Table(options) => {
+                    if let Some(key) = options.keys().find(|key| *key != "run" && *key != "shells")
+                    {
+                        bail!("completions.{command}: unknown key {key:?}");
+                    }
+                    let run = options
+                        .get("run")
+                        .and_then(toml::Value::as_str)
+                        .ok_or_else(|| eyre::eyre!("completions.{command}.run must be a string"))?;
+                    let shells = string_array(
+                        options.get("shells"),
+                        &format!("completions.{command}.shells"),
+                    )?;
+                    ensure!(
+                        options.get("shells").is_none() || !shells.is_empty(),
+                        "completions.{command}.shells must not be empty"
+                    );
+                    ensure!(
+                        shells
+                            .iter()
+                            .all(|shell| mise_config::completions::SHELLS.contains(shell)),
+                        "completions.{command}.shells must list bash, zsh, fish or powershell"
+                    );
+                    ensure!(
+                        shells
+                            .iter()
+                            .enumerate()
+                            .all(|(i, shell)| !shells[..i].contains(shell)),
+                        "completions.{command}.shells must not list a shell twice"
+                    );
+                    (run, shells)
+                }
+                _ => bail!("completions.{command} must be a command or a table with `run`"),
+            };
+            ensure!(
+                !run.trim().is_empty(),
+                "completions.{command}: the command must not be blank"
+            );
+            Ok(RegistryCompletion {
+                command: leak_string(command.to_string()),
+                run: leak_string(run.to_string()),
+                shells: leak_vec(shells),
+            })
+        })
+        .collect()
+}
+
 fn parse_registry_test(value: &toml::Value) -> Result<RegistryToolTest> {
     let table = value
         .as_table()
@@ -895,18 +1008,17 @@ impl RegistryTool {
     }
 
     /// The entries `keep` accepts whose backend this platform and
-    /// configuration allow, in registry order.
+    /// configuration allow, in preference order.
     fn eligible_entries(
         &self,
         keep: impl Fn(&RegistryBackend) -> bool,
     ) -> Vec<&'static RegistryBackend> {
+        // Which of these the settings allow is asked each time: a sync of
+        // another project's skills goes by that project's.
         static BACKEND_TYPES: Lazy<HashSet<String>> = Lazy::new(|| {
             let mut backend_types = BackendType::iter()
                 .map(|b| b.to_string())
                 .collect::<HashSet<_>>();
-            time!("disable_backends");
-            backend_types.retain(|backend| crate::backend::is_backend_name_allowed(backend));
-            time!("disable_backends");
             if cfg!(windows) {
                 backend_types.remove("asdf");
             }
@@ -914,15 +1026,18 @@ impl RegistryTool {
         });
         let settings = Settings::get();
         let experimental = settings.experimental;
-        self.backends
+        let prefer_nix =
+            settings.nix.prefer && settings.experimental_enabled(&mise_config::experimental::NIX);
+        let mut entries: Vec<_> = self
+            .backends
             .iter()
             .filter(|rb| keep(rb))
+            .filter(|rb| prefer_nix || !rb.full.starts_with("nix:"))
             .filter(|rb| backend_matches_platform(rb.platforms, &settings))
             .filter(|rb| {
-                rb.full
-                    .split(':')
-                    .next()
-                    .is_some_and(|b| BACKEND_TYPES.contains(b))
+                rb.full.split(':').next().is_some_and(|b| {
+                    BACKEND_TYPES.contains(b) && crate::backend::is_backend_name_allowed(b)
+                })
             })
             // Filter out experimental backends if experimental mode is disabled
             .filter(|rb| {
@@ -932,7 +1047,13 @@ impl RegistryTool {
                 let backend_type = BackendType::guess(rb.full);
                 !backend_type.is_experimental()
             })
-            .collect()
+            .collect();
+        // Keep the registry order for every other backend. An explicit
+        // override or locked choice is resolved before this preference.
+        if prefer_nix {
+            entries.sort_by_key(|rb| !rb.full.starts_with("nix:"));
+        }
+        entries
     }
 
     /// The entries that each serve a range of this tool's versions, when its
@@ -1002,6 +1123,13 @@ impl RegistryTool {
         }
     }
 
+    /// Whether any entry bounds the versions its backend serves.
+    pub(crate) fn has_version_bounds(&self) -> bool {
+        self.backends
+            .iter()
+            .any(|rb| rb.min_version.is_some() || rb.max_version.is_some())
+    }
+
     /// Whether any entry naming `full` serves `version`. A backend the
     /// registry does not list (an override, say) serves every version.
     pub(crate) fn backend_supports_version(&self, full: &str, version: &str) -> bool {
@@ -1040,6 +1168,22 @@ impl RegistryTool {
 
     pub fn is_supported_os(&self) -> bool {
         self.is_supported_os_on(OS)
+    }
+
+    /// Whether one of this tool's backends serves the current platform. A
+    /// tool whose backends are all limited to other platforms has nothing to
+    /// install here, even when `os` lists this OS. A `MISE_BACKENDS_<TOOL>`
+    /// override always counts.
+    pub fn is_supported_platform(&self) -> bool {
+        if self.env_backend_override().is_some() {
+            return true;
+        }
+        let settings = Settings::get();
+        self.backends.is_empty()
+            || self
+                .backends
+                .iter()
+                .any(|rb| backend_matches_platform(rb.platforms, &settings))
     }
 
     /// Like [`Self::is_supported_os`], for a platform other than the current
@@ -1086,6 +1230,18 @@ impl RegistryTool {
             opts: RawBackendOptions::from(opts),
             ..Default::default()
         }
+    }
+
+    /// The version `version` stands for, when `full` is one of this entry's
+    /// backends. A backend the user picked instead may give the name its own
+    /// meaning.
+    pub(crate) fn version_alias(&self, full: &str, version: &str) -> Option<&'static str> {
+        let full = crate::backend::canonical_backend_full(full);
+        self.backends.iter().find(|b| b.full == full)?;
+        self.version_aliases
+            .iter()
+            .find(|(from, _)| *from == version)
+            .map(|(_, to)| *to)
     }
 
     pub(crate) fn version_order(&self, full: &str) -> Option<VersionOrder> {
@@ -2114,6 +2270,83 @@ test = { cmd = "example --version", expected = "{{version}}", tools = ["node"] }
     }
 
     #[test]
+    fn test_dynamic_registry_reads_completions() {
+        let registry = registry_from_sources(BTreeMap::from([(
+            "example".to_string(),
+            r#"
+backends = ["aqua:example/tool"]
+version_order = "semver"
+
+[completions]
+example = "example completion {shell}"
+examplectl = { run = "examplectl gen {shell}", shells = ["bash", "zsh"] }
+"#
+            .to_string(),
+        )]))
+        .unwrap();
+
+        let completions = registry.get("example").unwrap().completions;
+        assert_eq!(completions.len(), 2);
+        assert_eq!(completions[0].command, "example");
+        assert_eq!(completions[0].run, "example completion {shell}");
+        for shell in mise_config::completions::SHELLS {
+            assert!(completions[0].covers(shell), "{shell}");
+        }
+        assert!(!completions[0].covers("nu"));
+        assert_eq!(completions[1].command, "examplectl");
+        assert!(completions[1].covers("zsh"));
+        assert!(!completions[1].covers("fish"));
+    }
+
+    #[test]
+    fn test_dynamic_registry_rejects_invalid_completions() {
+        for (completions, expected) in [
+            (r#"completions = "example completion""#, "must be a table"),
+            (
+                r#"completions = { "a b" = "a completion" }"#,
+                "not the name of a command",
+            ),
+            (
+                "completions = { example = false }",
+                "must be a command or a table",
+            ),
+            (r#"completions = { example = " " }"#, "must not be blank"),
+            (
+                r#"completions = { example = { shells = ["bash"] } }"#,
+                "run must be a string",
+            ),
+            (
+                r#"completions = { example = { run = "example completion", shells = [] } }"#,
+                "shells must not be empty",
+            ),
+            (
+                r#"completions = { example = { run = "example completion", shells = ["nu"] } }"#,
+                "shells must list",
+            ),
+            (
+                r#"completions = { example = { run = "example completion", shells = ["zsh", "zsh"] } }"#,
+                "must not list a shell twice",
+            ),
+            (
+                r#"completions = { example = { run = "example completion", shell = ["bash"] } }"#,
+                "unknown key",
+            ),
+        ] {
+            let source = format!(
+                "backends = [\"aqua:example/tool\"]\nversion_order = \"semver\"\n{completions}"
+            );
+            let err = match super::parse_registry_tool(
+                "example",
+                &toml::from_str::<toml::Value>(&source).unwrap(),
+            ) {
+                Ok(_) => panic!("{completions} was accepted"),
+                Err(err) => format!("{err:#}"),
+            };
+            assert!(err.contains(expected), "{completions}: {err}");
+        }
+    }
+
+    #[test]
     fn test_dynamic_registry_drops_the_retired_cmake_floor_file() {
         let registry = registry_from_sources(BTreeMap::from([(
             "cmake".to_string(),
@@ -2570,8 +2803,10 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             url: None,
             deprecated: None,
             version_order: VersionOrder::Source,
+            version_aliases: &[],
             backends: BACKENDS,
             bins: &[],
+            completions: &[],
             aliases: &[],
             overrides: &[],
             test: &None,
@@ -2596,6 +2831,26 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             opts.get_nested_string("platforms.linux-x64.asset_pattern"),
             Some("tool-linux.tar.gz".to_string())
         );
+    }
+
+    #[test]
+    fn test_version_alias_applies_to_listed_backends() {
+        let value = toml::from_str::<toml::Value>(
+            r#"
+backends = ["pipx:copier"]
+version_aliases = { stable = "latest" }
+version_order = "source"
+"#,
+        )
+        .unwrap();
+        let (tool, _) = super::parse_registry_tool("test", &value).unwrap();
+
+        // the registry stores `pipx:` as `pypi:`, and either spelling finds it
+        for full in ["pipx:copier", "pypi:copier"] {
+            assert_eq!(tool.version_alias(full, "stable"), Some("latest"));
+        }
+        assert_eq!(tool.version_alias("pipx:other", "stable"), None);
+        assert_eq!(tool.version_alias("pipx:copier", "beta"), None);
     }
 
     #[test]
@@ -2626,8 +2881,10 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             url: None,
             deprecated: None,
             version_order: VersionOrder::Semver,
+            version_aliases: &[],
             backends: BACKENDS,
             bins: &[],
+            completions: &[],
             aliases: &[],
             overrides: &[],
             test: &None,

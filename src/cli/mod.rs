@@ -65,6 +65,7 @@ mod en;
 mod env;
 pub(crate) mod exec;
 mod external;
+pub(crate) mod flake_args;
 mod fmt;
 mod generate;
 mod github;
@@ -90,11 +91,14 @@ mod ls;
 mod ls_remote;
 mod lsp;
 mod mcp;
+mod nix;
 mod oci;
 mod outdated;
+mod packages;
 mod packslip;
 mod patrons;
 mod plugins;
+mod project_tools;
 pub(crate) mod prune;
 mod publish_system_install;
 mod registry;
@@ -103,6 +107,7 @@ mod render_help;
 mod reshim;
 pub(crate) mod run;
 mod run_at;
+mod sbom;
 mod search;
 mod secrets;
 #[cfg_attr(not(feature = "self_update"), path = "self_update_stub.rs")]
@@ -115,6 +120,7 @@ mod shim;
 mod skills;
 mod sponsors;
 mod ssh;
+mod status;
 mod sync;
 pub(crate) mod system;
 mod tasks;
@@ -128,6 +134,8 @@ mod unset;
 mod untrust;
 mod unuse;
 mod upgrade;
+mod upgrade_groups;
+mod upgrade_pr;
 mod usage;
 mod r#use;
 mod vars;
@@ -376,7 +384,9 @@ pub(crate) enum Commands {
     LsRemote(ls_remote::LsRemote),
     Lsp(lsp::Lsp),
     Mcp(mcp::Mcp),
+    Nix(nix::Nix),
     Oci(oci::Oci),
+    Packages(packages::Packages),
     Packslip(packslip::Packslip),
     Outdated(outdated::Outdated),
     Patrons(patrons::Patrons),
@@ -390,6 +400,7 @@ pub(crate) enum Commands {
     RenderHelp(render_help::RenderHelp),
     Reshim(reshim::Reshim),
     Run(Box<run::Run>),
+    Sbom(sbom::Sbom),
     Search(search::Search),
     Secrets(secrets::Secrets),
     SelfUpdate(self_update::SelfUpdate),
@@ -397,6 +408,7 @@ pub(crate) enum Commands {
     Settings(settings::Settings),
     Shell(shell::Shell),
     Ssh(ssh::Ssh),
+    Status(status::Status),
     ShellAlias(shell_alias::ShellAlias),
     Skills(skills::Skills),
     Sponsors(sponsors::Sponsors),
@@ -429,6 +441,8 @@ impl Commands {
             Self::Implode(cmd) => cmd.is_dry_run(),
             Self::Install(cmd) => cmd.is_dry_run(),
             Self::Lock(cmd) => cmd.dry_run,
+            Self::Nix(cmd) => cmd.is_dry_run(),
+            Self::Packages(cmd) => cmd.is_dry_run(),
             Self::Prune(cmd) => cmd.is_dry_run(),
             Self::Run(cmd) => cmd.dry_run,
             Self::Uninstall(cmd) => cmd.is_dry_run(),
@@ -475,6 +489,7 @@ impl Commands {
                 | Self::Settings(_)
                 | Self::Shell(_)
                 | Self::Ssh(_)
+                | Self::Status(_)
                 | Self::Usage(_)
                 | Self::Version(_)
         )
@@ -498,7 +513,7 @@ impl Commands {
     /// cleanup will run on the next ordinary command instead. The cleanup also
     /// loads the current directory's config, which `trust` and `untrust` are
     /// deciding about and so must not load. `lock --check` only reads the
-    /// lockfile, so it must not uninstall tools either.
+    /// lockfile, so it must not uninstall tools either, and `status` only reads.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -508,17 +523,23 @@ impl Commands {
                 | Self::HookNotFound(_)
                 | Self::Lsp(_)
                 | Self::PublishSystemInstall(_)
+                | Self::Sbom(_)
                 | Self::Ssh(_)
+                | Self::Status(_)
                 | Self::ToolUpdate(_)
                 | Self::Trust(_)
                 | Self::Untrust(_)
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
+            && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc() || cmd.is_lock_check())
     }
 
-    /// Whether running this command is the user's decision to run the project's code. Asking a
-    /// command for its own help is not: the parser leaves `--help` to the task for `run` and
-    /// `watch`, so those see it here.
+    /// Whether running this command is the user's decision to run the project's code. Asking for
+    /// help or a preview is not: the parser leaves `--help` to the task for `run` and `watch`, so
+    /// those see it here.
     fn implicitly_trusts_active_config(&self) -> bool {
+        if self.is_dry_run() {
+            return false;
+        }
         // A shim that is not mise itself (the Windows `exe` and `file` modes, the scripts
         // `reshim` writes for an asdf plugin's shims) runs `mise x -- <tool>` in place of
         // `handle_shim` and names itself in `__MISE_SHIM_PATH`. The user typed the tool's name,
@@ -527,8 +548,10 @@ impl Commands {
             return false;
         }
         matches!(self, Self::Daemons(cmd) if cmd.starts())
-            || matches!(self, Self::Run(cmd) if !cmd.only_prints_help())
-            || matches!(self, Self::Watch(cmd) if !cmd.only_prints_help())
+            || matches!(self, Self::Run(cmd) if !cmd.only_prints_help() && !cmd.asks_task_help())
+            || matches!(self, Self::Watch(cmd) if !cmd.only_prints_help()
+                && !cmd.asks_task_help()
+                && !cmd.shows_manual())
             || matches!(self, Self::Exec(_) | Self::Install(_))
     }
 
@@ -580,7 +603,9 @@ impl Commands {
             Self::LsRemote(cmd) => Box::pin(cmd.run()),
             Self::Lsp(cmd) => Box::pin(cmd.run()),
             Self::Mcp(cmd) => Box::pin(cmd.run()),
+            Self::Nix(cmd) => Box::pin(cmd.run()),
             Self::Oci(cmd) => Box::pin(cmd.run()),
+            Self::Packages(cmd) => Box::pin(cmd.run()),
             Self::Packslip(cmd) => Box::pin(cmd.run()),
             Self::Outdated(cmd) => Box::pin(cmd.run()),
             Self::Patrons(cmd) => Box::pin(cmd.run()),
@@ -593,6 +618,7 @@ impl Commands {
             Self::RenderHelp(cmd) => Box::pin(async move { cmd.run() }),
             Self::Reshim(cmd) => Box::pin(cmd.run()),
             Self::Run(cmd) => Box::pin((*cmd).run()),
+            Self::Sbom(cmd) => Box::pin(cmd.run()),
             Self::Search(cmd) => Box::pin(cmd.run()),
             Self::Secrets(cmd) => Box::pin(cmd.run()),
             Self::SelfUpdate(cmd) => Box::pin(cmd.run()),
@@ -600,6 +626,7 @@ impl Commands {
             Self::Settings(cmd) => Box::pin(cmd.run()),
             Self::Shell(cmd) => Box::pin(cmd.run()),
             Self::Ssh(cmd) => Box::pin(cmd.run()),
+            Self::Status(cmd) => Box::pin(cmd.run()),
             Self::ShellAlias(cmd) => Box::pin(cmd.run()),
             Self::Skills(cmd) => Box::pin(cmd.run()),
             Self::Sponsors(cmd) => Box::pin(async move { cmd.run() }),
@@ -624,6 +651,14 @@ impl Commands {
             Self::Which(cmd) => Box::pin(cmd.run()),
         }
     }
+}
+
+// Explicit cache commands choose their own scope, and previews and `status`, which only
+// reads, must not run the opportunistic all-cache sweep before the command.
+fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) -> bool {
+    !dry_run_requested
+        && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
+        && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc() || cmd.is_lock_check())
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -1025,6 +1060,60 @@ fn preprocess_args_for_naked_run(cmd: &usage_rs::Command<'_>, args: &[String]) -
     result
 }
 
+/// Load `.miserc.toml` for the directory this run works in.
+fn init_miserc(args: &[String]) -> Result<()> {
+    // A shim's or a tool stub's arguments are the tool's, not mise's.
+    let args =
+        if crate::env::is_mise_binary(*crate::env::MISE_BIN_NAME) && !*crate::env::MISE_TOOL_STUB {
+            args
+        } else {
+            &[]
+        };
+    // Taken as written, like the later change of directory: no `~` expansion.
+    let cd = cd_flag(args).or_else(|| {
+        std::env::var_os("MISE_CD")
+            .filter(|cd| !cd.is_empty())
+            .map(PathBuf::from)
+    });
+    crate::config::miserc::init(cd.as_deref())
+}
+
+/// The `--cd`/`-C` directory in `args`, read ahead of argument parsing: what
+/// `.miserc.toml` sets is needed before arguments can be parsed in full.
+fn cd_flag(args: &[String]) -> Option<PathBuf> {
+    // Most command lines have no such flag, and need no parsing for it.
+    let may_cd = args.iter().skip(1).any(|arg| {
+        arg.starts_with("--cd")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('C'))
+    });
+    if !may_cd {
+        return None;
+    }
+    // Rewritten as for the real parse, so a task's own `-C` stays the task's.
+    let cmd = Cli::command();
+    let args = escape_task_args(cmd, &preprocess_args_for_naked_run(cmd, args));
+    let argv = args
+        .iter()
+        .skip(1)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    let mut parser = usage_rs::Parser::new(cmd, &argv);
+    let mut cd = None;
+    // An error is left for the real parse to report.
+    while let Some(Ok(event)) = parser.next_event() {
+        if let usage_rs::Event::Flag {
+            flag,
+            value: Some(value),
+            ..
+        } = event
+            && flag.longs.contains(&"cd")
+        {
+            cd = std::str::from_utf8(value).ok().map(PathBuf::from);
+        }
+    }
+    cd
+}
+
 /// Recognize the query path before configuration loading, even when query arguments are invalid.
 /// Parser events distinguish command names from flag values and task or exec payloads.
 fn is_packages_where_query(args: &[String]) -> bool {
@@ -1151,7 +1240,7 @@ impl Cli {
             return false;
         }
         *crate::env::ARGS.write().unwrap() = args.to_vec();
-        if crate::config::miserc::init().is_err() {
+        if init_miserc(args).is_err() {
             return false;
         }
         if !hook_env_module::should_exit_early_fast() {
@@ -1198,6 +1287,9 @@ impl Cli {
         // Record ARGS first: an error from this path (a closed stdout, an unreadable
         // spec) still reaches `handle_err`, whose logger setup reads them.
         crate::env::ARGS.write().unwrap().clone_from(args);
+        if let Some(result) = deps::upgrade::try_upgrade_hook(args).await {
+            return result;
+        }
         // Only when invoked as mise itself: a shim (`aube`, `pitchfork`, ...) is this same
         // binary, and its `__complete_word__` request is for the tool behind the shim, which
         // `handle_shim` forwards to. Answering here would offer mise's own commands instead.
@@ -1233,7 +1325,7 @@ impl Cli {
         let original_cwd = std::env::current_dir().ok();
         // Load .miserc.toml early, before MISE_ENV and other early settings are accessed.
         // This allows setting MISE_ENV in a config file instead of only via env vars.
-        crate::config::miserc::init()?;
+        init_miserc(args)?;
         if *crate::env::MISE_TOOL_STUB && args.len() >= 2 {
             tool_stub::short_circuit_stub(&args[2..]).await?;
         }
@@ -1258,6 +1350,7 @@ impl Cli {
         // Pre-process args to handle naked runs before parsing
         let cmd = measure!("build_cli_command", { Cli::command() });
         let processed_args = preprocess_args_for_naked_run(cmd, args);
+        let naked_run = processed_args != *args;
         // Escape flags after task names so they go to tasks, not mise
         let processed_args = escape_task_args(cmd, &processed_args);
         let deprecated_backends_alias = uses_deprecated_backends_alias(cmd, args);
@@ -1274,18 +1367,15 @@ impl Cli {
         if let Some(Commands::Install(install)) = &mut cli.command {
             install.inherit_root_yes(cli.yes);
         }
+        if let Some(Commands::Upgrade(upgrade)) = &mut cli.command {
+            upgrade.inherit_root_dry_run(cli.dry_run);
+        }
         if let Some(Commands::ToolStub(tool_stub)) = &mut cli.command {
             tool_stub.inherit_root_cd(cli.cd.is_some());
         }
-        config_file::set_implicitly_trust_active_config(
-            cli.command
-                .as_ref()
-                .is_some_and(Commands::implicitly_trusts_active_config)
-                || cli
-                    .task
-                    .as_deref()
-                    .is_some_and(|task| !matches!(task, "help" | "-h" | "--help")),
-        );
+        config_file::set_implicitly_trust_active_config(cli.implicitly_trusts_active_config());
+        config_file::set_task_shorthand(naked_run || cli.task.is_some());
+        let _shorthand_trust = config_file::ShorthandTrustGuard;
         config_file::set_command_origin(
             cli.command
                 .as_ref()
@@ -1293,7 +1383,12 @@ impl Cli {
         );
         // Validate --cd path BEFORE Settings processes it and changes the directory
         validate_cd_path(&cli.cd)?;
-        let command_local = command_local_settings(&cli_settings)?;
+        let mut command_local = command_local_settings(&cli_settings)?;
+        // `mise status` promises a summary without the network, from startup on: the registry
+        // refresh and version aliases read this, not only the toolset it resolves.
+        if matches!(&cli.command, Some(Commands::Status(_))) {
+            command_local.offline = Some(true);
+        }
         measure!("add_cli_matches", {
             Settings::add_cli_matches(cli.settings_layer(command_local))
         });
@@ -1375,9 +1470,6 @@ impl Cli {
         }
         warn_deprecated_backends_alias(deprecated_backends_alias);
         measure!("migrate", { migrate::run().await });
-        if let Err(err) = crate::cache::auto_prune() {
-            warn!("auto_prune failed: {err:?}");
-        }
         let dry_run_requested = cli.dry_run
             || cli.command.as_ref().is_some_and(Commands::is_dry_run)
             // Nested command structs are private to their modules, so inspect
@@ -1388,6 +1480,11 @@ impl Cli {
                 &processed_args,
                 !matches!(cli.command.as_ref(), Some(Commands::Watch(_))),
             );
+        if allows_cache_auto_prune(cli.command.as_ref(), dry_run_requested)
+            && let Err(err) = crate::cache::auto_prune()
+        {
+            warn!("auto_prune failed: {err:?}");
+        }
         if !print_version
             && !dry_run_requested
             && !Settings::no_config()
@@ -1412,8 +1509,34 @@ impl Cli {
         measure!("run {cmd}", { cmd.run().await })
     }
 
+    /// [`Commands::implicitly_trusts_active_config`] for the whole command line, task shorthand
+    /// included.
+    fn implicitly_trusts_active_config(&self) -> bool {
+        if self.dry_run {
+            return false;
+        }
+        let shorthand = self
+            .task
+            .as_deref()
+            .is_some_and(|task| !matches!(task, "help" | "-h" | "--help"))
+            && !self.task_args.as_deref().is_some_and(run::is_task_help);
+        shorthand
+            || self
+                .command
+                .as_ref()
+                .is_some_and(Commands::implicitly_trusts_active_config)
+    }
+
     async fn get_command(self) -> Result<Commands> {
-        if let Some(cmd) = self.command {
+        if let Some(mut cmd) = self.command {
+            // The root and subcommand parsers accept -n on opposite sides
+            // of "prune", "nix", and "packages". Either form must prevent writes.
+            match &mut cmd {
+                Commands::Prune(prune) => prune.dry_run |= self.dry_run,
+                Commands::Nix(nix) => nix.inherit_dry_run(self.dry_run),
+                Commands::Packages(packages) => packages.inherit_dry_run(self.dry_run),
+                _ => {}
+            }
             Ok(cmd)
         } else {
             if let Some(task) = self.task {
@@ -1473,11 +1596,15 @@ impl Cli {
                         timings: self.timings,
                         tmpdir: Default::default(),
                         tool: Default::default(),
+                        matrix: vec![],
+                        matrix_json: false,
                         output_handler: None,
                         context_builder: Default::default(),
+                        flake: Default::default(),
                         executor: None,
                         telemetry: None,
                         task_history: None,
+                        stop_after: Default::default(),
                         secrets_denied: None,
                         cli_secrets: None,
                         secrets: vec![],
@@ -1487,12 +1614,17 @@ impl Cli {
                         task_cache_explain: false,
                         task_cache_explain_json: false,
                         task_cache_stats: false,
+                        on: None,
+                        outputs_archive: None,
+                        remote_worker: false,
                         // `mise run` reads this from its flag; a bare `mise <task>` has none.
                         report_file: std::env::var_os(crate::task::run_report::REPORT_FILE_ENV)
                             .filter(|path| !path.is_empty())
                             .map(PathBuf::from),
                         run_report: None,
                         timeout: None,
+                        shard: None,
+                        retry: None,
                         lock_timeout: None,
                         skip_deps: false,
                         skip_tools: false,
@@ -1511,6 +1643,7 @@ impl Cli {
                         allow_env: vec![],
                     })));
                 } else if let Some(cmd) = external::COMMANDS.get(&task) {
+                    config_file::confirm_task_shorthand();
                     external::execute(
                         &task.into(),
                         cmd.clone(),
@@ -2160,6 +2293,7 @@ mod tests {
         let offline = |args: &[&str]| parse_command_local_settings(args).offline;
         assert_eq!(offline(&["mise", "lock"]), None);
         assert_eq!(offline(&["mise", "lock", "--check"]), Some(true));
+        assert_eq!(offline(&["mise", "nix", "lock", "--check"]), Some(true));
         // Another command's `--check` is its own.
         assert_eq!(offline(&["mise", "fmt", "--check"]), None);
     }
@@ -2236,6 +2370,91 @@ mod tests {
         assert_eq!(origin, Some(CommandOrigin::Typed));
     }
 
+    #[tokio::test]
+    async fn prune_inherits_root_preview() {
+        for flag in ["--dry-run", "-n"] {
+            let cmd = parse_cli(&["mise", flag, "prune"])
+                .unwrap()
+                .get_command()
+                .await
+                .unwrap();
+            assert!(matches!(cmd, Commands::Prune(prune) if prune.dry_run));
+            for args in [
+                vec!["mise", flag, "nix", "store", "gc"],
+                vec!["mise", "nix", "store", "gc", flag],
+            ] {
+                let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
+                assert!(cmd.is_dry_run(), "{args:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn packages_inherits_root_preview() {
+        for subcommand in ["add", "remove", "rm", "upgrade"] {
+            let cmd = parse_cli(&["mise", "packages", subcommand, "zlib"])
+                .unwrap()
+                .get_command()
+                .await
+                .unwrap();
+            assert!(!cmd.is_dry_run(), "{subcommand} without dry-run");
+            for flag in ["--dry-run", "-n"] {
+                for args in [
+                    vec!["mise", flag, "packages", subcommand, "zlib"],
+                    vec!["mise", flag, "pkg", subcommand, "zlib"],
+                    vec!["mise", "packages", subcommand, flag, "zlib"],
+                    vec!["mise", "pkg", subcommand, "zlib", flag],
+                ] {
+                    let cmd = parse_cli(&args).unwrap().get_command().await.unwrap();
+                    assert!(cmd.is_dry_run(), "{args:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nix_store_cleanup_is_explicit_and_skips_unrelated_pruning() {
+        let cli = parse_cli(&["mise", "prune"]).unwrap();
+        assert!(cli.command.unwrap().allows_tool_purgatory_auto_prune());
+        assert!(parse_cli(&["mise", "prune", "--nix-store"]).is_err());
+        for dry in [false, true] {
+            let mut args = vec!["mise", "nix", "store", "gc"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let command = parse_cli(&args).unwrap().command.unwrap();
+            assert_eq!(command.is_dry_run(), dry);
+            assert!(!command.implicitly_trusts_active_config());
+            assert!(!command.allows_tool_purgatory_auto_prune());
+            assert!(!allows_cache_auto_prune(Some(&command), false));
+        }
+        assert!(parse_cli(&["mise", "nix", "store", "gc", "jq"]).is_err());
+    }
+
+    #[test]
+    fn cache_commands_and_previews_skip_global_cache_auto_prune() {
+        for args in [
+            vec!["mise", "cache", "prune", "node"],
+            vec!["mise", "cache", "prune", "node", "--dry-run"],
+            vec!["mise", "cache", "task", "build"],
+            vec!["mise", "status"],
+            vec!["mise", "nix", "lock", "--check"],
+        ] {
+            let cli = parse_cli(&args).unwrap();
+            assert!(
+                !allows_cache_auto_prune(cli.command.as_ref(), false),
+                "{args:?}"
+            );
+        }
+        let install = parse_cli(&["mise", "install", "node"]).unwrap();
+        assert!(allows_cache_auto_prune(install.command.as_ref(), false));
+
+        let preview = parse_cli(&["mise", "install", "node", "--dry-run"]).unwrap();
+        let command = preview.command.as_ref();
+        let dry_run_requested = command.is_some_and(Commands::is_dry_run);
+        assert!(!allows_cache_auto_prune(command, dry_run_requested));
+    }
+
     #[test]
     fn trust_commands_do_not_allow_tool_purgatory_auto_prune() {
         for args in [
@@ -2270,6 +2489,8 @@ mod tests {
                 .is_some_and(Commands::allows_tool_purgatory_auto_prune)
         };
         assert!(!allows(&["mise", "lock", "--check"]));
+        assert!(!allows(&["mise", "nix", "lock", "--check"]));
+        assert!(allows(&["mise", "nix", "lock"]));
         assert!(allows(&["mise", "lock"]));
     }
 

@@ -51,6 +51,7 @@ export const sidebar: SidebarItem[] = [
           { text: "gitlab", link: "/dev-tools/backends/gitlab" },
           { text: "go", link: "/dev-tools/backends/go" },
           { text: "http", link: "/dev-tools/backends/http" },
+          { text: "nix（实验性）", link: "/dev-tools/backends/nix" },
           { text: "npm", link: "/dev-tools/backends/npm" },
           {
             text: "packslip",
@@ -77,6 +78,7 @@ export const sidebar: SidebarItem[] = [
       { text: "垫片", link: "/dev-tools/shims" },
       { text: "工具别名", link: "/dev-tools/aliases" },
       { text: "工具存根", link: "/dev-tools/tool-stubs" },
+      { text: "代理技能", link: "/dev-tools/skills" },
       { text: "自动更新工具", link: "/dev-tools/self-updating-tools" },
       {
         text: "锁定文件（mise.lock）",
@@ -88,6 +90,10 @@ export const sidebar: SidebarItem[] = [
             link: "/dev-tools/mise-lock-reference",
           },
         ],
+      },
+      {
+        text: "更新拉取请求（实验性）",
+        link: "/dev-tools/upgrade-prs",
       },
       { text: "Git 提供商令牌", link: "/dev-tools/github-tokens" },
       { text: "系统安装", link: "/dev-tools/system-installs" },
@@ -154,6 +160,8 @@ export const sidebar: SidebarItem[] = [
       { text: "任务发现和优先级", link: "/tasks/task-discovery" },
       { text: "依赖和执行顺序", link: "/tasks/architecture" },
       { text: "任务模板", link: "/tasks/templates" },
+      { text: "内置 Shell（实验性）", link: "/tasks/builtin-shell" },
+      { text: "矩阵运行（实验性）", link: "/tasks/matrix" },
       {
         text: "任务缓存",
         link: "/tasks/caching",
@@ -166,13 +174,14 @@ export const sidebar: SidebarItem[] = [
           },
         ],
       },
+      { text: "远程任务执行", link: "/tasks/remote-execution" },
       {
         text: "Monorepo 任务",
         link: "/tasks/monorepo",
         collapsed: true,
         items: [
           {
-            text: "工作区项目图（实验性）",
+            text: "工作区项目图",
             link: "/tasks/workspace-graph",
           },
         ],
@@ -252,6 +261,7 @@ export const sidebar: SidebarItem[] = [
       {
         text: "主机设置",
         items: [
+          { text: "主机名和时区", link: "/bootstrap/host" },
           { text: "Linux 用户和用户组", link: "/bootstrap/accounts" },
           {
             text: "其他账户的工具",
@@ -368,7 +378,10 @@ export const sidebar: SidebarItem[] = [
             text: "软件包管理器插件",
             link: "/package-plugin-development",
           },
-          { text: "设置插件", link: "/settings-plugin-development" },
+          {
+            text: "设置插件（实验性）",
+            link: "/settings-plugin-development",
+          },
           { text: "插件 Lua 参考", link: "/plugin-lua-modules" },
           { text: "发布插件", link: "/plugin-publishing" },
         ],

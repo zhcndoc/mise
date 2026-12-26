@@ -5,7 +5,6 @@
 # its sources, and this machine's tracked files are written by a recoverable
 # pull, the connection is remembered for the watcher, and the ordinary
 # bootstrap runs afterwards. An ordinary repository keeps the old clone.
-# shellcheck disable=SC2016
 
 require_cmd git
 
@@ -158,8 +157,9 @@ assert_fail "$d bootstrap --adopt file://$origin --yes --only dotfiles 2>&1" "ne
 assert_fail "$d bootstrap --adopt file://$origin --yes --only dotfiles 2>&1" "nothing was bootstrapped"
 assert "cat $D/.config/mise/config.toml" $'[env]\nD_ONLY = "1"'
 assert_contains "$d bootstrap dotfiles status" "paused for the entire setup"
-# --keep-local publishes a saved version this fresh machine does not have yet
-assert_fail "$d dot pull --keep-local $D/.config/mise/config.toml --yes" "no saved version on this machine yet"
+# with no history of its own, this machine would keep its version by saving
+# it over the adopted history
+assert_contains "$d dot pull --keep-local $D/.config/mise/config.toml --dry-run" "keep"
 assert_succeed "$d bootstrap dotfiles pull --take-remote $D/.config/mise/config.toml --yes"
 assert "cat $D/.config/hypr/bindings.lua" "bind = SUPER, Q, exec, foot"
 

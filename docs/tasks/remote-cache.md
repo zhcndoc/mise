@@ -106,7 +106,7 @@ mise 会将 token 保存在内存中，并在过期前刷新。请配置服务�
 
 命名空间中的所有读取者都可以读取其中缓存条目的全部内容。上传的条目包括：
 
-- mise 会将操作描述的哈希用作缓存键。描述包含任务名、`run` 条目、shell、输出模式、目录、来源哈希、解析后的工具版本、操作系统和架构。它列出已缓存依赖的缓存键，以及各 `cache.command_inputs` 命令的原文和输出哈希。参数和变量值只以 BLAKE3 摘要出现。描述会列出任务的 `env` 条目、`cache.env` 或 `task_config.global_env` 中的变量，以及任务从 `[vars]` 和自身 `vars` 获取的所有 mise 变量，并标明各环境变量是否已设置。
+- mise 计算缓存键时使用的操作描述。它包含任务名称、`run` 条目、Shell、输出模式、目录、源文件哈希值、解析出的工具版本、操作系统和架构。它会列出已缓存依赖的缓存键，以及每条 `cache.command_inputs` 命令的文本及其输出的哈希值。参数、变量值和工具选项只以 BLAKE3 摘要的形式出现。描述中会列出任务自身的 `env` 条目、`cache.env` 或 `task_config.global_env` 中的每个变量，以及任务能从 `[vars]` 和自身 `vars` 中看到的所有 mise 变量，还会显示各环境变量是否已设置。
 - 任务捕获的 stdout 和 stderr；mise 会先应用[脱敏规则](/environments/secrets/#redaction)。
 - 每个已声明的输出文件。
 

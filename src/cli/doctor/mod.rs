@@ -1,3 +1,4 @@
+mod install_trees;
 mod path;
 mod project;
 
@@ -37,6 +38,13 @@ use strum::IntoEnumIterator;
 /// directories, the config files, tools, and environment in use, and its settings,
 /// then lists any problems and warnings with a suggested fix. Exits with status 1
 /// when it finds a problem. Include this output when you report a bug.
+///
+/// With the experimental `verify_installs` setting on, it also checks each
+/// installed version in the current toolset against the `tree` digest mise.lock
+/// records for it, without reinstalling anything. A tool whose files differ is
+/// a problem; one whose files differ from a digest from mise-versions that no
+/// install has confirmed is only a warning. See
+/// https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "dr",
@@ -175,24 +183,20 @@ async fn check_disabled_dotfiles() -> Option<DotfilesDiagnosis> {
 /// success. `None` when nothing is known.
 fn sync_failure_duration(
     status: &crate::system::history::sync::run::SyncStatus,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Option<u64> {
     let since = status
         .failing_since
         .as_deref()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
         .or_else(|| {
             [&status.last_fetch, &status.last_publish]
                 .into_iter()
                 .flatten()
-                .filter_map(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .filter_map(|at| at.parse::<jiff::Timestamp>().ok())
                 .max()
         })?;
-    Some(
-        (now - since.with_timezone(&chrono::Utc))
-            .num_seconds()
-            .max(0) as u64,
-    )
+    Some(now.duration_since(since).as_secs().max(0) as u64)
 }
 
 enum SystemLoginShellDiagnosis {
@@ -279,56 +283,93 @@ impl Doctor {
         );
         data.insert("aqua".into(), aqua.into());
         data.insert("env_vars".into(), mise_env_vars().into_iter().collect());
-        data.insert(
-            "settings".into(),
-            serde_json::from_str(&cmd!(&*env::MISE_BIN, "settings", "-J").read()?)?,
-        );
+        match cmd!(&*env::MISE_BIN, "settings", "-J").read() {
+            Ok(settings) => {
+                data.insert("settings".into(), serde_json::from_str(&settings)?);
+            }
+            Err(err) => self.errors.push(format!("failed to load settings: {err}")),
+        }
 
-        let config = Config::get().await?;
-        self.warnings
-            .extend(crate::secrets::doctor_warnings(&config).await);
-        let ts = config.get_toolset().await?;
-        let desired_shims = self.analyze_shims(&config, ts).await;
+        // A config or toolset that fails to load is a diagnosis to report, not a reason
+        // to print nothing: skip only the checks that need it.
+        let config = match Config::get().await {
+            Ok(config) => Some(config),
+            Err(err) => {
+                self.errors.push(format!("failed to load config: {err:#}"));
+                None
+            }
+        };
+        let mut ts = None;
+        if let Some(config) = &config {
+            self.warnings
+                .extend(crate::secrets::doctor_warnings(config).await);
+            match config.get_toolset().await {
+                Ok(toolset) => ts = Some(toolset),
+                Err(err) => self.errors.push(format!("failed to load toolset: {err:#}")),
+            }
+        }
+        let mut desired_shims = None;
+        if let (Some(config), Some(ts)) = (&config, ts) {
+            desired_shims = Some(self.analyze_shims(config, ts).await);
+        }
         #[cfg(windows)]
         self.analyze_native_shim_template();
         self.analyze_plugins();
-        self.analyze_env_modules(&config);
-        self.analyze_package_json_files(&config);
-        self.analyze_plugin_drift(&config);
+        if let Some(config) = &config {
+            self.analyze_env_modules(config);
+            self.analyze_package_json_files(config);
+            self.analyze_plugin_drift(config);
+        }
         self.analyze_backend_mismatches().await;
-        self.analyze_system_deps(ts).await;
+        if let Some(ts) = ts {
+            self.analyze_system_deps(ts).await;
+            self.analyze_deprecated_tools(ts);
+        }
         self.analyze_new_version().await;
         self.analyze_tool_updates().await;
         #[cfg(all(windows, feature = "self_update"))]
         self.analyze_self_update_leftovers();
-        self.check_path_ordering(ts, &config).await;
-        self.check_shim_shadowing(&desired_shims).await;
-        data.insert(
-            "paths".into(),
-            self.paths(ts)
-                .await?
-                .into_iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect(),
-        );
-        data.insert(
-            "config_files".into(),
-            config
-                .config_files
-                .keys()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect(),
-        );
-        data.insert(
-            "env_files".into(),
-            config
-                .env_results()
-                .await?
-                .env_files
-                .iter()
-                .map(|f| f.to_string_lossy().to_string())
-                .collect(),
-        );
+        if let (Some(config), Some(ts), Some(desired_shims)) = (&config, ts, &desired_shims) {
+            self.check_path_ordering(ts, config).await;
+            self.check_shim_shadowing(desired_shims).await;
+        }
+        if let Some(ts) = ts {
+            match self.paths(ts).await {
+                Ok(paths) => {
+                    data.insert(
+                        "paths".into(),
+                        paths
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect(),
+                    );
+                }
+                Err(err) => self.errors.push(format!("failed to load paths: {err:#}")),
+            }
+        }
+        if let Some(config) = &config {
+            data.insert(
+                "config_files".into(),
+                config
+                    .config_files
+                    .keys()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect(),
+            );
+            match config.env_results().await {
+                Ok(env_results) => {
+                    data.insert(
+                        "env_files".into(),
+                        env_results
+                            .env_files
+                            .iter()
+                            .map(|f| f.to_string_lossy().to_string())
+                            .collect(),
+                    );
+                }
+                Err(err) => self.errors.push(format!("failed to load env: {err:#}")),
+            }
+        }
         data.insert(
             "ignored_config_files".into(),
             IGNORED_CONFIG_FILES
@@ -338,52 +379,69 @@ impl Doctor {
         );
         data.insert("plugins".into(), render_plugins_json());
 
-        let tools = ts.list_versions_by_plugin().into_iter().map(|(f, tvl)| {
-            let versions: serde_json::Value = tvl
-                .os_supported_versions()
-                .map(|tv: &ToolVersion| {
-                    let mut tool = serde_json::Map::new();
-                    match f.is_version_installed(&config, tv, true) {
-                        true if install_is_empty(tv) => {
-                            tool.insert("version".into(), tv.version.to_string().into());
-                            tool.insert("empty".into(), true.into());
-                            self.errors.push(empty_install_error(tv));
-                        }
-                        true => {
-                            tool.insert("version".into(), tv.version.to_string().into());
-                        }
-                        false => {
-                            tool.insert("version".into(), tv.version.to_string().into());
-                            tool.insert("missing".into(), true.into());
-                            if tv.request.options().lazy == Some(true) {
-                                tool.insert("lazy".into(), true.into());
-                                self.errors.extend(lazy_config_error(tv));
-                            } else {
-                                self.errors.push(format!(
-                                    "tool {tv} is not installed, install with `mise install`"
-                                ));
+        if let (Some(config), Some(ts)) = (&config, ts) {
+            let tools = ts.list_versions_by_plugin().into_iter().map(|(f, tvl)| {
+                let versions: serde_json::Value = tvl
+                    .os_supported_versions()
+                    .map(|tv: &ToolVersion| {
+                        let mut tool = serde_json::Map::new();
+                        match f.is_version_installed(config, tv, true) {
+                            true if install_is_empty(tv) => {
+                                tool.insert("version".into(), tv.version.to_string().into());
+                                tool.insert("empty".into(), true.into());
+                                self.errors.push(empty_install_error(tv));
+                            }
+                            true => {
+                                tool.insert("version".into(), tv.version.to_string().into());
+                            }
+                            false => {
+                                tool.insert("version".into(), tv.version.to_string().into());
+                                tool.insert("missing".into(), true.into());
+                                if tv.request.options().lazy == Some(true) {
+                                    tool.insert("lazy".into(), true.into());
+                                    self.errors.extend(lazy_config_error(tv));
+                                } else {
+                                    self.errors.push(format!(
+                                        "tool {tv} is not installed, install with `mise install`"
+                                    ));
+                                }
                             }
                         }
-                    }
-                    serde_json::Value::from(tool)
-                })
-                .collect();
-            (f.ba().to_string(), versions)
-        });
-        data.insert("toolset".into(), tools.collect());
-
-        if let Some(system_packages) = self.system_packages_json(&config).await {
-            data.insert("system_packages".into(), system_packages);
+                        serde_json::Value::from(tool)
+                    })
+                    .collect();
+                (f.ba().to_string(), versions)
+            });
+            data.insert("toolset".into(), tools.collect());
+            match install_trees::check(config, ts) {
+                Ok(Some(checked)) => {
+                    self.note_install_trees(&checked);
+                    data.insert(
+                        "install_trees".into(),
+                        checked.iter().map(|c| c.json()).collect(),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => self.errors.push(format!("{err:#}")),
+            }
         }
 
-        if let Some(system_defaults) = self.system_defaults_json(&config).await {
-            data.insert("system_defaults".into(), system_defaults);
+        if let Some(config) = &config {
+            if let Some(system_packages) = self.system_packages_json(config).await {
+                data.insert("system_packages".into(), system_packages);
+            }
+
+            if let Some(system_defaults) = self.system_defaults_json(config).await {
+                data.insert("system_defaults".into(), system_defaults);
+            }
         }
         if let Some(dotfiles) = self.dotfiles_json().await {
             data.insert("dotfiles".into(), dotfiles);
         }
 
-        if let Some(system_login_shell) = self.system_login_shell_json(&config).await {
+        if let Some(config) = &config
+            && let Some(system_login_shell) = self.system_login_shell_json(config).await
+        {
             data.insert("system_login_shell".into(), system_login_shell);
         }
 
@@ -400,7 +458,8 @@ impl Doctor {
         // Printed to stdout, outside the logger, and meant to be shared.
         let data: BTreeMap<String, serde_json::Value> = data
             .into_iter()
-            .map(|(k, v)| (redact_output(&k), redact_json(v)))
+            // The top-level keys are mise's own names, and scripts look them up.
+            .map(|(k, v)| (k, redact_json(v)))
             .collect();
         let out = serde_json::to_string_pretty(&data)?;
         let written = miseprint!("{out}\n");
@@ -450,6 +509,7 @@ impl Doctor {
             self.analyze_plugin_drift(&config);
             if let Ok(ts) = config.get_toolset().await {
                 self.analyze_system_deps(ts).await;
+                self.analyze_deprecated_tools(ts);
             }
         }
 
@@ -548,6 +608,18 @@ impl Doctor {
         }
     }
 
+    /// Installing a tool the registry marks `deprecated` warns once, and a tool nobody maintains
+    /// has no new release to install, so whoever already has it would never be told.
+    fn analyze_deprecated_tools(&mut self, ts: &Toolset) {
+        self.warnings.extend(
+            ts.versions
+                .keys()
+                .filter_map(|ba| ba.registry_deprecation())
+                .unique()
+                .map(|(short, reason)| format!("{short} is deprecated: {reason}")),
+        );
+    }
+
     /// Both outputs render `self.warnings`, so a check only one path runs is a hole in the other.
     ///
     /// The stderr notice is presentation rather than diagnosis, and `-J` is asked for by something
@@ -611,7 +683,7 @@ impl Doctor {
     }
 
     fn analyze_settings(&mut self) -> eyre::Result<()> {
-        match cmd!("mise", "settings").read() {
+        match cmd!(&*env::MISE_BIN, "settings").read() {
             Ok(settings) => {
                 info::section("settings", settings)?;
             }
@@ -673,6 +745,7 @@ impl Doctor {
                 #[cfg(windows)]
                 self.analyze_native_shim_template();
                 self.analyze_toolset(&ts).await?;
+                self.analyze_install_trees(config, &ts)?;
                 self.analyze_paths(&ts).await?;
                 self.check_path_ordering(&ts, config).await;
                 self.check_shim_shadowing(&desired_shims).await;
@@ -1071,7 +1144,7 @@ impl Doctor {
                 )
                 .map(|d| d.as_secs())
                 .unwrap_or(900);
-                let failing_for = sync_failure_duration(&status, chrono::Utc::now());
+                let failing_for = sync_failure_duration(&status, jiff::Timestamp::now());
                 // a single failed attempt is transient; a repository that has
                 // not answered for a few fetch intervals is a problem
                 if failing_for.is_some_and(|secs| secs > fetch_interval.saturating_mul(3)) {
@@ -1377,6 +1450,49 @@ impl Doctor {
         Ok(())
     }
 
+    /// With install verification on, list how each installed tool compares
+    /// with the tree digest mise.lock records, failing for one that differs.
+    fn analyze_install_trees(&mut self, config: &Arc<Config>, ts: &Toolset) -> eyre::Result<()> {
+        let checked = match install_trees::check(config, ts) {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                self.errors.push(format!("{err:#}"));
+                return Ok(());
+            }
+        };
+        self.note_install_trees(&checked);
+        if checked.is_empty() {
+            info::inline_section("install_trees", "(none)")?;
+            return Ok(());
+        }
+        let width = checked
+            .iter()
+            .map(|c| c.label().len())
+            .max()
+            .unwrap_or(0)
+            .min(40);
+        let lines = checked
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}  {}",
+                    pad_str(&c.label(), width, Alignment::Left, None),
+                    c.status()
+                )
+            })
+            .sorted()
+            .join("\n");
+        info::section("install_trees", lines)?;
+        Ok(())
+    }
+
+    fn note_install_trees(&mut self, checked: &[install_trees::Checked]) {
+        self.errors.extend(checked.iter().filter_map(|c| c.error()));
+        self.warnings
+            .extend(checked.iter().filter_map(|c| c.warning()));
+    }
+
     async fn analyze_shims(&mut self, config: &Arc<Config>, toolset: &Toolset) -> HashSet<String> {
         let mise_bin = shims::mise_bin_for_shims();
 
@@ -1549,7 +1665,7 @@ async fn recommends_unsupported_backend(
             continue;
         };
         if let Some(reason) =
-            crate::backend::platform_unsupported_reason(short, full, version).await
+            crate::backend::platform_unsupported_reason(short, full, version, None).await
         {
             debug!("not recommending {full} for {short}@{version}: {reason}");
             return true;
@@ -2059,15 +2175,15 @@ mod tests {
 
     use crate::system::history::sync::run::SyncStatus;
 
-    fn ago(now: chrono::DateTime<chrono::Utc>, secs: i64) -> Option<String> {
-        Some((now - chrono::Duration::seconds(secs)).to_rfc3339())
+    fn ago(now: jiff::Timestamp, secs: i64) -> Option<String> {
+        Some((now - jiff::SignedDuration::from_secs(secs)).to_string())
     }
 
     #[test]
     fn a_failure_run_is_measured_from_its_start() {
         // the fetch is stamped before a publication can fail, so a repository
         // whose publications keep failing still has a recent fetch
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let status = SyncStatus {
             failing_since: ago(now, 100),
             last_fetch: ago(now, 10),
@@ -2078,7 +2194,7 @@ mod tests {
 
     #[test]
     fn an_origin_that_never_worked_still_counts() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let status = SyncStatus {
             failing_since: ago(now, 30),
             ..Default::default()
@@ -2088,7 +2204,7 @@ mod tests {
 
     #[test]
     fn an_older_record_falls_back_to_the_last_success() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let status = SyncStatus {
             last_publish: ago(now, 50),
             last_fetch: ago(now, 80),

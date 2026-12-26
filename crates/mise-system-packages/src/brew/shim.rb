@@ -17,7 +17,8 @@
 #   MISE_BREW_NAME          canonical formula name
 #   MISE_BREW_VERSION       upstream version ("2.12.3")
 #   MISE_BREW_PKG_VERSION   keg directory name ("2.12.3_1")
-#   MISE_BREW_BUILDPATH     staged source directory (also the cwd)
+#   MISE_BREW_BUILDPATH     staged source directory (also the cwd, except
+#                           during `post_install`)
 #   MISE_BREW_CACHE         download cache for resources/patches
 #   MISE_BREW_MAKE_JOBS     build parallelism
 #
@@ -28,6 +29,9 @@
 require "digest/sha2"
 require "etc"
 require "fileutils"
+require "find"
+# IO#wait_readable, which formulae use to time out a prompt
+require "io/wait"
 require "open-uri"
 require "open3"
 require "pathname"
@@ -41,7 +45,10 @@ require "tmpdir"
 # the configured credentials), so these only let the formula load. Kept in
 # step with tap_formula_metadata.rb.
 module Kernel
-  HOMEBREW_INTERNAL_LIBS = %w[download_strategy formula utils utils/github utils/curl utils/formatter].freeze
+  HOMEBREW_INTERNAL_LIBS = %w[
+    download_strategy formula utils utils/github utils/curl utils/formatter
+    language/java language/node language/perl language/php language/python
+  ].freeze
   alias_method :mise_original_require, :require
   def require(name) = HOMEBREW_INTERNAL_LIBS.include?(name.to_s) ? true : mise_original_require(name)
 end
@@ -107,6 +114,21 @@ end
 def odie(message)
   $stderr.puts "Error: #{message}"
   exit 1
+end
+
+# The command readers from Homebrew's Utils that formulae call. As with
+# `system`, an optional leading Hash sets environment variables.
+module Utils
+  def self.popen_read(*args)
+    args = args.map { |arg| arg.is_a?(Hash) ? arg : arg.to_s }
+    IO.popen(args, &:read)
+  end
+
+  def self.safe_popen_read(*args)
+    output = popen_read(*args)
+    raise "command failed: #{args.reject { |arg| arg.is_a?(Hash) }.join(" ")}" unless $?.success?
+    output
+  end
 end
 
 class ShimUnsupportedError < StandardError; end
@@ -188,7 +210,7 @@ module OS
   def self.linux? = RbConfig::CONFIG["host_os"].include?("linux")
 
   module Mac
-    def self.version = MacOSVersion.host
+    def self.version = MacOSVersion.release
   end
 
   module Linux
@@ -208,6 +230,15 @@ class MacOSVersion
     @host ||= begin
       version = OS.mac? ? `sw_vers -productVersion`.strip : "0"
       new(version.empty? ? "0" : version)
+    end
+  end
+
+  # What `MacOS.version` reports. Like Homebrew, it drops the patch release:
+  # "15" for 15.3.1, "10.15" for 10.15.7.
+  def self.release
+    @release ||= begin
+      parts = host.to_s.split(".")
+      new(parts.first(parts.first.to_i >= 11 ? 1 : 2).join("."))
     end
   end
 
@@ -244,7 +275,7 @@ module Hardware
 end
 
 module MacOS
-  def self.version = MacOSVersion.host
+  def self.version = MacOSVersion.release
 
   def self.sdk_path
     @sdk_path ||= Pathname.new(`xcrun --show-sdk-path 2>/dev/null`.strip)
@@ -295,6 +326,12 @@ class Version
   end
 end
 
+# A String that names a literal path, which a wrapper script must not expand.
+class MiseLiteralPath < String; end
+
+# Escapes `text` for use between double quotes in bash.
+def mise_bash_escape(text) = text.to_s.gsub(/[\\"$`]/) { |char| "\\#{char}" }
+
 # Pathname extensions mirroring brew's
 class Pathname
   def install(*sources)
@@ -314,9 +351,9 @@ class Pathname
     raise "cannot install #{src}: does not exist" unless src.exist? || src.symlink?
     dest.dirname.mkpath
     FileUtils.mv src.to_s, dest.to_s
-    # Homebrew makes what a formula puts in its own bin or sbin executable, whatever
+    # So the rest of `install` can run what it put in its own bin or sbin, whatever
     # mode a download left it with. Owner write stays so a later inreplace or
-    # write in the same install still works.
+    # write still works. MiseCleaner sets the final mode.
     keg = MISE_BREW_CELLAR + MISE_BREW_NAME + MISE_BREW_PKG_VERSION
     exec_dirs = [keg + "bin", keg + "sbin"].map { |dir| dir.cleanpath.to_s }
     dest.chmod(0o755) if dest.file? && !dest.symlink? && exec_dirs.include?(dest.dirname.cleanpath.to_s)
@@ -379,6 +416,80 @@ class Pathname
   def ensure_executable!
     chmod(0o755) if file?
   end
+
+  # ---- wrapper scripts ----
+  # Homebrew's script writers. Each makes its script executable, and keeps it
+  # writable so a later `inreplace` works.
+
+  # `bin.write_exec_script libexec/"tool"` writes bin/tool, which runs the target.
+  def write_exec_script(*targets)
+    targets.flatten!
+    if targets.empty?
+      opoo "no exec scripts to write to #{self}: the list of targets is empty"
+      return
+    end
+    targets.each do |target|
+      name = Pathname.new(target.to_s).basename
+      (self + name).write_bash_script(%(exec "#{bash_value(target)}" "$@"))
+    end
+  end
+
+  # `(bin/"tool").write_env_script libexec/"tool", KEY: "value"`, optionally with
+  # arguments for the target before the variables.
+  def write_env_script(target, args_or_env, env = nil)
+    args, env = env.nil? ? [nil, args_or_env] : [args_or_env, env]
+    raise ArgumentError, "#{env.inspect} is not a Hash" unless env.is_a?(Hash)
+
+    exports = env.map { |key, value| "#{key}=\"#{bash_value(value)}\" " }.join
+    write_bash_script(%(#{exports}exec "#{bash_value(target)}" #{Array(args).join(" ")} "$@"))
+  end
+
+  # Moves every file here to `dst` and leaves an env script in its place.
+  def env_script_all_files(dst, env)
+    dst.mkpath
+    return unless directory?
+
+    # Homebrew globs `*`, which skips dotfiles. Listing instead keeps a `[` or
+    # `*` in the path from being read as a pattern.
+    files = children.reject { |file| file.directory? || file.basename.to_s.start_with?(".") }
+    files.sort.each do |file|
+      moved = dst + file.basename
+      raise Errno::EEXIST, moved.to_s if moved.exist?
+
+      dst.install(file)
+      file.write_env_script(moved, env)
+    end
+  end
+
+  def write_jar_script(target_jar, script_name, java_opts = "", java_version: nil)
+    # a launcher with no default JDK would only fail once it is run
+    home = Language::Java.java_home(java_version)
+    if home.nil?
+      wanted = " matches Java #{java_version}" if java_version
+      raise "write_jar_script: no installed openjdk#{wanted}; the formula must depend on one"
+    end
+    java_home = Language::Java.overridable_java_home_env(java_version, home)[:JAVA_HOME]
+    (self + script_name.to_s).write_bash_script(
+      %(export JAVA_HOME="#{java_home}"\n) +
+        %(exec "${JAVA_HOME}/bin/java" #{java_opts} -jar "#{bash_value(target_jar)}" "$@"),
+    )
+  end
+
+  def write_bash_script(body)
+    write("#!/bin/bash\n#{body}\n")
+    chmod(0o755)
+  end
+  protected :write_bash_script
+
+  # For use between double quotes. A literal path is escaped, so a `$` in the
+  # prefix does not expand; any other String is written as the formula wrote it.
+  def bash_value(value)
+    case value
+    when Pathname, MiseLiteralPath then mise_bash_escape(value)
+    else value.to_s
+    end
+  end
+  private :bash_value
 end
 
 # brew's Pathname#write creates missing parent directories. It has to be
@@ -392,14 +503,89 @@ module MisePathnameWrite
 end
 Pathname.prepend(MisePathnameWrite)
 
+# The permission pass of brew's Cleaner (Library/Homebrew/cleaner.rb and
+# extend/os/*/cleaner.rb) over bin and sbin: scripts and native executables
+# become executable, whatever created them, and other files lose the bit. brew
+# uses 0555 and 0444; owner write stays here.
+module MiseCleaner
+  # thin Mach-O magic => the unpack format for its header fields
+  MACH_O_FORMATS = {
+    "\xFE\xED\xFA\xCE".b => "N", "\xFE\xED\xFA\xCF".b => "N",
+    "\xCE\xFA\xED\xFE".b => "V", "\xCF\xFA\xED\xFE".b => "V",
+  }.freeze
+  # universal magic => [bytes per slice entry, unpack format of its file offset]
+  FAT_LAYOUTS = { "\xCA\xFE\xBA\xBE".b => [20, "N"], "\xCA\xFE\xBA\xBF".b => [32, "Q>"] }.freeze
+
+  def self.clean(formula)
+    [formula.bin, formula.sbin].each do |dir|
+      next unless dir.directory?
+      dir.find do |path|
+        Find.prune if formula.class.skip_clean_paths.include?(path.relative_path_from(formula.prefix).to_s)
+        next if path.symlink? || !path.file?
+        # reading the header needs a bit the file may not have; its mode is replaced anyway
+        path.chmod(0o644) unless path.readable?
+        path.chmod(executable?(path) ? 0o755 : 0o644)
+      end
+    end
+  end
+
+  def self.executable?(path)
+    path.open("rb") do |file|
+      head = file.read(1024).to_s
+      next true if /\A#!\s*\S+/.match?(head)
+      OS.mac? ? mach_o_executable?(file, head) : elf?(head)
+    end
+  end
+
+  # an ELF file for System V or Linux
+  def self.elf?(head) = head.start_with?("\x7FELF".b) && [0, 3].include?(head.getbyte(7))
+
+  # MH_EXECUTE, in a thin binary or in any slice of a universal one
+  def self.mach_o_executable?(file, head)
+    offsets = [0]
+    entry_size, format = FAT_LAYOUTS[head.byteslice(0, 4)]
+    if entry_size
+      count = head.byteslice(4, 4).to_s.unpack1("N")
+      # Java class files share the magic, with their version (45 or more) here
+      return false if count.nil? || count > 30
+      offsets = (0...count).filter_map { |i| head.byteslice(16 + i * entry_size, 8).to_s.unpack1(format) }
+    end
+    offsets.any? do |offset|
+      # a corrupt header can point anywhere, further than `seek` accepts
+      next false if offset >= file.size
+      file.seek(offset)
+      header = file.read(16).to_s
+      order = MACH_O_FORMATS[header.byteslice(0, 4)]
+      order && header.byteslice(12, 4).to_s.unpack1(order) == 2
+    end
+  end
+  private_class_method :executable?, :elf?, :mach_o_executable?
+end
+
 class BuildOptions
-  def with?(_name) = false
+  # the options the config asks for, without their leading dashes
+  SELECTED = ENV.fetch("MISE_BREW_OPTIONS", "").split.freeze
+
+  # `depends_on "x" => :recommended` is used unless `without-x` is selected
+  def self.recommended = (@recommended ||= [])
+  # the names the formula gives `option`; `without-x` means x is on by default
+  def self.declared = (@declared ||= [])
+
+  def with?(name)
+    name = name.respond_to?(:option_name) ? name.option_name : name.to_s
+    return true if include?("with-#{name}")
+    return false if self.class.declared.include?("with-#{name}")
+    default_on = self.class.recommended.include?(name) ||
+      self.class.declared.include?("without-#{name}")
+    default_on && !include?("without-#{name}")
+  end
+
   def without?(name) = !with?(name)
   def head? = false
   def stable? = true
   def bottle? = false
-  def include?(_name) = false
-  def used_options = []
+  def include?(name) = SELECTED.include?(name.to_s)
+  def used_options = SELECTED.map { |name| "--#{name}" }
   def unused_options = []
 end
 
@@ -512,6 +698,14 @@ class Resource
     # building against an unpatched resource silently produces a wrong
     # artifact — refuse instead
     shim_unsupported!("resource patches")
+  end
+
+  # the verified download itself, for a formula that copies the file rather
+  # than staging it. Like Homebrew's, its name carries a checksum prefix.
+  def cached_download
+    shim_unsupported!("resource with download strategy #{using.inspect}") unless using.nil?
+    raise "resource #{name}: missing url" if @url.nil?
+    MiseDownload.fetch(@url, @sha256, "resource #{name}")
   end
 
   # unpack into `target` (or a tmpdir) and run the optional block there
@@ -760,6 +954,71 @@ module Language
   end
 end
 
+module Language
+  # From Library/Homebrew/language/node.rb. The `std_npm_*` argument helpers are
+  # not provided, so a call to one names it in the error.
+  module Node
+    # Homebrew puts its own npm ahead of one the user installed globally, and
+    # always takes `node`'s. mise names the keg of the formula's own Node
+    # dependency instead, so an unrelated `node` in the prefix cannot take over
+    # from a `node@N`. A formula with no Node dependency of its own keeps the
+    # PATH its dependencies gave it.
+    def self.setup_npm_environment
+      return if @env_set
+
+      @env_set = true
+      node = ENV["MISE_BREW_NODE"]
+      return unless node
+
+      ENV.prepend_path "PATH", DependencyFormula.new(node).opt_libexec + "bin"
+    end
+
+    def self.method_missing(name, *) = shim_unsupported!("Language::Node.#{name}")
+  end
+end
+
+module Language
+  # The JAVA_HOME helpers from Library/Homebrew/language/java.rb, which formulae
+  # pass to `write_env_script` and which `write_jar_script` uses.
+  module Java
+    # The opt libexec of an installed openjdk. `version` is a major ("21") or a
+    # minimum ("21+"). One the formula depends on at run time comes first, since
+    # the receipt records it and prune keeps it; then, as in Homebrew, the
+    # unversioned one and the newest `openjdk@N`.
+    def self.java_home(version = nil)
+      can_be_newer = version.to_s.end_with?("+")
+      wanted = version.to_i
+      versioned = Dir.children((MISE_BREW_PREFIX + "opt").to_s)
+        .grep(/\Aopenjdk@\d+\z/)
+        .sort_by { |name| -name.split("@").last.to_i }
+      formula = Formula.instance_variable_get(:@formula_subclass)
+      declared = (formula&.runtime_dependency_names || [])
+        .map { |name| name.split("/").last }
+        .grep(/\Aopenjdk(@\d+)?\z/)
+      openjdk = (declared + ["openjdk", *versioned]).uniq.map { |name| DependencyFormula.new(name) }.find do |dep|
+        next false unless dep.installed?
+        next true if wanted.zero?
+        major = dep.version.major.to_s.to_i
+        major == wanted || (can_be_newer && major > wanted)
+      end
+      return if openjdk.nil?
+      OS.mac? ? openjdk.opt_libexec + "openjdk.jdk/Contents/Home" : openjdk.opt_libexec
+    rescue Errno::ENOENT
+      nil
+    end
+
+    def self.java_home_env(version = nil) = { JAVA_HOME: MiseLiteralPath.new(java_home(version).to_s) }
+
+    def self.overridable_java_home_env(version = nil, home = java_home(version))
+      # Inside `"${JAVA_HOME:-...}"` a `}` ends the expansion and a `'` opens a
+      # quote, and macOS's bash 3.2 keeps the backslash of `\}`, so print both.
+      home = mise_bash_escape(home)
+        .gsub(/[}']/) { |char| format("$(printf \\\\%03o)", char.ord) }
+      { JAVA_HOME: "${JAVA_HOME:-#{home}}" }
+    end
+  end
+end
+
 # Homebrew's Requirement base class (Library/Homebrew/requirement.rb). A tap
 # formula can subclass it to declare a custom platform check, then name the
 # subclass in `depends_on`. The subclass body only uses the class-level DSL
@@ -866,19 +1125,32 @@ class Formula
     def depends_on(*args)
       spec = args.first
       name = spec.is_a?(Hash) ? spec.keys.first : spec
-      declared_dependency_names << name if name.is_a?(String)
+      return unless name.is_a?(String)
+      tags = spec.is_a?(Hash) ? Array(spec.values.first) : []
+      short = name.split("/").last
+      BuildOptions.recommended << short if tags.include?(:recommended)
+      # an optional or recommended one counts only if this build selects it
+      unselected = !(tags & [:optional, :recommended]).empty? && !BuildOptions.new.with?(short)
+      declared_dependency_names << name unless unselected
+      runtime_dependency_names << name if (tags & [:build, :test]).empty? && !unselected
     end
 
     def declared_dependency_names = (@declared_dependency_names ||= [])
-    def uses_from_macos(*, **); end
+    def runtime_dependency_names = (@runtime_dependency_names ||= [])
+    # older formulae pass the bounds as a trailing positional hash
+    def uses_from_macos(spec = nil, _bounds = nil, **options)
+      depends_on(spec || options.select { |key, _| key.is_a?(String) }) if OS.linux?
+    end
     def keg_only(*); end
-    def skip_clean(*); end
+    def skip_clean(*paths) = skip_clean_paths.concat(paths.flatten)
+    def skip_clean_paths = (@skip_clean_paths ||= [])
     def link_overwrite(*); end
     def conflicts_with(*, **); end
     def fails_with(*, &) = nil
     def needs(*); end
     def env(*); end
-    def option(*, **); end
+    def build = BuildOptions.new
+    def option(name, *) = BuildOptions.declared << name.to_s
     def deprecated_option(*); end
     def pour_bottle?(*, &) = nil
     def allow_network_access!(*); end
@@ -1001,6 +1273,15 @@ class Formula
   def build = BuildOptions.new
   def head? = false
   def stable? = true
+
+  # Whether an earlier version of this formula is installed. The keg being
+  # built already exists by now, and only a finished install has a receipt.
+  def any_version_installed?
+    rack = MISE_BREW_CELLAR + name
+    rack.directory? && rack.children.any? do |keg|
+      keg.basename.to_s != MISE_BREW_PKG_VERSION && (keg + "INSTALL_RECEIPT.json").file?
+    end
+  end
 
   def prefix = MISE_BREW_CELLAR + name + MISE_BREW_PKG_VERSION
   def opt_prefix = MISE_BREW_PREFIX + "opt" + name
@@ -1211,6 +1492,16 @@ class Formula
   end
 end
 
+# A Homebrew Pathname extension this shim lacks raises NoMethodError; name it as
+# unsupported, like a missing Formula helper.
+def shim_missing_pathname_method(error)
+  return unless error.is_a?(NoMethodError) && error.receiver.is_a?(Pathname)
+  return if error.receiver.respond_to?(error.name, true)
+  "Pathname##{error.name}"
+rescue ArgumentError # raised without a receiver
+  nil
+end
+
 def main
   load MISE_BREW_FORMULA_FILE.to_s
   klass = Formula.instance_variable_get(:@formula_subclass)
@@ -1223,9 +1514,17 @@ def main
   ohai "#{MISE_BREW_NAME}: running install"
   formula.prefix.mkpath
   formula.install
-  $shim_in_post_install = true
-  formula.post_install
-  $shim_in_post_install = false
+  MiseCleaner.clean(formula)
+  # `brew` runs `post_install` later, away from the staged source. Staying in
+  # the build tree would let it shadow the keg: `python -c "import pkg"` would
+  # load the uncompiled ./pkg rather than the installed one.
+  Dir.mktmpdir("mise-postinstall-") do |dir|
+    Dir.chdir(dir) do
+      $shim_in_post_install = true
+      formula.post_install
+      $shim_in_post_install = false
+    end
+  end
 
   if formula.prefix.children.empty?
     odie "install completed but the keg at #{formula.prefix} is empty"
@@ -1234,6 +1533,12 @@ rescue ShimUnsupportedError => e
   odie e.message
 rescue StandardError => e
   $stderr.puts e.backtrace.first(10).map { |l| "  #{l}" }.join("\n") if ENV["MISE_DEBUG"]
+  missing = shim_missing_pathname_method(e)
+  begin
+    shim_unsupported!(missing) if missing
+  rescue ShimUnsupportedError => unsupported
+    odie unsupported.message
+  end
   odie "build failed: #{e.message}"
 end
 

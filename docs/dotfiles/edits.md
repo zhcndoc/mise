@@ -84,32 +84,29 @@ applying sets `model` and `tui.theme` and leaves the rest of
 `~/.codex/config.toml` as it is, including `[plugins.*]` tables and comments
 the application wrote. A missing target is created from the source.
 
-- A table or object that exists on both sides merges recursively. Any other
-  value, including an array, is replaced by the source's value.
-- Keys that only the target has are never changed, and keys you remove from
-  the source are not removed from the target.
-- `mise dot status` and `mise dot diff` look only at the keys in the source, so
-  keys the application adds never show up as drift.
-- TOML 和 YAML 会原地编辑，因此注释、键顺序及未触及键的格式都会保留。JSON 不支持注释；mise 会保留键顺序和缩进，只有受管理的键发生差异时才重写文件。目标文件若不是有效的 JSON、TOML、YAML 或 INI（包括带注释的 JSON），mise 会报告错误且不会覆盖。
-- JSONC 是支持注释和尾随逗号的 JSON 格式，例如 VS Code 的 `settings.json`。它像 TOML 和 YAML 一样原地编辑，注释、缩进、尾随逗号以及未触及键的文本都会保留。`format = "jsonc"` 设置（或 `.jsonc` 扩展名）也会应用于来源文件，因此来源中也可以包含注释。其他 JSON5 语法（例如单引号字符串或不带引号的键）不受支持。
-- 使用 `format = "ini"` 或 `.ini` 扩展名时，INI 格式遵循 Python `configparser` 的解析规则。`[name]` 表示一个段；第一个段之前的键不属于任何段。`key = value` 和 `key: value` 都可设置键；不含这两种分隔符的行表示值为空的键；缩进比键更深的行会续接该值，包括中间的空行。只有以 `#` 或 `;` 开头的行才是注释，因此 `a = b ; c` 会将 `a` 设为 `b ; c`。值均按字符串处理，段不嵌套，因此来源段会逐键合并。键和段名按原样比较，包括大小写。重复的键或段使用最后一个值，mise 也会设置为该值。来源中未设置的键所在行不会被重写。
-- `template = "tera"` renders the source first, as for blocks.
-- Like a `symlink` entry, a merge entry without `source` uses the target's path
-  under [`dotfiles.root`](/configuration/settings.html#dotfiles.root), so
-  `"~/.codex/config.toml/shared" = { merge = true }` reads
-  `<dotfiles.root>/.codex/config.toml`.
-- To switch an entry from `symlink` to `merge`, point the merge at the same
-  source. If the target is a link to that source, `mise dot apply` replaces the
-  link with a regular copy before merging, so the application's keys survive
-  when you later trim the source down to the keys you own. A target that links
-  anywhere else is refused.
+### 键的合并方式 {#how-keys-merge}
 
-Two merge entries that set the same key of one file to different values are
-refused instead of fighting over it. An entry with `template = "tera"` is
-rendered only when it is applied, so mise finds a conflict with it when both
-entries are applied in the same run, not when one is applied alone through a
-target filter. mise does not compare a merge with a block or line edit of the
-same file, so do not let both own one key.
+- 两边均存在的表和对象会递归合并。其他所有值（包括数组）均由源文件的值替换。
+- 只存在于目标中的键会保持原样。从源文件移除键也不会将其从目标中移除。
+- `mise dot status` 和 `mise dot diff` 只检查源文件中存在的键，因此应用自行添加的键不会显示为偏差。
+- 与块编辑一样，`template = "tera"` 会在合并前渲染源文件。
+- 省略 `source` 时，会在 [`dotfiles.root`](/configuration/settings.html#dotfiles.root) 下按目标路径读取文件（例如 `"~/.codex/config.toml/shared" = { merge = true }` 会读取 `<dotfiles.root>/.codex/config.toml`）。
+- 如果两个合并条目将同一文件中的同一个键设为不同的值，就会被拒绝。对于 `template = "tera"` 条目，只有在同一次运行中应用两个条目时才会检查冲突（筛选到单个目标时不检查）。mise 不会比较同一文件上的合并条目与块编辑或行编辑，因此请勿让两者管理同一个键。
+
+### 支持的格式 {#supported-formats}
+
+| 格式 | 扩展名 / `format` | 行为 |
+| ---------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| TOML、YAML | `.toml`、`.yaml`、`.yml` | 原地编辑，保留注释、键顺序及未改动键的格式。 |
+| JSON | `.json` | 保留键顺序和缩进，只在托管的键有差异时重写。不接受注释（请改用 `jsonc`）。 |
+| JSONC | `.jsonc`、`format = "jsonc"` | 与 TOML 和 YAML 一样原地编辑，保留注释、缩进、尾随逗号和未改动的键（源文件同样适用）。不接受其他 JSON5 语法，例如单引号字符串或不带引号的键。 |
+| INI | `.ini`、`format = "ini"` | 遵循 Python `configparser` 的规则，使用 `[name]` 节（顶层键不属于任何节）、`key = value` 或 `key: value`（也接受无值的键）、缩进的续行（包括空行），仅支持以 `#` 或 `;` 开头的整行注释（`a = b ; c` 会在值中保留 `; c`）。节和键均为扁平结构且区分大小写，重复时以最后一个值为准，未改动的行绝不会被重写。 |
+
+如果目标文件无法按配置的格式解析，mise 会报告问题，绝不会覆盖它。
+
+### 从符号链接切换到合并 {#switch-from-symlink-to-merge}
+
+将合并条目指向原 `symlink` 条目使用的同一源文件。如果目标是指向该源的链接，`mise dot apply` 会在合并前将链接替换为普通文件副本，这样之后将源文件精简到只含托管键时，应用自身的键仍会保留。目标若链接到其他位置则会被拒绝。
 
 ### Defaults the application may change {#merge-missing}
 
@@ -167,12 +164,14 @@ NPM_TOKEN = "{{ secret(name='npm_token') }}"
 
 在新机器上运行 `mise dot apply --prompt-secrets` 时，系统会提示输入这两个令牌并创建文件。之后在来源中添加 `PYPI_TOKEN` 并再次 apply，mise 只会提示输入该令牌，其他两个令牌保持不变。
 
-- `mise dot status` 和 `mise dot diff` 不会读取或提示输入密钥。尚未填入密钥的键会报告为缺失，差异中会用 <code v-pre>‹secret:name›</code> 代替其值。
-- 即使对应的键已经设置，未在 `[bootstrap.secrets]` 中声明的密钥仍会导致错误。
-- 每个 `secret()` 都必须原样插入。若使用 `| upper` 等过滤器更改或移除它，会导致错误，因为 mise 无法判断结果对应哪个密钥。
-- `mise bootstrap` 无法预先检查这些密钥，因为是否需要密钥取决于当时文件中的键。密钥不可用时，流程会在该条目处停止。
-- 与其他模板一样，密钥值会原样插入；含引号或换行的值可能需要按格式进行转义。如果插入密钥后文件无法解析，mise 会报告错误，但不会打印文件内容。
-- 强制应用的 `merge = true` 条目不能使用 `secret()`，因为它会覆盖你之后修改的值。
+| 方面 | 行为 |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `status` 和 `diff` | 不读取密钥，也不提示输入密钥。缺少的键显示为缺失，差异中显示 <code v-pre>‹secret:name›</code>。 |
+| `mise bootstrap` | 所需的键取决于应用时的文件，因此无法提前预检这些密钥。密钥不可用时，运行会在相应条目处停止。 |
+| 声明 | 每个 `secret()` 都必须在 `[bootstrap.secrets]` 中声明，即使目标键已存在。 |
+| 模板表达式 | 直接插入每个 `secret()`，不要使用会修改或丢弃占位符的过滤器（如 `\| upper`）。 |
+| 转义 | 值会按原样插入，因此可能需要根据目标格式转义引号或换行符。如果合并后的文件解析失败，mise 会报告错误，但不会打印密钥文本。 |
+| `merge = true` | 不能使用 `secret()`，因为强制合并会覆盖你后来更改的值。 |
 
 ## Conflicts and removal {#conflicts}
 

@@ -42,6 +42,10 @@ source_code_link_template #"""
 {%- set path = "cli/system/brew/mod.rs" -%}
 {%- elif path is starting_with(pat="bootstrap") -%}
 {%- set path = "cli/bootstrap.rs" -%}
+{%- elif path == "packages" or path is starting_with(pat="packages/") -%}
+{%- set path = "cli/packages/mod.rs" -%}
+{%- elif path == "nix/store" or path is starting_with(pat="nix/store/") -%}
+{%- set path = "cli/nix/store.rs" -%}
 {%- elif path == "tasks/run" -%}
 {%- set path = "cli/run.rs" -%}
 {%- elif cmd.subcommands | length > 0 -%}
@@ -675,15 +679,31 @@ A repository of global config (`config.toml`, `conf.d/`, `tasks/`) is cloned int
         long_help #"""
 Discard this machine's dotfile history and adopt the repository's
 
-Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each.
+Use it with `--adopt` when the two histories are unrelated. Files that differ from the repository still stop the adoption until you resolve them, or add `--take-remote-all` to take the repository's version of each, with `--keep-local` for the ones to keep as they are here.
 """#
     }
     flag --take-remote-all help="Take the setup repository's version of every existing file that differs while adopting" requires=--adopt {
         long_help #"""
 Take the setup repository's version of every existing file that differs while adopting
 
-The replaced versions are saved first, so `mise dot undo` restores them.
+The replaced versions are saved first, so `mise dot undo` restores them. Paths named by `--keep-local` keep this machine's version instead.
 """#
+    }
+    flag --keep-local help="Keep this machine's version of a file that differs while adopting" var=#true requires=--take-remote-all {
+        long_help #"""
+Keep this machine's version of a file that differs while adopting
+
+Repeat it for each file. The file is not written: it is saved on top of the adopted history, and the next `mise dot sync` shares it, as with `mise dot pull --keep-local`. Every other file that differs takes the repository's version, so it needs `--take-remote-all`. A path that does not differ from the repository is an error.
+"""#
+        arg <PATH>
+    }
+    flag --json help="With `--adopt` and `--dry-run`, print the dotfile plan as JSON" {
+        long_help #"""
+With `--adopt` and `--dry-run`, print the dotfile plan as JSON
+
+Prints `{"paths": [...]}` on stdout, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption`), and its `group`. The rest of the preview goes to stderr, and the bootstrap of the incoming configuration is not previewed. Only for a setup repository shared with `mise dot origin set`.
+"""#
+        requires "--adopt" "--dry-run"
     }
     flag --from-dir help="Directory for the `--from` checkout (default: `$MISE_DATA_DIR/bootstrap-repo`)" requires=--from {
         arg <DIR>
@@ -705,7 +725,7 @@ Hooks and the `bootstrap` task are printed instead of run.
     }
     flag "-y --yes" help="Skip confirmation prompts"
     flag --skip-dirty help="Skip configured repositories with local changes instead of failing"
-    flag --force-dotfiles help="Overwrite existing files that conflict with whole-file dotfile entries"
+    flag --force-dotfiles help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
     flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting" {
         long_help #"""
 Skip `restart_when` checks: restart services that need it without waiting
@@ -925,6 +945,9 @@ state.
         cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --except-user help="Leave this user as it is: its `[bootstrap.users]` entry, and any group declared absent that it is in; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
@@ -1046,7 +1069,7 @@ The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the 
 
 With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
 """#
-            flag "-f --force" help="Overwrite existing files that conflict with whole-file dotfile entries"
+            flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
             flag "-n --dry-run" help="Print the actions that would run without writing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
@@ -1063,6 +1086,8 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
 Run a command and save tracked files before and after it
 
 Runs the command with your terminal and environment and saves a checkpoint before and after it, even when the command fails or changes nothing, so `mise dot undo` can reverse what it did to your tracked files. Edits you make while it runs are part of the same operation. Packages, services, and other system changes are not recorded and cannot be undone. If saving fails, mise warns and still exits with the command's status.
+
+Files tracked with `mode = "track-local"` are recorded as an operation of their own in the local-only history: `mise dot --local history diff --operation` shows what the command changed in them. To reverse that, pass the operation's checkpoint to `mise dot --local undo`: with no reference, undo reverses the newest operation that changed a file, which is an earlier one when the command changed no local-only file.
 """#
             flag --label help="Describe this operation in history" {
                 arg <LABEL>
@@ -1325,6 +1350,8 @@ See https://mise.jdx.dev/dotfiles/sync.html
                 long_help #"""
 Connect an origin repository
 
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
+
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
@@ -1341,14 +1368,15 @@ Reconnecting a repository this machine already follows keeps that connection's b
                     long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. mise writes a mode you choose here or at the prompt to the `history.sync` setting in the file that holds the connection, even when another config file already sets it. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting and writes nothing, so the mode keeps following that setting.
 """#
                     arg <MODE>
                 }
                 flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
                 flag "-h --help" help="Print help" action=help builtin=#true
-                arg <URL> help="The repository URL (any Git URL; use a private repository)"
+                arg "<GIT_URL|OWNER/REPO>" help="The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a private repository)"
                 example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
+                example "mise dot origin set you/dotfiles --sync fetch-only" help="Name a GitHub repository by `OWNER/REPO`"
                 example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
             }
             example "mise dot origin" help="Show the connected repository"
@@ -1387,6 +1415,11 @@ In `sync` mode the watcher pulls on its own when there are no conflicts. When in
                 arg <PATH>
             }
             flag --keep-local help="Resolve a conflict by keeping this machine's version; the next sync pushes it" var=#true {
+                long_help #"""
+Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
+"""#
                 arg <PATH>
             }
             flag --take-remote-all help="Resolve every remaining conflict with the origin's version" conflicts=--keep-local-all {
@@ -1400,7 +1433,14 @@ Paths named by `--keep-local` keep this machine's version; every other conflict 
                 long_help #"""
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+"""#
+            }
+            flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+                long_help #"""
+With `--dry-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption` or `same-hunk`), and its `group`.
 """#
             }
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -1409,6 +1449,7 @@ Paths named by `--take-remote` take the origin's version; every other conflict k
             example "mise dot pull --take-remote ~/.zshrc" help="Resolve a conflict with the origin's version"
             example "mise dot pull --keep-local ~/.zshrc" help="Resolve a conflict by keeping this machine's version"
             example "mise dot pull --take-remote-all --keep-local ~/.zshrc" help="Take the origin's version of every conflict except one"
+            example "mise dot pull --dry-run --json" help="Print the plan as JSON, such as to list the conflicts"
         }
         cmd recover help="Recover an interrupted dotfile operation" effect=destructive {
             long_help #"""
@@ -1908,7 +1949,7 @@ Install or remove packages to match `[bootstrap.packages]`
 
 Installs each configured package that is missing or does not match its
 declared version, and removes packages declared `state = "absent"` on the
-managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+managers that support removal (apt, macports, pacman, scoop, snap, zypper, and dnf
 when it layers packages with rpm-ostree). On other
 managers, an installed package declared absent is left in place with a
 warning; `apply` fails for it only when you pass `--manager` or name the
@@ -1941,6 +1982,7 @@ For example, apt runs `apt-get update` and dnf adds `--refresh`. brew, brew-cask
             example "mise bootstrap packages apply --manager apt --yes" help="Apply only apt packages, without a prompt"
             example "mise bootstrap packages apply apt:curl" help="On Debian or Ubuntu, install one package without adding it to config"
             example "mise bootstrap packages apply brew:jq brew-cask:firefox" help="On macOS, install a formula and a cask without adding them to config"
+            complete package run="mise __complete_word__ --candidates package --line={{ words | shell_join | shell_quote }}"
         }
         cmd brew subcommand_required=#true help="Manage Homebrew tap URLs in `[bootstrap.brew.taps]`" effect=read {
             long_help #"""
@@ -2047,12 +2089,25 @@ declared nor needed by a declared formula or cask, including formulae you
 installed with Homebrew itself. Run with `--dry-run` first, or record
 existing formulae with `mise bootstrap packages import`.
 
+For `pacman` and `aur`, removes every repository (`pacman`) or foreign
+(`aur`) package that is neither declared, listed in
+`system_packages.pacman_keep_files` (read from global settings only), nor
+needed by a package that stays,
+including packages you installed yourself. `base`, pacman, sudo, mise, the
+AUR helper and installed kernels always stay.
+
+For `apt` and `dnf`, removes every package that is neither declared nor
+needed by a package that stays, including packages you installed yourself.
+The package manager, sudo, mise, installed kernels and the packages the
+distribution protects always stay.
+
 For `brew-cask`, removes only casks mise installed and can prove are
 unchanged. For a package plugin that supports uninstalling, removes only
 packages mise installed. A package is kept while the current config, or any
-trusted config mise has tracked, still declares it.
+trusted config mise has tracked, still declares it. Prune fails if a tracked
+config cannot be read.
 """#
-            flag "-m --manager" help="Package manager to prune: `brew`, `brew-cask`, or a package plugin" default=brew {
+            flag "-m --manager" help="Package manager to prune: `brew`, `brew-cask`, `apt`, `dnf`, `pacman`, `aur`, or a package plugin" default=brew {
                 arg <MANAGER>
             }
             flag "-n --dry-run" help="Show what would be removed without removing anything"
@@ -2075,6 +2130,10 @@ Only files inside your home directory are touched, empty directories are removed
             example "mise bootstrap packages prune --dry-run" help="Preview which Homebrew formulae would be removed"
             example "mise bootstrap packages prune --yes" help="Remove them without a prompt"
             example "mise bootstrap packages prune --manager brew-cask --dry-run" help="Preview which casks would be removed"
+            example "mise bootstrap packages prune --manager apt --dry-run" help="Preview which apt packages would be removed"
+            example "mise bootstrap packages prune --manager dnf --dry-run" help="Preview which dnf packages would be removed"
+            example "mise bootstrap packages prune --manager pacman --dry-run" help="Preview which Arch repository packages would be removed"
+            example "mise bootstrap packages prune --manager aur --dry-run" help="Preview which AUR packages would be removed"
             example "mise bootstrap packages prune --manager brew-cask --zap --dry-run" help="Preview which casks and `zap` files would be removed"
             example "mise bootstrap packages prune --manager vscode --dry-run" help="Preview removals for a package plugin named vscode"
         }
@@ -2082,6 +2141,7 @@ Only files inside your home directory are touched, empty directories are removed
             alias ls list
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any package differs from the config (all are still listed)"
+            flag --complete help="Print the `manager:package` names `upgrade` and `apply` accept, for shell completions" hide=#true
             flag "-h --help" help="Print help" action=help builtin=#true
             example "mise bootstrap packages status" help="List every configured package and its state"
             example "mise bootstrap packages status --json" help="Print the state as JSON"
@@ -2112,6 +2172,7 @@ Name packages as `manager:package` to upgrade only those.
             example "mise bootstrap packages upgrade" help="Upgrade every configured package that is already installed"
             example "mise bootstrap packages upgrade --manager apt --yes" help="Upgrade only apt packages, without a prompt"
             example "mise bootstrap packages upgrade brew:postgresql@17" help="Upgrade one Homebrew formula"
+            complete package run="mise __complete_word__ --candidates package --line={{ words | shell_join | shell_quote }}"
         }
         cmd use help="Add packages to `[bootstrap.packages]` and install them" effect=write {
             alias u
@@ -2181,9 +2242,9 @@ fi
         long_help #"""
 Show what applying bootstrap resources would change
 
-Covers accounts, packages, files and directories, system and user services,
-the firewall, Compose projects, Git repositories, and macOS Spotlight
-indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+Covers the hostname and timezone, accounts, packages, files and
+directories, system and user services, the firewall, Compose projects, Git
+repositories, and macOS Spotlight indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
 they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
 activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
 units, the login shell, tools, and the `bootstrap` task are not planned;
@@ -2225,13 +2286,13 @@ install its packages.
             long_help #"""
 Install package manager plugins declared in `[bootstrap.plugins]`
 
-It does not ask for confirmation.
+An installed git plugin whose URL, subdirectory, or ref no longer matches its entry is reinstalled from it. It does not ask for confirmation.
 """#
-            flag "-n --dry-run" help="Show which plugins would be installed without installing them"
+            flag "-n --dry-run" help="Show which plugins would be installed or reinstalled without changing anything"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show whether declared package manager plugins are installed" effect=read {
-            flag --missing help="Exit with status 1 if a declared plugin is not installed"
+        cmd status help="Show whether declared package manager plugins are installed and whether their git checkouts match the config" effect=read {
+            flag --missing help="Exit with status 1 if a declared plugin is not installed or its git checkout differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
     }
@@ -2470,7 +2531,7 @@ mise checks each target's sudo first. For a target whose sudo needs a password, 
             arg <PATTERN>
         }
         flag --fail-fast help="Stop after the first failed target (the same as `--max-failures 1`)" conflicts=--max-failures
-        flag --force-dotfiles help="Overwrite files on each target that conflict with whole-file dotfile entries"
+        flag --force-dotfiles help="Replace files on each target that conflict with whole-file dotfile entries, keeping backups if their mise makes them"
         flag --force-restart help="Skip `restart_when` checks on each target: restart services that need it without waiting"
         flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
             arg "<[USER@]HOST>"
@@ -2484,6 +2545,15 @@ Show what would change on each target without changing it
 
 It still connects to each target, uploads the project, stages mise, and inspects the target.
 """#
+        }
+        flag --initial-user help="Account to create the host's inventory user with, on a host that has only root" {
+            long_help #"""
+Account to create the host's inventory user with, on a host that has only root
+
+For a host whose installer left only root (or an account with passwordless sudo). mise first connects as this account and applies only `[bootstrap.users]`, `[bootstrap.groups]` and `[bootstrap.ssh.authorized_keys]`. It then checks, over a new connection, that the host's own user can log in and sudo without a password, granting it sudo for the run in `/etc/sudoers.d/mise-first-run` if it cannot. Only then does it run the whole bootstrap as that user, and it removes the grant afterwards. If a check fails, the run stops and this account can still log in. When the host's own user can already log in and sudo, this does nothing. A grant a run could not remove is removed by the next `mise bootstrap` on the host. See https://mise.jdx.dev/bootstrap/remote.html#hosts-that-start-with-only-root.
+"""#
+            conflicts "--adopt" "--ask-sudo-password" "--sudo-askpass"
+            arg <USER>
         }
         flag --install-mise help="Install the provisioned mise on each host instead of only staging it" require_equals=#true value_optional=#true default_missing="~/.local/bin/mise" {
             long_help #"""
@@ -2798,6 +2868,7 @@ Output is not prefixed with host names, since a prompt needs the terminal as it 
         example "mise bootstrap remote --tag canary --yes" help="Bootstrap every inventory host tagged canary, without prompts"
         example "mise bootstrap remote --all --fail-fast" help="Bootstrap every inventory host and stop at the first failure"
         example "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2" help="Ask each host's sudo password up front, then run four hosts at a time"
+        example "mise bootstrap remote web1 --initial-user root" help="First run on a host that has only root: create the inventory user, then run as it"
         example "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise" help="Leave mise installed on the host after the run"
         example "mise bootstrap remote --host devbox --github-relay-read-only --github-relay-repo example/setup" help="Let the host read one private GitHub repository during the run"
         complete path type=path
@@ -2890,10 +2961,19 @@ that only one platform has, see `mise bootstrap linux systemd-units` and
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
         cmd apply help="Apply the service state declared in `[bootstrap.services]`" effect=destructive {
+            long_help #"""
+Apply the service state declared in `[bootstrap.services]`
+
+With no name, applies every declared service. With names, applies only
+those and leaves every other declared service as it is.
+"""#
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[NAME]…" help="Names of the services to apply, as declared in `[bootstrap.services]` (default: all)" required=#false var=#true
+            example "mise bootstrap services apply --dry-run" help="Show what would change"
+            example "mise bootstrap services apply mise-history --yes" help="Apply one service and leave the others as they are"
         }
         cmd remove help="Uninstall a user-scope service" effect=destructive {
             long_help #"""
@@ -2930,7 +3010,8 @@ also removes one that [bootstrap.linux.systemd.units] or
 A bootstrap settings plugin reads and writes the settings of one program or
 desktop, such as a Linux distro's appearance settings. mise compares the
 values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
-and asks it to write only the ones that differ.
+and asks it to write only the ones that differ. The built-in `git` and
+`host` sections work the same way and are not experimental.
 See https://mise.jdx.dev/bootstrap/settings-plugins.html
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -2972,6 +3053,10 @@ lock you out. `--force` applies it anyway.
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
+            flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries"
+            flag --except-user help="Leave this user's authorized keys as they are; repeat for more" var=#true {
+                arg <USER>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {
@@ -2988,13 +3073,14 @@ lock you out. `--force` applies it anyway.
         long_help #"""
 Show the state of every configured bootstrap part
 
-Lists secret inputs, packages, accounts, files and directories, services,
-the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
-login shell, `[tools]`, and the system dependencies of those tools, without
-changing anything.
+Lists the hostname and timezone, secret inputs, packages, accounts, files
+and directories, services, the firewall, Compose projects, repositories,
+dotfiles, shell activation, macOS defaults, LaunchAgents and LaunchDaemons,
+systemd user units, the login shell, `[tools]`, and the system dependencies
+of those tools, without changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
-`[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
+The rest of `[bootstrap.settings]` is not checked yet: use
+`mise bootstrap settings status`.
 
 `--missing` exits with status 1 if anything differs from the config; it
 still lists every entry.
@@ -3060,7 +3146,7 @@ place.
 
 It asks before removing anything unless `--yes`, `MISE_YES`, or the `yes`
 setting is set, and fails when there is no terminal to ask. mise turns on
-the `yes` setting when `CI` is set.
+the `yes` setting when `CI` is set and not empty, `0`, `no` or `false`.
 
 Packages, repositories, and Compose projects are not removed; the output
 says how to clean them up. Accounts, system services, the firewall, and
@@ -3105,6 +3191,8 @@ future logins, not to the shell running this command.
     example "mise bootstrap --from https://github.com/example/dotfiles.git --from-dir ~/.dotfiles --config-dir .config/mise" help="Clone a dotfiles repository and link ~/.config/mise to its .config/mise"
     example "mise bootstrap --adopt example/mise-config" help="Clone global config into ~/.config/mise, then apply it"
     example "mise bootstrap --adopt example/setup --replace-history --yes" help="Use a setup repository's dotfile history instead of this machine's"
+    example "mise bootstrap --adopt example/setup --replace-history --take-remote-all --keep-local ~/.zshrc --yes" help="Take the repository's version of every differing file except ~/.zshrc"
+    example "mise bootstrap --adopt example/setup --dry-run --json" help="Print the dotfile plan of an adoption as JSON"
     example "mise bootstrap --update" help="Refresh package metadata and fast-forward repositories first"
 }
 cmd cache help="Manage the mise cache" effect=read {
@@ -3209,17 +3297,18 @@ or PowerShell's dot-source, mise prints it for you to add.
 """#
     }
     flag --force help="Replace a file at the target path that mise did not write" requires=--install effect=write
-    flag --tool help="Generate completions for a tool installed with the `packslip:` backend" {
+    flag --tool help="Generate completions for a tool that mise installed" {
         long_help #"""
-Generate completions for a tool installed with the `packslip:` backend
+Generate completions for a tool that mise installed
 
 TOOL is the tool or one of its executables; with --install, pass the
 executable's name. The script matches the version active in the current
-directory and comes from the most verifiable source its packslip offers: a
-file the vendor shipped, a script derived from its CLI spec, or a command of
-the tool's own. With --install, mise writes a small stub that asks mise for
-the script each time the shell completes the tool, so it follows version
-changes without being rewritten.
+directory. It comes from the command that `[completions]` declares for the
+executable, or else from the most verifiable source the tool's packslip
+offers: a file the vendor shipped, a script derived from its CLI spec, or a
+command of the tool's own. With --install, mise writes a small stub that asks
+mise for the script each time the shell completes the tool, so it follows
+version changes without being rewritten.
 """#
         arg <TOOL>
     }
@@ -3442,6 +3531,51 @@ Quote a key with a dot in its name as TOML does, inside shell quotes: `'tasks."b
         example "mise config set --append env._.path ~/.local/bin" help="Add a PATH entry unless it is already there"
         example "mise config set --remove env._.path ~/.local/bin" help="Remove that PATH entry"
         example "mise config set -g settings.experimental true" help="Edit the global config"
+        complete file type=path
+        complete key run="mise __complete_word__ --candidates key --line={{ words | shell_join | shell_quote }}"
+    }
+    cmd unset help="Remove a key from one mise TOML file" effect=write {
+        long_help #"""
+Remove a key from one mise TOML file
+
+Edits the highest-precedence loaded TOML file by default, like `mise config set`.
+Use `--file` to select an existing project file, or `--global`/`--system` to edit
+those config files.
+
+The key may name a value or a whole table. Tables left empty by the removal are
+removed too. Comments directly above, or on the same line as, what is removed go
+with it; the rest of the file is left as it is. It is an error if the file does
+not have the key.
+
+To remove one item from a list, use `mise config set --remove`. This edits
+configuration without uninstalling tools; see `mise unuse` for that.
+"""#
+        flag "-f --file --path" help="Config file to edit, or a directory whose config file to edit" {
+            long_help #"""
+Config file to edit, or a directory whose config file to edit
+
+For a directory, mise edits the TOML config file already there, such as `.mise.toml`, or `mise.toml` when there is none. Defaults to the highest-precedence loaded TOML file other than the global override files.
+"""#
+            arg <FILE>
+        }
+        flag "-g --global" help="Edit the global config file" {
+            conflicts "--file" "--system"
+        }
+        flag --override help="Edit the global override file, `config.override.toml`" {
+            conflicts "--file" "--global" "--system"
+        }
+        flag --system help="Edit the system config file" {
+            conflicts "--file" "--global"
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <KEY> help="Dotted key path to remove, such as `tools.python`" help_long=#"""
+Dotted key path to remove, such as `tools.python`
+
+Quote a key with a dot in its name as TOML does, inside shell quotes: `'tasks."build.sh"'`. Unquoted, `tasks.build.sh` still finds the task `build.sh` when there is no key `build` in the way.
+"""#
+        example "mise config unset tools.python" help="Stop requesting python"
+        example "mise config unset -f mise.staging.toml env.NODE_ENV" help="Remove a variable from one file"
+        example "mise config unset -g settings.jobs" help="Remove a setting from the global config"
         complete file type=path
         complete key run="mise __complete_word__ --candidates key --line={{ words | shell_join | shell_quote }}"
     }
@@ -3777,7 +3911,7 @@ The `pre-dotfiles` and `post-dotfiles` bootstrap hooks run before and after the 
 
 With `--prune`, also removes files that dotfile groups deployed but no active entry deploys now: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source.
 """#
-        flag "-f --force" help="Overwrite existing files that conflict with whole-file dotfile entries"
+        flag "-f --force" help="Replace files that conflict with whole-file dotfile entries, keeping backups in the state directory"
         flag "-n --dry-run" help="Print the actions that would run without writing anything"
         flag "-y --yes" help="Skip the confirmation prompt"
         flag --prune help="Also remove files that dotfile groups deployed but no active entry deploys now"
@@ -3794,6 +3928,8 @@ With `--prune`, also removes files that dotfile groups deployed but no active en
 Run a command and save tracked files before and after it
 
 Runs the command with your terminal and environment and saves a checkpoint before and after it, even when the command fails or changes nothing, so `mise dot undo` can reverse what it did to your tracked files. Edits you make while it runs are part of the same operation. Packages, services, and other system changes are not recorded and cannot be undone. If saving fails, mise warns and still exits with the command's status.
+
+Files tracked with `mode = "track-local"` are recorded as an operation of their own in the local-only history: `mise dot --local history diff --operation` shows what the command changed in them. To reverse that, pass the operation's checkpoint to `mise dot --local undo`: with no reference, undo reverses the newest operation that changed a file, which is an earlier one when the command changed no local-only file.
 """#
         flag --label help="Describe this operation in history" {
             arg <LABEL>
@@ -4056,6 +4192,8 @@ See https://mise.jdx.dev/dotfiles/sync.html
             long_help #"""
 Connect an origin repository
 
+`OWNER/REPO` is short for `https://github.com/OWNER/REPO.git`, as in `mise bootstrap --adopt`. Git URLs and local paths work too. If `OWNER/REPO` also exists as a local path, mise refuses to guess: write `./OWNER/REPO` for the path, or the full URL for GitHub. A relative local path is saved as an absolute one, so later syncs find it from any directory.
+
 Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
@@ -4072,14 +4210,15 @@ Reconnecting a repository this machine already follows keeps that connection's b
                 long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. mise writes a mode you choose here or at the prompt to the `history.sync` setting in the file that holds the connection, even when another config file already sets it. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting and writes nothing, so the mode keeps following that setting.
 """#
                 arg <MODE>
             }
             flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg <URL> help="The repository URL (any Git URL; use a private repository)"
+            arg "<GIT_URL|OWNER/REPO>" help="The repository: a Git URL, a local path, or `OWNER/REPO` on GitHub (use a private repository)"
             example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
+            example "mise dot origin set you/dotfiles --sync fetch-only" help="Name a GitHub repository by `OWNER/REPO`"
             example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
         }
         example "mise dot origin" help="Show the connected repository"
@@ -4118,6 +4257,11 @@ In `sync` mode the watcher pulls on its own when there are no conflicts. When in
             arg <PATH>
         }
         flag --keep-local help="Resolve a conflict by keeping this machine's version; the next sync pushes it" var=#true {
+            long_help #"""
+Resolve a conflict by keeping this machine's version; the next sync pushes it
+
+The kept version must be saved, except on a machine whose setup was adopted with no history of its own: there the file is saved on top of the adopted history.
+"""#
             arg <PATH>
         }
         flag --take-remote-all help="Resolve every remaining conflict with the origin's version" conflicts=--keep-local-all {
@@ -4131,7 +4275,14 @@ Paths named by `--keep-local` keep this machine's version; every other conflict 
             long_help #"""
 Resolve every remaining conflict by keeping this machine's version
 
-Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved.
+Paths named by `--take-remote` take the origin's version; every other conflict keeps this machine's. Each kept path must already be saved, except on a machine adopted with no history of its own.
+"""#
+        }
+        flag --json help="With `--dry-run`, print the plan as JSON" requires=--dry-run {
+            long_help #"""
+With `--dry-run`, print the plan as JSON
+
+Prints `{"paths": [...]}`, one object per path with its `path`, its `action` (`write`, `create`, `delete`, `keep`, `permissions`, `skipped`, or `held`), the `reason` a path is held or skipped, the `conflict` kind of a path held for a conflict (such as `needs-adoption` or `same-hunk`), and its `group`.
 """#
         }
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -4140,6 +4291,7 @@ Paths named by `--take-remote` take the origin's version; every other conflict k
         example "mise dot pull --take-remote ~/.zshrc" help="Resolve a conflict with the origin's version"
         example "mise dot pull --keep-local ~/.zshrc" help="Resolve a conflict by keeping this machine's version"
         example "mise dot pull --take-remote-all --keep-local ~/.zshrc" help="Take the origin's version of every conflict except one"
+        example "mise dot pull --dry-run --json" help="Print the plan as JSON, such as to list the conflicts"
     }
     cmd recover help="Recover an interrupted dotfile operation" effect=destructive {
         long_help #"""
@@ -4375,6 +4527,13 @@ Prints mise's version, whether shell activation and shims are set up, its
 directories, the config files, tools, and environment in use, and its settings,
 then lists any problems and warnings with a suggested fix. Exits with status 1
 when it finds a problem. Include this output when you report a bug.
+
+With the experimental `verify_installs` setting on, it also checks each
+installed version in the current toolset against the `tree` digest mise.lock
+records for it, without reinstalling anything. A tool whose files differ is
+a problem; one whose files differ from a digest from mise-versions that no
+install has confirmed is only a warning. See
+https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
 """#
     flag "-J --json" help="Output in JSON format"
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -4474,6 +4633,34 @@ Values are quoted and escaped where needed so mise reads them back unchanged. To
     flag --redacted help="Only include variables marked for redaction; their values are printed unmasked"
     flag --values help="Only show values of environment variables"
     flag --paths help="Print the PATH entries mise manages, in PATH order, one per line"
+    flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+        long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
+"""#
+        arg "[FLAKE]" required=#false var_min=0 var_max=1
+    }
+    flag --no-flake help="Run without a flake development shell" conflicts=--flake
+    flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+        long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`, which runs them
+inside the shell, below the project's tools and [env]. The hook is
+project code. It runs with your permissions, files and network, in
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
+"""#
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[TOOL@VERSION]…" help="Tools to include in addition to those in the config, such as `node@24`" required=#false var=#true
     example "eval \"$(mise env -s bash)\"" help="Load the environment once into the current bash session"
@@ -4580,6 +4767,34 @@ SystemRoot and TEMP.
         arg <SECRET> delimiter=,
     }
     flag --secrets-all help="[experimental] Give the command every secret the project can inject, except file secrets" conflicts=--secrets
+    flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+        long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
+"""#
+        arg "[FLAKE]" required=#false var_min=0 var_max=1
+    }
+    flag --no-flake help="Run without a flake development shell" conflicts=--flake
+    flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+        long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`, which runs them
+inside the shell, below the project's tools and [env]. The hook is
+project code. It runs with your permissions, files and network, in
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
+"""#
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[TOOL@VERSION]…" help="Tools to add or override, such as `node@24 python@3.13`" required=#false var=#true
     arg "[-- COMMAND]…" help="Executable and arguments to run directly, after `--`" required=#false var=#true conflicts=--command required_unless=--command {
@@ -4764,18 +4979,55 @@ dispatch, and pushes to the current branch. It prints YAML unless you pass
 --write, which saves `.github/workflows/<NAME>.yml` in the repository root and
 replaces an existing file. Define the task and review the triggers before
 committing the workflow.
+
+With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
+and on manual dispatch. That opens pull requests for the project's tools, each
+package manager's dependencies, GitHub Actions and Docker images, or for the
+`[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
+groups on the other days too. With --task, for a mise.toml without groups,
+it keeps one pull request open with the newest versions of the tools
+instead, and of the dependencies with --deps, which the task must pass
+before it is opened or updated.
+It also runs when someone ticks the rebase box mise comments on one of the
+pull requests, and redoes that pull request from the latest base branch. See
+https://mise.jdx.dev/dev-tools/upgrade-prs.html
 """#
-        flag "-t --task" help="The task to run when the workflow is triggered" default=ci {
+        flag "-t --task" help="The task to run when the workflow is triggered [default: ci]" {
+            long_help #"""
+The task to run when the workflow is triggered [default: ci]
+
+With --upgrade-pr, the task that verifies the upgrade, which then goes into one pull request, and no task by default.
+"""#
             arg <TASK>
         }
         flag "-w --write" help="Write the workflow to `.github/workflows/<NAME>.yml` instead of printing it"
-        flag --name help="Name of the workflow and its file" default=ci {
+        flag --name help="Name of the workflow and its file [default: ci, or mise-upgrade with --upgrade-pr]" {
             arg <NAME>
+        }
+        flag --upgrade-pr help="Generate a scheduled workflow that opens pull requests upgrading the project's tools and dependencies"
+        flag --deps help="With --task, include project dependency updates in the upgrade pull request" requires=--upgrade-pr {
+            long_help #"""
+With --task, include project dependency updates in the upgrade pull request
+
+Without --task, the pull requests cover them already. The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+"""#
+        }
+        flag --token-secret help="The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]" requires=--upgrade-pr {
+            long_help #"""
+The repository secret holding the token mise opens pull requests with [default: GITHUB_TOKEN]
+
+GitHub starts no workflows for pull requests opened with the workflow's own GITHUB_TOKEN, so CI does not run on them. A GitHub App token or a fine-grained personal access token with contents and pull request write access does start it.
+"""#
+            arg <SECRET>
+        }
+        flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
+            arg <GLOB>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
         example "mise generate github-action --write" help="Save it as .github/workflows/ci.yml"
         example "mise generate github-action --task lint --name lint --write" help="Save a workflow that runs the lint task as .github/workflows/lint.yml"
+        example "mise generate github-action --upgrade-pr --write" help="Save a weekly workflow that opens upgrade pull requests as .github/workflows/mise-upgrade.yml"
     }
     cmd install-script help="Generate a script that downloads and runs a pinned mise" effect=write {
         long_help #"""
@@ -5273,6 +5525,15 @@ monorepo root's config. Uses the active MISE_ENV.
 """#
     }
     flag --raw help="Connect install commands directly to the terminal; implies --jobs=1" overrides=--jobs
+    flag --verify help="Check installed tools' files against the digests in mise.lock" {
+        long_help #"""
+Check installed tools' files against the digests in mise.lock
+
+A tool whose files differ is reinstalled from its checksum-verified
+download. The same as the `verify_installs` setting, for this run.
+Experimental: needs `experimental = true`.
+"""#
+    }
     flag --shared help="Install into DIR instead of the mise data directory" conflicts=--system {
         long_help #"""
 Install into DIR instead of the mise data directory
@@ -5628,13 +5889,26 @@ platform entry without the URL or checksum the install needs, or a
 dependency graph that is missing, was edited, or does not describe the
 locked package. It checks the platforms `mise lock` would lock (see
 `--platform`) and the scopes `locked_scopes` enforces. It runs offline
-and writes nothing: remote task includes are skipped, and a remote
-config include is read from its cache, failing when it was never
-fetched. Each platform entry lists the provenance type recorded when
-the lockfile was generated (such as `github-attestations`), `checksum
-only`, or `none`. A locked install may check only the recorded checksum
-(see `locked_verify_provenance`). Combine with `--json` for one object
-per platform entry.
+and writes nothing: remote task and config includes are read from
+their cache. A task include that was never fetched is skipped with a
+warning, as is every remote task include with `task.remote_no_cache`,
+and a config include that was never fetched fails. Each platform entry
+lists the provenance type recorded when the lockfile was generated
+(such as `github-attestations`), `checksum only`, or `none`. A locked
+install may check only the recorded checksum (see
+`locked_verify_provenance`). Combine with `--json` for one object per
+platform entry.
+"""#
+    }
+    flag --verify help="Record a digest of each tool's installed files for verifying installs" {
+        long_help #"""
+Record a digest of each tool's installed files for verifying installs
+
+For each platform, downloads and unpacks the locked artifacts and records
+the digest of the files an install there would have, as `tree`. The same
+as the `verify_installs` setting, for this run; see
+https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+Experimental: needs `experimental = true`.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -5878,6 +6152,385 @@ See https://mise.jdx.dev/mcp.html for client configuration and access controls.
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
     example "mise --cd /path/to/project mcp" help="Serve a project from another directory, as an MCP client config does"
+}
+cmd nix subcommand_required=#true help="[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store" effect=read {
+    long_help #"""
+[experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
+
+Named like jdix's commands, without installing Nix. So far mise has dev,
+build, run, eval, lock, update and store; build selects an output with --output NAME,
+not jdix's ref^out syntax. To use a flake's development shell in mise's
+own commands, pass --flake to mise exec, mise run or mise env.
+"""#
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd build help="[experimental] Build a local flake package using the signed Nix cache" {
+        long_help #"""
+[experimental] Build a local flake package using the signed Nix cache
+
+Like Nix, mise installs what the signed cache has and builds the rest in a
+sandbox with no network, credentials or home directory: Bubblewrap on
+Linux, Seatbelt on macOS. It lists
+what it will download and build first. Uncached fixed outputs, such as
+source tarballs, are downloaded over HTTPS and checked against their pinned
+hashes. Use --no-build or nix.local_builds = false to only substitute.
+Offline, an earlier local build is verified and reused without building.
+
+Prints the absolute path of a private copy that remains available after
+mise exits. On supported Linux filesystems and on macOS, repeated builds
+of a cached output verify and reuse a signed copy. Changes to a retained
+copy stop the build. When the host has labeled the copy so it cannot be
+verified (macOS provenance, an SELinux label), the build makes a fresh
+copy at a new path instead, and the labeled one is never used. Requires a
+trusted flake on Linux or macOS. No hooks run, and no result link is made
+in the checkout unless --out-link names one.
+
+After a build, at most once a day, mise removes build outputs that no
+--out-link points into and no build has used for seven days, up to eight
+at a time. Use --out-link to keep one; a printed path or a link you made
+or moved yourself does not. Outputs built by earlier mise versions are
+never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
+MISE_NIX_ROOT is never cleaned.
+
+An older mise sharing the root does not record what it links or reuses.
+Before cleanup runs again, repeat those builds with --out-link using this
+version, or set MISE_NIX_AUTO_GC=0.
+"""#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
+        flag --output help="Select one output instead of the package’s default output" {
+            arg <NAME>
+        }
+        flag "-o --out-link" help="Also make a symlink at PATH to the built output. Only a symlink already at PATH is replaced; anything else there is refused. If another process puts something else at PATH while mise replaces the link, mise keeps that in a .mise-link-* directory beside PATH and names it." {
+            arg <PATH>
+        }
+        flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
+        flag --allow-shallow-git help="Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
+            conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
+            arg <PIN>
+        }
+        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git." var=#true conflicts=--no-build {
+            arg <MODULE@VERSION>
+        }
+        flag --public-go-sum help="With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module." var=#true var_max=1 requires=--go-vendor {
+            arg <SHA256>
+        }
+        flag --go-vendor help="On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv after a signed cache 404. Requires local builds, --go-toolchain and either --public-go-module for every version or --public-go-sum. Repeat all approvals for offline reuse." conflicts=--no-build {
+            arg <DRV>
+        }
+        flag --go-toolchain help="Authorize the signed Go store path declared by --go-vendor. Its bin/go runs offline in Bubblewrap against verified module files." conflicts=--no-build {
+            arg <STORE_PATH>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        example "mise nix build" help="Get the default package"
+        example "mise nix build '.#zlib' --output dev" help="Get the development output"
+        example "mise nix build -o result" help="Also link ./result to the built output"
+    }
+    cmd dev help="[experimental] Run a command inside a trusted local flake development shell" {
+        alias develop
+        long_help #"""
+[experimental] Run a command inside a trusted local flake development shell
+
+Trust the project before running it. The first run fetches signed cached
+inputs. Later runs can verify them offline. The sandbox runs stdenv setup
+and skips shellHook by default. The command gets a temporary home and no network.
+
+Only the flake's shell applies. A mise.toml next to the flake does not
+change it: its [tools] and [env] are not added, even when mise starts from
+a mise environment, and its locked [packages] are added only with
+--with-packages. The other way round, mise exec, mise run and mise env
+use the flake only when given --flake, and activation never does.
+mise.lock and flake.lock are separate, and updating one never rewrites
+the other.
+
+Like nix develop, mise installs the inputs the signed cache has and builds
+the rest in a sandbox with no network, credentials or home directory:
+Bubblewrap on Linux, Seatbelt on macOS. The shell derivation itself is
+never built. mise lists what it will download and build first. Uncached
+fixed outputs, such as source tarballs, are downloaded over HTTPS and
+checked against their pinned hashes. Later runs, including offline,
+verify and reuse the result. Use --no-build or nix.local_builds = false to
+only substitute: a missing input then fails and is named.
+
+A missing input that Nix fetches from proxy.golang.org, such as a
+gomod2nix module, needs the same reviewed approval as mise nix build:
+--public-go-module for each exact module version, or --public-go-sum for
+every module in the reviewed root go.sum. Repeat the approval offline.
+
+On Linux, --shell-hook runs the flake's shellHook as Bash code after setup.
+Review it first. It can read project files and stdin, change the
+command's environment or exit before the command runs, even with status 0.
+
+Linux uses Bubblewrap. By default the whole checkout is read-only, including
+untracked files and Git metadata. macOS uses Seatbelt with no live checkout
+or stdin. Use an executable name on the shell PATH on macOS. Output is
+buffered until exit. The shell and its inputs must support relocation.
+
+On either platform, use --snapshot to give setup and the command a fresh
+writable copy of the evaluated flake source. Changes disappear on exit.
+This option does not enable the hook.
+
+Git snapshots use tracked files with local edits, excluding .git and
+untracked files. A path: source can include both. The working directory must
+exist in the snapshot. The limit is 16,384 files, directories and links combined.
+On Linux above 512 entries, Bubblewrap needs --tmp-overlay support and a private
+tmpfs at /run/user/UID with enough space to leave half its capacity free.
+Links must resolve within the snapshot. Killing mise can leave a private
+input copy in that directory.
+If the snapshot cannot be used, mise stops without mounting the checkout.
+
+On macOS, all snapshot links must resolve within the selected files and
+names must be preserved by the scratch volume. Leave room for the copy.
+
+On macOS, mise prints the private scratch directory to stderr by default
+before setup. If a run is interrupted, first confirm that mise and all its
+children have stopped. Remove only the directory printed for that run.
+If you cannot identify it, leave it in place.
+"""#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
+        flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
+        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing shell input, such as a gomod2nix module (.zip file). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git" var=#true conflicts=--no-build {
+            arg <MODULE@VERSION>
+        }
+        flag --public-go-sum help="Approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Only versions a missing shell input needs are downloaded. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module" var=#true var_max=1 {
+            conflicts "--no-build" "--public-go-module"
+            arg <SHA256>
+        }
+        flag --shell-hook help="Run the trusted shellHook before this command (Linux only)"
+        flag --snapshot help="Run in a writable copy of the flake source and discard changes on exit"
+        flag --with-packages help="Mount the installed, locked Nix [packages] from this flake's mise.toml read-only for pkg-config and CMake (Linux only, no snapshot or hook)"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        arg "<-- COMMAND>…" help="Executable and its arguments" var=#true {
+            complete type=command_args
+        }
+        example "mise nix dev -- cc --version" help="Use the default shell"
+        example "mise nix dev '.#ci' -- jq --version" help="Use the ci shell"
+        example "mise nix dev --snapshot -- make test" help="Run tests with disposable project files"
+        example "mise nix dev --shell-hook '.#ci' -- cc --version" help="Run the reviewed ci hook first on Linux"
+        example "mise nix dev --snapshot --no-build -- cargo test" help="Use only inputs from the signed cache"
+        example "mise nix dev --snapshot --public-go-module github.com/pkg/errors@v0.9.1 -- go build" help="Allow one reviewed public Go module download"
+    }
+    cmd eval help="[experimental] Resolve a package, app or development shell to its Nix store paths" {
+        long_help #"""
+[experimental] Resolve a package, app or development shell to its Nix store paths
+
+Evaluates the local flake and its locked inputs for this host. Prints
+logical output paths without building the selected package or running shell hooks.
+Requires a trusted project on Linux or macOS. Verified public GitHub
+inputs and pinned nixpkgs release archives are cached outside the
+project for subsequent offline use.
+The result is cached too, and is reused until something it depends on
+changes. Evaluations that import generated files or fetch other sources
+always run again.
+Neither flake.lock nor mise.lock is written.
+"""#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
+        flag --dev-shell help="Select a development shell using the nix develop search order"
+        flag --app help="Show the logical program path for a flake app without running it" conflicts=--dev-shell
+        flag --allow-shallow-git help="Allow one pinned shallow Git tree for this whole root. Repeat up to 32 times with root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI from an independently verified source. Any code in the evaluation can read each approved tree. Repeat approvals for offline use." var=#true {
+            arg <PIN>
+        }
+        flag --json help="Include the selected attribute, system, derivation and all outputs in JSON"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        example "mise nix eval '.#demo' --app" help="Inspect an app"
+        example "mise nix eval" help="Resolve the default package"
+        example "mise nix eval '.#ci' --dev-shell --json" help="Inspect a named development shell"
+    }
+    cmd lock help="[experimental] Create or complete a flake's flake.lock" effect=write {
+        long_help #"""
+[experimental] Create or complete a flake's flake.lock
+
+Pins each input that flake.nix declares, as `nix flake lock` does, without
+Nix. Inputs that are already locked and still match flake.nix keep their
+revision. Use `mise nix update` to move them.
+
+Only this command and `mise nix update` write flake.lock. Other flake
+commands leave the checkout untouched, and mise.lock is separate. In a Git
+repository, add the new file with `git add flake.lock`: a flake sees only
+files in the index.
+
+Requires a trusted project on Linux or macOS. An input needs an explicit
+URL such as github:NixOS/nixpkgs/nixos-unstable: mise does not look up
+names in the flake registry. It uses HTTPS without credentials and, unless
+a proxy is configured, connects only to public hosts.
+"""#
+        flag --check help="Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions."
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local flake directory (defaults to the nearest flake)" required=#false
+        example "mise nix lock" help="Lock the nearest flake"
+        example "mise nix lock --check" help="Fail in CI if flake.lock does not match flake.nix"
+    }
+    cmd run help="[experimental] Run a trusted local flake app" {
+        long_help #"""
+[experimental] Run a trusted local flake app
+
+Like mise nix build, installs what the signed Nix cache has and builds a
+missing app in the sandbox, unless --no-build is given. Review the
+program first. By default the app runs with your permissions in the current
+directory. No shell hooks run. Repeat the approvals for offline use.
+
+On macOS, use foreground apps that wait for their workers. A detached
+worker that closes inherited file descriptors can lose access to its
+temporary files as soon as the launcher exits.
+
+On Linux, mise keeps the app files available to descendants that
+outlive the launcher. The command returns the launcher's exit status.
+
+On Linux, --sandbox uses Bubblewrap to present the original /nix/store
+paths inside a private filesystem. The app has no checkout, host
+environment or network access. It inherits standard input and output.
+A locally built app runs under the same restrictions with --sandbox,
+including during offline replay.
+A sandbox error stops the command without retrying it on the host.
+"""#
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
+            arg <DRV^OUTPUT>
+        }
+        flag --no-build help="Only use the signed cache: fail, naming what is missing, instead of building it. Same as nix.local_builds = false or Nix's --max-jobs 0"
+        flag --allow-shallow-git help="Allow local builds to use one independently verified shallow Git tree. Repeat root=SRI,url=HTTPS,rev=SHA1,lastModified=SECONDS,narHash=SRI for each tree the selection demands (up to 32). All evaluated code can read these trees. Repeat the exact grants for offline replay." var=#true {
+            conflicts "--no-build" "--public-go-module" "--go-vendor" "--go-toolchain"
+            arg <PIN>
+        }
+        flag --public-go-module help="For local builds, allow this exact public Go module and version to be sent to proxy.golang.org for a missing gomod2nix input or a missing --go-vendor input (.mod and .zip files). Repeat for each public module and repeat the approvals offline. Never supply private names. The only redirect followed is the proxy's own HTTPS hop to its storage.googleapis.com bucket. No fallback to Go or Git." var=#true conflicts=--no-build {
+            arg <MODULE@VERSION>
+        }
+        flag --public-go-sum help="With --go-vendor, approve sending ALL module names and versions in the snapshot's root go.sum to proxy.golang.org, including go.mod-only entries. Never use this for private modules. First review every line of go.sum in the selected flake root. From that directory, run sha256sum go.sum (on macOS, shasum -a 256 go.sum) and supply its 64 hex digits. Repeat that reviewed digest offline. Do not compute it inline or combine it with --public-go-module." var=#true var_max=1 requires=--go-vendor {
+            arg <SHA256>
+        }
+        flag --go-vendor help="On Linux, allow vendoring only this exact /nix/store/...-go-modules.drv after a signed cache 404. Requires local builds, --go-toolchain and either --public-go-module for every version or --public-go-sum. Repeat all approvals for offline reuse." conflicts=--no-build {
+            arg <DRV>
+        }
+        flag --go-toolchain help="Authorize the signed Go store path declared by --go-vendor. Its bin/go runs offline in Bubblewrap against verified module files." conflicts=--no-build {
+            arg <STORE_PATH>
+        }
+        flag --sandbox help="Run in a temporary directory with the original store paths (Linux only)"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[FLAKE]" help="Local directory with an optional #name (defaults to the nearest flake)" required=#false
+        arg "[-- ARGS]…" help="Arguments passed directly to the selected executable" required=#false var=#true
+        example "mise nix run -- --version" help="Run the default app"
+        example "mise nix run '.#demo' -- --version" help="Run a named app"
+    }
+    cmd store subcommand_required=#true help="[experimental] Clean up and repair mise's Nix store, or set up /nix/store" effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+        cmd forget-receipt help="[experimental] Forget a cached Nix flake receipt" effect=write {
+            long_help #"""
+[experimental] Forget a cached Nix flake receipt
+
+When a signed flake receipt fails verification, mise leaves the receipt
+unchanged and refuses to fall back automatically. Run this command with
+the selection from the error (`shell:/nix/store/...drv`,
+`output:/nix/store/...`, or `/nix/store/...`) so the next run can
+substitute and record a fresh receipt.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg <SELECTION> help="The receipt selection (`shell:<drv>`, `output:<path>`, or `/nix/store/...`)"
+        }
+        cmd gc help="[experimental] Reclaim unreferenced signed objects in mise-managed Nix stores" effect=destructive {
+            long_help #"""
+[experimental] Reclaim unreferenced signed objects in mise-managed Nix stores
+
+Only dedicated stores mise created. Requires a reliable clock and
+exclusive use by registry-aware clients. Does not remove installed tools
+or flake data. A first observation starts seven days of grace. Each run
+removes up to 32 objects per store. Use --dry-run to count unowned
+objects before grace and batch limits, without advancing the timer.
+
+After Nix installs and tool removals, mise also checks eligible stores
+it created, removing up to eight objects per store per day. After
+`mise nix build`, it likewise removes unused build outputs. Set
+MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
+"""#
+            flag "-n --dry-run" help="Count unowned objects without removing anything or advancing the timer"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise nix store gc --dry-run" help="Count what could be reclaimed"
+        }
+        cmd repair help="[experimental] Set aside a damaged Nix store object" effect=destructive {
+            long_help #"""
+[experimental] Set aside a damaged Nix store object
+
+Tool installs hard-link files that relocation left unchanged from mise's
+Nix store, so editing an installed file can change the store object too.
+mise then refuses the object and names this command. It moves the
+damaged object out of the store and lists the installs that still share
+its files. Reinstall each with `mise install --force <tool>@<version>`. The list is kept
+in the store's runtime/repairs directory, and running the command again
+prints it, until you remove that file.
+
+Stop other mise commands first: repair waits for no install or flake
+workload and fails while one holds the store.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg <PATH> help="The store path from the error, as /nix/store/... or in mise's store"
+        }
+        cmd setup help="[experimental] Set up a /nix/store of your own, with no relocation" effect=write {
+            long_help #"""
+[experimental] Set up a /nix/store of your own, with no relocation
+
+mise keeps Nix objects in its own private store by default and needs no
+root. With a /nix/store that you own, flake commands keep inputs at their
+original paths, so macOS development shells run without copying or
+re-signing their inputs. Installed `nix:` tools (`mise install nix:<tool>`)
+still use mise's private store. Setup prints each root command, asks, then
+runs it through sudo. Steps that are already done are skipped, so after an
+interruption, a reboot or a macOS update, run it again to finish. It refuses
+a /nix that belongs to a Nix installation or to someone else.
+
+On Linux it creates /nix and /nix/store. On macOS it adds a hidden,
+case-sensitive APFS volume mounted at /nix through /etc/synthetic.conf and
+/etc/fstab. Last, it sets nix.system_store = true in your global config.
+"""#
+            flag --dry-run help="Print the plan without changing anything"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd status help="[experimental] Report whether /nix/store is set up and whether mise uses it" effect=read {
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd teardown help="[experimental] Remove the /nix/store that `mise nix store setup` created" effect=destructive {
+            long_help #"""
+[experimental] Remove the /nix/store that `mise nix store setup` created
+
+First unsets nix.system_store in your global config, so mise stops using
+the store, then deletes the store and every package in it and reverses
+each setup step it can attribute to mise. Other entries in
+/etc/synthetic.conf and /etc/fstab are left alone. On macOS the empty
+/nix goes away at the next reboot.
+"""#
+            flag --dry-run help="Print the plan without changing anything"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+    }
+    cmd update help="[experimental] Update the inputs in a flake's flake.lock" effect=write {
+        long_help #"""
+[experimental] Update the inputs in a flake's flake.lock
+
+Locks each input to the newest revision of what flake.nix declares, as
+`nix flake update` does, without Nix. Name inputs to update only those.
+Creates flake.lock if it is missing.
+
+Only this command and `mise nix lock` write flake.lock. mise.lock is
+separate: update its tools with `mise upgrade`. Requires a trusted project
+on Linux or macOS, and a network connection for remote inputs.
+"""#
+        flag --flake help="Local flake directory (defaults to the nearest flake)" {
+            arg <FLAKE>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[INPUTS]…" help="Inputs to update, or all without any. Name an input of an input as a/b." required=#false var=#true
+        example "mise nix update" help="Update every input"
+        example "mise nix update nixpkgs" help="Update one input"
+        example "mise -n nix update" help="Show what would change"
+    }
 }
 cmd oci subcommand_required=#true help="[experimental] Build, push, and run OCI images of a project's tools" effect=read {
     long_help #"""
@@ -6141,6 +6794,62 @@ Unlike `docker run`, there is no `-v` short form because mise uses `-v` for --ve
         complete image_dir type=dir
     }
 }
+cmd packages help="[experimental] Manage native libraries for a project or task" effect=read {
+    alias pkg
+    long_help #"""
+[experimental] Manage native libraries for a project or task
+
+`mise pkg add` writes [packages] in mise.toml, resolves dependencies together and installs a private prefix. Use `mise use` for commands on PATH and `mise deps add` for language package managers. This preview supports native Conda packages on Unix.
+"""#
+    flag "-h --help" help="Print help" action=help builtin=#true
+    cmd add help="Add or change native package requirements and install the group" effect=write {
+        flag --task help="Change just this TOML task" {
+            arg <TASK>
+        }
+        flag "-n --dry-run" help="Show the proposed declarations and resolution without writing or installing"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <PACKAGES>… help="Package names, optionally qualified by provider and version, e.g. 'conda:zlib@>=1.3'" var=#true
+    }
+    cmd remove help="Remove declarations from the selected scope" effect=destructive {
+        alias rm
+        flag --task help="Change just this TOML task" {
+            arg <TASK>
+        }
+        flag "-n --dry-run" help="Show the proposed declarations and resolution without writing or installing"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <PACKAGES>… help="Package names to remove" var=#true
+    }
+    cmd upgrade help="Resolve the group again within its declared version requirements" effect=write {
+        long_help #"""
+Resolve the group again within its declared version requirements
+
+A named library and its dependencies share one solution. Other members of the same group can also change. Preview these changes with --dry-run.
+"""#
+        flag --task help="Change just this TOML task" {
+            arg <TASK>
+        }
+        flag "-n --dry-run" help="Show the proposed declarations and resolution without writing or installing"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[PACKAGES]…" help="Require these direct dependencies to be present in the selected group" required=#false var=#true
+    }
+    cmd ls help="Show the requested and locked libraries in this scope" effect=read {
+        alias list
+        flag --task help="Include packages visible to this task" {
+            arg <TASK>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd why help="Show where a library was requested and how the group was resolved" effect=read {
+        flag --task help="Inspect a task's effective requirements" {
+            arg <TASK>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <NAME> help="Library to explain"
+    }
+    example "mise pkg add openssl zlib" help="Install two libraries for this project"
+    example "mise pkg add --task test sqlite" help="Make SQLite available to the test task"
+    example "mise pkg upgrade openssl --dry-run" help="Preview changes to the group"
+}
 cmd packslip help="Inspect and reset the signers mise has pinned for packslip tools" effect=read {
     long_help #"""
 Inspect and reset the signers mise has pinned for packslip tools
@@ -6223,7 +6932,7 @@ By default, `mise outdated` checks only tools that come from the current config.
 """#
         conflicts "--local" "--no-global"
     }
-    flag --global help="Only check tools defined in the global config" {
+    flag "-g --global" help="Only check tools defined in the global config" {
         long_help #"""
 Only check tools defined in the global config
 
@@ -6498,7 +7207,7 @@ run before `mise exec` and `mise run` unless you pass --no-deps.
     after_long_help "\u{1b}[1m\u{1b}[4mConfiguration:\u{1b}[22m\u{1b}[24m\n\n```toml\n# Built-in npm provider; needs package.json and package-lock.json\n[deps.npm]\nauto = true              # run before mise exec and mise run\n\n# Custom provider\n[deps.codegen]\nauto = true\nsources = [\"schema/*.graphql\"]\noutputs = [\"src/generated/\"]\nrun = \"npm run codegen\"\n```\n\nSee https://mise.jdx.dev/dev-tools/deps.html."
     flag --explain help="Show why a provider is fresh or stale, and exit non-zero unless it is fresh (requires a PROVIDER argument)"
     flag "-f --force" help="Run providers even when their outputs are up to date"
-    flag "-n --dry-run" help="Show which providers would run, without running them"
+    flag "-n --dry-run" help="Show which providers would run, without running them; `skip_if` checks still run"
     flag --list help="List configured providers with their status, sources, and outputs"
     flag --monorepo help="Also run providers from every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
         long_help #"""
@@ -6541,11 +7250,12 @@ Install project dependencies
 Runs each provider whose inputs changed or whose outputs are missing. Pass
 PROVIDER to run only that one, --force to run regardless, or
 `--explain PROVIDER` to see why it would or would not run. With --explain,
-mise runs nothing and exits non-zero unless the provider is fresh.
+the only thing mise runs is the provider's `skip_if` check, if it has one, and
+it exits non-zero unless the provider is fresh.
 """#
         flag --explain help="Show why a provider is fresh or stale, and exit non-zero unless it is fresh (requires a PROVIDER argument)"
         flag "-f --force" help="Run providers even when their outputs are up to date"
-        flag "-n --dry-run" help="Show which providers would run, without running them"
+        flag "-n --dry-run" help="Show which providers would run, without running them; `skip_if` checks still run"
         flag --list help="List configured providers with their status, sources, and outputs"
         flag --monorepo help="Also run providers from every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
             long_help #"""
@@ -6579,6 +7289,88 @@ such as `npm:lodash`.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <PACKAGES>… help="Packages to remove, such as `npm:lodash`" var=#true
         example "mise deps remove npm:lodash" help="Remove lodash from package.json"
+    }
+    cmd upgrade help="Refresh project dependencies using built-in or configured upgrade providers" effect=write {
+        long_help #"""
+Refresh project dependencies using built-in or configured upgrade providers
+
+Select docker explicitly to pin Docker Hub and GHCR images in
+Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
+Select github-actions explicitly to update workflow references with
+arbitre. Existing actions.lock files also require gh-actions-lock.
+Configure additional providers with [deps.<name>.upgrade] in mise.toml.
+Looks for each manifest and lockfile together in the current directory.
+Go updates go.mod and go.sum together, with workspace mode disabled.
+Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
+aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
+package manager is required. This does not install packages or upgrade tools.
+
+Aube writes npm v3 and pnpm v9 lockfiles. Updating an older lockfile can
+make it unreadable by older clients such as npm 6.
+"""#
+        flag --minimum-release-age help="Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)" {
+            long_help #"""
+Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
+
+Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
+"""#
+            arg <MINIMUM_RELEASE_AGE>
+        }
+        flag --bump help="Raise requirements, advance Docker tags or allow major GitHub Actions updates" {
+            long_help #"""
+Raise requirements, advance Docker tags or allow major GitHub Actions updates
+
+Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
+"""#
+        }
+        flag --package help="Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --exclude-path help="Skip this project-relative file or directory with docker (repeatable)" var=#true {
+            arg <PATH>
+        }
+        flag --exclude-package help="Skip a named GitHub Action or Docker image (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --age-exclude help="Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)" var=#true {
+            arg <NAME>
+        }
+        flag --json help="Print proposed changes with --dry-run for a planner or --bump"
+        flag "-n --dry-run" help="Preview changes from planners and print other commands without running them"
+        flag --pr help="Commit the update to a branch and open a GitHub pull request for it" {
+            long_help #"""
+Commit the update to a branch and open a GitHub pull request for it
+
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, or the workflows and Dockerfiles docker and github-actions edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+
+A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
+
+Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
+"""#
+            conflicts "--dry-run" "--json"
+        }
+        flag --pr-branch help="Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]" requires=--pr {
+            long_help #"""
+Branch to push the update to [default: mise/deps-<provider>, or mise/deps without a provider]
+
+A custom provider whose name has a slash needs one.
+"""#
+            arg <BRANCH>
+        }
+        flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
+            arg <BRANCH>
+        }
+        flag --pr-verify help="Run this task after updating, and open no pull request if it fails" requires=--pr {
+            arg <TASK>
+        }
+        flag --pr-title help="Title of the pull request and its commit [default: Update <provider> dependencies]" requires=--pr {
+            arg <TITLE>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[PROVIDER]" help="Update only this provider" required=#false
+        example "mise deps upgrade" help="Update all supported lockfiles here"
+        example "mise deps upgrade npm" help="Update the JavaScript lockfile with embedded aube"
+        example "mise deps upgrade uv" help="Update only uv.lock"
     }
     example "mise deps" help="Run every provider that is out of date"
     example "mise deps install npm --explain" help="Show why the npm provider would or would not run"
@@ -6731,7 +7523,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
         long_help #"""
 Run matching tasks only where Git changes affect them
 
-Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
+Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects, and tasks whose `depends` or `sources` reach a change. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
 """#
     }
     flag --affected-base help="Git base revision for `--affected`" requires=--affected {
@@ -6800,17 +7592,21 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
         arg <CMD>
     }
     flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-    flag --global help="Open the task picker with only the global tasks" {
+    flag "-g --global" help="Use only the global tasks" {
         long_help #"""
-Open the task picker with only the global tasks
+Use only the global tasks
+
+A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
 """#
         conflicts "--affected" "--tag" "--no-global"
     }
-    flag --no-global help="Open the task picker without the global tasks" {
+    flag --no-global help="Leave out the global tasks" {
         long_help #"""
-Open the task picker without the global tasks
+Leave out the global tasks
+
+A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 """#
@@ -6837,7 +7633,32 @@ Values below 1 are treated as 1.
 """#
         arg <JOBS>
     }
-    flag "-n --dry-run" help="Print the tasks in the order they would run, without running them"
+    flag "-n --dry-run" help="Print the tasks in the order they would run, without running them; deps `skip_if` checks still run"
+    flag --on help="[experimental] Run the tasks' commands on another machine over SSH" {
+        long_help #"""
+[experimental] Run the tasks' commands on another machine over SSH
+
+HOST is a host of the `[bootstrap.remote.hosts]` inventory, or else an SSH destination such as `user@devbox`. This machine still schedules the run and checks which tasks are up to date. For each task that has to run, mise sends the files its `sources` select and the project's config to a temporary directory on the host, runs the task there with the project's tools, prints its output here, and brings back its declared `outputs`. Every task of the run needs `sources`.
+
+See https://mise.jdx.dev/tasks/remote-execution.html
+"""#
+        arg <HOST>
+    }
+    flag --outputs-archive help="Write the task's declared outputs to this archive once it succeeds" hide=#true {
+        long_help #"""
+Write the task's declared outputs to this archive once it succeeds
+
+`--on` passes this to the mise it starts on the host.
+"""#
+        arg <FILE>
+    }
+    flag --remote-worker help="Run as the host's half of `mise run --on`" hide=#true {
+        long_help #"""
+Run as the host's half of `mise run --on`
+
+The mise that started the run prints the closing `task failed` line, so this one only exits with the task's status.
+"""#
+    }
     flag "-o --output" help="How task output is displayed" env=MISE_TASK_OUTPUT {
         long_help #"""
 How task output is displayed
@@ -6865,7 +7686,7 @@ Redactions are not applied, and tasks run one at a time. Set the `raw` setting t
         long_help #"""
 Write a JSON report of every task the run scheduled to this file when the run ends
 
-Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 """#
         arg <PATH>
     }
@@ -6896,6 +7717,22 @@ Defaults to `sh -o errexit -c` on Unix and `cmd /c` on Windows, from the `unix_d
     flag "-S --silent" help="Do not show any output except for errors" env=MISE_SILENT
     flag "-t --tool" help="Extra tools to use with the tasks, e.g. node@24 python@3.13" var=#true {
         arg <TOOL@VERSION>
+    }
+    flag --matrix help="[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`" var=#true {
+        long_help #"""
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+"""#
+        arg "<TOOL=VERSIONS>"
+    }
+    flag --matrix-json help="[experimental] Print the matrix cells of the named task as JSON without running it" {
+        long_help #"""
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
+"""#
+        conflicts "--dry-run" "--affected-json"
     }
     flag --allow-env help="Allow a specific env var through (implies `--deny-env` for everything else)" var=#true {
         long_help #"""
@@ -6992,6 +7829,22 @@ Overrides the `task.timeout` setting.
 """#
         arg <TIMEOUT>
     }
+    flag --shard help="Run one slice of each task's `shard` files, such as 3/8 for the third of 8" {
+        long_help #"""
+Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
+"""#
+        arg "<K/N>"
+    }
+    flag --retry help="Run a failed task's commands again, up to N more times" {
+        long_help #"""
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+"""#
+        arg <N>
+    }
     flag --lock-timeout help="Fail a task that waits longer than this for a lock, e.g. 30s or 5m" {
         long_help #"""
 Fail a task that waits longer than this for a lock, e.g. 30s or 5m
@@ -7006,6 +7859,34 @@ Overrides the `task.lock_timeout` setting.
 Show the elapsed time after each task completes
 
 Set `task.timings = true` to show it by default.
+"""#
+    }
+    flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+        long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
+"""#
+        arg "[FLAKE]" required=#false var_min=0 var_max=1
+    }
+    flag --no-flake help="Run without a flake development shell" conflicts=--flake
+    flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+        long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`, which runs them
+inside the shell, below the project's tools and [env]. The hook is
+project code. It runs with your permissions, files and network, in
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
 """#
     }
     mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
@@ -7023,19 +7904,57 @@ Set `task.timings = true` to show it by default.
     complete dir type=dir
     complete path type=path
 }
+cmd sbom help="Print a software bill of materials (SBOM) for the project's tools" effect=read {
+    long_help #"""
+Print a software bill of materials (SBOM) for the project's tools
+
+Writes a CycloneDX 1.6 JSON document listing each tool version the current
+config uses, for handing to a security or compliance process. It reads the
+same set of tools as `mise audit`, and identifies them the same way.
+
+A tool has a package URL (`purl`) when `mise audit` can look it up: npm,
+pipx, cargo, gem, go and dotnet packages, tools released from a GitHub or
+GitLab repository (github, gitlab, aqua, packslip), and the core tools go,
+node, python, deno, bun and erlang. Other tools are listed without one.
+
+Download URLs, checksums and provenance come from `mise.lock`, for every
+platform it has locked rather than only this one. Run `mise lock` first.
+A tool without a lockfile entry is still listed, with no downloads.
+
+The libraries inside a tool, such as the dependencies of an npm package, are
+not listed, and neither are licenses, which mise does not know.
+
+The document is printed even when a version does not resolve, listing that
+tool without a version, and then the command exits with status 1.
+"""#
+    flag --monorepo help="Also list the tools of every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
+        long_help #"""
+Also list the tools of every config root in `[monorepo].config_roots`
+
+Requires `monorepo_root = true` and an explicit `config_roots` list in the
+monorepo root's config. Uses the active MISE_ENV.
+"""#
+    }
+    flag --no-global help="Skip tools from global and system configs and `MISE_<TOOL>_VERSION` environment variables"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    example "mise sbom > mise.cdx.json" help="Write the bill of materials for the current project"
+    example "mise sbom --no-global > mise.cdx.json" help="Leave out your global tools"
+    example "mise sbom --monorepo --no-global > mise.cdx.json" help="List the tools of every project in a monorepo"
+}
 cmd search help="Search for available tools" effect=read {
     long_help #"""
 Search for available tools
 
 Searches the registry and the tool lists of installed backend plugins for
-tools matching NAME. When nothing matches, it also searches the aqua
-registry. Prefix NAME with `npm:`, `cargo:`, `gem:`, or `dotnet:` to also
-search that package registry, or pass `--all` to search every source.
+tools matching NAME, and the tools `[tool_alias]` defines. When nothing
+matches, it also searches the aqua registry. Prefix NAME with `npm:`,
+`cargo:`, `conda:`, `gem:`, or `dotnet:` to also search that package
+registry, or pass `--all` to search every source.
 
 Matching is fuzzy by default. Use `--match-type equal` or
 `--match-type contains` for stricter matches.
 """#
-    flag "-a --all" help="Search every source: the registry, aqua, installed backend plugins, and the npm, cargo, gem, and dotnet package registries"
+    flag "-a --all" help="Search every source: the registry, aqua, installed backend plugins, and the npm, cargo, conda, gem, and dotnet package registries"
     flag "-i --interactive" help="Show an interactive search menu" {
         conflicts "--match-type" "--no-header"
     }
@@ -7519,6 +8438,29 @@ See https://mise.jdx.dev/bootstrap/github-relay.html
     example "mise ssh devbox --github-relay-read-only --github-relay-all-repos" help="Open a shell that can read every repository your credentials can read"
     example "mise ssh devbox -i ~/.ssh/devbox -p 2222 -o ServerAliveInterval=30 -- uname -a" help="Run a command over plain SSH with an identity file, port, and option"
 }
+cmd status help="Summarize what mise sets up here" effect=read {
+    long_help #"""
+Summarize what mise sets up here
+
+Prints the config files that apply, the tools they select and whether each
+is installed, the tasks, the names of the environment variables `[env]`
+declares, the lockfiles, and any config left unloaded because it is not
+trusted. It is the first command to run in a project you have not seen,
+and the one to point a coding agent at.
+
+`mise status` only reads. An untrusted config is listed, never loaded, and
+nothing asks to trust it, so the summary is safe to run in a checkout you
+have not read. It runs as if `--offline` were given: versions resolve from
+what is installed and cached, and a remote task include is skipped with a
+warning. Environment variables are listed by name, with the files and
+scripts that set more; `mise env` prints the values. A trusted config loads
+as it does for any mise command, templates and `[env]` included.
+"""#
+    flag "-J --json" help="Output in JSON format"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    example "mise status" help="Summarize the project in the current directory"
+    example "mise status --json" help="The same summary as JSON, for scripts and agents"
+}
 cmd shell-alias help="Manage shell aliases" effect=read {
     long_help #"""
 Manage shell aliases
@@ -7583,21 +8525,24 @@ defined in a project's mise.toml has to be removed there.
         example "mise shell-alias unset ll" help="Remove ll from the global config"
     }
 }
-cmd skills help="Add, list and link agent skills" effect=read {
+cmd skills help="Add, remove, list and link agent skills" effect=read {
     alias skill
     long_help #"""
-Add, list and link agent skills
+Add, remove, list and link agent skills
 
 An agent skill is a directory holding `SKILL.md` and whatever it references,
 in the Agent Skills format. A tool installed with the `packslip:` backend may
 ship one, and mise knows which version of each tool is active here, so it can
 hand an agent the skill for exactly that version. `[skills]` in `mise.toml`
-declares others, from GitHub repositories.
+declares others, from GitHub repositories. mise also provides one of its own,
+named `mise`, that describes the version that is running; see
+https://mise.jdx.dev/agents.html#mise-skill
 
-`mise skills add` writes such an entry from a GitHub URL.
+`mise skills add` writes such an entry from a GitHub URL, and
+`mise skills remove` takes it out again.
 
 With no subcommand, lists the skills (same as `mise skills ls`).
-See https://mise.jdx.dev/dev-tools/packslip-resources.html#skills
+See https://mise.jdx.dev/dev-tools/skills.html
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd add help="Add skills from a GitHub repository to mise.toml" effect=write {
@@ -7610,8 +8555,11 @@ alone is the skill whose SKILL.md is at its root. Each skill is fetched,
 written to `[skills]` under its directory's name (the repository's for the
 root), and recorded in `mise.lock` as `mise install` would. Nothing is
 written if one of them cannot be fetched. An entry that already has the name is replaced.
+With `--all`, every skill in a directory of the repository is added instead,
+and entries that are already there are kept. With no directory named, that
+is `skills`, or the whole repository if `skills` holds none.
 
-See https://mise.jdx.dev/dev-tools/packslip-resources.html#adding-skills
+See https://mise.jdx.dev/dev-tools/skills.html#adding-skills
 """#
         flag "-g --global" help="Write to the global config file" {
             conflicts "--path" "--env"
@@ -7630,6 +8578,13 @@ Without it, a URL gives its own and `github:owner/repo` follows the default bran
 """#
             arg <REF>
         }
+        flag --all help="Add every skill in the directories named, or in `skills` when none is named" conflicts=--name {
+            long_help #"""
+Add every skill in the directories named, or in `skills` when none is named
+
+Only their direct children that hold a SKILL.md are added. If none is named and `skills` holds no skill, the whole repository is searched, except directories whose name starts with a `.`. A skill that is already declared is left as it is, so running it again adds what the repository has gained.
+"""#
+        }
         flag --name help="The name to add the skill under, over its directory's" {
             arg <NAME>
         }
@@ -7646,11 +8601,13 @@ Overrides the `minimum_release_age` setting. Supports absolute dates such as "20
         arg <SOURCE> help="A GitHub URL, or a repository as `github:owner/repo`" help_long=#"""
 A GitHub URL, or a repository as `github:owner/repo`
 
-For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`
+For a host in the `github.enterprise_hosts` setting, its URL or `github:host/owner/repo`. For any other git repository, `git::<url>`, optionally followed by `//directory` and `?ref=name`
 """#
         arg "[PATH]…" help="Directories of the repository that each hold a SKILL.md; `.` for the root" required=#false var=#true
         example "mise skills add https://github.com/anthropics/skills/tree/main/skills/pdf" help="Add the skill a URL points to"
         example "mise skills add github:jdx/hk skills/hk-configure skills/hk-debug" help="Add several skills of one repository"
+        example "mise skills add --all github:anthropics/skills" help="Add every skill in a repository's `skills` directory"
+        example "mise skills add --all --dry-run github:arktypeio/arktype" help="Show the skills a repository holds, wherever it keeps them"
         example "mise skills add -g https://github.com/org/repo/tree/v1.2.0/skills/foo" help="Add a skill to the global config"
         complete path type=path
     }
@@ -7662,16 +8619,49 @@ List the skills of the active tools and of `[skills]`
 Each line is a skill of a tool that is installed and active in the current
 directory, or one `[skills]` declares that `mise install` has fetched, with
 the version or commit it belongs to and the directory holding its
-`SKILL.md`.
+`SKILL.md`. mise's own skill, `mise`, is listed too unless the
+`skills.builtin` setting is off.
 """#
         flag "-J --json" help="Output in JSON format"
         flag "-h --help" help="Print help" action=help builtin=#true
         example #"""
 mise skills ls
-Skill         Tool                        Version  Path
-hk-configure  packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-configure
-hk-debug      packslip:github.com/jdx/hk  2.5.0    ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug
-"""# help="List the skills of the active tools"
+Skill         Tool                        Version    Path
+hk-configure  packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-configure
+hk-debug      packslip:github.com/jdx/hk  2.5.0      ~/.local/share/mise/installs/packslip-github-com-jdx-hk/2.5.0/skills/hk-debug
+mise          mise                        2026.12.9  ~/.local/share/mise/builtin-skills/mise
+"""# help="List the skills of the active tools, and mise's own"
+    }
+    cmd remove help="Remove skills from mise.toml" effect=write {
+        alias rm
+        long_help #"""
+Remove skills from mise.toml
+
+Deletes each named entry from `[skills]`. With `skills.auto_sync` and
+`skills.prune`, the links mise made for it go too. In safe mode (`MISE_SAFE=1`) they are always left, since a sync there cannot see the project's skills; outside it, run `mise skills sync --prune --global` first if a global skill was removed, then `mise skills sync --prune`, the latter from the project of the config `--path` named. Run both with the same `MISE_ENV` as the removed skill's file, or links of skills declared only in another environment are pruned. A `--global` prune also removes the links of any project that shares a skill directory with the global ones; run `mise skills sync` in each such project to restore them. Without `--path`, `--global` or `--env`, mise edits
+the first loaded config that declares the skill. Skills that tools ship are
+not declared in `[skills]`; they go away with the tool.
+
+The skill's entry in `mise.lock` is dropped the next time `mise lock`
+runs, unless the `lockfile_auto_prune` setting is off. Links are removed by `mise skills sync --prune`, or by the
+`skills.prune` setting.
+
+See https://mise.jdx.dev/dev-tools/skills.html#removing-skills
+"""#
+        flag "-g --global" help="Edit the global config file" {
+            conflicts "--path" "--env"
+        }
+        flag "-p --path" help="Edit this config file, or the config file in this directory" conflicts=--env {
+            arg <PATH>
+        }
+        flag "-e --env" help="Edit the config file of this environment, `mise.<ENV>.toml`" {
+            arg <ENV>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <NAME>… help="Skills to remove, by their names in `[skills]`" var=#true
+        example "mise skills remove pdf" help="Remove the skill declared as `pdf`"
+        example "mise skills remove -g pdf" help="Remove it from the global config"
+        complete path type=path
     }
     cmd sync help="Link skills where an agent looks for them" effect=write {
         long_help #"""
@@ -7679,20 +8669,29 @@ Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
 at the directory of the tool version that is active here, at the fetched
-copy of a skill `[skills]` declares, or at the directory of its `path:`
-source. DIR defaults to each directory of the `skills.dirs` setting, or to
-the `skills.dir` setting, under the project root: the directory of the
-nearest mise config. With both unset, that is `.agents/skills` if it
-exists, then `.claude/skills` if it exists. When neither exists, mise
-creates `.agents/skills` and a `.claude/skills` symlink to it. Run it again
-after `mise use` changes a version and the links follow, or set
-`skills.auto_sync` to have mise do that after every install and `mise use`.
+copy of a skill `[skills]` declares, or at the directory its `path:` or
+`node_modules:` source leads to. DIR defaults to each directory of the
+`skills.dirs` setting, or to the `skills.dir` setting, under the project
+root: the directory of the nearest mise config. With both unset, that is
+`.agents/skills` if it exists, then `.claude/skills` if it exists. When
+neither exists, mise creates `.agents/skills` and a `.claude/skills` symlink
+to it. Run it again after `mise use` changes a version and the links follow,
+or set `skills.auto_sync` to have mise do that after every install and
+`mise use`.
 
 mise replaces only the links it made, which it records in
 `.mise-skills.json` beside them, and removes them only with --prune or the
 `skills.prune` setting.
 A real directory or a link of your own at a skill's name is left alone and
 reported.
+
+A `[skills]` entry with `dirs` is linked only into those directories, and
+--prune removes the links mise made for it in the others that sync links
+into. --dir takes every skill.
+
+An agent that loads no skills reads `AGENTS.md` instead. --agents-md adds
+one line there that tells it the project uses mise and to run `mise status`
+first.
 """#
         flag --dir help="The directory to link skills into" {
             arg <DIR>
@@ -7701,13 +8700,22 @@ reported.
             long_help #"""
 Link into the skill directories under your home directory instead of the project's
 
-Those are `skills.global_dirs`, or else what a project would use.
+Those are `skills.global_dirs`, or else what a project would use. They take the skills of the tools the global config selects and mise's own skill, `mise`.
 """#
         }
         flag --prune help="Remove links mise made for skills that are no longer active"
+        flag --agents-md help="Also add a line about mise to the project's AGENTS.md" conflicts=--global {
+            long_help #"""
+Also add a line about mise to the project's AGENTS.md
+
+For agents that read `AGENTS.md` and load no skills. The line says the project uses mise for its tools, environment variables and tasks, and to run `mise status` before adding a version manager, an `.envrc`, or a Makefile target. It goes at the end of `AGENTS.md` in the project root, of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when neither does. A file that already mentions `mise status` is left alone, and nothing else in the file changes. A `CLAUDE.md` that links to `AGENTS.md` is written through, so the line appears once. Any other link, or a file with other hard links, is refused, and mise prints the line to add by hand.
+"""#
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise skills sync" help="Link skills into the project's skill directories (default .agents/skills)"
         example "mise skills sync --dir .agents/skills --prune" help="Link into .agents/skills and remove links for skills that are no longer active"
+        example "mise skills sync --global" help="Link the skills of global tools and mise's own skill under your home directory"
+        example "mise skills sync --agents-md" help="Also add a line pointing agents at `mise status` to the project's AGENTS.md"
         complete dir type=dir
     }
     cmd upgrade help="Move declared skills to the newest commit their `ref` or `version` names" effect=write {
@@ -7721,9 +8729,16 @@ new releases and new commits of a branch. `mise upgrade` without a tool
 argument does the same for every skill. Skills that tools ship move with
 their tools.
 
-See https://mise.jdx.dev/dev-tools/packslip-resources.html#declared-skills
+See https://mise.jdx.dev/dev-tools/skills.html#upgrading-declared-skills
 """#
         flag "-g --global" help="Only upgrade the skills of the global config"
+        flag "-b --bump" help="Move each `version` to the newest release first, keeping its precision" {
+            long_help #"""
+Move each `version` to the newest release first, keeping its precision
+
+Like `mise upgrade --bump` for tools: `"2.12"` becomes `"2.17"` and the new release is fetched. Writes the config file that declares the skill.
+"""#
+        }
         flag "-n --dry-run" help="Show what would change without changing anything"
         flag --minimum-release-age help="Only move to commits made before this date or older than this duration" {
             long_help #"""
@@ -7951,6 +8966,14 @@ Written to the task's `env` table. `--env` chooses the config file instead.
             arg <SHELL>
         }
         flag --silent help="Do not print the command or its output"
+        flag --packages help="Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'" var=#true {
+            long_help #"""
+Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
+
+Repeat for several packages. Without a version, writes `*`.
+"""#
+            arg <PACKAGE@VERSION>
+        }
         flag --tools help="Tool the task needs, such as node@24 or npm:prettier@3; repeat for several" var=#true {
             long_help #"""
 Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
@@ -8139,6 +9162,27 @@ Show global tasks alongside the project's tasks, even when
         example "mise tasks ls --tag lint" help="List the tasks tagged \"lint\""
         example "mise tasks ls --name-only | fzf" help="Pick a task name interactively"
     }
+    cmd plan help="[experimental] Show what `mise run` would do for a task, without running it" effect=read unknown_flags=value {
+        long_help #"""
+[experimental] Show what `mise run` would do for a task, without running it
+
+Takes a task and its arguments the way `mise run` does and prints every task call the run would make: the task itself, the tasks it depends on and the tasks its `run` starts, each with the arguments it would get. Templates that use the task's `usage` arguments are rendered with those arguments.
+
+For each call the plan gives the directory it runs in, its `sources` patterns and the files they match now, and its `outputs` patterns, whether or not anything matches them yet. A declaration mise cannot work out before the task runs is listed as unresolved instead of being left out silently.
+
+No task runs and no tool is installed. Config files are loaded as they are for any mise command, so `[env]` and templates in them are evaluated. The plan does not check which tasks are up to date: it lists a task the run would skip, and the tasks its `run` starts, like any other.
+
+See https://mise.jdx.dev/tasks/architecture.html#plan-a-run
+"""#
+        flag "-J --json" help="Output the plan as JSON"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <TASK> help="Task to plan; separate several tasks with `:::`" double_dash=automatic
+        arg "[ARGS]…" help="Arguments for the task; `:::` starts the next task" required=#false var=#true
+        arg "[-- ARGS_LAST]…" help="Arguments after `--`, passed to every task named" required=#false var=#true hide=#true
+        example "mise tasks plan build" help="Show the tasks \"build\" would run, with their sources and outputs"
+        example "mise tasks plan --json deploy staging" help="Print the plan of \"deploy staging\" as JSON"
+        example "mise tasks plan lint ::: test" help="Plan a run of two tasks"
+    }
     cmd run hide=#true disable_help_flag=#true restart_token=::: help="Run tasks; an alias for `mise run`" unknown_flags=value {
         alias r
         long_help #"""
@@ -8150,7 +9194,7 @@ Takes the same arguments and flags as `mise run`. See `mise run --help` or https
             long_help #"""
 Run matching tasks only where Git changes affect them
 
-Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
+Counts committed changes between the base and head revisions, plus staged, unstaged, and untracked changes in the working tree when the head revision is the checked-out commit. Under a monorepo root (`monorepo_root = true`), runs the tasks in the affected projects, and tasks whose `depends` or `sources` reach a change. Otherwise runs the tasks whose `sources` or defining config file include a changed file, and the tasks that declare no `sources`.
 """#
         }
         flag --affected-base help="Git base revision for `--affected`" requires=--affected {
@@ -8219,17 +9263,21 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
             arg <CMD>
         }
         flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
-        flag --global help="Open the task picker with only the global tasks" {
+        flag "-g --global" help="Use only the global tasks" {
             long_help #"""
-Open the task picker with only the global tasks
+Use only the global tasks
+
+A task you name is looked up among the global tasks, so it runs even when the project has a task of the same name. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
 """#
             conflicts "--affected" "--tag" "--no-global"
         }
-        flag --no-global help="Open the task picker without the global tasks" {
+        flag --no-global help="Leave out the global tasks" {
             long_help #"""
-Open the task picker without the global tasks
+Leave out the global tasks
+
+A task you name is looked up without the global tasks. With no task name, opens the task picker.
 
 Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
 """#
@@ -8256,7 +9304,32 @@ Values below 1 are treated as 1.
 """#
             arg <JOBS>
         }
-        flag "-n --dry-run" help="Print the tasks in the order they would run, without running them"
+        flag "-n --dry-run" help="Print the tasks in the order they would run, without running them; deps `skip_if` checks still run"
+        flag --on help="[experimental] Run the tasks' commands on another machine over SSH" {
+            long_help #"""
+[experimental] Run the tasks' commands on another machine over SSH
+
+HOST is a host of the `[bootstrap.remote.hosts]` inventory, or else an SSH destination such as `user@devbox`. This machine still schedules the run and checks which tasks are up to date. For each task that has to run, mise sends the files its `sources` select and the project's config to a temporary directory on the host, runs the task there with the project's tools, prints its output here, and brings back its declared `outputs`. Every task of the run needs `sources`.
+
+See https://mise.jdx.dev/tasks/remote-execution.html
+"""#
+            arg <HOST>
+        }
+        flag --outputs-archive help="Write the task's declared outputs to this archive once it succeeds" hide=#true {
+            long_help #"""
+Write the task's declared outputs to this archive once it succeeds
+
+`--on` passes this to the mise it starts on the host.
+"""#
+            arg <FILE>
+        }
+        flag --remote-worker help="Run as the host's half of `mise run --on`" hide=#true {
+            long_help #"""
+Run as the host's half of `mise run --on`
+
+The mise that started the run prints the closing `task failed` line, so this one only exits with the task's status.
+"""#
+        }
         flag "-o --output" help="How task output is displayed" env=MISE_TASK_OUTPUT {
             long_help #"""
 How task output is displayed
@@ -8284,7 +9357,7 @@ Redactions are not applied, and tasks run one at a time. Set the `raw` setting t
             long_help #"""
 Write a JSON report of every task the run scheduled to this file when the run ends
 
-Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
+Written on success, failure, Ctrl-C and `--timeout`. Each task gets a status (`passed`, `flaky`, `failed`, `cancelled`, `skipped`, `cached` or `not_run`), its exit code, duration and timestamps. Tasks the run starts do not inherit `MISE_TASK_REPORT_FILE`.
 """#
             arg <PATH>
         }
@@ -8315,6 +9388,22 @@ Defaults to `sh -o errexit -c` on Unix and `cmd /c` on Windows, from the `unix_d
         flag "-S --silent" help="Do not show any output except for errors" env=MISE_SILENT
         flag "-t --tool" help="Extra tools to use with the tasks, e.g. node@24 python@3.13" var=#true {
             arg <TOOL@VERSION>
+        }
+        flag --matrix help="[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`" var=#true {
+            long_help #"""
+[experimental] Run the named tasks once per version of a tool, e.g. `node=20,22`
+
+Repeat the flag for more tools: the tasks run once per combination. These versions replace those the task's `matrix` lists for the same tool, so one version per tool runs a single cell. Put this flag before the task name.
+"""#
+            arg "<TOOL=VERSIONS>"
+        }
+        flag --matrix-json help="[experimental] Print the matrix cells of the named task as JSON without running it" {
+            long_help #"""
+[experimental] Print the matrix cells of the named task as JSON without running it
+
+The JSON is what GitHub Actions' `strategy.matrix` takes: `{"include":[{"node":"20"},{"node":"22"}]}`.
+"""#
+            conflicts "--dry-run" "--affected-json"
         }
         flag --allow-env help="Allow a specific env var through (implies `--deny-env` for everything else)" var=#true {
             long_help #"""
@@ -8411,6 +9500,22 @@ Overrides the `task.timeout` setting.
 """#
             arg <TIMEOUT>
         }
+        flag --shard help="Run one slice of each task's `shard` files, such as 3/8 for the third of 8" {
+            long_help #"""
+Run one slice of each task's `shard` files, such as 3/8 for the third of 8
+
+A task that lists files in `shard` gets this shard's share of them in `MISE_SHARD_FILES`, one per line; other tasks run in full. The files are split by path, so every machine computes the same slices. Experimental.
+"""#
+            arg "<K/N>"
+        }
+        flag --retry help="Run a failed task's commands again, up to N more times" {
+            long_help #"""
+Run a failed task's commands again, up to N more times
+
+Replaces every task's own `retry`; `--retry 0` turns retries off. A task that fails and then passes is reported as flaky. Experimental.
+"""#
+            arg <N>
+        }
         flag --lock-timeout help="Fail a task that waits longer than this for a lock, e.g. 30s or 5m" {
             long_help #"""
 Fail a task that waits longer than this for a lock, e.g. 30s or 5m
@@ -8425,6 +9530,34 @@ Overrides the `task.lock_timeout` setting.
 Show the elapsed time after each task completes
 
 Set `task.timings = true` to show it by default.
+"""#
+        }
+        flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
+            long_help #"""
+[experimental] Add a local flake's development shell to the environment
+
+FLAKE is a local directory with an optional #name, as for `mise nix
+dev`. Without a value, the nearest flake's default shell. Its
+stdenv setup runs once in a sandbox, and what it exports becomes the
+top layer of the environment: its variables win over every tool,
+[env] and task variable, and its PATH entries come first. The shell
+hook does not run unless `mise x` is given --hook.
+"""#
+            arg "[FLAKE]" required=#false var_min=0 var_max=1
+        }
+        flag --no-flake help="Run without a flake development shell" conflicts=--flake
+        flag --hook help="[experimental] Run the flake shell's hook on the host before the command" requires=--flake {
+            long_help #"""
+[experimental] Run the flake shell's hook on the host before the command
+
+Only `mise x` runs the hook. For tasks, use
+`mise x --flake --hook -- mise run TASK`, which runs them
+inside the shell, below the project's tools and [env]. The hook is
+project code. It runs with your permissions, files and network, in
+bash, and what it exports reaches the command. Trusting the project
+is enough to run it, also after it changes, and `mise x` trusts the
+project's mise config by itself. In paranoid mode's config category
+mise asks you to approve its exact text first.
 """#
         }
         mount run="mise tasks --usage" synopsis="[TASK] [ARGS]…"
@@ -8480,7 +9613,7 @@ Use mise.<ENV>.toml in the current directory, or .mise.<ENV>.toml if that exists
         long_help #"""
 Change fields of an existing TOML task
 
-Updates only the fields given and leaves the rest of the task, and the rest of the file, as they are. A list field such as `--depends` replaces the whole list; `--env-var` and `--tools` add or replace single entries of the task's `env` and `tools` tables. `--unset` removes a field, which is also how a flag such as `hide` goes back to false. A command given after `--` replaces the task's `run`.
+Updates only the fields given and leaves the rest of the task, and the rest of the file, as they are. A list field such as `--depends` replaces the whole list. `--env-var`, `--tools` and `--packages` add or replace individual entries in their respective tables. `--unset` removes a field, which is also how a flag such as `hide` goes back to false. A command given after `--` replaces the task's `run`.
 
 Without `--env`, `--global` or `--path`, edits the one config file that defines the task, and fails when several do. Like `mise tasks add`, it trusts the file's config root so mise loads it, except in safe mode (`MISE_SAFE=1`). File tasks are scripts: use `mise tasks edit` for them.
 """#
@@ -8550,6 +9683,14 @@ Written to the task's `env` table. `--env` chooses the config file instead.
             arg <SHELL>
         }
         flag --silent help="Do not print the command or its output"
+        flag --packages help="Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'" var=#true {
+            long_help #"""
+Native package for a TOML task, such as sqlite or 'conda:openssl@>=3'
+
+Repeat for several packages. Without a version, writes `*`.
+"""#
+            arg <PACKAGE@VERSION>
+        }
         flag --tools help="Tool the task needs, such as node@24 or npm:prettier@3; repeat for several" var=#true {
             long_help #"""
 Tool the task needs, such as node@24 or npm:prettier@3; repeat for several
@@ -8606,10 +9747,13 @@ tool, along with its cache and downloads directories, so the test installs
 from scratch. To keep your installs and caches, run it with throwaway
 MISE_DATA_DIR and MISE_CACHE_DIR directories.
 
-Registry tools with no `test` entry, or that registry/ marks as unsupported
-on this OS, are skipped without output, and the command still exits 0. Pass
---include-non-defined to run `<tool> --version` for tools with no `test`
-entry.
+An entry's `completions` are checked as well: each command has to print a
+completion script for each shell it lists.
+
+Registry tools with neither a `test` entry nor `completions`, or that
+registry/ marks as unsupported on this OS or platform, are skipped without
+output, and the command still exits 0. Pass --include-non-defined to run
+`<tool> --version` for tools with no `test` entry.
 """#
     flag "-a --all" help="Test every registry tool that defines a `test` and supports this OS" {
         conflicts TOOLS "--all-config"
@@ -8736,9 +9880,10 @@ cmd tool help="Show information about a tool" effect=read {
 Show information about a tool
 
 Shows the tool's backend, its description and project URL when known, the
-installed, active, and requested versions, the config file that requests it,
-its tool options, and the backend's security features. Pass a field flag
-such as `--backend` to print one field, or `--json` for all of them.
+registry's notice when it marks the tool deprecated, the installed, active,
+and requested versions, the config file that requests it, its tool options,
+and the backend's security features. Pass a field flag such as `--backend`
+to print one field, or `--json` for all of them.
 """#
     flag "-J --json" help="Output in JSON format"
     flag --active help="Only show active versions"
@@ -9008,7 +10153,8 @@ and update the version in mise.toml. Also updates mise.lock when lockfiles
 are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
 
 A run that names no tools also moves the skills `[skills]` declares to what
-their `ref` names now, unless it is `--interactive` or `--vulnerable`.
+their `ref` or `version` names now, unless it is `--interactive` or
+`--vulnerable`. With `--bump`, a `version` moves to the newest release first.
 
 The version you upgraded from is removed after the `upgrade.prune_after`
 setting's grace period unless a tracked config or tool stub still uses it.
@@ -9058,7 +10204,7 @@ Use it in scripts that check whether tools need upgrading.
     flag --inactive help="Also upgrade installed tools that the current config does not request" {
         conflicts "--local" "--no-global"
     }
-    flag --global help="Only upgrade tools defined in the global config" {
+    flag "-g --global" help="Only upgrade tools defined in the global config" {
         long_help #"""
 Only upgrade tools defined in the global config
 
@@ -9081,6 +10227,16 @@ Only upgrade tools defined in project config files
 Skips tools defined in the global config (~/.config/mise/config.toml) and tools set through `MISE_<TOOL>_VERSION` environment variables.
 """#
         conflicts "--global" "--local"
+    }
+    flag --deps help="Also run dependency upgrade providers in the current directory (experimental)" {
+        long_help #"""
+Also run dependency upgrade providers in the current directory (experimental)
+
+Implies --no-global. Runs `mise deps upgrade` after upgrading the tools. With --pr, include project updates (including go.mod) in the same PR. With --dry-run, list the package manager commands without running them. --bump also moves the `version` of each `[skills]` and `[bootstrap.plugins]` entry, but only when no tool is named. It does not apply to project packages. An explicit --minimum-release-age also applies to them within their manifest ranges.
+
+The npm provider updates the first existing lockfile. It checks aube-lock.yaml, pnpm-lock.yaml, bun.lock, yarn.lock, npm-shrinkwrap.json and package-lock.json, in that order.
+"""#
+        conflicts "--global" "--inactive" "--vulnerable" "--dry-run-code"
     }
     flag --minimum-release-age help="Only upgrade to versions released before this date or older than this duration" {
         alias "--before" hide=#true
@@ -9117,6 +10273,69 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 Implies `--jobs=1`.
 """#
     }
+    flag --pr help="Commit the upgrade to a branch and open a GitHub pull request for it" {
+        long_help #"""
+Commit the upgrade to a branch and open a GitHub pull request for it
+
+Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
+
+On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for Go modules, a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
+
+With tool names, `--bump`, `--deps` or another flag that says what to upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
+
+With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups. A group that fails is reported and the others still run.
+
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
+"""#
+        conflicts "--dry-run-code" "--global" "--local" "--inactive" "--prune"
+    }
+    flag --group help="With --pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them (repeatable)" var=#true requires=--pr {
+        arg <GLOB>
+    }
+    flag --json help="With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON" requires=--pr {
+        long_help #"""
+With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
+
+Lists each pull request's group, branch, directory, tools and packages, and whether it moves `[skills]`.
+"""#
+    }
+    flag --upgrade-prs-json help="The `[upgrade_prs]` table a parent run hands to the run it starts in a group's `dir`, so that run keeps the group as the parent read it" hide=#true requires=--pr {
+        arg <JSON>
+    }
+    flag --pr-branch help="Branch to push the upgrade to [default: mise/upgrade]" requires=--pr {
+        arg <BRANCH>
+    }
+    flag --pr-rebase help="With --pr, redo this pull request from the latest commit of its base branch" requires=--pr {
+        long_help #"""
+With --pr, redo this pull request from the latest commit of its base branch
+
+This is what ticking the rebase box mise comments on an upgrade pull request asks for; the workflow `mise generate github-action --upgrade-pr` writes runs it. The pull request must be open, on a branch of this repository, opened by mise, with that box ticked, and the checkout must be at the latest commit of its base. Commits someone else pushed to its branch are replaced, and the box is unticked again. With `[upgrade_prs]`, only that pull request of the group its branch belongs to is updated; without, its branch must be the one --pr-branch names.
+"""#
+        conflicts "--group" "--pr-base" "--dry-run"
+        arg <NUMBER>
+    }
+    flag --pr-rebase-report help="A file the run in a group's `dir` writes once it has finished the `--pr-rebase` request, so the parent run leaves the box to it" hide=#true requires=--pr-rebase {
+        arg <PATH>
+    }
+    flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
+        arg <BRANCH>
+    }
+    flag --pr-verify help="Run this task after upgrading, and open no pull request if it fails" requires=--pr {
+        long_help #"""
+Run this task after upgrading, and open no pull request if it fails
+
+The task runs as with `mise run --force`, so outputs from before the upgrade do not count. A task that changes a config file mise loaded, creates one in the repository, or changes a lockfile in the repository stops the pull request too; other files it writes are not committed.
+"""#
+        arg <TASK>
+    }
+    flag --pr-title help="Title of the pull request and its commit" requires=--pr {
+        long_help #"""
+Title of the pull request and its commit
+
+Defaults to `Upgrade node to 22.3.0` for one tool, or `Upgrade 3 tools (node, python, go)` for several.
+"""#
+        arg <TITLE>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[INSTALLED_TOOL@VERSION]…" help="Tools to upgrade, such as node@20 python@3.10" help_long=#"""
 Tools to upgrade, such as node@20 python@3.10
@@ -9131,6 +10350,8 @@ Upgrades every configured tool when omitted.
     example "mise upgrade --interactive" help="Choose tools from a menu"
     example "mise upgrade --vulnerable" help="Upgrade only tools with a known vulnerability (see `mise audit`)"
     example "mise upgrade --global claude" help="Upgrade claude within the global config's request, leaving project config alone"
+    example "mise upgrade --pr" help="Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"
+    example "mise upgrade --bump --pr" help="Open a GitHub pull request that upgrades every tool and relocks mise.lock"
 }
 cmd usage hide=#true help="Generate a usage CLI spec" effect=read {
     long_help #"""
@@ -10022,13 +11243,15 @@ platform entry without the URL or checksum the install needs, or a
 dependency graph that is missing, was edited, or does not describe the
 locked package. It checks the platforms `mise lock` would lock (see
 `--platform`) and the scopes `locked_scopes` enforces. It runs offline
-and writes nothing: remote task includes are skipped, and a remote
-config include is read from its cache, failing when it was never
-fetched. Each platform entry lists the provenance type recorded when
-the lockfile was generated (such as `github-attestations`), `checksum
-only`, or `none`. A locked install may check only the recorded checksum
-(see `locked_verify_provenance`). Combine with `--json` for one object
-per platform entry.
+and writes nothing: remote task and config includes are read from
+their cache. A task include that was never fetched is skipped with a
+warning, as is every remote task include with `task.remote_no_cache`,
+and a config include that was never fetched fails. Each platform entry
+lists the provenance type recorded when the lockfile was generated
+(such as `github-attestations`), `checksum only`, or `none`. A locked
+install may check only the recorded checksum (see
+`locked_verify_provenance`). Combine with `--json` for one object per
+platform entry.
 """# {
         cli "--check"
     }

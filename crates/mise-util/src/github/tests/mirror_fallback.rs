@@ -4,6 +4,7 @@ fn unavailable(status: Option<u16>) -> eyre::Report {
     crate::versions_host::VersionsHostUnavailable {
         status,
         message: format!("mise-versions failed with {status:?}"),
+        html_body: false,
     }
     .into()
 }
@@ -106,4 +107,29 @@ fn a_file_is_told_apart_after_the_mirror_failed_too() {
     assert!(is_not_a_directory(&file().wrap_err("could not list a")));
     assert!(is_not_a_directory(&retried(file())));
     assert!(!is_not_a_directory(&retried(eyre::eyre!("401"))));
+}
+
+#[test]
+fn github_listing_symlinks_and_submodules_are_retyped_by_mode() {
+    let entry = |name: &str| crate::versions_host::GithubContentsEntry {
+        name: name.to_string(),
+        kind: "file".to_string(),
+    };
+    let mut dir = RepoDir {
+        entries: vec![entry("ci.yml"), entry("link"), entry("sub")],
+        private: false,
+    };
+    retype_by_mode(
+        ".github",
+        [
+            (".github/ci.yml".to_string(), "100644"),
+            (".github/link".to_string(), "120000"),
+            (".github/sub".to_string(), "160000"),
+            ("link".to_string(), "120000"),
+        ]
+        .into_iter(),
+        &mut dir,
+    );
+    let kinds: Vec<_> = dir.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["file", "symlink", "submodule"]);
 }

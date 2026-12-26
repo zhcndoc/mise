@@ -335,7 +335,10 @@ impl Daemons {
         // The loop below shadows `root` with each project root it prepares.
         let project_root = root.to_path_buf();
         let mut roots = loaded.roots();
-        if !roots.iter().any(|r| r == root) {
+        // A main checkout whose daemons this worktree left out is not its to
+        // register: that would rewrite the checkout's generated configuration.
+        let left_out = loaded.skipped.iter().any(|(skipped, _)| skipped == root);
+        if !left_out && !roots.iter().any(|r| r == root) {
             roots.push(root.to_path_buf());
         }
         let (requested_names, groups, mut flags) = split_args(action, &args)?;
@@ -469,7 +472,7 @@ impl Daemons {
                 let root = roots[index].clone();
                 index += 1;
                 let scoped = crate::daemons::glue::config_for_root(&config, &root).await?;
-                if project_root.starts_with(&root) {
+                if project_root.starts_with(&root) && !loaded.runs_shared(&root) {
                     scoped.seed_daemons(loaded.for_root(&root));
                 }
                 let declarations = scoped.daemons()?;
@@ -532,6 +535,8 @@ impl Daemons {
         // and project pages `mise daemons urls` prints alongside the daemons.
         let mut listed_roots: Vec<(PathBuf, Option<daemons::urls::RootLabels>)> = Vec::new();
         let mut matched = false;
+        // Whether mise has ever registered daemons for any of these roots.
+        let mut registered = false;
         let mut root_entries: Vec<_> = roots
             .into_iter()
             .zip(root_ids)
@@ -577,8 +582,11 @@ impl Daemons {
             // from it. An ancestor of this project is not that: its daemons are
             // declared in this project's own hierarchy, and the merged view is
             // what decides which of them a nearer config has taken over.
-            let foreign = !requested.daemons.is_empty()
-                && requested.daemons.values().all(|daemon| daemon.imported);
+            // So is a main checkout running a shared daemon, even one this
+            // project is nested in and so partly inherits.
+            let foreign = loaded.runs_shared(&root)
+                || (!requested.daemons.is_empty()
+                    && requested.daemons.values().all(|daemon| daemon.imported));
             // Which daemons a root owns comes from the merged view, the same way
             // the auto lifecycle and task-required daemons resolve them, so a
             // name a nearer project redefines is registered and started once.
@@ -603,7 +611,8 @@ impl Daemons {
             } else {
                 set.clone()
             };
-            let previous = runtime::read_state(&root)?;
+            let mut previous = runtime::read_state(&root)?;
+            registered |= !previous.namespace.is_empty();
             if set.daemons.is_empty() && previous.ids.is_empty() {
                 continue;
             }
@@ -615,6 +624,13 @@ impl Daemons {
                 crate::daemons::glue::toolset(&scoped, install.then_some(&here)).await?;
             let runtime =
                 crate::daemons::glue::runtime_from_toolset(&scoped, &ts, Some(&previous.bin)).await;
+            // A start or registration drops these from the state itself. Logs
+            // are left alone, since they can outlive the daemon.
+            if matches!(action, "ls" | "urls" | "status" | "stop")
+                && let Ok(runtime) = &runtime
+            {
+                runtime.drop_forgotten(&root, &set, &mut previous).await;
+            }
             if matches!(action, "ls" | "urls") {
                 // Every listed root, labels or not. A root kept only by its
                 // recorded ids declares nothing now and so contributes no
@@ -800,7 +816,15 @@ impl Daemons {
             } else {
                 print_urls(&rows, &listed_roots, proxy)?;
             }
-        } else if !matched {
+        } else if !matched
+            // Every daemon has been removed: there is nothing to report, stop,
+            // or register, which is not the same as a project that has none.
+            && !(registered
+                && selectors.is_empty()
+                && loaded.daemons.is_empty()
+                && loaded.import_errors.is_empty()
+                && matches!(action, "status" | "stop" | "register"))
+        {
             bail!("no matching project daemons; define [daemons] in mise.toml");
         }
         Ok(())
@@ -1003,10 +1027,18 @@ fn print_urls(
         let Some(labels) = labels else {
             continue;
         };
-        if let Some(stack) = proxy.stack_url(labels) {
+        // A `proxy = "@"` daemon is served where pitchfork's page would be.
+        // Without a `primary_label` the project's address is the primary
+        // checkout's own, so its daemon takes the project page.
+        let served = |url: &str| rows.iter().any(|row| row["url"].as_str() == Some(url));
+        if let Some(stack) = proxy.stack_url(labels)
+            && !served(&stack)
+        {
             miseprintln!("  stack:   {stack}");
         }
-        if let Some(project) = proxy.project_url(labels) {
+        if let Some(project) = proxy.project_url(labels)
+            && !served(&project)
+        {
             miseprintln!("  project: {project}");
         }
     }

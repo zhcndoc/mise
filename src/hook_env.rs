@@ -308,7 +308,10 @@ fn check_exit_early_fast() -> bool {
     // run must reach build_session and refresh the session. A file moved in
     // keeps its old mtime, so the slow path would not see it as modified;
     // record it so its watch_files hook still runs.
-    if session_files_changed(watch_files::add_modified_file) || deps_sources_changed() {
+    if session_files_changed(watch_files::add_modified_file)
+        || deps_sources_changed()
+        || deps_reminder_due()
+    {
         return force_full_run();
     }
     // Filesystem checks passed - update the last check timestamp so subsequent
@@ -427,7 +430,7 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
-    if deps_sources_changed() {
+    if deps_sources_changed() || deps_reminder_due() {
         return false;
     }
     // The fast path already decided this run is necessary. Check it only after
@@ -509,6 +512,14 @@ fn deps_sources_changed() -> bool {
     changed
 }
 
+/// Whether it is time to repeat the stale deps warning, which takes a full run
+/// to check that a provider is still stale.
+fn deps_reminder_due() -> bool {
+    PREV_SESSION
+        .deps_reminder_at
+        .is_some_and(|at| mtime_to_millis(SystemTime::now()) >= at)
+}
+
 fn have_trust_state_dirs_been_modified() -> bool {
     for path in [&*dirs::TRUSTED_CONFIGS, &*dirs::IGNORED_CONFIGS] {
         if PREV_SESSION.watch_files.iter().any(|p| p == path) {
@@ -568,6 +579,9 @@ pub struct HookEnvSession {
     /// warning checked, so a change to one warns at the next prompt.
     #[serde(default)]
     deps_sources: Option<DepsSources>,
+    /// When to repeat the stale deps warning, in milliseconds since the epoch.
+    #[serde(default)]
+    deps_reminder_at: Option<u128>,
     #[serde(default, with = "session_paths::option")]
     dir: Option<PathBuf>,
     env_var_hash: String,
@@ -872,6 +886,9 @@ pub async fn build_session(
         tera_files: config.tera_files.clone(),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
+        deps_reminder_at: deps_sources
+            .remind_after
+            .map(|after| mtime_to_millis(SystemTime::now()).saturating_add(after.as_millis())),
         deps_sources: (!deps_sources.is_empty()).then(|| DepsSources {
             fingerprint: deps_sources.fingerprint,
             paths: deps_sources.paths.into_iter().collect(),
@@ -910,7 +927,8 @@ pub(crate) fn get_watch_files(
     Ok(watches)
 }
 
-/// gets a hash of all MISE_ environment variables
+/// gets a hash of all MISE_ environment variables, and of pitchfork's variables
+/// that the exported daemon URLs are built from
 fn get_mise_env_vars_hashed() -> String {
     let env_vars: Vec<(&String, &String)> = env::PRISTINE_ENV
         .deref()
@@ -918,7 +936,10 @@ fn get_mise_env_vars_hashed() -> String {
         .filter(|(k, _)| k.starts_with("MISE_"))
         .sorted()
         .collect();
-    hash_to_str(&env_vars)
+    // Read as the URLs are built, from the process environment: the pristine
+    // one leaves out a variable that mise's own `[env]` exported.
+    let proxy_env = crate::daemons::urls::PROXY_ENV.map(|key| env::var(key).ok());
+    hash_to_str(&(env_vars, proxy_env))
 }
 
 pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {

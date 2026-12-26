@@ -54,6 +54,18 @@ start_calendar_interval = [{ hour = 3, minute = 0 }, { hour = 12, minute = 0, we
 
 只要 `queue_directories` 列出的目录中有一个非空，launchd 就会启动代理，并预期代理会清空这些目录。每个条目都必须是绝对路径、`~` 或以 `~/` 开头的路径。
 
+## 挂载文件系统时启动 {#start-on-mount}
+
+`start_on_mount = true` 会写入 launchd 的 `StartOnMount`，使代理在每次挂载文件系统时启动，例如插入 SD 卡时：
+
+```toml
+[bootstrap.macos.launchd.agents.card-sync]
+program = "~/.local/bin/card-sync"
+start_on_mount = true
+```
+
+launchd 不会告诉程序挂载了哪个卷，且磁盘映像和网络共享也会触发启动，因此程序应检查所需的卷是否存在，不存在就退出。
+
 ## 在启动事件时运行
 
 `launch_events` 会写入 launchd 的 `LaunchEvents` 字典。按事件流嵌套配置表，再按自选的事件名称嵌套。每个事件中的属性必须使用 launchd 原有名称，且区分大小写：
@@ -77,8 +89,24 @@ IOMatchLaunchStream = true
 - `run_at_load = true` 会在代理加载时启动程序，包括 apply 时和用户登录时。
 - `keep_alive = true` 会在程序每次退出后重新启动。
 - `keep_alive_on_failure = true` 只会在程序以错误状态退出后重新启动。`keep_alive` 和 `keep_alive_on_failure` 最多只能设置一个。
+- `keep_alive_path_state` 可让程序在文件存在（`true`）或不存在（`false`）时保持运行。不能与 `keep_alive` 同时使用。
 - `throttle_interval` 是两次启动之间的最短间隔秒数（launchd 默认为 10）。
 - `kickstart = true` 会在加载后运行 `launchctl kickstart`；如果程序尚未运行，该命令会启动它。
+
+### 在文件存在时运行 {#run-while-a-file-exists}
+
+`keep_alive_path_state` 会写入 launchd 的 `KeepAlive.PathState`。每个键都是绝对路径或以 `~/` 开头的路径。launchd 只检查指定的路径，不检查其所在目录。若希望另一个进程创建标记文件发出请求时程序才运行，就可以使用此设置：
+
+```toml
+[bootstrap.macos.launchd.agents.reply-watch]
+program = "~/.local/bin/reply-watch"
+args = ["run"]
+keep_alive_path_state = { "~/.local/state/reply-watch/active" = true }
+```
+
+文件出现时，launchd 会启动监视程序。只要文件仍在，监视程序每次退出都会重新启动。文件消失后，监视程序退出就会保持停止状态。
+
+无论文件是否存在，launchd 在应用配置和登录时加载带有 `KeepAlive` 条件的作业，都会先启动作业一次。对于没有标记文件就不应执行任何操作的程序，启动时必须检查文件，若不存在就退出。launchd 会等到文件出现才再次启动程序。如果同时设置 `keep_alive_on_failure = true`，作业失败后也会重启。只要任一条件成立，launchd 就会让作业保持运行。这些路径是表的键，mise 不会将其渲染为模板，唯一的例外是 [`[bootstrap.repeat]`](/bootstrap/repeat.html) 块生成的副本，其中的每个键都会渲染。
 
 ## 设置代理优先级
 
@@ -137,6 +165,8 @@ stdout_path = "{{ config_root }}/log/sync.log"
 
 代理会按名称跨[配置层级](/configuration.html#configuration-hierarchy)合并。更接近项目的配置会整体替换该名称对应的声明；mise 不会跨文件逐键合并。如果某代理校验失败或模板渲染失败，mise 会发出警告并跳过它，其他代理仍会照常应用。
 
+要让继承的代理或守护进程保持原样，请设置 [`skip = true`](/bootstrap.html#skip)。
+
 mise 只管理 `~/Library/LaunchAgents` 中标签以 `dev.mise.` 开头的 plist，其余代理会保持原状。`/Library/LaunchDaemons` 中的守护进程需要[单独声明](#launchdaemons)。
 
 ## 移除代理
@@ -168,29 +198,31 @@ mise bootstrap macos launchd-agents apply --yes       # apply without prompting
 
 ## 参考
 
-| Key                       | plist key                                | Notes                                                                      |
+| Key                       | plist key                                | Notes                                                                                                                               |
 | ------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `program`                 | `ProgramArguments[0]`                    | Required; `~` expanded                                                     |
-| `args`                    | `ProgramArguments[1..]`                  | Passed as written                                                          |
-| `run_at_load`             | `RunAtLoad`                              | Start when loaded                                                          |
-| `keep_alive`              | `KeepAlive`                              | Restart after any exit                                                     |
-| `keep_alive_on_failure`   | `KeepAlive = { SuccessfulExit = false }` | Restart after a failure; not with `keep_alive`                             |
-| `start_interval`          | `StartInterval`                          | Seconds                                                                    |
-| `start_calendar_interval` | `StartCalendarInterval`                  | Table or array of tables with `minute`, `hour`, `day`, `weekday`, `month`  |
-| `queue_directories`       | `QueueDirectories`                       | Absolute paths or `~/` paths                                               |
+| `program`                 | `ProgramArguments[0]`                    | Required; `~` expanded                                                                                                              |
+| `args`                    | `ProgramArguments[1..]`                  | Passed as written                                                                                                                   |
+| `run_at_load`             | `RunAtLoad`                              | Start when loaded                                                                                                                   |
+| `keep_alive`              | `KeepAlive`                              | Restart after any exit                                                                                                              |
+| `keep_alive_on_failure`   | `KeepAlive = { SuccessfulExit = false }` | Restart after a failure; not with `keep_alive`                                                                                      |
+| `keep_alive_path_state` | `KeepAlive = { PathState = { ... } }` | 将路径映射到 `true`（路径存在时运行）或 `false` 的表，不能与 `keep_alive` 同用 |
+| `start_interval`          | `StartInterval`                          | Seconds                                                                                                                             |
+| `start_calendar_interval` | `StartCalendarInterval`                  | Table or array of tables with `minute`, `hour`, `day`, `weekday`, `month`                                                           |
+| `queue_directories`       | `QueueDirectories`                       | Absolute paths or `~/` paths                                                                                                        |
+| `start_on_mount` | `StartOnMount` | 每次挂载文件系统时启动 |
 | `launch_events`           | `LaunchEvents`                           | 按事件流和事件名称组织配置表；属性保留原始大小写 |
-| `throttle_interval`       | `ThrottleInterval`                       | Minimum seconds between launches                                           |
-| `process_type`            | `ProcessType`                            | `Background`, `Standard`, `Adaptive`, or `Interactive`                     |
-| `nice`                    | `Nice`                                   | -20 to 20                                                                  |
+| `throttle_interval`       | `ThrottleInterval`                       | Minimum seconds between launches                                                                                                    |
+| `process_type`            | `ProcessType`                            | `Background`, `Standard`, `Adaptive`, or `Interactive`                                                                              |
+| `nice`                    | `Nice`                                   | -20 to 20                                                                                                                           |
 | `low_priority_io` | `LowPriorityIO` | 仅限制磁盘 I/O |
 | `abandon_process_group` | `AbandonProcessGroup` | 任务退出后仍保留它启动的进程 |
 | `soft_resource_limits`    | `SoftResourceLimits`                     | 表，可设置 `number_of_files`、`stack`、`core` 等；见上文                  |
 | `hard_resource_limits`    | `HardResourceLimits`                     | 键相同；各软限制不能高于对应硬限制                                        |
-| `environment`             | `EnvironmentVariables`                   | Table of variables                                                         |
-| `working_directory`       | `WorkingDirectory`                       | `~` expanded                                                               |
-| `stdout_path`             | `StandardOutPath`                        | `~` expanded                                                               |
-| `stderr_path`             | `StandardErrorPath`                      | `~` expanded                                                               |
-| `kickstart`               | Not written to the plist                 | Run `launchctl kickstart` after loading                                    |
+| `environment`             | `EnvironmentVariables`                   | Table of variables                                                                                                                  |
+| `working_directory`       | `WorkingDirectory`                       | `~` expanded                                                                                                                        |
+| `stdout_path`             | `StandardOutPath`                        | `~` expanded                                                                                                                        |
+| `stderr_path`             | `StandardErrorPath`                      | `~` expanded                                                                                                                        |
+| `kickstart`               | Not written to the plist                 | Run `launchctl kickstart` after loading                                                                                             |
 | `restart_when` | 不写入 plist | mise 重新加载正在运行的任务前必须通过的检查；见[仅在安全时重启](/bootstrap/services.html#restart-when) |
 
 Agent names may contain letters, numbers, `.`, `_`, and `-`. Each agent's label
@@ -247,7 +279,9 @@ mise bootstrap macos launchd-daemons apply             # apply after a confirmat
 
 `user` 和 `group` 会分别写入 `UserName` 和 `GroupName`。省略 `user` 时守护进程以 root 身份运行；省略 `group` 时使用用户的主组。mise 加载守护进程前，该账户必须已经存在；否则应用和试运行都会停止并在错误中指出守护进程。[`[bootstrap.users]` 和 `[bootstrap.groups]`](/bootstrap/accounts.html) 仅在 Linux 上创建账户，因此在 macOS 上应提前创建服务账户，例如通过软件包安装之前运行的[钩子](/bootstrap.html#hooks)。
 
-守护进程不会继承你的环境或主目录。它的 `program`、`working_directory`、`stdout_path`、`stderr_path` 和 `queue_directories` 必须为绝对路径：mise 不会为守护进程展开 `~`，也会拒绝以 `~` 开头的值和相对路径。
+守护进程不会获得你的环境或主目录。它的 `program`、`working_directory`、`stdout_path`、`stderr_path`、`queue_directories` 以及 `keep_alive_path_state` 中的路径都必须是绝对路径。mise 不会为守护进程展开 `~`，并会拒绝以 `~` 开头的值或相对路径。
+
+能够创建或删除守护进程的 `keep_alive_path_state` 文件或其上级目录的人，就能决定 launchd 何时启动该守护进程，而它可能以 root 身份运行。请将文件放在只有预期发送信号的账户才能写入的目录中，避免使用 `/tmp` 等共享目录。
 
 ### 等待文件就绪后再加载 {#requires-paths}
 
@@ -268,7 +302,7 @@ sudo rm /Library/LaunchDaemons/dev.mise.ci.actions-runner.plist
 
 与代理一样，守护进程的声明会跨配置文件合并、渲染模板，并在其他平台上跳过。如果守护进程没有运行，可以通过 `sudo launchctl print system/dev.mise.ci.actions-runner` 查看原因。
 
-| Key                       | plist key                                | Notes                                                                      |
+| Key              | plist key     | Notes                                                                |
 | ---------------- | ------------- | -------------------------------------------------------------------- |
 | `user` | `UserName` | 账户名，不接受数字 UID。未设置时为 root |
 | `group` | `GroupName` | 组名，不接受数字 GID。未设置时为该用户的主组 |

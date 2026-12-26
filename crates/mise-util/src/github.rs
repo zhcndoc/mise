@@ -17,6 +17,7 @@ use tokio::sync::RwLock;
 use tokio::sync::RwLockReadGuard;
 use xx::regex;
 
+pub mod actions;
 pub mod oauth;
 pub mod sigstore;
 
@@ -872,7 +873,7 @@ async fn fetch_release_versions_with_asset(repo: &str, asset: &str) -> Result<Ve
 /// unless a maintainer moved it.
 pub async fn newest_listed_stable_release(repo: &str) -> Option<ReleaseVersion> {
     let list = whole_list(repo, crate::versions_host::GithubList::Releases).await?;
-    let newest = newest_stable_if_fresh(list, chrono::Utc::now(), LISTED_LATEST_MAX_AGE);
+    let newest = newest_stable_if_fresh(list, jiff::Timestamp::now(), LISTED_LATEST_MAX_AGE);
     if newest.is_none() {
         debug!("mise-versions' release list for {repo} is too old or has no stable release");
     }
@@ -890,12 +891,12 @@ const LISTED_LATEST_MAX_AGE: std::time::Duration = std::time::Duration::from_sec
 /// without a readable `fetched_at` is not trusted for this.
 fn newest_stable_if_fresh(
     list: crate::versions_host::GithubVersionsList,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     max_age: std::time::Duration,
 ) -> Option<ReleaseVersion> {
-    let fetched_at = chrono::DateTime::parse_from_rfc3339(list.fetched_at.as_deref()?).ok()?;
-    let age = now.signed_duration_since(fetched_at);
-    if age.to_std().is_ok_and(|age| age > max_age) {
+    let fetched_at: jiff::Timestamp = list.fetched_at.as_deref()?.parse().ok()?;
+    let age = now.duration_since(fetched_at);
+    if std::time::Duration::try_from(age).is_ok_and(|age| age > max_age) {
         return None;
     }
     list.releases
@@ -1791,6 +1792,22 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         // tell. Its files then come through the contents API too, with the
         // credentials the listing used, as for a repository mise-versions
         // doesn't know.
+        // mise-versions refuses to list `.github` (its own 403), though the
+        // directory is part of the tree a lock digests, so GitHub lists it.
+        let mirrored = match mirrored {
+            Err(err) if is_github_dir(path) && crate::versions_host::is_mirror_refusal(&err) => {
+                // Without credentials the repository can only be public (a
+                // private one would not have listed), so its files come from
+                // raw.githubusercontent.com as the rest of the tree's do. With
+                // credentials it may be private, which only the contents API
+                // can read.
+                let mut dir = repo_dir_from_api(&url, api_url, repo, path).await?;
+                dir.private = has_github_api_credentials();
+                retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
+                return Ok(dir);
+            }
+            other => other,
+        };
         let listed = mirror_or_github(&what, mirrored, async || {
             repo_dir_from_api(&url, api_url, repo, path).await.map(Some)
         })
@@ -1801,6 +1818,11 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         }
     }
     repo_dir_from_api(&url, api_url, repo, path).await
+}
+
+/// Whether `path` is the `.github` directory of a repository or inside it.
+fn is_github_dir(path: &str) -> bool {
+    path == ".github" || path.starts_with(".github/")
 }
 
 /// What was listed as a directory is a file.
@@ -1848,6 +1870,180 @@ async fn repo_dir_from_api(url: &str, api_url: &str, repo: &str, path: &str) -> 
             .wrap_err_with(|| format!("unexpected listing of {path} in {repo}"))?,
         private: true,
     })
+}
+
+/// One directory of the git trees API: each entry's name, mode and sha.
+type TreeEntries = std::sync::Arc<Vec<(String, String, String)>>;
+
+/// The trees read so far, by repository, commit and directory, so the
+/// directories of a `.github` that are listed one after another share their
+/// parents rather than each reading them again.
+static TREES: std::sync::LazyLock<TreeCache> = std::sync::LazyLock::new(Default::default);
+
+/// Repository, commit and directory of a tree.
+type TreeKey = (String, String, String);
+
+type TreeCache = std::sync::Mutex<std::collections::HashMap<TreeKey, TreeEntries>>;
+
+/// The tree of the directory `dir` (named `sha`) of `repo` at `commit`.
+async fn read_tree(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    dir: &str,
+    sha: &str,
+) -> Result<TreeEntries> {
+    #[derive(Deserialize)]
+    struct Tree {
+        tree: Vec<TreeEntry>,
+        #[serde(default)]
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct TreeEntry {
+        path: String,
+        mode: String,
+        sha: String,
+    }
+    // only a full commit SHA names one tree for good; a branch or tag moves
+    let cacheable =
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    let key = (repo.to_string(), commit.to_string(), dir.to_string());
+    if cacheable && let Some(tree) = TREES.lock().unwrap().get(&key) {
+        return Ok(tree.clone());
+    }
+    let url = format!(
+        "{api_url}/repos/{repo}/git/trees/{}",
+        urlencoding::encode(sha)
+    );
+    let headers = get_headers(&url, api_url)?;
+    let tree: Tree = crate::http::HTTP_FETCH
+        .json_with_headers(url, &headers)
+        .await?;
+    eyre::ensure!(
+        !tree.truncated,
+        "/{dir} in {repo} has more entries than GitHub lists at once"
+    );
+    let tree: TreeEntries = std::sync::Arc::new(
+        tree.tree
+            .into_iter()
+            .map(|e| (e.path, e.mode, e.sha))
+            .collect(),
+    );
+    if cacheable {
+        TREES.lock().unwrap().insert(key, tree.clone());
+    }
+    Ok(tree)
+}
+
+/// The contents API lists a symlink or a submodule as a `file`, where
+/// mise-versions says what it is and the fetch leaves both out. So that a
+/// listing from GitHub yields the tree one from mise-versions does, the git
+/// trees API, which has each entry's mode, names the ones in `dir`. The
+/// trees are read one directory at a time down to `path`, so a repository too
+/// large to list whole still answers.
+async fn retype_special_entries(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    path: &str,
+    dir: &mut RepoDir,
+) -> Result<()> {
+    let mut sha = commit.to_string();
+    let mut walked = String::new();
+    let segments = path.split('/').filter(|segment| !segment.is_empty());
+    for step in segments.map(Some).chain(std::iter::once(None)) {
+        let tree = read_tree(api_url, repo, commit, &walked, &sha).await?;
+        let Some(segment) = step else {
+            retype_by_mode(
+                path,
+                tree.iter().map(|(name, mode, _)| {
+                    (format!("{}{name}", walked_prefix(&walked)), mode.as_str())
+                }),
+                dir,
+            );
+            return Ok(());
+        };
+        let Some((_, _, next)) = tree.iter().find(|(name, ..)| name == segment) else {
+            bail!("{segment} not found in {repo} at {commit}");
+        };
+        sha = next.clone();
+        walked = format!("{}{segment}", walked_prefix(&walked));
+    }
+    Ok(())
+}
+
+/// `walked` followed by `/`, or nothing for the repository's root.
+fn walked_prefix(walked: &str) -> String {
+    if walked.is_empty() {
+        String::new()
+    } else {
+        format!("{walked}/")
+    }
+}
+
+/// Mark the entries of `dir` (the directory `path`) that `modes`, the mode of
+/// each path in the repository, says are symlinks (`120000`) or submodules
+/// (`160000`).
+fn retype_by_mode<'a>(
+    path: &str,
+    modes: impl Iterator<Item = (String, &'a str)>,
+    dir: &mut RepoDir,
+) {
+    let special: std::collections::HashMap<String, &str> = modes
+        .filter_map(|(p, mode)| match mode {
+            "120000" => Some((p, "symlink")),
+            "160000" => Some((p, "submodule")),
+            _ => None,
+        })
+        .collect();
+    for entry in &mut dir.entries {
+        let full = match path {
+            "" => entry.name.clone(),
+            _ => format!("{path}/{}", entry.name),
+        };
+        if let Some(kind) = special.get(full.as_str()) {
+            entry.kind = (*kind).to_string();
+        }
+    }
+}
+
+/// The path of every file in `repo` at `commit`, from one request to the git
+/// trees API. Always asked of GitHub, as mise-versions lists one directory at
+/// a time. A repository too large for GitHub to list whole is an error, so
+/// that a partial answer is never taken for the repository.
+pub async fn list_repo_files(api_url: &str, repo: &str, commit: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Tree {
+        tree: Vec<TreeEntry>,
+        #[serde(default)]
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct TreeEntry {
+        path: String,
+        r#type: String,
+        mode: String,
+    }
+    let url = format!(
+        "{api_url}/repos/{repo}/git/trees/{}?recursive=1",
+        urlencoding::encode(commit)
+    );
+    let headers = get_headers(&url, api_url)?;
+    let tree: Tree = crate::http::HTTP_FETCH
+        .json_with_headers(url, &headers)
+        .await?;
+    eyre::ensure!(
+        !tree.truncated,
+        "{repo} has more files than GitHub lists at once"
+    );
+    Ok(tree
+        .tree
+        .into_iter()
+        // a symlink is a blob too, and is not the file it names
+        .filter(|entry| entry.r#type == "blob" && entry.mode != "120000")
+        .map(|entry| entry.path)
+        .collect())
 }
 
 /// `path` with each segment percent-encoded and the separators kept.
@@ -2455,7 +2651,7 @@ fn remember_confirmed_asset(path: &Path, browser_url: &str, api_url: &str) -> Re
 /// recorded, so an ID it confirmed is not asked about again, and an offline
 /// install still finds the download kept under the API URL.
 pub async fn checked_api_asset_url(browser_url: &str, api_url: &str) -> String {
-    if !crate::versions_host::is_mirrored_asset_api_url(api_url) {
+    if !crate::versions_host::asset_api_url_needs_confirmation(api_url) {
         return api_url.to_string();
     }
     let confirmed = confirmed_asset_path(browser_url, api_url);
@@ -2740,7 +2936,8 @@ pub fn token_source_for_token(host: &str, token: &str) -> Option<TokenSource> {
 ///
 /// Priority:
 /// 1. `MISE_GITHUB_ENTERPRISE_TOKEN` env var (non-github.com only)
-/// 2. `MISE_GITHUB_TOKEN` / `GITHUB_API_TOKEN` / `GITHUB_TOKEN` env vars
+/// 2. `MISE_GITHUB_TOKEN` / `GITHUB_API_TOKEN` / `GITHUB_TOKEN` env vars (the
+///    OAuth token mise exported under one of them counts only for its own host)
 /// 3. `credential_command` (if set)
 /// 4. native GitHub OAuth device-flow token (if configured)
 /// 5. `github_tokens.toml` (per-host)
@@ -2792,14 +2989,14 @@ fn resolve_token_inner(
     let lookup_hosts = token_lookup_hosts(host);
 
     // 1. Enterprise token (non-github.com only)
-    if !is_ghcom && let Some(token) = env::scoped_var("MISE_GITHUB_ENTERPRISE_TOKEN") {
-        return Some((token, TokenSource::EnvVar("MISE_GITHUB_ENTERPRISE_TOKEN")));
+    if !is_ghcom && let Some(found) = env_token("MISE_GITHUB_ENTERPRISE_TOKEN", host) {
+        return Some(found);
     }
 
     // 2. Standard env vars (checked individually for correct precedence and source reporting)
     for var_name in GITHUB_TOKEN_ENV_VARS {
-        if let Some(token) = env::scoped_var(var_name) {
-            return Some((token, TokenSource::EnvVar(var_name)));
+        if let Some(found) = env_token(var_name, host) {
+            return Some(found);
         }
     }
 
@@ -2855,6 +3052,56 @@ fn resolve_token_inner(
     }
 
     None
+}
+
+/// The token `var_name` supplies for `host`. A variable the user set applies to
+/// every host. One that holds the OAuth token mise exported itself (see
+/// [`oauth::EXPORT_MARKER_ENV`]) applies only to the host that token was issued
+/// for; for any other host the variable counts as what it was before mise
+/// replaced it, so the lookup goes on as it would in a shell without the export.
+fn env_token(var_name: &'static str, host: &str) -> Option<(String, TokenSource)> {
+    let token = env::scoped_var(var_name)?;
+    let Some(api_host) = oauth::exported_token_api_host(var_name, &token) else {
+        return Some((token, TokenSource::EnvVar(var_name)));
+    };
+    if oauth::host_matches_api_host(canonical_token_host(host), &api_host) {
+        return Some((token, TokenSource::GithubOauth));
+    }
+    replaced_env_token(var_name).map(|replaced| (replaced, TokenSource::EnvVar(var_name)))
+}
+
+/// The token the user had in `var_name` before mise put its OAuth export
+/// there: a personal `GITHUB_TOKEN` in the shell that was activated.
+///
+/// The value under the export can be an older export instead of a token the
+/// user set. `eval "$(mise env)"` leaves a token and its marker in the shell
+/// with nothing recording that mise set them, so a later `mise exec`, whose
+/// token has been refreshed since, finds the older one as the value it replaced.
+/// That one is described by the marker that was replaced with it, not by the
+/// marker of the current export, and it is not a token for every host either.
+fn replaced_env_token(var_name: &str) -> Option<String> {
+    let replaced = pristine_env_var(var_name)?.trim().to_string();
+    if replaced.is_empty() {
+        return None;
+    }
+    let is_an_export = oauth::exported_token_api_host(var_name, &replaced).is_some()
+        || pristine_env_var(oauth::EXPORT_MARKER_ENV)
+            .is_some_and(|marker| oauth::marker_describes(&marker, var_name, &replaced));
+    (!is_an_export).then_some(replaced)
+}
+
+/// A variable of the environment as it was before mise changed it.
+fn pristine_env_var(name: &str) -> Option<String> {
+    // The pristine environment is computed once per process, and tests change
+    // the variables it is computed from.
+    if crate::testing::in_tests() {
+        return test_support::PRISTINE_ENV_OVERRIDE
+            .read()
+            .ok()?
+            .get(name)
+            .cloned();
+    }
+    env::PRISTINE_ENV.get(name).cloned()
 }
 
 /// Resolve the GitHub token from a full API base URL (e.g., "https://api.github.com").
@@ -3123,13 +3370,20 @@ pub mod test_support {
     //! `resolve_token` only consults them while [`crate::testing::in_tests`] is true, which
     //! never holds in a release binary.
 
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::RwLock;
 
     /// Overrides the `github_tokens.toml` source in [`super::resolve_token`].
     /// Keyed by the same lookup hosts `resolve_token` walks — e.g. `"github.com"`.
     /// Hold [`super::TEST_ENV_LOCK`] while mutating; always clear before returning.
     pub static TOKENS_FILE_OVERRIDE: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+
+    /// Stands in for the pristine environment in [`super::resolve_token`]: what a
+    /// token variable, and the marker beside it, held before mise replaced them
+    /// with its OAuth export.
+    /// Hold [`super::TEST_ENV_LOCK`] while mutating; always clear before returning.
+    pub static PRISTINE_ENV_OVERRIDE: RwLock<BTreeMap<String, String>> =
+        RwLock::new(BTreeMap::new());
 
     pub fn lookup_tokens_file_override(lookup_hosts: &[&str]) -> Option<String> {
         let guard = TOKENS_FILE_OVERRIDE.read().ok()?;

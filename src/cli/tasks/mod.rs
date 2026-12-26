@@ -11,10 +11,12 @@ mod history;
 mod info;
 mod log;
 mod ls;
+mod plan;
 mod rm;
 mod set;
 mod validate;
 mod write;
+pub(super) use write::write_config;
 
 /// Manage tasks
 ///
@@ -53,6 +55,7 @@ enum Commands {
     Info(info::TasksInfo),
     Log(log::TasksLog),
     Ls(ls::TasksLs),
+    Plan(plan::TasksPlan),
     /// Run tasks; an alias for `mise run`
     ///
     /// Takes the same arguments and flags as `mise run`. See `mise run --help`
@@ -75,6 +78,7 @@ impl Commands {
             Self::Info(cmd) => cmd.run().await,
             Self::Log(cmd) => cmd.run().await,
             Self::Ls(cmd) => cmd.run().await,
+            Self::Plan(cmd) => cmd.run().await,
             Self::Run(cmd) => (*cmd).run().await,
             Self::Rm(cmd) => cmd.run().await,
             Self::Set(cmd) => (*cmd).run().await,

@@ -3,11 +3,6 @@ description: "查找 mise 从 mise.toml 读取的所有键及其类型、说明�
 aside: false
 sidebar: false
 pageClass: config-reference-page
-head:
-  - - link
-    - rel: alternate
-      type: text/markdown
-      href: /configuration/reference.md
 ---
 
 # mise.toml 参考

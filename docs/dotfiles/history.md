@@ -66,6 +66,8 @@ mise dot track --dry-run ~/.codex
 警告不会阻止跟踪；扫描达到上限时会报告结果不完整。跟踪前可先添加排除规则缩小范围，例如
 `mise dot exclude '~/.codex/sessions/**'`.
 
+跟踪的符号链接以其目标文本的形式保存，`pull`、`--adopt` 和回滚操作会使用该目标重建链接。在 Windows 上，创建符号链接需要开启开发人员模式或使用已提权的 Shell。两者均不可用时，只能将指向现有目录的绝对路径链接恢复为目录联接。对于目标尚不存在的链接，会创建文件链接。
+
 ## 保存检查点 {#saving}
 
 检查点是跟踪文件的一个已保存版本，以 Git 提交的形式存储。若要保存单个文件的当前内容：
@@ -87,30 +89,6 @@ mise dot save --description "before changing my theme"
 
 `mise bootstrap`、`mise dot apply` 和 `mise dot rollback` 等会更改跟踪文件的命令，会在操作前后各保存一个检查点；详见[操作检查点](/dotfiles/reference.html#operation-checkpoints)。
 
-### 主目录移动后 {#rehome}
-
-历史记录会使用相对于主目录的路径保存 `~` 下的文件，因此可以迁移到主目录位于其他位置的机器。在同一台机器上，设置或更改 [`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home) 可能改变 `~`。从旧主目录保存的文件尚不在新主目录中，直接从新位置保存会将它们记录为已删除。因此移动后，只要历史记录中还有在旧 `~` 下保存的文件，就会拒绝保存：`mise dot save`、监视器，以及 `mise dot rollback` 和 `mise dot pull` 在执行前创建检查点时，都会报错，并指出文件和两个主目录。
-
-`mise dot status` 会显示相同的消息并建议使用 `--rehome`。将文件复制到新主目录，再使用 `--rehome` 保存一次，将该位置下 `~` 内的所有文件纳入记录：
-
-```sh
-mise dot save --rehome
-```
-
-如果旧主目录中保存的某个文件不在新主目录中，`--rehome` 会拒绝运行，因为保存会将它记录为已删除；请复制该文件后再运行。如果无法从新主目录读取 `~` 下的所有文件，也会拒绝运行，例如文件不可读、受跟踪目录扫描到 100,000 个文件或 1 GiB 时停止，或无法再保存一个已记录的文件（超过 16 MiB 或已非普通文件），这些情况都会让历史记录保留从旧主目录保存的版本。请让文件重新可读或可保存，或排除无须保存的内容后再运行。
-
-之后保存时会读取新主目录。如果将 `MISE_TILDE_HOME` 改回原值，则会恢复从旧主目录保存。
-
-`--rehome` 会记录运行时所选配置档案中的文件。未选中的档案仍保留从旧主目录保存的内容。不选中它时可以继续保存；要保存它，须先在选中它的情况下运行 `--rehome`，例如 `mise -E work dot save --rehome`。
-
-监视器在启动时读取 `MISE_TILDE_HOME`，而服务不会继承你的 Shell 变量。请在服务的 `environment` 中设为同一值，再运行 `mise bootstrap services apply` 以带上该值重启监视器；在前台运行的监视器需要从拥有该变量的 Shell 重启：
-
-```toml
-[bootstrap.services.mise-history]
-builtin = "history-watch"
-environment = { MISE_TILDE_HOME = 'C:\msys64\home\me' }
-```
-
 ## 自动保存 {#automatic-saves}
 
 watcher 是后台服务，会保存跟踪文件的更改，包括由编辑器、应用程序或其他命令所做的编辑。将它添加到全局配置：
@@ -131,7 +109,7 @@ mise 会将 watcher 安装为无需 root 权限的用户服务：Linux 上是 sy
 完整运行一次 `mise bootstrap` 也会完成此操作。如果无法启动，请参阅[用户服务](/bootstrap/services.html#user-services)。
 没有服务时，`mise dot watch` 会在前台运行 watcher；`mise dot watch --once` 则只扫描一次，例如可由计时器或 cron 作业调用。
 
-监视程序会在文件停止变化达到 [`history.watch.debounce`](/configuration/settings.html#history.watch.debounce) 指定的时长后保存普通编辑。持续变化的文件保存频率较低，即使其他文件已保存，它仍可能有未保存的编辑。`mise dot paths --noisy` 会列出这些文件。一起变化的文件（例如由同一条命令改写的多个文件）会保存在同一个检查点。如果最新检查点是尚未同步且不到五分钟的自动保存，随后仅保存它所变更的文件时会替换该检查点。因此，连续编辑同一个文件只会留下一个检查点。显式的 `save` 命令仍会立即保存。调度方式见[监视程序参考](/dotfiles/reference.html#adaptive-scheduling)。
+监视器会在普通编辑停止 [`history.watch.debounce`](/configuration/settings.html#history.watch.debounce) 指定的时间后保存，批量处理同时发生的编辑，合并同一文件的连续自动保存，并延长频繁变化的文件的保存间隔（`mise dot paths --noisy` 会列出这些文件）。显式执行 `mise dot save` 总会立即保存。具体时间规则参见[自适应调度](/dotfiles/reference.html#adaptive-scheduling)。
 
 ### 仅在请求时保存某些文件 {#save-on-request}
 
@@ -320,6 +298,28 @@ dry-run、跳过 dotfiles 的 bootstrap，以及不会写入活动文件的 `mis
 `mise bootstrap --adopt` 时添加的命令）不会因此运行。请将安装 Shell 插件、修复权限等初始化步骤放入 [`bootstrap` 任务](/bootstrap.html#the-bootstrap-task)，
 该任务会在采用配置时运行，并会在共享更新后的每次 `mise bootstrap` 中运行。
 
+## 移动主目录后 {#rehome}
+
+历史记录使用相对于主目录的路径保存 `~` 下的文件，因此即使另一台机器的主目录位置不同，也可以沿用同一份历史。在同一台机器上，设置或更改 [`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home) 可能改变 `~` 的位置。旧主目录中保存的文件尚未出现在新目录中，直接从新目录保存会将它们记录为已删除。移动后，只要历史中仍有从旧 `~` 保存的文件，就会拒绝保存。`mise dot save`、监视器以及 `mise dot rollback` 和 `mise dot pull` 开始时创建的检查点都会失败，消息中会列出相应文件及新旧两个主目录。
+
+`mise dot status` 会显示相同的消息并建议使用 `--rehome`。请将文件复制到新主目录中，然后带上 `--rehome` 保存一次，从新位置捕获 `~` 下的所有文件（或将 `MISE_TILDE_HOME` 改回原值，继续从旧主目录保存）：
+
+```sh
+mise dot save --rehome
+```
+
+`--rehome` 在更新主目录根路径之前会进行以下检查：
+
+- 如果旧主目录中保存的任何文件在新主目录中缺失，或无法读取新主目录 `~` 下的所有文件（例如文件不可读、受跟踪目录在达到 100,000 个文件或 1 GiB 时停止扫描，或保存过的文件超过 16 MiB 或已不再是普通文件），就会拒绝操作。请修复或排除该路径，再次运行 `--rehome`。
+- 它只捕获运行时选中的配置环境。未选中的环境会保留在旧主目录中的保存记录。未选择这些环境时可正常保存，如果选择了尚未确认的环境，就必须先在选中它的情况下运行 `--rehome`（例如 `mise -E work dot save --rehome`），否则会拒绝保存。
+- 后台服务不会继承 Shell 变量，因此请在监视器服务的 `environment` 中设置相同的 `MISE_TILDE_HOME` 并运行 `mise bootstrap services apply`（或从设置了该变量的 Shell 重启前台监视器）：
+
+```toml
+[bootstrap.services.mise-history]
+builtin = "history-watch"
+environment = { MISE_TILDE_HOME = 'C:\msys64\home\me' }
+```
+
 ## 捕获外部命令 {#capturing-an-external-command}
 
 若要查看更新对跟踪文件造成的变化，可使用 [`mise dot capture`](/cli/dotfiles/capture.html) 包装更新命令。例如，在 Omarchy 上：
@@ -418,16 +418,11 @@ mise 永远不会重写已同步到 [origin](/dotfiles/sync.html) 的历史记�
 "~/.aws" = { mode = "track", include = ["credentials"], encrypt = true }
 ```
 
-请先配置[加密接收者](/dotfiles/encryption.html#choose-recipients)。修改 `include` 不会关闭加密，也不会重写已有历史。
-如果移除加密，并在曾加密过的路径上保存明文，[发布检查](/dotfiles/encryption.html#allow-plaintext-history)仍会覆盖该路径的全部历史记录。
+请先配置[加密接收方](/dotfiles/encryption.html#choose-recipients)。更改 `include` 不会关闭加密或重写历史（参见[加密文件](/dotfiles/encryption.html#allow-plaintext-history)）。
 
-include 列表只适用于被跟踪的目录。单个文件可以直接跟踪，也可以跟踪其父目录并使用相对路径选择该文件。
-无效的 include 或 exclude glob 会使跟踪条目失效；请修正后再重新跟踪。include 列表会与其他机器共享并记录在检查点中，
-因此回滚时能识别未包含的文件；详见[混用 mise 版本](/dotfiles/sync.html#mixed-mise-versions)。
+包含列表只适用于跟踪的目录（对于单个文件，可以直接跟踪它或从父目录中选取）。无效的 glob 模式会使跟踪条目失效。包含列表会共享到其他机器并记录在检查点中，以便回滚时识别哪些文件不在列表范围内。参见[混用不同版本的 mise](/dotfiles/sync.html#mixed-mise-versions)。
 
-::: tip `mise dot include` 修改的是另一个列表
-`mise dot include <glob>` 会从全局 `[history] exclude` 列表中移除一条规则，不会更改目录的 `include` 字段；请编辑对应的 `[dotfiles]` 条目。
-:::
+[`mise dot include <glob>`](/cli/dotfiles/include.html) 编辑的是另一份列表，它会从全局 `[history] exclude` 列表中移除规则，不会更改目录条目的 `include` 字段。
 
 ### 从单个目录中排除文件 {#exclude-files-from-one-directory}
 
@@ -565,8 +560,19 @@ mise dot --local history               # list the local-only checkpoints
 mise dot --local undo                  # undo the latest local-only rollback
 ```
 
-指定路径的命令会使用保存该路径的历史记录；同一命令不能同时指定来自两种历史记录的路径。没有指定路径时，`mise dot --local` 会选择本地历史记录。
-`mise dot capture` 会在命令前后各保存一个带标签的检查点，历史 watcher 会监视两类历史记录。
+指定路径的命令会使用保存该路径的历史。单条命令不能同时指定两份历史中的路径。对于未指定路径的命令，可使用 `mise dot --local` 选择仅限本地的历史。历史监视器会同时监视两者。
+
+`mise dot capture` 会在两份历史中记录操作，各自拥有操作前后的检查点，因此可以分别比较和撤销：
+
+```sh
+mise dot capture --label "theme switch" -- ./switch-theme.sh
+mise dot history diff --operation           # what it changed in shared files
+mise dot --local history diff --operation   # what it changed in local-only files
+mise dot --local history --label "theme switch"   # its local-only checkpoint, say 7
+mise dot --local undo 7                     # put the local-only files back
+```
+
+请向 `undo` 传入检查点。如果没有指定引用，它会撤销最近一次更改了文件的操作。如果该命令未更改任何仅限本地的文件，撤销的就会是更早的操作。命令内部运行的 `mise dot save` 会交给捕获过程处理，在命令结束时保存其配置跟踪的所有文件。如果保存所用的配置跟踪了其他文件，例如包含启动捕获时未选择的配置环境，保存会等到捕获结束再进行。
 
 仅本机路径可以位于被跟踪目录内，例如共享目录 `~/.config/app` 中的 `~/.config/app/state.json`；共享历史会排除此文件。
 路径改为仅本机跟踪之前已保存在共享历史中的版本仍会保留，与[停止跟踪](#stop-tracking-a-file)的情况相同。

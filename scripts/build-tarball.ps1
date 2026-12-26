@@ -13,6 +13,9 @@ $BaseName = "mise-v$Version-$Env:OS-$Env:ARCH"
 # There is no `openssl/vendored`: it was needed when mise linked git2/libgit2
 # (removed in 3463ef185, which moved to the pure-Rust gix), and the release
 # feature set uses rustls, so OpenSSL is not in the dependency graph at all.
+#
+# `nix` is left out on purpose: the Nix backend only runs on Linux and macOS,
+# and the feature would only compile mise-pkg's evaluator for nothing here.
 $Features = "rustls-native-roots,self_update,vfox/vendored-lua"
 
 # The serious profile sets `panic = "abort"`, which Windows cannot use. Lua
@@ -27,14 +30,11 @@ $Env:CARGO_PROFILE_SERIOUS_PANIC = "unwind"
 # the 4-vCPU/16 GB windows-latest runner that link ran from ~65 minutes to past
 # the 150-minute job timeout depending on memory pressure. Thin LTO keeps most
 # of the cross-crate inlining while optimizing in parallel with far less
-# memory. Machines with plenty of RAM (the self-hosted Windows runner has 64 GB)
-# build with the serious profile's default fat LTO like the other platforms. An
-# explicit CARGO_PROFILE_SERIOUS_LTO always wins.
-$MemoryGB = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
-if (-not $Env:CARGO_PROFILE_SERIOUS_LTO -and $MemoryGB -lt 48) {
+# memory. An explicit CARGO_PROFILE_SERIOUS_LTO always wins.
+if (-not $Env:CARGO_PROFILE_SERIOUS_LTO) {
     $Env:CARGO_PROFILE_SERIOUS_LTO = "thin"
 }
-Write-Host ("LTO: {0} ({1:N0} GB RAM)" -f $(if ($Env:CARGO_PROFILE_SERIOUS_LTO) { $Env:CARGO_PROFILE_SERIOUS_LTO } else { "fat (profile default)" }), $MemoryGB)
+Write-Host "LTO: $Env:CARGO_PROFILE_SERIOUS_LTO"
 
 # PowerShell keeps going after a failed native command, and packaging below would
 # then zip whatever an earlier build left in target/.

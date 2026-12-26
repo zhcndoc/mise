@@ -51,6 +51,10 @@ Action 在安装工具时会将工作流的 GitHub token 提供给 mise，但不
 mise generate github-action --write --task=ci
 ```
 
+### 更新拉取请求 {#update-pull-requests}
+
+`mise generate github-action --upgrade-pr --write` 会写入一个定时工作流，运行 `mise upgrade --pr`，替代 Renovate 或 Dependabot，使项目工具、`mise.lock`、包锁文件、GitHub Actions 和 Docker 镜像保持最新。传入 `--token-secret` 可让 CI 在它创建的拉取请求上运行，传入 `--daily-group` 则可每天处理选定的分组。参见[自动更新拉取请求](/dev-tools/upgrade-prs.html)。
+
 ### 缓存下载文件，而非安装结果 {#trusted-cache}
 
 使用 `mise.lock` 时，应缓存下载存储目录，而不是已安装的工具。mise 使用存储文件前会将其哈希值与锁文件中的校验和进行比对，因此遭篡改或过期的缓存不会影响安装内容，同时会关闭 action 自身的工具缓存：
@@ -71,6 +75,8 @@ steps:
 上面的路径是 Linux 上 mise 的默认缓存目录。macOS 上可缓存 `~/Library/Caches/mise/downloads-cas`。Windows 上请使用运行器的临时目录上下文，让 GitHub Actions 先解析路径，再传给缓存 Action，即 <code v-pre>${{ runner.temp }}\mise\downloads-cas</code>。如果设置了 `MISE_CACHE_DIR`，请改为缓存该目录下的 `downloads-cas`。详见[目录](/directories.html)。
 
 安装时会运行 `mise install --locked`，只复用带有校验和可供比对的下载文件。每次运行都会重新解压工具，因此比恢复安装结果更慢；从源码编译的工具也仍需编译。下载存储最多占用 [`download_cache_max_size`](/configuration/settings.html#download_cache_max_size) 指定的空间（默认 2 GiB）。详见 [`download_cache`](/configuration/settings.html#download_cache) 和[恢复的缓存与已安装工具](/dev-tools/mise-lock.html#restored-caches)。
+
+如果仍要缓存安装内容，实验性的 [`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools) 设置会对照 `mise.lock` 记录的摘要检查从缓存恢复的工具，并重新安装文件不一致的工具。目前支持 `github`、`gitlab`、`forgejo`、`aqua`、`http`、`s3` 和 `packslip` 后端。通过 `platforms.<target>.url` 回退地址安装的 `aqua` 平台尚不支持。设置了 `shared_extraction = true` 的 `http` 工具，以及 URL 文件名未指明归档格式且没有 `format` 选项的工具也不受支持。对于 `s3://` URL，mise 会下载制品来记录摘要。packslip 安装还会写入经过验证的声明，以及 packslip 从制品外部获取的资源。核心工具中，`node` 和 `go` 也会记录摘要，但从不检查 `node`，且仅当 `GOBIN` 位于安装目录之外时才检查 `go`，因为 `npm install --global` 和 `go install` 会将软件包写入该目录，重新安装会将它们删除。参见 [node 和 go](/dev-tools/mise-lock.html#verifying-node-and-go)。
 
 ## GitLab CI {#gitlab-ci}
 
@@ -181,7 +187,7 @@ cd "$CI_PRIMARY_REPOSITORY_PATH"
 
 ## 信任与不受信任的分支 {#safe-mode}
 
-当 mise 检测到 CI 环境时，除非启用了[偏执模式](/paranoid.html)，否则会自动信任所有配置文件，因此检出分支中的任务、hook 和 `[env]` 都会正常运行。如果作业持有密钥且会读取你未编写的分支（例如从 pull request 解析版本的机器人），应设置 `MISE_SAFE=1`，以避免项目配置运行代码或注入环境变量：
+当 mise [检测到 CI 环境](/security.html#ci-and-yes)时，除非开启了[严格模式](/paranoid.html)，否则会直接信任所有配置文件，不作提示，因此来自检出分支的任务、钩子和 `[env]` 均会正常运行。如果作业持有密钥且会读取他人编写的分支，例如从拉取请求解析版本的机器人，应设置 `MISE_SAFE=1`，阻止项目配置执行代码或注入环境变量：
 
 ```sh
 MISE_SAFE=1 mise lock --bump --dry-run --json

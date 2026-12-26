@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use super::noise::{self, NoisyPath, NoisyRecord};
 use super::plan::{Anchor, Mode, PathKind, WatchPlan};
 use super::schedule::{self, Adjustment, Limits, PersistedSchedule, Schedule};
+use super::stop;
 use crate::history::checkpoint::{Draft, Outcome, Store};
 use crate::history::describe_command;
 use crate::history::health::{self, Health, ThrottledPath};
@@ -59,8 +60,9 @@ const WATCH_LOCK_TRIES: u32 = 5;
 const WATCH_LOCK_RETRY: Duration = Duration::from_millis(200);
 
 /// How often the watcher checks that the executable it started from has
-/// not been replaced by an upgrade.
-const BINARY_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// not been replaced by an upgrade, and that no pending path appeared
+/// without an event saying so.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// How long a synchronization in flight may delay the restart an upgrade
 /// asks for; a stalled origin must not keep the old watcher running.
 const UPGRADE_SYNC_GRACE: Duration = Duration::from_secs(30);
@@ -255,10 +257,8 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
     let mut next_reconcile = intervals
         .reconcile
         .map(|every| tokio::time::Instant::now() + every);
-    let mut binary_check = tokio::time::interval_at(
-        tokio::time::Instant::now() + BINARY_CHECK_EVERY,
-        BINARY_CHECK_EVERY,
-    );
+    let mut periodic_check =
+        tokio::time::interval_at(tokio::time::Instant::now() + CHECK_EVERY, CHECK_EVERY);
     // the network runs on a blocking task of its own: a slow origin never
     // delays a capture
     let mut sync_task: Option<tokio::task::JoinHandle<Result<SyncOutcome>>> = None;
@@ -539,52 +539,20 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                     capture.reconcile(&state.tracked, "rescan");
                     capture.write_health();
                 } else if pending_appeared || anchor_changed {
-                    match state.reload().await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            stop_disabled(&mut capture, &state.tracked).await;
-                            debouncer.stop();
-                            return Ok(0);
-                        }
-                        Err(err) => {
-                            capture.out.emit(
-                                "error",
-                                &format!("configuration could not be reloaded; keeping the previous tracked set: {err:#}"),
-                                json!({ "message": format!("{err:#}") }),
-                            );
-                            continue;
-                        }
+                    let followed = follow_tracked_paths(
+                        &mut debouncer,
+                        &mut installed,
+                        &mut state,
+                        &mut capture,
+                        &mut intervals,
+                        &mut next_reconcile,
+                        if anchor_changed { Found::Replaced } else { Found::Event },
+                    )
+                    .await;
+                    if let Some(code) = followed {
+                        debouncer.stop();
+                        return Ok(code);
                     }
-                    apply_intervals(&mut capture, &mut intervals, &mut next_reconcile);
-                    refresh_sync_plan(&mut capture, Instant::now());
-                    // a replaced directory keeps its path but not its
-                    // watch: an anchor that changed is watched anew
-                    installed = match if anchor_changed {
-                        reinstall(&mut debouncer, &installed, &state.plan.anchors, &mut capture)
-                    } else {
-                        install(&mut debouncer, &installed, &state.plan.anchors, &mut capture)
-                    } {
-                        Ok(installed) => installed,
-                        Err(err) => {
-                            stop_after_install_failure(&mut capture, &state.tracked, &err, "re-installed").await;
-                            debouncer.stop();
-                            return Ok(1);
-                        }
-                    };
-                    // what the new set no longer covers (a link's old
-                    // target, say) leaves the schedule
-                    prune_schedule(&mut capture, &state);
-                    // Newly appeared trees may already contain files before
-                    // their watches are installed. Capture those and any edits
-                    // during reinstallation even if periodic reconciliation is
-                    // disabled, while preserving the noisy-file schedule.
-                    capture.reconcile(&state.tracked, "watches updated");
-                    capture.out.emit(
-                        "replan",
-                        &format!("a tracked path appeared; watching {} anchor(s)", installed.len()),
-                        json!({ "anchors": installed.len(), "pending": state.plan.pending.len() }),
-                    );
-                    capture.write_health();
                 }
             }
             _ = flush => {
@@ -666,7 +634,7 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                 capture.reconcile(&state.tracked, "reconcile");
                 capture.write_health();
             }
-            _ = binary_check.tick() => {
+            _ = periodic_check.tick() => {
                 let executable = binary.check();
                 let gone = match executable {
                     Executable::Gone => true,
@@ -702,6 +670,25 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                     finish(&mut capture, &state.tracked, Restart::Final).await;
                     debouncer.stop();
                     return Ok(1);
+                }
+                // Only an event says that a pending path appeared, and an
+                // event can be lost: look, so one that was does not leave
+                // the path unwatched and unsaved.
+                if state.pending_moved() {
+                    let followed = follow_tracked_paths(
+                        &mut debouncer,
+                        &mut installed,
+                        &mut state,
+                        &mut capture,
+                        &mut intervals,
+                        &mut next_reconcile,
+                        Found::Check,
+                    )
+                    .await;
+                    if let Some(code) = followed {
+                        debouncer.stop();
+                        return Ok(code);
+                    }
                 }
             }
             _ = sync_tick => {
@@ -1186,16 +1173,7 @@ async fn finish(capture: &mut Capture, tracked: &TrackedSet, restart: Restart) -
         Restart::Held => capture.schedule.held_paths(now),
         Restart::Final => vec![],
     };
-    capture.retry_at = None;
-    let mut outcome = capture.attempt(tracked, "shutdown", &held);
-    for _ in 0..SHUTDOWN_RETRIES {
-        if outcome != Attempt::Deferred {
-            break;
-        }
-        tokio::time::sleep(SHUTDOWN_RETRY_EVERY).await;
-        capture.retry_at = None;
-        outcome = capture.attempt(tracked, "shutdown", &held);
-    }
+    let (outcome, stopped_by_operation) = shutdown_attempt(capture, tracked, &held).await;
     if outcome == Attempt::Done {
         match restart {
             Restart::Final => capture.schedule.clear_pending(now),
@@ -1209,10 +1187,17 @@ async fn finish(capture: &mut Capture, tracked: &TrackedSet, restart: Restart) -
     } else {
         let pending =
             capture.schedule.held_paths(now).len() + capture.schedule.due_paths(now).len();
+        let message = if stopped_by_operation {
+            format!(
+                "the running history operation is stopping this watcher; not waiting for it, with {pending} pending path(s) left for the next save"
+            )
+        } else {
+            format!("stopping with {pending} pending path(s) unsaved; the next start saves them")
+        };
         capture.out.emit(
             "unsaved",
-            &format!("stopping with {pending} pending path(s) unsaved; the next start saves them"),
-            json!({ "pending": pending }),
+            &message,
+            json!({ "pending": pending, "stopped_by_operation": stopped_by_operation }),
         );
     }
     capture.persist_schedule();
@@ -1222,6 +1207,32 @@ async fn finish(capture: &mut Capture, tracked: &TrackedSet, restart: Restart) -
     capture.out.emit("stopped", "stopping", json!({}));
     capture.write_health();
     outcome
+}
+
+/// The capture [`finish`] makes, waiting a moment for a running history
+/// operation to release the lock. Also returns whether it gave up at once
+/// because that operation is the one stopping this watcher: it holds the lock
+/// until the watcher has exited, so waiting for it only delays the stop, past
+/// the service manager's stop timeout where that is short.
+async fn shutdown_attempt(
+    capture: &mut Capture,
+    tracked: &TrackedSet,
+    held: &[PathBuf],
+) -> (Attempt, bool) {
+    capture.retry_at = None;
+    let mut outcome = capture.attempt(tracked, "shutdown", held);
+    for _ in 0..SHUTDOWN_RETRIES {
+        if outcome != Attempt::Deferred {
+            break;
+        }
+        if stop::announced_by_running_operation(capture.store.state_dir()) {
+            return (outcome, true);
+        }
+        tokio::time::sleep(SHUTDOWN_RETRY_EVERY).await;
+        capture.retry_at = None;
+        outcome = capture.attempt(tracked, "shutdown", held);
+    }
+    (outcome, false)
 }
 
 fn describe(paths: &[PathBuf]) -> String {
@@ -1328,6 +1339,12 @@ impl State {
             return Ok(false);
         }
         let tracked = TrackedSet::effective().await?;
+        self.replan(tracked)?;
+        Ok(true)
+    }
+
+    /// Plans the watches for `tracked` as the disk is now.
+    fn replan(&mut self, tracked: TrackedSet) -> Result<()> {
         let mut fresh = Self::from_tracked(tracked)?;
         // a link whose target is between two versions derives nothing
         // right now; the link is remembered while it is one, and consulted
@@ -1338,7 +1355,23 @@ impl State {
             }
         }
         *self = fresh;
-        Ok(true)
+        Ok(())
+    }
+
+    /// Whether a path the plan waits for appeared, or the directory it is
+    /// waited for in changed (a parent on the way to it was created or
+    /// removed). Asks a fresh plan, so what counts as missing is decided in
+    /// one place. A tracked path that disappeared is not a reason: its
+    /// anchor still watches where it was.
+    fn pending_moved(&self) -> bool {
+        if self.plan.pending.is_empty() {
+            return false;
+        }
+        let now = build_plan(&self.watched);
+        self.plan.pending.iter().any(|path| {
+            !now.pending.contains(path)
+                || nearest_existing(path).is_some_and(|dir| !self.plan.watches(&dir))
+        })
     }
 
     /// A change to a mise configuration file: the tracked set and the
@@ -1458,12 +1491,15 @@ fn build_plan(tracked: &TrackedSet) -> WatchPlan {
     } else {
         PathKind::Missing
     };
-    WatchPlan::build(paths.chain([(config_dir, config_kind)]), |path| {
-        path.ancestors()
-            .skip(1)
-            .find(|ancestor| ancestor.is_dir())
-            .map(Path::to_path_buf)
-    })
+    WatchPlan::build(paths.chain([(config_dir, config_kind)]), nearest_existing)
+}
+
+/// The closest directory above `path` that exists.
+fn nearest_existing(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.is_dir())
+        .map(Path::to_path_buf)
 }
 
 /// Installs the plan's anchors, removing the ones no longer wanted.
@@ -1523,6 +1559,85 @@ fn prune_schedule(capture: &mut Capture, state: &State) {
     capture.persist_schedule();
 }
 
+/// How the watcher learned that its watches no longer fit what is on disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// An event for a pending path, or for something on the way to it.
+    Event,
+    /// An event for a watched directory that was replaced: it keeps its
+    /// path but not its watch, so every watch is made anew.
+    Replaced,
+    /// The periodic check; the event was lost or has not arrived yet.
+    Check,
+}
+
+/// Moves the watches to where the tracked paths are now and saves what is
+/// there. Returns the exit code when the watcher cannot go on.
+async fn follow_tracked_paths(
+    debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
+    installed: &mut Vec<Anchor>,
+    state: &mut State,
+    capture: &mut Capture,
+    intervals: &mut Intervals,
+    next_reconcile: &mut Option<tokio::time::Instant>,
+    found: Found,
+) -> Option<i32> {
+    match state.reload().await {
+        Ok(true) => {
+            apply_intervals(capture, intervals, next_reconcile);
+            refresh_sync_plan(capture, Instant::now());
+        }
+        Ok(false) => {
+            stop_disabled(capture, &state.tracked).await;
+            return Some(0);
+        }
+        Err(err) => {
+            capture.out.emit(
+                "error",
+                &format!(
+                    "configuration could not be reloaded; keeping the previous tracked set: {err:#}"
+                ),
+                json!({ "message": format!("{err:#}") }),
+            );
+            // What appeared is in the previous set too: watch and save it
+            // with that one, so it is not found again at every check.
+            if let Err(err) = state.replan(state.tracked.clone()) {
+                debug!("history watch: replan: {err:#}");
+            }
+        }
+    }
+    let outcome = match found {
+        Found::Replaced => reinstall(debouncer, installed, &state.plan.anchors, capture),
+        Found::Event | Found::Check => install(debouncer, installed, &state.plan.anchors, capture),
+    };
+    *installed = match outcome {
+        Ok(installed) => installed,
+        Err(err) => {
+            stop_after_install_failure(capture, &state.tracked, &err, "re-installed").await;
+            return Some(1);
+        }
+    };
+    // what the new set no longer covers (a link's old target, say) leaves
+    // the schedule
+    prune_schedule(capture, state);
+    // Newly appeared trees may already contain files before their watches
+    // are installed. Capture those and any edits during reinstallation even
+    // if periodic reconciliation is disabled, while preserving the
+    // noisy-file schedule.
+    capture.reconcile(&state.tracked, "watches updated");
+    let what = match found {
+        Found::Event | Found::Replaced => "a tracked path appeared",
+        Found::Check => "a tracked path appeared without a filesystem event",
+    };
+    capture.out.emit(
+        "replan",
+        &format!("{what}; watching {} anchor(s)", installed.len()),
+        json!({ "anchors": installed.len(), "pending": state.plan.pending.len() }),
+    );
+    capture.write_health();
+    None
+}
+
 /// Every watch anew: the one on a directory that was replaced or recreated
 /// keeps its path but is dead, and only a fresh watch on the new inode
 /// delivers events again.
@@ -1544,6 +1659,9 @@ fn reinstall(
 /// installed for its root but missed paths below it.
 const PARTIAL_WATCH: &str = "part of the watch could not be set up: ";
 
+/// Moves the watches from `installed` to `wanted`. A watch that is still
+/// wanted is left alone, so it cannot be lost here, unless its directory was
+/// replaced: that watch is dead, and the event saying so may have been lost.
 fn install(
     debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
     installed: &[Anchor],
@@ -1555,8 +1673,13 @@ fn install(
     // register stays unwatched: its warning has to outlive this install
     capture.health.watcher.degraded.clear();
     let previous = std::mem::take(&mut capture.partial_watch);
+    let known = std::mem::take(&mut capture.anchor_ids);
     for anchor in installed {
-        if wanted.contains(anchor) {
+        if wanted.contains(anchor) && !anchor_replaced(&known, &anchor.path) {
+            // the identity it was watched with, not the one it has by now
+            if let Some(id) = known.get(&anchor.path) {
+                capture.anchor_ids.insert(anchor.path.clone(), *id);
+            }
             current.push(anchor.clone());
             // a warning belongs to the exact anchor that missed the path, so
             // a similarly named or enclosing anchor never keeps it alive
@@ -1580,8 +1703,16 @@ fn install(
             Mode::Recursive => RecursiveMode::Recursive,
             Mode::Flat => RecursiveMode::NonRecursive,
         };
+        // read first: a directory replaced in between then counts as
+        // replaced instead of passing for the one that is watched
+        let id = anchor_id(&anchor.path);
         match debouncer.watch(&anchor.path, mode) {
-            Ok(()) => current.push(anchor.clone()),
+            Ok(()) => {
+                if let Some(id) = id {
+                    capture.anchor_ids.insert(anchor.path.clone(), id);
+                }
+                current.push(anchor.clone());
+            }
             Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
                 if current.is_empty() {
                     bail!(
@@ -1620,23 +1751,23 @@ fn install(
     if current.is_empty() && !wanted.is_empty() {
         bail!("no watch could be installed for the tracked set");
     }
-    capture.anchor_ids = current
-        .iter()
-        .filter_map(|anchor| {
-            file_id::get_file_id(&anchor.path)
-                .ok()
-                .map(|id| (anchor.path.clone(), id))
-        })
-        .collect();
     Ok(current)
 }
 
-fn anchor_replaced(
-    ids: &std::collections::BTreeMap<PathBuf, file_id::FileId>,
-    path: &Path,
-) -> bool {
+/// Tells a directory from another one at the same path. The creation time,
+/// where the filesystem has one, is part of it because ext4 gives a new
+/// directory the inode of one just removed.
+type AnchorId = (file_id::FileId, Option<std::time::SystemTime>);
+
+fn anchor_id(path: &Path) -> Option<AnchorId> {
+    let id = file_id::get_file_id(path).ok()?;
+    let created = std::fs::metadata(path).and_then(|meta| meta.created());
+    Some((id, created.ok()))
+}
+
+fn anchor_replaced(ids: &std::collections::BTreeMap<PathBuf, AnchorId>, path: &Path) -> bool {
     ids.get(path)
-        .is_some_and(|before| file_id::get_file_id(path).ok().as_ref() != Some(before))
+        .is_some_and(|before| anchor_id(path).as_ref() != Some(before))
 }
 
 /// Captures with the operation lock respected, failures backed off, the
@@ -1656,7 +1787,7 @@ struct Capture {
     retry_at: Option<Instant>,
     /// Why the last attempt did not run, while a retry is pending.
     retry_kind: Option<Attempt>,
-    anchor_ids: std::collections::BTreeMap<PathBuf, file_id::FileId>,
+    anchor_ids: std::collections::BTreeMap<PathBuf, AnchorId>,
     /// The recursive anchor that failed to register something below its root,
     /// with the degraded message that produced; kept until that exact anchor
     /// is reinstalled or removed.
@@ -1948,13 +2079,13 @@ fn epoch_secs() -> u64 {
 }
 
 fn rfc3339_in(from_now: Duration) -> String {
-    let at = chrono::Utc::now() + chrono::Duration::from_std(from_now).unwrap_or_default();
-    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let at = jiff::Timestamp::now() + jiff::SignedDuration::try_from(from_now).unwrap_or_default();
+    format!("{at:.0}")
 }
 
 fn rfc3339_ago(ago: Duration) -> String {
-    let at = chrono::Utc::now() - chrono::Duration::from_std(ago).unwrap_or_default();
-    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let at = jiff::Timestamp::now() - jiff::SignedDuration::try_from(ago).unwrap_or_default();
+    format!("{at:.0}")
 }
 
 #[derive(Clone, Copy)]
@@ -2215,6 +2346,7 @@ mod tests {
             local: vec![],
             private_exclude: vec![],
             unselected: Default::default(),
+            ..Default::default()
         };
         capture.health.watcher.last_reconcile = Some("previous success".into());
         capture.retry_at = Some(Instant::now() + Duration::from_secs(60));
@@ -2228,12 +2360,133 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_the_operation_that_stops_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        let mut capture = Capture::new(
+            store,
+            Output { json: false },
+            Limits {
+                base: Duration::from_secs(2),
+                max: Duration::from_secs(86400),
+            },
+        );
+        // an operation holds the lock and is stopping the watcher's service,
+        // so it does not finish before the watcher has exited
+        let operation = LockFile::at(&store::operation_lock_in(dir.path()))
+            .try_lock()
+            .unwrap()
+            .expect("the operation lock is free");
+        let _owner = stop::tests::run_operation(dir.path(), "running");
+        let stopping = stop::announce_in(dir.path(), Some("running"));
+        let tracked = TrackedSet::default();
+        assert_eq!(
+            shutdown_attempt(&mut capture, &tracked, &[]).await,
+            (Attempt::Deferred, true)
+        );
+        // once the operation has let go, the final capture runs as usual
+        drop(stopping);
+        drop(operation);
+        assert_eq!(
+            shutdown_attempt(&mut capture, &tracked, &[]).await,
+            (Attempt::Done, false)
+        );
+    }
+
+    #[test]
+    fn a_pending_path_that_appeared_is_noticed_without_an_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = normalize(dir.path());
+        let missing = root.join("parent").join("incoming");
+        let load = || {
+            let mut tracked = TrackedSet::default();
+            tracked.push(TrackedEntry::new(
+                missing.clone(),
+                "track",
+                FilePolicy::for_mode(FileMode::Track),
+            ));
+            let mut state = State::from_tracked(tracked).unwrap();
+            // the configuration directory is this machine's own
+            state.plan.pending.retain(|path| path.starts_with(&root));
+            state
+        };
+        let state = load();
+        assert_eq!(
+            state.plan.pending.as_slice(),
+            std::slice::from_ref(&missing)
+        );
+        assert!(!state.pending_moved(), "nothing changed");
+        std::fs::write(root.join("unrelated"), "activity").unwrap();
+        assert!(!state.pending_moved(), "unrelated activity is ignored");
+        // a parent on the way to it: the watch has to move closer
+        std::fs::create_dir(root.join("parent")).unwrap();
+        assert!(state.pending_moved());
+        let state = load();
+        assert!(!state.pending_moved(), "the new plan watches the parent");
+        // the path itself, moved into place with its contents
+        std::fs::create_dir(&missing).unwrap();
+        assert!(state.pending_moved());
+        let state = load();
+        assert!(state.plan.pending.is_empty());
+        assert!(!state.pending_moved());
+    }
+
+    #[test]
+    fn only_the_watch_of_a_replaced_directory_is_renewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(&dir.path().join("history")).unwrap();
+        let mut capture = Capture::new(
+            store,
+            Output { json: false },
+            Limits {
+                base: Duration::from_secs(2),
+                max: Duration::from_secs(86400),
+            },
+        );
+        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
+            Config::default(),
+            |_: DebounceEventResult| {},
+            NoCache,
+        )
+        .unwrap();
+        let wanted = ["kept", "replaced"].map(|name| Anchor {
+            path: dir.path().join(name),
+            mode: Mode::Flat,
+        });
+        for anchor in &wanted {
+            std::fs::create_dir(&anchor.path).unwrap();
+        }
+        let installed = install(&mut debouncer, &[], &wanted, &mut capture).unwrap();
+        assert_eq!(installed, wanted);
+        // a watch that is left alone keeps the warning about what it missed
+        for anchor in &wanted {
+            let message = anchor.path.display().to_string();
+            capture.partial_watch.push((anchor.clone(), message));
+        }
+        let before = capture.anchor_ids.clone();
+        std::fs::remove_dir(&wanted[1].path).unwrap();
+        std::fs::create_dir(&wanted[1].path).unwrap();
+        let installed = install(&mut debouncer, &installed, &wanted, &mut capture).unwrap();
+        assert_eq!(installed, wanted);
+        let renewed = wanted.iter().filter(|anchor| {
+            !capture
+                .partial_watch
+                .iter()
+                .any(|(kept, _)| kept == *anchor)
+        });
+        assert_eq!(renewed.collect::<Vec<_>>(), [&wanted[1]]);
+        assert_eq!(capture.anchor_ids[&wanted[0].path], before[&wanted[0].path]);
+        assert!(!anchor_replaced(&capture.anchor_ids, &wanted[1].path));
+        debouncer.stop();
+    }
+
     #[test]
     fn parent_activity_is_not_an_anchor_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let anchor = dir.path().join("anchor");
         std::fs::create_dir(&anchor).unwrap();
-        let ids = [(anchor.clone(), file_id::get_file_id(&anchor).unwrap())]
+        let ids = [(anchor.clone(), anchor_id(&anchor).unwrap())]
             .into_iter()
             .collect();
         std::fs::write(anchor.join("unrelated"), "activity").unwrap();
@@ -2269,6 +2522,7 @@ mod tests {
             local: vec![],
             private_exclude: vec![],
             unselected: Default::default(),
+            ..Default::default()
         };
         let state = State::from_tracked(tracked.clone()).unwrap();
         assert!(state.tracked_links.contains(&link));
@@ -2322,6 +2576,7 @@ mod tests {
             local: vec![],
             private_exclude: vec![],
             unselected: Default::default(),
+            ..Default::default()
         };
         let state = state_of(tracked.clone(), root.join("mise"));
         assert!(state.may_cover_missing(&hypr.join("bindings.lua")));

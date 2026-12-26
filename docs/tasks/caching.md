@@ -31,6 +31,8 @@ outputs = ["target/debug/mycli"]
 
 [`sources`](/tasks/task-configuration.html#sources) 和 [`outputs`](/tasks/task-configuration.html#outputs) 接受 glob、`!` 排除项和 usage 参数；模式语法见任务配置参考。 [`mise watch`](/cli/watch.html) 使用相同的 `sources` 来决定监视哪些文件。
 
+<a id="what-makes-a-task-stale"></a>
+
 ### 任务何时过期
 
 配置了 `sources` 的任务只有在满足以下所有条件时才算最新：
@@ -43,7 +45,11 @@ outputs = ["target/debug/mycli"]
 
 mise 会将定义任务的配置文件以及 `file` 指定的脚本加入来源。编辑配置文件（即使只是修改另一个任务）也会使此任务过期。
 
+只提供继承的 `[env]` 值的配置文件不会被添加。在 monorepo 中，更改根 `mise.toml` 里的 `[env]` 后，在 `packages/api/mise.toml` 中定义的任务仍会被视为最新。如果任务依赖此类值，请将 `"../../mise.toml"` 加入其 `sources`，此后对该文件的任何编辑都会使任务过期。
+
 失败的运行不会记录任何内容，因此任务会一直过期，直到运行成功。
+
+<a id="outputs"></a>
 
 ### 输出
 
@@ -105,6 +111,8 @@ outputs = { auto = true }
 - 任务使用[产物缓存](#enable-artifact-caching)，其键仍随依赖变化；
 - `source_freshness_hash_contents` 未启用。此时重写输出会更新其修改时间，无论如何都会让任务过期。
 
+<a id="inputs-shared-by-every-task"></a>
+
 ### 所有任务共用的输入
 
 [`task_config.global_inputs`](/tasks/task-configuration.html#task_config.global_inputs)
@@ -151,6 +159,8 @@ sources = ["package.json", "src/**"]
 outputs = []
 cache = { enabled = true }
 ```
+
+<a id="requirements"></a>
 
 ### 要求
 
@@ -238,6 +248,8 @@ mise 会先计算缓存键，因此即使之后跳过任务，`cache.command_inp
 
 默认情况下，即使源文件的字节相同或已恢复，仅时间戳发生变化也算作变更。启用 [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 后，mise 改为比较文件内容与缓存键中的内容，因此代码生成器用相同字节重写源文件时仍可缓存。在运行中发生过变化又恢复的源文件也可缓存。
 
+<a id="what-goes-into-the-cache-key"></a>
+
 ## 缓存键包含哪些内容
 
 - 来源文件的路径和内容，以及定义该任务的配置文件。路径相对于最外层配置根目录，因此位于不同位置的检出目录也能共用缓存条目。
@@ -246,7 +258,7 @@ mise 会先计算缓存键，因此即使之后跳过任务，`cache.command_inp
 - `cache.env` 和 `task_config.global_env` 中指定的变量值，或变量未设置这一状态。
 - 任务可见的 mise 变量，包括 `[vars]` 和任务的 `vars`。
 - 每条 `cache.command_inputs` 命令的输出。
-- 解析后的工具版本。
+- 解析出的工具版本以及各工具选项的摘要，例如 `postinstall`、`install_env` 或 `uvx_args` 等后端选项。只用于选择版本的选项（`minimum_release_age`、`prerelease`、`version_order`）、`os`、`depends`、`bump`、`skills`、`auto_update`、卸载钩子以及 `headers` 等凭据不计入摘要。mise 从之前的安装记录而非配置中读回的选项也不计入。对于设置了 [`enable_tools`](/tasks/task-configuration.html#enable-tools) 的任务，缓存键只包含它指名的配置工具，以及任务自身的 `tools`、矩阵工具和通过 `mise run --tool` 指定的工具。即使列表为空，后三类工具也会保留。
 - 已缓存依赖项的缓存键。
 - 操作系统和体系结构。
 - 对于在[派生的沙箱](#cache-sandbox)中运行的任务，键还包含表示这一状态的标记，以及任务通过 `allow_read` 和 `allow_write` 添加的路径。
@@ -300,13 +312,19 @@ cache = { enabled = true }
 - 对于根 `pyproject.toml`，除 `[tool.uv.workspace]` 的 `members` 和 `exclude` 外，所有内容均计入。
 
 ```mise-toml
+# packages/api/mise.toml
 [tasks.test]
-dir = "packages/api"
-run = "uv run pytest"
-sources = ["src/**", "tests/**", "../../uv.lock", "../../pyproject.toml"]
+run = "uv run --frozen pytest"
+sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 ```
 
+其他成员的代码发生变化时，`uv.lock` 不会改变，因此需要用 [`^src/**`](/tasks/workspace-graph.html#upstream-sources) 加入当前成员所依赖的成员的源文件。根配置必须设置 `monorepo_root = true`。
+
+只有从根目录的 `pyproject.toml` 读取设置的任务才应列出该文件，例如其中含有 `[tool.ruff]` 时的 Ruff 任务，或含有 `[tool.pytest]` 或 `[tool.pytest.ini_options]` 时的本任务。对于其他任务，列出该文件会使无关 `[tool.*]` 表的更改触发不必要的重新运行。
+
 对于在工作区根运行的任务，或者项目未列入锁文件或当前未被工作区的 `members` 与 `exclude` 选中时，都会对两个文件计算完整的哈希。文件无法解析时也会对它计算完整哈希。未开启 `source_freshness_hash_contents` 时，任一文件的任何变更都会让任务过期。任务缓存键的行为相同，仍会对两个文件计算完整哈希。
+
+<a id="command-inputs"></a>
 
 ### 命令输入
 
@@ -323,6 +341,8 @@ cache = { enabled = true, command_inputs = ["pnpm config get registry"] }
 每条命令都会在查找缓存前运行，并使用任务的 shell（包括命令行上的 `--shell` 覆盖项）、环境、工具、工作目录和沙箱。命令文本、标准输出和标准错误都会成为缓存键的一部分；mise 会对输出进行哈希处理，但不会打印或保留输出内容。
 
 命令输入不能为空，且必须成功退出。它继承任务的 `timeout`，未设超时时使用 30 秒。标准输出和标准错误的总输出量最多为 16 MiB。请让命令输入保持快速、确定且无副作用，因为每次计算键都会运行它，包括处理 `raw` 和 `interactive` 任务时。试运行会跳过这些命令，除非通过 `--task-cache-explain` 或 `--task-cache-explain-json` 请求缓存键说明。
+
+<a id="environment-variables-and-cache-keys"></a>
 
 ### 环境变量与缓存键
 

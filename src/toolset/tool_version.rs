@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::args::BackendArg;
+use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::{self, ABackend, VersionInfo};
 use crate::config::env_directive::EnvValue;
@@ -36,8 +37,9 @@ use path_absolutize::Absolutize;
 static INSTALL_PATH_CACHE: LazyLock<DashMap<ToolVersion, PathBuf>> = LazyLock::new(DashMap::new);
 
 /// Clear the install_path cache. Called when install state is reset
-/// to avoid stale paths (e.g. shared dir paths after a new install).
-pub(super) fn reset_install_path_cache() {
+/// to avoid stale paths (e.g. shared dir paths after a new install), and when
+/// another project's config decides which backend a tool has.
+pub(crate) fn reset_install_path_cache() {
     INSTALL_PATH_CACHE.clear();
     crate::install_layout::resolver::reset_cache();
 }
@@ -98,9 +100,12 @@ pub struct ToolVersion {
     /// A lazy request left unresolved because nothing is installed: `version` is
     /// the request itself, not a release, so nothing may record or compare it as one.
     deferred: bool,
+    /// An offline resolve that looked nothing up handed back what it was given: `latest`, a
+    /// prefix such as `20`, a channel. `version` is then not a release anything confirmed.
+    unconfirmed: bool,
     pub lock_platforms: LockPlatforms,
     /// `lock_platforms` as mise.lock recorded it, before this run added to it
-    lockfile_platforms: LockPlatforms,
+    pub(crate) lockfile_platforms: LockPlatforms,
     /// Platforms mise.lock records this version has no build for.
     pub lock_unsupported_platforms: BTreeSet<String>,
     pub install_path: Option<PathBuf>,
@@ -119,6 +124,13 @@ pub struct ToolVersion {
     /// The source repository the lockfile pins this `npm:` tool's package to.
     pub npm_provenance: Option<crate::lockfile::PackageProvenance>,
     pub uv_python: Option<(PathBuf, String)>,
+    /// This install rebuilds an environment after a Python upgrade. Without a
+    /// graph from the lockfile it must not resolve one, which no lockfile would
+    /// record.
+    pub(crate) rebuild_without_uv_graph: bool,
+    /// Preparing this install failed to resolve a uv graph and fell back to the
+    /// version alone, so an existing install of the version is as good.
+    pub(crate) uv_graph_unavailable: bool,
     /// Install satisfaction computed during dry-run installs.
     pub install_satisfied: Option<bool>,
 }
@@ -164,6 +176,25 @@ impl ToolVersion {
             .versions_hidden_by_before_date(config, query, before, selection_opts)
             .await
             .unwrap_or_default();
+        Self::release_age_hid(
+            backend,
+            &hidden,
+            before,
+            minimum_release_age,
+            suggest_exact_pin,
+        )
+    }
+
+    /// The error for a request whose every candidate is in `hidden`, held back
+    /// by the `before` cutoff.
+    fn release_age_hid(
+        backend: &ABackend,
+        hidden: &[VersionInfo],
+        before: Timestamp,
+        minimum_release_age: Option<&str>,
+        suggest_exact_pin: bool,
+    ) -> eyre::Report {
+        let id = backend.id();
         // The cutoff is only to blame when it actually removed a candidate.
         let Some(newest) = hidden.last() else {
             return eyre::eyre!("no versions found for {id}");
@@ -212,7 +243,10 @@ impl ToolVersion {
     }
 
     pub fn new(request: ToolRequest, version: String) -> Self {
-        let request = request.with_registry_version(&version);
+        let mut request = request.with_registry_version(&version);
+        if let Some(backend) = request.ba().with_registry_install() {
+            request = request.with_backend(backend);
+        }
         ToolVersion {
             request,
             version,
@@ -220,6 +254,7 @@ impl ToolVersion {
             locked: false,
             resolved_from_lockfile: false,
             deferred: false,
+            unconfirmed: false,
             lock_platforms: Default::default(),
             lockfile_platforms: Default::default(),
             lock_unsupported_platforms: Default::default(),
@@ -231,6 +266,8 @@ impl ToolVersion {
             npm_provenance: None,
             uv_lock: None,
             uv_python: None,
+            rebuild_without_uv_graph: false,
+            uv_graph_unavailable: false,
             install_satisfied: None,
         }
     }
@@ -413,7 +450,21 @@ impl ToolVersion {
                     Self::from_lockfile(request.clone(), lt).with_before_date(opts.before_date)
                 );
             }
+            // Nothing could look a version up, so only a request that names what it installs
+            // (a release, a ref, a path) stands for a version; anything else is handed back.
             let tv = Self::new(request.clone(), request.version());
+            let names_itself = match &request {
+                ToolRequest::Version { version, .. } => names_a_release(&backend, version),
+                ToolRequest::Ref { .. } | ToolRequest::Path { .. } | ToolRequest::System { .. } => {
+                    true
+                }
+                ToolRequest::Prefix { .. } | ToolRequest::Sub { .. } => false,
+            };
+            let tv = if names_itself {
+                tv
+            } else {
+                tv.into_unconfirmed()
+            };
             return Ok(tv.with_before_date(opts.before_date));
         }
         if Self::defers_missing_lazy(&request, &opts)
@@ -492,7 +543,7 @@ impl ToolVersion {
             && !matches!(request.source(), ToolSource::Argument)
     }
 
-    fn with_before_date(mut self, before_date: Option<Timestamp>) -> Self {
+    pub(super) fn with_before_date(mut self, before_date: Option<Timestamp>) -> Self {
         self.before_date = before_date;
         self
     }
@@ -555,29 +606,7 @@ impl ToolVersion {
 
     fn from_lockfile(mut request: ToolRequest, lt: LockfileTool) -> Self {
         if let Some(backend_full) = &lt.backend {
-            // A lock names a URL backend without its credentials. When it is
-            // the request's own backend, the request's spelling, credentials
-            // included, is what an install uses.
-            let backend = Arc::new(BackendArg::new(
-                request.ba().short.clone(),
-                Some(install_state::with_request_credentials(
-                    &request.ba().full(),
-                    backend_full.clone(),
-                )),
-            ));
-            // The registry's options are for the backend it chose; the lock's
-            // backend would read them as its own settings and record them.
-            if request.registry_options_are_not_for(backend_full) {
-                request = request.without_registry_options();
-            }
-            match &mut request {
-                ToolRequest::Version { backend: b, .. }
-                | ToolRequest::Prefix { backend: b, .. }
-                | ToolRequest::Ref { backend: b, .. }
-                | ToolRequest::Sub { backend: b, .. }
-                | ToolRequest::Path { backend: b, .. }
-                | ToolRequest::System { backend: b, .. } => *b = backend,
-            }
+            request = request.with_recorded_backend(backend_full);
         }
         // Lockfile options have already selected the matching lock entry; keep
         // the original request options so config/core install behavior survives.
@@ -637,22 +666,37 @@ impl ToolVersion {
         self.deferred
     }
 
+    fn into_unconfirmed(mut self) -> Self {
+        self.unconfirmed = true;
+        self
+    }
+
+    /// Whether an offline resolve handed back its input without looking anything up, so
+    /// `version` names no release that anything confirmed.
+    pub fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed
+    }
+
     pub(crate) fn request_pinned_this_version(&self) -> bool {
         let ToolRequest::Version { version, .. } = &self.request else {
             return false;
         };
-        if version != &self.version {
+        // `v7.6.0` and `7.6.0` name the same release, so a leading `v` does not
+        // make a pin fuzzy.
+        let bare = |v: &str| v.strip_prefix(['v', 'V']).unwrap_or(v).to_string();
+        if version != &self.version && bare(version) != bare(&self.version) {
             return false;
         }
         // `latest` and rolling channels are moving pointers. A backend may list
         // one as a literal version, which would make the strings match, but the
         // request commits to the pointer, not to whichever release it names today.
-        if version == "latest" {
-            return false;
-        }
-        !self
-            .backend()
-            .is_ok_and(|backend| backend.is_rolling_channel(version))
+        let moving = |v: &str| {
+            v == "latest"
+                || self
+                    .backend()
+                    .is_ok_and(|backend| backend.is_rolling_channel(v))
+        };
+        !(moving(version) || moving(&bare(version)) || moving(&bare(&self.version)))
     }
 
     pub fn ba(&self) -> &BackendArg {
@@ -830,7 +874,11 @@ impl ToolVersion {
         if let Some(located) = crate::install_layout::resolver::locate(self) {
             return located.dir;
         }
-        if let Some(p) = INSTALL_PATH_CACHE.get(self) {
+        // ToolVersion equality uses the requested short name. A routed
+        // shorthand and its original backend can have the same version
+        // in different directories. Only cache the original namespace.
+        let cacheable = self.ba().install_short() == self.ba().short;
+        if cacheable && let Some(p) = INSTALL_PATH_CACHE.get(self) {
             return p.clone();
         }
         let pathname = match &self.request {
@@ -866,7 +914,7 @@ impl ToolVersion {
         // location (e.g. a shared install dir created mid-run by `--system` /
         // `--shared`), and the stale cache entry would be returned to callers
         // like core go's `exec_env`, sending wrong values for GOROOT/GOPATH.
-        if path.exists() {
+        if cacheable && path.exists() {
             INSTALL_PATH_CACHE.insert(self.clone(), path.clone());
         }
         path
@@ -970,7 +1018,7 @@ impl ToolVersion {
             style(install_state::state_short(&self.ba().short))
                 .blue()
                 .for_stderr(),
-            style(&format!("@{}", self.version)).for_stderr()
+            style(&format!("@{}{}", self.version, self.ba().project_label())).for_stderr()
         )
     }
     /// The logical name of this version as a path component: the version, a
@@ -1086,7 +1134,7 @@ impl ToolVersion {
     /// order, forbid resolving this request outside the lockfile.
     fn locked_by(config: &Config, request: &ToolRequest, opts: &ResolveOptions) -> (bool, bool) {
         let invocation_locked =
-            opts.locked || config.invocation_locked_for(request.source(), Settings::get().locked);
+            opts.locked || config.invocation_locked_for_request(request, Settings::get().locked);
         let tool_config_locked = request.tool_config_locked(config, opts.use_locked_version);
         (invocation_locked, tool_config_locked)
     }
@@ -1209,6 +1257,7 @@ impl ToolVersion {
         };
 
         let build = |v| Ok(Self::new(request.clone(), v));
+        let unconfirmed = |v| Ok(Self::new(request.clone(), v).into_unconfirmed());
 
         if v.matches('.').count() >= 2 {
             // Fully-qualified requests can return through several offline and
@@ -1261,7 +1310,7 @@ impl ToolVersion {
                 }
             }
             if opts.offline {
-                return build(v);
+                return unconfirmed(v);
             }
             if is_offline && backend.requires_concrete_channel_version(&v) {
                 let err = crate::errors::Error::RequiredChannelResolution {
@@ -1279,20 +1328,24 @@ impl ToolVersion {
         if let Some(plugin) = backend.plugin()
             && !plugin.is_installed()
         {
-            return build(v);
+            return unconfirmed(v);
         }
 
+        // The Nix backend can select from its signed local catalog in
+        // MISE_OFFLINE mode. Callers requesting an installed-only lookup
+        // (e.g. prune) must still skip all version listing.
+        let can_list = !is_offline || (!opts.offline && backend.get_type() == BackendType::Nix);
         if v == "latest" {
             if !opts.latest_versions
                 && !should_filter_installed_versions
-                && let Some(v) = backend.latest_installed_version(None)?
+                && let Some(v) = backend.latest_installed_version_for(None, &request.options())?
             {
                 return Ok(Self::from_installed(request, v));
             }
             if defer_missing_lazy {
                 return build(v).map(Self::into_deferred);
             }
-            if !is_offline
+            if can_list
                 && let Some(v) = backend
                     .latest_version_with_selection_options(
                         config,
@@ -1330,7 +1383,7 @@ impl ToolVersion {
             // any installed pathname so it's safe. Global MISE_OFFLINE keeps
             // the original error to avoid surprising upgrade/outdated callers.
             if opts.offline {
-                return build(v);
+                return unconfirmed(v);
             }
             return Err(Self::no_versions_found(
                 config,
@@ -1343,8 +1396,8 @@ impl ToolVersion {
             )
             .await);
         }
-        let installed_matches =
-            (!opts.latest_versions).then(|| backend.list_installed_versions_matching(&v));
+        let installed_matches = (!opts.latest_versions)
+            .then(|| backend.list_installed_versions_matching_for(&v, &request.options()));
         if installed_matches
             .as_ref()
             .is_some_and(|matches| matches.contains(&v))
@@ -1400,15 +1453,16 @@ impl ToolVersion {
                 }
             }
             if !is_offline {
+                let mut listed = vec![];
                 let versions = match opts.before_date {
                     Some(before) => {
-                        let versions_with_info = backend
+                        listed = backend
                             .list_remote_versions_with_info_with_refresh(
                                 config,
                                 opts.refresh_remote_versions,
                             )
                             .await?;
-                        VersionInfo::filter_by_date(versions_with_info, before)
+                        VersionInfo::filter_by_date(listed.clone(), before)
                             .into_iter()
                             .map(|v| v.version)
                             .collect()
@@ -1419,16 +1473,52 @@ impl ToolVersion {
                             .await?
                     }
                 };
-                if let Some(matches) = crate::semver::npm_semver_range_filter(&versions, &v)
-                    && let Some(v) = matches.last()
-                {
+                let mut matches = crate::semver::npm_semver_range_filter(&versions, &v);
+                if let (Some(before), Some(matches)) = (opts.before_date, matches.as_mut()) {
+                    backend
+                        .drop_matches_published_after_cutoff(config, matches, &listed, before, &v)
+                        .await;
+                }
+                if let Some(v) = matches.as_ref().and_then(|matches| matches.last()) {
                     return build(v.clone());
+                }
+                // The cutoff emptied the range. The prefix matching below cannot
+                // read a range, and would resolve to the range text itself.
+                if let Some(before) = opts.before_date {
+                    let all: Vec<String> = listed.iter().map(|v| v.version.clone()).collect();
+                    let in_range =
+                        crate::semver::npm_semver_range_filter(&all, &v).unwrap_or_default();
+                    if let Some(newest) = in_range.last() {
+                        let mut hidden: Vec<VersionInfo> = listed
+                            .into_iter()
+                            .filter(|info| in_range.contains(&info.version))
+                            .collect();
+                        if let Some(info) = hidden.iter_mut().find(|i| &i.version == newest) {
+                            info.created_at = backend
+                                .release_timestamp(config, info)
+                                .await
+                                .map(|published| published.to_string());
+                        }
+                        return Err(Self::release_age_hid(
+                            &backend,
+                            &hidden,
+                            before,
+                            request.options().minimum_release_age(),
+                            true,
+                        ));
+                    }
                 }
             }
         }
-        // When OFFLINE, skip ALL remote version fetching regardless of version format
+        // Preserve exact offline requests even when the native catalog
+        // has no entry for the host (e.g. locking another platform).
         if is_offline {
-            return build(v);
+            if names_a_release(&backend, &v) {
+                return build(v);
+            }
+            if !can_list {
+                return unconfirmed(v);
+            }
         }
         // In prefer-offline mode (hook-env, activate, exec), skip remote version
         // fetching for fully-qualified versions (e.g. "2.3.2") that aren't installed.
@@ -1548,9 +1638,14 @@ impl ToolVersion {
                     false,
                 )
                 .await?;
-            if all_versions.iter().any(|m| m == v) {
+            let bare = |s: &str| s.strip_prefix(['v', 'V']).unwrap_or(s).to_string();
+            if let Some(m) = all_versions
+                .iter()
+                .find(|m| *m == v)
+                .or_else(|| all_versions.iter().find(|m| bare(m) == bare(v)))
+            {
                 // Exact match exists but was filtered by date - use it anyway
-                return Ok(v.to_string());
+                return Ok(m.clone());
             }
             // Nothing matched because the cutoff hid every candidate. Returning
             // the request text would hand a prefix like `1` to the installer as
@@ -1602,7 +1697,15 @@ impl ToolVersion {
             // (`get_versions_needed_by_tracked_configs`) over-protect by
             // keeping all installed versions of this backend.
             let version = request.version();
-            return Ok(Self::new(request, version));
+            return Ok(Self::new(request, version).into_unconfirmed());
+        }
+        // An alias for `latest` needs the remote latest too, and a cached one may be old.
+        // Failing keeps every installed version of the tool.
+        if opts.offline
+            && Settings::get().offline()
+            && config.resolve_alias(&backend, v).await? == "latest"
+        {
+            eyre::bail!("cannot resolve {request} offline");
         }
         let v = resolve_sub_base(
             config,
@@ -1636,12 +1739,14 @@ impl ToolVersion {
             && !prefer_offline;
         if !opts.latest_versions
             && !should_filter_installed_versions
-            && let Some(v) = backend.list_installed_versions_matching(prefix).last()
+            && let Some(v) = backend
+                .list_installed_versions_matching_for(prefix, &request.options())
+                .last()
         {
             return Ok(Self::from_installed(request, v.to_string()));
         }
         if opts.offline {
-            return Ok(Self::new(request, prefix.to_string()));
+            return Ok(Self::new(request, prefix.to_string()).into_unconfirmed());
         }
         let selection_opts = request.options();
         if let Some(v) = Box::pin(backend::resolve_from_versions_index(
@@ -1693,6 +1798,16 @@ impl ToolVersion {
         let version = request.version();
         Ok(Self::new(request, version))
     }
+}
+
+/// Whether `v` names one release by itself, by the rule prefer-offline commands use to install
+/// a version as written (`1.7.1`, or what the backend calls exact), rather than standing for a
+/// lookup (`20`, `latest`, a channel, or an npm range from `package.json` such as `>=20.0.0`,
+/// which has the dots of a release).
+pub fn names_a_release(backend: &ABackend, v: &str) -> bool {
+    !crate::semver::is_npm_semver_range_query(v)
+        && ((v.matches('.').count() >= 2 && backend.dotted_version_names_a_release(v))
+            || backend.is_exact_version(v))
 }
 
 /// Resolve the base of a `sub-N:<base>` request and subtract from it.
@@ -1945,7 +2060,7 @@ impl ResolveOptions {
 /// The lockfile query for what an alias expanded to: a `prefix:` selector
 /// matches the bare prefix on a separator boundary, since the lockfile
 /// stores concrete versions (#5781).
-fn lock_query(version: &str) -> (&str, bool) {
+pub(crate) fn lock_query(version: &str) -> (&str, bool) {
     match version.strip_prefix("prefix:") {
         Some(prefix) => (prefix, true),
         None => (version, false),
@@ -2429,6 +2544,11 @@ mod tests {
         // comparison, not a version parse.
         assert!(pinned("2026.9.9", "2026.9.9"));
         assert!(pinned("nightly-2026-09-15", "nightly-2026-09-15"));
+        // A leading `v` on either side still names the same release.
+        assert!(pinned("v2.0.1", "2.0.1"));
+        assert!(pinned("2.0.1", "v2.0.1"));
+        assert!(!pinned("v2", "2.0.1"));
+        assert!(!pinned("vlatest", "latest"));
 
         // Fuzzy requests let release age pick the version, so it still governs.
         assert!(!pinned("2", "2.0.1"));

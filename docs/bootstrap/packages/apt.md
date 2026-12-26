@@ -1,16 +1,17 @@
 ---
-description: "在 mise.toml 中声明 Debian 和 Ubuntu 软件包，通过 apt-get 安装并可固定版本。"
+description: "通过 mise.toml 使用 apt-get 安装和移除 Debian、Ubuntu 软件包及 apt 源，支持固定版本。"
 ---
 
 # Debian 和 Ubuntu 软件包（apt）
 
-`apt` 管理器使用 `apt-get` 在 Debian、Ubuntu 和其他基于 Debian 的发行版上安装软件包。它通过 `dpkg-query` 检查安装状态；mise 未以 root 身份运行时会使用 [sudo](/bootstrap/packages/#sudo)。
+`apt` 管理器通过 `apt-get` 在 Debian、Ubuntu 和其他基于 Debian 的发行版上安装和移除软件包。它用 `dpkg-query` 检查安装状态，mise 未以 root 身份运行时会使用 [sudo](/bootstrap/packages/#sudo)。
 
 ```toml
 [bootstrap.packages]
 "apt:libssl-dev" = "latest"
-"apt:curl" = "8.5.0-2ubuntu10" # 版本固定
-"apt:gcc:arm64" = "latest"     # 架构限定符
+"apt:curl" = "8.5.0-2ubuntu10" # version pin
+"apt:gcc:arm64" = "latest"     # architecture qualifier
+"apt:telnet" = { state = "absent" }
 ```
 
 ```sh
@@ -51,7 +52,7 @@ fingerprint = "9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88"
 
 对于每个软件源，mise 会写入 `/etc/apt/sources.list.d/mise-<name>.sources`，并将签名密钥嵌入 `Signed-By` 字段。apt 因此只对此仓库信任该密钥，删除文件即可同时移除两者。内嵌密钥需要 apt 2.4 或更高版本（Ubuntu 22.04、Debian 12）。名称可以包含字母、数字、`_`、`-` 和 `.`，且不能以 `.` 开头。
 
-添加或更改软件源后，mise 会先运行一次 `apt-get update` 再安装软件包。与安装软件包一样，未传入 `--yes` 时，mise 会在添加或更改软件源前询问。如果 apt 未能获取某个源的软件包列表，mise 会发出警告，并在下次应用时再次运行 `apt-get update`。
+添加或更改源后，mise 会在安装前运行一次 `apt-get update`。在交互式终端中，与安装软件包一样，除非传入 `--yes`，否则 mise 在添加或更改任何源之前都会询问。如果 apt 无法获取某个源的列表，mise 会发出警告，并在下次应用时再次运行 `apt-get update`。
 
 自动安装工具的[系统依赖项](/configuration/settings.html#system_deps)时，mise 只会在无需询问用户的情况下添加已声明的源。需要询问的安装会使用 `mise bootstrap` 已添加的源。
 
@@ -86,7 +87,19 @@ mise 会在状态目录中记录已安装过的、来自声明源的软件包，
 
 ### 移除软件源 {#remove-a-source}
 
-删除条目后，软件源文件仍然存在。请自行删除 `/etc/apt/sources.list.d/mise-<name>.sources`。
+删除条目会保留对应文件，避免意外移除其他配置仍需要的源。如需移除某个源，请保留名称并设置 `state = "absent"`：
+
+```toml
+[bootstrap.apt.sources]
+tailscale = { state = "absent" }
+
+[bootstrap.packages]
+"apt:tailscale" = { state = "absent" }
+```
+
+`apply` 会删除包含签名密钥的 `/etc/apt/sources.list.d/mise-<name>.sources`，以及早期开发版本可能写入的独立密钥环 `/etc/apt/keyrings/mise-<name>.gpg`。源文件一旦移除，apt 就会停止读取该源。随后 mise 会运行 `apt-get update`，清除 apt 为该源保留的软件包列表。条目中的其他字段可以保留，mise 会忽略它们。如果该路径上的文件并非由 mise 写入，即首行不是 mise 添加的注释，则会保留文件并发出警告。`--dry-run` 会列出将要删除的文件。与添加源一样，在交互式终端中，除非传入 `--yes`，否则 mise 会先询问。即使配置中没有声明 `apt:` 软件包，也会移除标记为不存在的源。针对指定软件包运行时（例如 `mise bootstrap packages apply apt:curl`），只添加源，不移除源。`mise bootstrap packages upgrade`、`mise bootstrap packages use` 和工具的[系统依赖](/configuration/settings.html#system_deps)也遵循这一规则。
+
+移除源不会移除从中安装的软件包。请按上述方式将这些包也声明为不存在。mise 先移除源，再移除软件包。如果某个包因其他软件依赖它而无法移除，在你解决依赖问题前，它会保持安装状态，但失去更新来源。
 
 ## 固定版本
 
@@ -103,15 +116,50 @@ mise bootstrap packages apply --update
 ## mise 会运行的命令
 
 | 操作                            | 命令                                                                     |
-| ------------------------------- | ------------------------------------------------------------------------ |
+| ------------------------------- | --------------------------------------------------------------------------------------------- |
 | 检查安装状态（无需 sudo）        | `dpkg-query -W <packages>`                                               |
 | 安装                            | 必要时先运行 `apt-get update`，再运行 `apt-get install -y -- <packages>` |
 | `apply --update`                | 先运行 `apt-get update`                                                  |
 | 添加或更改源                    | 运行 `install -m 0644 /dev/stdin <file>`，然后运行 `apt-get update`      |
 | 升级                            | 运行 `apt-get update`，然后运行 `apt-get install -y --only-upgrade -- <packages>` |
+| 移除（`state = "absent"`） | `apt-get -y -o APT::Get::AutomaticRemove=false -o APT::Get::Purge=false remove -- <packages>` |
+| 移除源 | `rm -f -- <file>`，然后运行 `apt-get update` |
 
 `upgrade` 只处理配置中已安装的软件包。apt 仍会安装升级时所需的新依赖项。
 
+## 清理未声明的软件包 {#prune}
+
+[`mise bootstrap packages prune --manager apt`](/cli/bootstrap/packages/prune.html) 会移除所有未声明且保留的软件包也不需要的包，包括你自行安装的包。务必先预览。如果是从桌面系统改成的服务器，清单可能多达数百个包：
+
+```sh
+mise bootstrap packages prune --manager apt --dry-run
+mise bootstrap packages prune --manager apt
+```
+
+apt 负责确定需要保留的包，效果类似于仅将你声明的包标记为手动安装后执行 `apt autoremove`。满足以下任一条件就会保留：
+
+- 当前配置或 mise 跟踪的可信配置通过包名或它提供的名称在 `apt:` 下声明了该包
+- 保留的软件包依赖、推荐或建议安装它，具体取决于 apt 的 `autoremove` 设置会考虑哪些关系
+- 受 apt 保护，包括基础必需包、优先级为 `required` 的包和匹配 `APT::NeverAutoRemove` 的包
+- 属于 `apt`、`sudo`、`mise`、`linux-image-*` 或 `linux-headers-*` 软件包
+
+mise 使用 apt 状态的临时副本进行模拟，因此预览不会产生任何更改，也无须 root 权限。移除时会对列出的软件包执行一次 `apt-get remove`，保留其配置文件。mise 不会更改 apt 对手动安装软件包的标记。
+
+mise 无法判断系统启动或登录还需要哪些组件，例如引导加载程序、固件或网络工具。请在确认前声明这些包。运行 `apt-mark showmanual` 可打印一份初始清单。
+
+各配置单独读取，因此某个项目中的 `state = "absent"` 条目不会移除其他项目声明的包。如果跟踪的配置无法读取（例如不受信任或解析失败），或处于安全模式，清理就会失败。如果没有终端可用于询问，除非传入 `--yes` 或已开启 [`yes`](/configuration/settings.html#yes) 设置（如 CI 环境），否则也会失败。
+
 ## 移除软件包
 
-mise 不会移除 apt 软件包。删除条目后，软件包仍会保持安装状态；请自行运行 `apt-get remove`。
+设置 `state = "absent"` 可移除软件包：
+
+```toml
+[bootstrap.packages]
+"apt:telnet" = { state = "absent" }
+```
+
+对于已安装但声明为不存在的软件包，`status` 和 `plan` 会显示 `unexpectedly installed`，`apply` 会通过 `apt-get remove` 将其移除。与 `prune` 相同，此操作会保留包的配置文件。之后 dpkg 将该包列为 `rc`，mise 会将其视为不存在。如果还要删除这些文件，请自行运行 `sudo apt-get purge <package>`。mise 也不会移除该包引入的依赖，要移除这些依赖请用 `apt-get autoremove`。
+
+apt 会一并移除所有依赖待移除包的软件包，而 `-y` 会允许它直接执行，无须询问。mise 会先模拟移除（`apt-get --simulate`，无须 root 权限）。如果 apt 会移除未声明为不存在的包，mise 就不会移除任何 apt 包，并会列出这些包，让你将它们也声明为不存在或自行移除。apt 本身会拒绝移除基础必需包。`--dry-run` 会运行同样的模拟并打印 `apt-get remove` 命令。
+
+删除条目会保留已安装的软件包。

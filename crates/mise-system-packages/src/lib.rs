@@ -15,12 +15,14 @@ use eyre::Result;
 
 pub mod apk;
 pub mod apt;
+pub mod apt_prune;
 pub mod apt_sources;
 pub(crate) mod aur;
 #[cfg(unix)]
 pub mod brew;
 pub(crate) mod choco;
 pub mod dnf;
+pub mod dnf_prune;
 pub mod dnf_repos;
 pub(crate) mod flatpak;
 pub mod host;
@@ -29,6 +31,7 @@ pub mod mas;
 pub mod nix;
 pub mod options;
 pub(crate) mod pacman;
+pub mod pacman_prune;
 pub(crate) mod scoop;
 pub mod snap;
 pub(crate) mod winget;
@@ -85,6 +88,11 @@ pub enum PackageState {
     Missing,
     /// installed, but a manager-owned record needs local repair
     NeedsRepair {
+        installed: String,
+    },
+    /// installed, but not built with the options the config declares
+    #[cfg(unix)]
+    OptionsMismatch {
         installed: String,
     },
     /// installed, but the version pinned in config doesn't match
@@ -344,6 +352,12 @@ pub trait SystemPackageManager: Send + Sync {
         self.install(pkgs, opts).await
     }
 
+    /// Whether the user said no to a prompt of the manager's own, so an upgrade
+    /// that changed nothing is not reported as already up to date.
+    fn upgrade_declined(&self) -> bool {
+        false
+    }
+
     /// Upgrade the given packages (already filtered to installed ones).
     /// Defaults to `install` — for brew that is exactly right (pouring a
     /// formula whose current version differs replaces the old keg), and apt/
@@ -373,8 +387,9 @@ pub trait SystemPackageManager: Send + Sync {
     /// `[bootstrap.packages]` keys on the literal spec, so `winget:Git.Git`
     /// and `winget:git.git` are two config entries even though WinGet matches
     /// both to one package. The default `None` compares names verbatim, which
-    /// is right for apt, dnf, pacman and apk: there two spellings really are
-    /// two packages, and a config may legitimately declare both. A manager
+    /// is right for dnf, pacman and apk: there two spellings really are two
+    /// packages, and a config may legitimately declare both. apt compares
+    /// names verbatim too, except that `name:<native arch>` is `name`. A manager
     /// that folds spellings returns the folded form, and
     /// [`check_name_conflicts`] rejects entries that fold together but
     /// disagree about the package.
@@ -629,7 +644,15 @@ mod tests {
 
     #[test]
     fn apt_compares_package_names_verbatim() {
-        assert_eq!(apt::AptManager::new().package_identity("Git"), None);
+        let apt = apt::AptManager::new();
+        // case matters: Git and git are two packages
+        assert_eq!(apt.package_identity("Git"), Some("Git".to_string()));
+        assert_ne!(apt.package_identity("Git"), apt.package_identity("git"));
+        // another architecture is another package
+        assert_ne!(
+            apt.package_identity("gcc:s390x-nonnative"),
+            apt.package_identity("gcc")
+        );
     }
 }
 

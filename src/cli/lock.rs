@@ -1,3 +1,4 @@
+use itertools::Itertools;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -29,6 +30,9 @@ use tokio::task::JoinSet;
 /// A tool to lock for a specific lockfile target.
 type LockTool = (crate::args::BackendArg, crate::toolset::ToolVersion);
 
+use crate::lockfile::transaction::{LockfileSnapshot, PublicationTargets, publish_or_restore};
+#[cfg(test)]
+use crate::lockfile::transaction::{prepare_lockfile_rollback, restore_lockfile_snapshots};
 mod check;
 mod dry_run;
 
@@ -98,10 +102,13 @@ type ToolSelectors = (BTreeSet<String>, BTreeSet<String>);
 
 struct LockCollectionContext<'a> {
     config: &'a Arc<Config>,
+    /// The projects of the monorepo, when any of them gives a tool another backend.
+    projects: Option<&'a crate::config::MonorepoUnion>,
     toolset: &'a Toolset,
     config_files: &'a ConfigMap,
     tasks: &'a BTreeMap<String, Task>,
     resolve_options: &'a ResolveOptions,
+    after_install: bool,
 }
 
 /// Whether `resolved` is strictly older than `locked`. Only versions that both
@@ -259,6 +266,93 @@ async fn keep_locked_python_entries(
     Ok(())
 }
 
+/// Lock one version of a tool from one backend. A lockfile has one entry for it, which
+/// would otherwise mix the artifacts of the backends that the projects sharing the
+/// lockfile choose. A tool that none of `platforms`, those being locked, wants gets no
+/// entry and so has no say. The platform mise runs on does not matter, or the lockfile
+/// would depend on who writes it.
+async fn settle_lock_backends(
+    config: &Config,
+    projects: &crate::config::MonorepoUnion,
+    lockfile: &Lockfile,
+    lockfile_path: &Path,
+    platforms: &[Platform],
+    tools: &mut Vec<LockTool>,
+) -> Result<()> {
+    use crate::config::{BackendPreference, SharedPlace, warn_other_backend_used};
+
+    let preference = BackendPreference::load(config).await?;
+    let settled = std::mem::take(tools);
+    let shared = SharedPlace::Lockfile(lockfile_path.to_path_buf());
+    let gets_entry = |request: &ToolRequest| {
+        (platforms.iter()).any(|platform| request.is_os_supported_on(platform))
+    };
+    let used: Vec<ToolRequest> = settled
+        .iter()
+        .map(|(ba, tv)| {
+            if !gets_entry(&tv.request) {
+                return tv.request.clone();
+            }
+            let locked = lockfile.locked_backend(&ba.short, Some(&tv.version));
+            settled
+                .iter()
+                .filter(|(other, other_tv)| {
+                    other == ba && other_tv.version == tv.version && gets_entry(&other_tv.request)
+                })
+                .min_by_key(|(other, _)| {
+                    let locked = locked.as_deref() == Some(other.stored_full().as_str());
+                    preference.rank(other, &tv.version, locked)
+                })
+                .map_or_else(
+                    || tv.request.clone(),
+                    |(_, other_tv)| other_tv.request.clone(),
+                )
+        })
+        .collect();
+    // Those that keep their backend come first: they have the artifacts locked for it.
+    let (kept, moved): (Vec<_>, Vec<_>) = settled
+        .into_iter()
+        .zip(used)
+        .partition(|((ba, _), used)| used.ba().full_without_opts() == ba.full_without_opts());
+    for (tool, _) in kept {
+        push_unique_lock_tool(tools, tool);
+    }
+    for ((_, tv), used) in moved {
+        warn_other_backend_used(
+            tv.request.ba(),
+            tv.request.source(),
+            &tv.version,
+            used.ba(),
+            &shared,
+        );
+        // What was resolved or locked for the other backend does not apply to this one. The
+        // options stay, since a run in the project looks its entry up with them.
+        let request = tv.request.with_recorded_backend(&used.ba().stored_full());
+        let tv = ToolVersion::new(request, tv.version);
+        push_unique_lock_tool(tools, (tv.ba().clone(), tv));
+    }
+    // A request that the lockfile already binds to another backend resolved to that one.
+    for request in projects.tool_request_set.tools.values().flatten() {
+        let wanted = request.ba();
+        let here = lockfile::lockfile_path_for_tool_source(config, request.source())
+            .is_some_and(|(path, _)| lockfile::same_file_path(&path, lockfile_path));
+        if !here {
+            continue;
+        }
+        let provides = |ba: &crate::args::BackendArg, tv: &ToolVersion| {
+            ba == wanted.as_ref() && tv.request.version() == request.version()
+        };
+        if let Some((used, tv)) = tools.iter().find(|(ba, tv)| provides(ba, tv))
+            && !tools.iter().any(|(ba, tv)| {
+                provides(ba, tv) && ba.full_without_opts() == wanted.full_without_opts()
+            })
+        {
+            warn_other_backend_used(wanted, request.source(), &tv.version, used, &shared);
+        }
+    }
+    Ok(())
+}
+
 fn push_unique_lock_tool(tools: &mut Vec<LockTool>, mut tool: LockTool) {
     // Installed-version resolution can yield an install directory name such
     // as `3.9.6~aube~<digest>`; lock the npm/PyPI version it stands for.
@@ -282,8 +376,12 @@ fn push_unique_lock_tool(tools: &mut Vec<LockTool>, mut tool: LockTool) {
 fn live_tool_stubs(
     lockfile_path: &Path,
     config_paths: &[PathBuf],
+    merged: Option<&Lockfile>,
 ) -> Result<Vec<(PathBuf, Result<crate::cli::tool_stub::ToolStubFile>)>> {
-    let mut lockfile = match Lockfile::read(lockfile_path) {
+    let mut lockfile = match merged
+        .cloned()
+        .map_or_else(|| Lockfile::read(lockfile_path), Ok)
+    {
         Ok(lockfile) => lockfile,
         Err(err) => {
             debug!(
@@ -465,15 +563,27 @@ pub(crate) struct Lock {
     /// dependency graph that is missing, was edited, or does not describe the
     /// locked package. It checks the platforms `mise lock` would lock (see
     /// `--platform`) and the scopes `locked_scopes` enforces. It runs offline
-    /// and writes nothing: remote task includes are skipped, and a remote
-    /// config include is read from its cache, failing when it was never
-    /// fetched. Each platform entry lists the provenance type recorded when
-    /// the lockfile was generated (such as `github-attestations`), `checksum
-    /// only`, or `none`. A locked install may check only the recorded checksum
-    /// (see `locked_verify_provenance`). Combine with `--json` for one object
-    /// per platform entry.
+    /// and writes nothing: remote task and config includes are read from
+    /// their cache. A task include that was never fetched is skipped with a
+    /// warning, as is every remote task include with `task.remote_no_cache`,
+    /// and a config include that was never fetched fails. Each platform entry
+    /// lists the provenance type recorded when the lockfile was generated
+    /// (such as `github-attestations`), `checksum only`, or `none`. A locked
+    /// install may check only the recorded checksum (see
+    /// `locked_verify_provenance`). Combine with `--json` for one object per
+    /// platform entry.
     #[usage(long, setting = "offline", verbatim_doc_comment)]
     pub check: bool,
+
+    /// Record a digest of each tool's installed files for verifying installs
+    ///
+    /// For each platform, downloads and unpacks the locked artifacts and records
+    /// the digest of the files an install there would have, as `tree`. The same
+    /// as the `verify_installs` setting, for this run; see
+    /// https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+    /// Experimental: needs `experimental = true`.
+    #[usage(long, verbatim_doc_comment)]
+    pub verify: bool,
 
     /// Restrict the run to these lockfiles, for callers that relock the
     /// entries they rewrote (`mise backends switch`).
@@ -661,16 +771,6 @@ struct StagedUpgradeWrite {
     stale_versions: BTreeMap<String, Vec<String>>,
 }
 
-struct LockfileSnapshot {
-    path: PathBuf,
-    content: Option<Vec<u8>>,
-}
-
-struct PreparedLockfileRollback {
-    path: PathBuf,
-    replacement: Option<crate::file::PreparedAtomicWrite>,
-}
-
 fn publication_lock_paths(
     mutations: &BTreeSet<PathBuf>,
     configs: &BTreeMap<PathBuf, Option<Vec<u8>>>,
@@ -698,7 +798,7 @@ fn distinct_lockfile_targets(mut targets: impl ExactSizeIterator<Item = impl AsR
     })
 }
 
-fn verify_generation_snapshots<'a>(
+pub(super) fn verify_generation_snapshots<'a>(
     snapshots: impl Iterator<Item = (&'a PathBuf, &'a Option<Vec<u8>>)>,
 ) -> Result<()> {
     for (path, content) in snapshots {
@@ -723,7 +823,50 @@ fn local_task_files(tasks: &BTreeMap<String, Task>) -> impl Iterator<Item = &Pat
         .filter_map(|task| task.file.as_ref())
 }
 
-fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
+/// Bind both the ordinary and shared task maps to the bytes discovered.
+fn snapshot_task_files(
+    tasks: &BTreeMap<String, Task>,
+    snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<()> {
+    snapshot_task_declarations(tasks.values(), snapshots)?;
+    for path in local_task_files(tasks) {
+        if !snapshots.contains_key(path) {
+            snapshots.insert(path.clone(), read_optional_file(path)?);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn snapshot_task_declarations<'a>(
+    tasks: impl Iterator<Item = &'a Task>,
+    snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+) -> Result<()> {
+    // Many tasks can come from one include. Read and hash each file once,
+    // checking every declaration even when another map already saw the path.
+    use std::collections::btree_map::Entry;
+    let mut hashes = BTreeMap::new();
+    for (path, expected) in tasks.filter_map(Task::declaration_snapshot) {
+        let actual = match hashes.entry(path) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                if !snapshots.contains_key(path) {
+                    let text = crate::file::read_config_to_string_if_exists(path)?;
+                    snapshots.insert(path.clone(), text.map(String::into_bytes));
+                }
+                *entry.insert(snapshots[path].as_deref().map(blake3::hash))
+            }
+        };
+        if actual != Some(expected) {
+            bail!(
+                "file {} changed during lockfile generation; retry the command",
+                display_path(path)
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(content) => Ok(Some(content)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -731,66 +874,39 @@ fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn prepare_lockfile_rollback(
-    snapshots: &[LockfileSnapshot],
-) -> Result<Vec<PreparedLockfileRollback>> {
-    snapshots
-        .iter()
-        .map(|snapshot| {
-            let replacement = snapshot
-                .content
-                .as_ref()
-                .map(|content| crate::file::prepare_atomic_write(&snapshot.path, content))
-                .transpose()?;
-            Ok(PreparedLockfileRollback {
-                path: snapshot.path.clone(),
-                replacement,
-            })
-        })
-        .collect()
-}
-
-/// Run `publish`, and put the files of `rollbacks` back as they were if it fails.
-fn publish_or_restore(
-    rollbacks: Vec<PreparedLockfileRollback>,
-    publish: impl FnOnce() -> Result<()>,
+/// Capture config file bytes into `inputs` and verify they still match the
+/// content hash parsed into `Config`, so concurrent edits between config load
+/// and snapshot capture cannot publish stale package roots.
+pub(super) fn snapshot_config_files(
+    files: &ConfigMap,
+    inputs: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> Result<()> {
-    let Err(err) = publish() else {
-        return Ok(());
-    };
-    if let Err(rollback_err) = restore_lockfile_snapshots(rollbacks) {
-        return Err(err.wrap_err(format!(
-            "failed to roll back lockfile format upgrade: {rollback_err:?}"
-        )));
-    }
-    Err(err)
-}
-
-fn restore_lockfile_snapshots(rollbacks: Vec<PreparedLockfileRollback>) -> Result<()> {
-    let mut errors = Vec::new();
-    for rollback in rollbacks.into_iter().rev() {
-        let result = match rollback.replacement {
-            Some(replacement) => replacement.commit(),
-            None => match fs::remove_file(&rollback.path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.into()),
-            },
+    for (path, cf) in files {
+        let bytes = match inputs.get(path) {
+            Some(existing) => existing.as_deref(),
+            None => {
+                let read = read_optional_file(path)?;
+                inputs.insert(path.clone(), read);
+                inputs.get(path).and_then(|v| v.as_deref())
+            }
         };
-        if let Err(err) = result {
-            errors.push(format!("{}: {err:?}", display_path(&rollback.path)));
+        if let Some(loaded) = cf.loaded_hash() {
+            let current = bytes.map(crate::install_layout::snapshots::bytes_hash_of);
+            if current.as_deref() != Some(loaded.as_str()) {
+                bail!(
+                    "{} changed after config was loaded. Retry the command",
+                    crate::file::display_path(path)
+                );
+            }
         }
     }
-    lockfile::invalidate_caches();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        bail!("{}", errors.join("\n"))
-    }
+    Ok(())
 }
 
 /// Inputs shared by every phase of a lock run.
 struct LockSetup<'a> {
+    /// See [`LockCollectionContext::projects`].
+    projects: Option<&'a crate::config::MonorepoUnion>,
     installed: Option<&'a [crate::toolset::ToolVersion]>,
     /// Leave alone the lockfiles of config roots that set `tool_config.locked`:
     /// an install must not update them, as in locked mode.
@@ -799,8 +915,79 @@ struct LockSetup<'a> {
     generate: bool,
     auto_prune: bool,
     atomic: bool,
+    merge_before_pruning: bool,
     effective_config_files: &'a ConfigMap,
     tasks: &'a BTreeMap<String, Task>,
+    /// A part of the monorepo the checkout leaves out, whose tools and skills
+    /// may be in the shared lockfiles.
+    not_checked_out: Option<String>,
+}
+
+impl LockSetup<'_> {
+    /// Why `lockfile_path` may hold entries for requests this run cannot see,
+    /// phrased for a message. Such a lockfile keeps every entry it has.
+    fn unseen_requests(&self, lockfile_path: &Path) -> Option<String> {
+        if let Some(skipped) = crate::config::safe_mode_skipped_task_source() {
+            return Some(format!("safe mode skipped {skipped}"));
+        }
+        if let Some(missing) = &self.not_checked_out
+            && let Some(monorepo_root) = self.config.monorepo_lockfile_root()
+            && let Some(dir) = lockfile_path.parent()
+            && lockfile::same_file_path(dir, &crate::config::monorepo_lockfile_dir(&monorepo_root))
+        {
+            return Some(format!("{missing} is not checked out"));
+        }
+        let stub = lockfile::tool_stub_not_checked_out(lockfile_path)?;
+        Some(format!(
+            "the tool stub {} is not checked out",
+            stub.display()
+        ))
+    }
+}
+
+/// The tools whose locked versions differ between `previous` and `result`.
+fn version_changes_between(
+    previous: &Lockfile,
+    result: &Lockfile,
+    lockfile_path: &Path,
+) -> Vec<LockChange> {
+    let versions = |lockfile: &Lockfile, short: &str| {
+        lockfile
+            .tools()
+            .get(short)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.version.clone())
+            .unique()
+            .collect::<Vec<_>>()
+    };
+    let shorts: BTreeSet<&String> = previous
+        .tools()
+        .keys()
+        .chain(result.tools().keys())
+        .collect();
+    shorts
+        .into_iter()
+        .filter_map(|short| {
+            let old_versions = versions(previous, short);
+            let new_versions = versions(result, short);
+            let old: BTreeSet<&String> = old_versions.iter().collect();
+            if old == new_versions.iter().collect() {
+                return None;
+            }
+            let backend = [result, previous].into_iter().find_map(|lockfile| {
+                let entries = lockfile.tools().get(short)?;
+                entries.iter().find_map(|entry| entry.backend.clone())
+            });
+            Some(LockChange {
+                name: short.clone(),
+                backend,
+                lockfile: display_path(lockfile_path),
+                old_versions,
+                new_versions,
+            })
+        })
+        .collect()
 }
 
 /// Config and lockfile state read before any tool is resolved.
@@ -809,7 +996,7 @@ struct LockInputs {
     scoped_config_paths: BTreeSet<PathBuf>,
     lockfile_targets: indexmap::IndexMap<PathBuf, Vec<PathBuf>>,
     can_skip_generation: bool,
-    generation_lock_paths: BTreeSet<PathBuf>,
+    generation_targets: PublicationTargets,
     initial_lockfiles: BTreeMap<PathBuf, Option<Vec<u8>>>,
 }
 
@@ -832,10 +1019,16 @@ struct PreparedTarget {
     lockfile_path: PathBuf,
     tools: Vec<LockTool>,
     configured_selectors: Option<ToolSelectors>,
+    /// Some requests that write this lockfile are unknown, see
+    /// [`LockSetup::unseen_requests`].
+    unseen: bool,
 }
 
 /// A target's lockfile after resolution, before binding and writing.
-struct ResolvedTarget {
+struct ResolvedTarget<'a> {
+    guard: lockfile::transaction::GuardedLockfile<'a>,
+    /// The lockfile as it was before this run.
+    previous: Lockfile,
     lockfile: Lockfile,
     original_content: Option<Vec<u8>>,
     stale_tools: BTreeSet<String>,
@@ -938,6 +1131,9 @@ fn with_platform(platforms: Vec<Platform>, platform: Platform) -> Vec<Platform> 
 
 static SKIP_LOCKFILES_WITHOUT_TASKS: AtomicBool = AtomicBool::new(false);
 
+/// Held while an install generates lockfiles, see [`Lock::generate_after_install`].
+static GENERATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `mise install` does not change the configuration, so a task include it
 /// cannot load must not fail it. Commands that edit the configuration
 /// (`mise use`, `mise unuse`) still report it, since the lockfile has to
@@ -948,6 +1144,10 @@ pub(crate) fn skip_lockfile_updates_when_tasks_fail() {
 
 impl Lock {
     pub(crate) async fn run(self) -> Result<()> {
+        crate::install_tree::ensure_available(self.verify)?;
+        if self.verify {
+            crate::install_tree::request();
+        }
         // Plugins decide which idiomatic version files map to their tool, so a
         // missing one must be installed before the tools to lock are known.
         // Listing sidecars is read-only, so it never installs anything.
@@ -955,9 +1155,67 @@ impl Lock {
         // Checking reads the lockfile alone, so it installs nothing either.
         if !self.sidecars && !self.check {
             config = Toolset::install_config_plugins_and_reload(config, self.dry_run).await?;
+            // So do those of the projects that share the lockfile. Without its plugin, a
+            // tool would be locked at the version as written, such as `1`.
+            if !self.global && config.monorepo_lockfile_root().is_some() {
+                let union = config.monorepo_lockfile_union().await?;
+                if (union.ensure_plugins_installed(&config, self.dry_run)).await? {
+                    config = Config::reset().await?;
+                }
+            }
         }
-        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config)
+        self.run_with_installed(None, LockfileUpdateMode::AllowLocked, config, None)
             .await
+    }
+
+    async fn native_packages(
+        &self,
+        config: &Config,
+        snapshots: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
+    ) -> Result<crate::packages::Plan> {
+        use crate::packages::{Plan, lock_scopes};
+        if self.sidecars || !self.tool.is_empty() || self.lockfiles.is_some() {
+            return Ok(Plan::default());
+        }
+        // Native groups are host-specific. Tool locking still visits every
+        // requested platform, including selections that exclude this host.
+        let host = Platform::current();
+        if !self.platform.is_empty()
+            && !Platform::parse_multiple(&self.platform)?
+                .iter()
+                .any(|target| {
+                    target == &host
+                        || (host.os == "linux"
+                            && host.qualifier.is_none()
+                            && target.os == host.os
+                            && target.arch == host.arch
+                            && target.libc() == Some("gnu"))
+                })
+        {
+            return Ok(Plan::default());
+        }
+        let groups = lock_scopes(config, self.global, self.local, |tasks| {
+            snapshot_task_files(tasks, snapshots)
+        })
+        .await?;
+        if groups.is_empty() {
+            return Ok(Plan::default());
+        }
+        if self.check {
+            let problems = groups
+                .into_iter()
+                .filter_map(|group| group.check_lock(config).err().map(|err| format!("{err:#}")))
+                .collect::<Vec<_>>();
+            if !problems.is_empty() {
+                bail!("{}", problems.join("\n"));
+            }
+            return Ok(Plan::default());
+        }
+        let plan = Plan::prepare_lock(config, groups, self.get_before_date()?).await?;
+        if self.show_human_status() {
+            super::packages::preview(&plan, self.dry_run)?;
+        }
+        Ok(plan)
     }
 
     pub(crate) async fn generate_after_install(
@@ -965,6 +1223,66 @@ impl Lock {
         installed: &[crate::toolset::ToolVersion],
         mode: LockfileUpdateMode,
     ) -> Result<()> {
+        // The generation locks block their thread and are held across awaits.
+        // Concurrent installs in this process can share a thread, or even a
+        // task, so a second run blocking on a lock would keep the first, which
+        // holds it, from ever releasing it. Serialize them here first, awaiting
+        // instead of blocking.
+        let _in_process_lock = GENERATE_LOCK.lock().await;
+        Self::after_install(None)
+            .run_with_installed(Some(installed), mode, config.clone(), None)
+            .await?;
+        // `mise use --path ../project/mise.toml` writes a config this directory
+        // does not load, so its lockfile is generated as seen from its own.
+        for path in crate::config::saved_configs_elsewhere(&config).await? {
+            // The edit is saved by now, and repeating the command may find nothing
+            // to do, so a failure says how to finish instead.
+            if let Err(err) = Self::generate_for_config(&config, &path, installed, mode).await {
+                warn!(
+                    "not updating the lockfile of {}: {err:#}, run `{}`",
+                    display_path(&path),
+                    crate::config::lock_command(&path)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Generate the lockfile of `path` as seen from its own directory.
+    async fn generate_for_config(
+        config: &Arc<Config>,
+        path: &Path,
+        installed: &[crate::toolset::ToolVersion],
+        mode: LockfileUpdateMode,
+    ) -> Result<()> {
+        // Nobody ran a command in that project, so all of this takes its trust as it is.
+        let _refused = crate::config::config_file::refuse_new_trust();
+        if crate::config::leave_inactive_env_lockfile(path).await? {
+            return Ok(());
+        }
+        let Some(view) = config.seen_from_config(path).await? else {
+            return Ok(());
+        };
+        if view.lockfile_setting() == Some(false) {
+            return Ok(());
+        }
+        let (lockfile_path, _) =
+            lockfile::lockfile_path_for_config(path, view.monorepo_lockfile_root().as_deref());
+        // Checked before anything resolves, and again for every tool being
+        // locked once they are known.
+        if crate::config::leave_other_backends_lockfile(config, &view, path, &lockfile_path, &[])
+            .await?
+        {
+            return Ok(());
+        }
+        Self::after_install(Some(BTreeSet::from([lockfile_path])))
+            .run_with_installed(Some(installed), mode, view, Some((config, path)))
+            .await
+    }
+
+    /// The run that follows an install or a config edit, over `lockfiles` or all
+    /// of those in scope.
+    fn after_install(lockfiles: Option<BTreeSet<PathBuf>>) -> Self {
         Self {
             tool: vec![],
             global: false,
@@ -978,10 +1296,9 @@ impl Lock {
             upgrade: false,
             sidecars: false,
             check: false,
-            lockfiles: None,
+            verify: false,
+            lockfiles,
         }
-        .run_with_installed(Some(installed), mode, config)
-        .await
     }
 
     async fn run_with_installed(
@@ -989,6 +1306,9 @@ impl Lock {
         installed: Option<&[crate::toolset::ToolVersion]>,
         mode: LockfileUpdateMode,
         config: Arc<Config>,
+        // The config this command loaded and the file it edited, when `config`
+        // is that file's project seen from elsewhere.
+        elsewhere: Option<(&Arc<Config>, &Path)>,
     ) -> Result<()> {
         lockfile::suppress_outdated_lockfile_warning(&config);
         if self.upgrade && !self.tool.is_empty() {
@@ -1001,10 +1321,6 @@ impl Lock {
         let settings = Settings::get();
         let generate = settings.generate_lockfiles();
         let auto_prune = settings.lockfile_auto_prune;
-        let atomic = self.upgrade || generate;
-        if !self.dry_run && !self.check && !atomic && self.lockfiles.is_none() {
-            lockfile::migrate_monorepo_lockfiles(&config, self.upgrade)?;
-        }
         let before_date = self.get_before_date()?;
         let lock_resolve_options = ResolveOptions {
             before_date,
@@ -1041,12 +1357,12 @@ impl Lock {
             // The check makes no network requests. `--check` turns on offline
             // mode before the config loads (its `setting`), which keeps every
             // lookup to the cache, such as a dotnet `lts` alias, the Python a
-            // pipx tool selects or a remote config include; a remote task
-            // include is skipped.
-            crate::config::skip_remote_task_includes();
+            // pipx tool selects, a remote config include or a remote task
+            // include, which is skipped when it was never fetched.
+            crate::config::use_cached_remote_task_includes();
         }
         let task_load_context = crate::task::TaskLoadContext::all();
-        let tasks = match config.tasks_with_context(Some(&task_load_context)).await {
+        let tasks = match config.tasks_for_lock(&task_load_context).await {
             Ok(tasks) => tasks,
             // Installing must not fail because a task include (say a private
             // git repository) is unreachable. Locking without the tasks would
@@ -1060,18 +1376,56 @@ impl Lock {
             Err(err) => return Err(err),
         };
 
+        // Snapshot task files and all contributing configs before resolving
+        // packages, then recheck these same bytes under the publication locks.
+        let mut config_snapshots = BTreeMap::new();
+        snapshot_config_files(effective_config_files, &mut config_snapshots)?;
+        snapshot_task_files(&tasks, &mut config_snapshots)?;
+        let (packages, native_problem) = if installed.is_none() {
+            match self.native_packages(&config, &mut config_snapshots).await {
+                Ok(plan) => (plan, None),
+                Err(err) if self.check && self.json => {
+                    (crate::packages::Plan::default(), Some(err))
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            (crate::packages::Plan::default(), None)
+        };
+        let atomic = self.upgrade || generate || !packages.changes.is_empty();
+        if !self.dry_run && !self.check && !atomic && self.lockfiles.is_none() {
+            if self.tool.is_empty() {
+                lockfile::migrate_monorepo_lockfiles(&config, self.upgrade)?;
+            } else {
+                lockfile::migrate_tool_lockfiles(&config)?;
+            }
+        }
+        let not_checked_out = match &monorepo_union {
+            Some(union) => {
+                config
+                    .monorepo_part_not_checked_out(&union.config_files)
+                    .await
+            }
+            None => None,
+        };
         let setup = LockSetup {
+            projects: monorepo_union
+                .as_ref()
+                .filter(|union| union.has_other_backends()),
+            not_checked_out,
             installed,
             skip_tool_config_locked: installed.is_some() && !mode.allow_locked(),
             config: &config,
             generate,
             auto_prune,
             atomic,
+            merge_before_pruning: !packages.changes.is_empty() && self.lockfiles.is_none(),
             effective_config_files,
             tasks: &tasks,
         };
         // The generation locks stay held until the tools are locked.
-        let (inputs, generation_locks) = self.snapshot_inputs(&setup)?;
+        let (inputs, generation_locks) =
+            self.snapshot_inputs(&setup, &packages, config_snapshots)?;
         // `[skills]` entries are locked by a run over every tool; an install
         // records its own.
         let locks_skills = installed.is_none() && self.tool.is_empty();
@@ -1081,6 +1435,7 @@ impl Lock {
                     &config,
                     effective_config_files,
                     &inputs.lockfile_targets,
+                    setup.not_checked_out.is_some(),
                 )?
             } else {
                 vec![]
@@ -1088,7 +1443,12 @@ impl Lock {
             for problem in &skill_problems {
                 warn!("{problem}");
             }
-            self.check_lockfiles(&setup, &inputs).await?;
+            let result = self.check_lockfiles(&setup, &inputs).await;
+            if let Some(problem) = native_problem {
+                result.wrap_err_with(|| format!("{problem:#}"))?;
+                return Err(problem);
+            }
+            result?;
             if !skill_problems.is_empty() {
                 bail!("`[skills]` is not locked as configured; run `mise lock`");
             }
@@ -1126,6 +1486,21 @@ impl Lock {
         // resolve just like a config-level tool, and a later failure must not leave
         // earlier environment/local/monorepo lockfiles partially updated.
         let prepared_targets = self.prepare_targets(&run).await?;
+        if let Some((invocation, path)) = elsewhere {
+            for target in &prepared_targets {
+                if crate::config::leave_other_backends_lockfile(
+                    invocation,
+                    &config,
+                    path,
+                    &target.lockfile_path,
+                    &target.tools,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+            }
+        }
         if generate && installed.is_none() {
             self.reject_unconfigured_tool_args(&run, &prepared_targets)?;
         }
@@ -1137,6 +1512,7 @@ impl Lock {
                     &config,
                     run.setup.effective_config_files,
                     &run.inputs.lockfile_targets,
+                    run.setup.not_checked_out.is_some(),
                     self.bump,
                     self.get_before_date()?,
                     self.dry_run,
@@ -1178,7 +1554,7 @@ impl Lock {
             if let Some(skill_locks) = &mut skill_locks {
                 self.stage_skills(&run, skill_locks, &mut staged_writes)?;
             }
-            self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps)?;
+            self.publish_staged_writes(&run, &staged_writes, &deferred_config_bumps, &packages)?;
         }
 
         if let Some(skill_locks) = skill_locks {
@@ -1201,14 +1577,10 @@ impl Lock {
     fn snapshot_inputs(
         &self,
         setup: &LockSetup<'_>,
+        packages: &crate::packages::Plan,
+        config_snapshots: BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Result<(LockInputs, Vec<fslock::LockFile>)> {
         let config = setup.config;
-        let config_snapshots = setup
-            .effective_config_files
-            .keys()
-            .chain(local_task_files(setup.tasks))
-            .map(|path| Ok((path.clone(), read_optional_file(path)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
         let scoped_config_paths = match setup.installed {
             Some(installed) => {
                 self.config_paths_after_install(config, setup.effective_config_files, installed)
@@ -1230,7 +1602,7 @@ impl Lock {
                 !locked
             });
         }
-        let migration_inputs = self.monorepo_migration_paths(config);
+        let migration_inputs = self.monorepo_migration_paths(setup);
         let can_skip_generation = setup.generate
             && setup.installed.is_some_and(|versions| versions.is_empty())
             && !self.upgrade
@@ -1246,6 +1618,7 @@ impl Lock {
                 lockfile_targets
                     .keys()
                     .cloned()
+                    .chain(packages.paths().map(Path::to_path_buf))
                     .chain(config_snapshots.keys().cloned())
                     .chain(
                         migration_inputs
@@ -1256,12 +1629,16 @@ impl Lock {
             } else {
                 BTreeSet::new()
             };
+        let generation_targets = PublicationTargets::capture(generation_lock_paths)?;
         let mut generation_locks = Vec::new();
-        for path in &generation_lock_paths {
-            generation_locks.push(crate::lock_file::LockFile::new(path).lock()?);
+        for path in generation_targets.lock_paths() {
+            generation_locks.push(crate::lock_file::LockFile::new(&path).lock()?);
         }
+        generation_targets.verify()?;
+        let package_paths: Vec<_> = packages.paths().map(Path::to_path_buf).collect();
         let initial_lockfiles = lockfile_targets
             .keys()
+            .chain(package_paths.iter())
             .chain(
                 migration_inputs
                     .iter()
@@ -1275,7 +1652,7 @@ impl Lock {
                 scoped_config_paths,
                 lockfile_targets,
                 can_skip_generation,
-                generation_lock_paths,
+                generation_targets,
                 initial_lockfiles,
             },
             generation_locks,
@@ -1289,10 +1666,12 @@ impl Lock {
         let installed = run.setup.installed;
         let collection_context = LockCollectionContext {
             config,
+            projects: run.setup.projects,
             toolset: run.toolset,
             config_files: run.setup.effective_config_files,
             tasks: run.setup.tasks,
             resolve_options: run.resolve_options,
+            after_install: installed.is_some(),
         };
         let mut prepared_targets = Vec::with_capacity(run.inputs.lockfile_targets.len());
         for (lockfile_path, config_paths) in &run.inputs.lockfile_targets {
@@ -1314,8 +1693,19 @@ impl Lock {
             {
                 continue;
             }
+            // A deferred migration has not yet copied live child stubs into
+            // the shared file. Use their rebased paths for both passes.
+            let merged = (run.setup.merge_before_pruning
+                && config.monorepo_lockfile_root().is_some())
+            .then(|| self.read_lockfile(run, lockfile_path))
+            .transpose()?;
             let mut tools = self
-                .get_tools_to_lock(&collection_context, lockfile_path, config_paths)
+                .get_tools_to_lock(
+                    &collection_context,
+                    lockfile_path,
+                    config_paths,
+                    merged.as_ref(),
+                )
                 .await?;
             if self.bump {
                 keep_locked_over_downgrade(&collection_context, &mut tools).await?;
@@ -1365,17 +1755,37 @@ impl Lock {
                     )
                     .await;
             }
-            let configured_selectors = self.configured_tool_selectors_for_target(
-                config,
-                &tools,
-                lockfile_path,
-                config_paths,
-                run.setup.effective_config_files,
-            );
+            let unseen = run.setup.unseen_requests(lockfile_path);
+            if let Some(reason) = &unseen {
+                // Someone running `mise lock` expects it to prune.
+                let message = format!(
+                    "not pruning {}: {reason}, so some of its tools are unknown",
+                    display_path(lockfile_path)
+                );
+                if installed.is_none() {
+                    warn!("{message}");
+                } else {
+                    debug!("{message}");
+                }
+            }
+            let unseen = unseen.is_some();
+            let configured_selectors = (!unseen)
+                .then(|| {
+                    self.configured_tool_selectors_for_target(
+                        config,
+                        &tools,
+                        lockfile_path,
+                        config_paths,
+                        run.setup.effective_config_files,
+                        merged.as_ref(),
+                    )
+                })
+                .flatten();
             prepared_targets.push(PreparedTarget {
                 lockfile_path: lockfile_path.clone(),
                 tools,
                 configured_selectors,
+                unseen,
             });
         }
         Ok(prepared_targets)
@@ -1383,29 +1793,16 @@ impl Lock {
 
     /// Read the lockfile as this run sees it before changing it.
     fn read_lockfile(&self, run: &LockRun<'_>, lockfile_path: &Path) -> Result<Lockfile> {
-        if run.setup.generate {
-            lockfile::generate::read_previous(run.setup.config, lockfile_path, self.upgrade)
+        if run.setup.generate || run.setup.merge_before_pruning {
+            lockfile::generate::read_previous(
+                run.setup.config,
+                lockfile_path,
+                self.upgrade,
+                run.setup.installed.is_some() || !self.tool.is_empty(),
+            )
         } else {
             Lockfile::read(lockfile_path)
         }
-    }
-
-    /// Lock `lockfile_path` unless a generation lock already holds it.
-    fn lock_unless_held(
-        run: &LockRun<'_>,
-        lockfile_path: &Path,
-    ) -> Result<Option<fslock::LockFile>> {
-        Ok(
-            if run.inputs.generation_lock_paths.contains(lockfile_path) {
-                None
-            } else {
-                Some(
-                    crate::lock_file::LockFile::new(lockfile_path)
-                        .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
-                        .lock()?,
-                )
-            },
-        )
     }
 
     /// Generate mode locks what configuration declares, so a tool argument is a
@@ -1419,6 +1816,14 @@ impl Lock {
         let missing: Vec<String> = self
             .tool
             .iter()
+            .filter(|arg| {
+                !check::names_pinned_tool(
+                    &arg.ba,
+                    run.setup.config,
+                    run.setup.effective_config_files,
+                    targets.iter().map(|target| target.lockfile_path.as_path()),
+                )
+            })
             .filter(|arg| {
                 !targets.iter().flat_map(|t| &t.tools).any(|(ba, _)| {
                     (!arg.ba.short.contains(':') && arg.ba.short == ba.short)
@@ -1469,12 +1874,8 @@ impl Lock {
         }
         outcome.has_lock_targets = true;
 
-        let mut target_platforms = self.determine_target_platforms(&target.lockfile_path)?;
-        // An install records its own artifact, so a lockfile written elsewhere
-        // still gains an entry for this platform.
-        if run.setup.installed.is_some() && self.platform.is_empty() {
-            target_platforms = with_platform(target_platforms, Platform::current());
-        }
+        let target_platforms =
+            self.target_platforms(&target.lockfile_path, run.setup.installed.is_some())?;
         self.announce_target(&target, &target_platforms)?;
 
         if self.dry_run {
@@ -1496,10 +1897,12 @@ impl Lock {
             lockfile_path,
             tools,
             configured_selectors,
+            unseen,
         } = target;
         let lockfile = self.read_lockfile(run, lockfile_path)?;
         self.report_lockfile_format(lockfile_path, &lockfile, true)?;
-        if self.json {
+        // A target that keeps what it does not see changes no version here.
+        if self.json && !unseen {
             outcome
                 .changes
                 .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
@@ -1522,19 +1925,28 @@ impl Lock {
             lockfile_path,
             tools,
             configured_selectors,
+            unseen,
         } = target;
         let atomic = run.setup.atomic;
-        let _lock = Self::lock_unless_held(run, lockfile_path)?;
+        let guard = lockfile::transaction::GuardedLockfile::lock(
+            lockfile_path,
+            Some(&run.inputs.generation_targets),
+        )?;
         let original_content = read_optional_file(lockfile_path)?;
-        let mut lockfile = self.read_lockfile(run, lockfile_path)?;
-        if self.json {
+        let mut lockfile = if run.setup.atomic {
+            self.read_lockfile(run, lockfile_path)?
+        } else {
+            guard.read()?
+        };
+        if self.json && !unseen {
             outcome
                 .changes
                 .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
         }
         let pruned_tools =
             self.prune_stale_entries_if_needed(&mut lockfile, configured_selectors.as_ref());
-        let pruned_stubs = lockfile.retain_live_tool_stubs(lockfile_path);
+        // A stub that is not checked out looks like a deleted one.
+        let pruned_stubs = !unseen && lockfile.retain_live_tool_stubs(lockfile_path);
         let format_changed = if self.upgrade {
             if lockfile.tools().is_empty() || !run.setup.auto_prune {
                 self.prepare_lockfile_format(lockfile_path, &mut lockfile)
@@ -1560,7 +1972,7 @@ impl Lock {
                     stale_versions: BTreeMap::new(),
                 });
             } else {
-                lockfile.write(lockfile_path)?;
+                guard.write(&lockfile)?;
             }
             if !atomic {
                 self.show_stale_prune_message(lockfile_path, &pruned_tools, false)?;
@@ -1623,7 +2035,9 @@ impl Lock {
             lockfile_path,
             tools,
             configured_selectors,
+            unseen,
         } = target;
+        let unseen = *unseen;
         let lockfile = self.read_lockfile(run, lockfile_path)?;
         let mut resolved = lockfile.clone();
         // A merge drops stale tools, and the conda records only they name,
@@ -1633,28 +2047,48 @@ impl Lock {
         }
         let (resolvable, withheld) = Self::without_unrecorded_locked_pins(run, tools).await;
         let (results, resolution_errors, update) = self
-            .resolve_into_lockfile(run, &resolvable, target_platforms, &mut resolved, &withheld)
+            .resolve_into_lockfile(
+                run,
+                &resolvable,
+                target_platforms,
+                &mut resolved,
+                &withheld,
+                unseen,
+            )
             .await
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
+        // A merge that keeps what it does not see still drops the entries that
+        // a request moves off, which takes binding the requests first.
+        let mut written = resolved.clone();
+        if unseen && !run.setup.generate {
+            self.bind_requests(run, &mut written, &resolvable, target_platforms);
+            written.remove_moved_entries(&lockfile);
+        }
         if let Some(update) = update {
             // Check the result against what the run would write, with stale
             // tools and stale versions dropped.
-            let mut pruned = resolved.clone();
+            let mut pruned = written.clone();
             self.prune_stale_entries_if_needed(&mut pruned, configured_selectors.as_ref());
-            self.prune_stale_versions(&mut pruned, &resolvable)?;
+            if !unseen {
+                self.prune_stale_versions(&mut pruned, &resolvable)?;
+            }
             update
                 .finish(&pruned)
                 .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         }
         outcome.resolution_errors.extend(resolution_errors);
-        let stale_versions = self.stale_versions_if_pruned(&lockfile, &resolvable);
+        let stale_versions = if unseen {
+            BTreeMap::new()
+        } else {
+            self.stale_versions_if_pruned(&lockfile, &resolvable)
+        };
         let replaced = self.replaced_versions(
             &lockfile,
             &resolved,
             &resolvable,
             target_platforms,
             &stale_versions,
-            crate::config::safe_mode_skipped_task_file(),
+            unseen,
         );
         outcome
             .platform_regressions
@@ -1682,9 +2116,11 @@ impl Lock {
         }
         self.report_lockfile_format(lockfile_path, &lockfile, true)?;
         if self.json {
-            outcome
-                .changes
-                .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
+            outcome.changes.extend(if unseen {
+                version_changes_between(&lockfile, &written, lockfile_path)
+            } else {
+                self.compute_version_changes(&lockfile, tools, lockfile_path)
+            });
         }
         if self.is_unfiltered_lock_run() {
             let stale_tools =
@@ -1707,6 +2143,7 @@ impl Lock {
         target_platforms: &[Platform],
         lockfile: &mut Lockfile,
         withheld: &BTreeSet<String>,
+        unseen: bool,
     ) -> Result<(
         Vec<LockTaskResult>,
         Vec<String>,
@@ -1721,11 +2158,12 @@ impl Lock {
         let retained = lockfile::generate::Retained {
             unselected: !self.tool.is_empty() || !run.setup.auto_prune,
             withheld,
-            task_file_skipped: crate::config::safe_mode_skipped_task_file(),
+            task_file_skipped: unseen,
             // Generate mode reports no resolution errors, so `--upgrade`
             // raises the revision of what this writes.
             lockfile_version: (self.upgrade && lockfile.needs_upgrade())
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
+            config: Some(run.setup.config),
         };
         *lockfile = lockfile::generate::generate(
             lockfile,
@@ -1792,20 +2230,31 @@ impl Lock {
             lockfile_path,
             tools,
             configured_selectors,
+            unseen,
         } = target;
+        let unseen = *unseen;
         let generate = run.setup.generate;
         // Process tools and update lockfile
-        let _lock = Self::lock_unless_held(run, lockfile_path)?;
+        let guard = lockfile::transaction::GuardedLockfile::lock(
+            lockfile_path,
+            Some(&run.inputs.generation_targets),
+        )?;
         let original_content = read_optional_file(lockfile_path)?;
-        let mut lockfile = self.read_lockfile(run, lockfile_path)?;
+        let mut lockfile = if run.setup.atomic {
+            self.read_lockfile(run, lockfile_path)?
+        } else {
+            guard.read()?
+        };
         let previous = lockfile.clone();
         let (tools, withheld) = Self::without_unrecorded_locked_pins(run, tools).await;
         let tools = &tools;
         if !self.upgrade {
             self.report_lockfile_format(lockfile_path, &lockfile, false)?;
         }
-        let pruned_stubs = lockfile.retain_live_tool_stubs(lockfile_path);
-        if self.json {
+        // A stub that is not checked out looks like a deleted one.
+        let pruned_stubs = !unseen && lockfile.retain_live_tool_stubs(lockfile_path);
+        // What an unseen request keeps is only known once the tools are resolved.
+        if self.json && !unseen {
             outcome
                 .changes
                 .extend(self.compute_version_changes(&lockfile, tools, lockfile_path));
@@ -1817,7 +2266,11 @@ impl Lock {
         };
         // Compute stale versions BEFORE process_tools so provenance checks can
         // compare against old version entries. Actual pruning happens after.
-        let stale_versions = self.stale_versions_if_pruned(&lockfile, tools);
+        let stale_versions = if unseen {
+            BTreeMap::new()
+        } else {
+            self.stale_versions_if_pruned(&lockfile, tools)
+        };
 
         // Short-circuit before graph population: unchanged generate-mode auto-lock
         // must not open sidecars or require uv on a hot install.
@@ -1842,7 +2295,14 @@ impl Lock {
         }
 
         let (results, resolution_errors, update) = self
-            .resolve_into_lockfile(run, tools, target_platforms, &mut lockfile, &withheld)
+            .resolve_into_lockfile(
+                run,
+                tools,
+                target_platforms,
+                &mut lockfile,
+                &withheld,
+                unseen,
+            )
             .await
             .map_err(|error| lockfile::write::in_lockfile(error, lockfile_path))?;
         let resolution_succeeded = resolution_errors.is_empty();
@@ -1854,7 +2314,7 @@ impl Lock {
             tools,
             target_platforms,
             &stale_versions,
-            crate::config::safe_mode_skipped_task_file(),
+            unseen,
         );
         let mut platform_regressions =
             self.platform_regression_errors(&lockfile, &replaced, &results);
@@ -1879,6 +2339,8 @@ impl Lock {
             tools,
             target_platforms,
             ResolvedTarget {
+                guard,
+                previous,
                 lockfile,
                 original_content,
                 stale_tools,
@@ -1900,10 +2362,16 @@ impl Lock {
         target: &PreparedTarget,
         tools: &[LockTool],
         target_platforms: &[Platform],
-        resolved: ResolvedTarget,
+        resolved: ResolvedTarget<'_>,
     ) -> Result<()> {
-        let PreparedTarget { lockfile_path, .. } = target;
+        let PreparedTarget {
+            lockfile_path,
+            unseen,
+            ..
+        } = target;
         let ResolvedTarget {
+            guard,
+            previous,
             mut lockfile,
             original_content,
             stale_tools,
@@ -1973,6 +2441,7 @@ impl Lock {
                 .cloned()
                 .collect::<Vec<_>>();
             Box::pin(lockfile::generate::populate_aube_locks(
+                run.setup.config,
                 &mut lockfile,
                 &aube_tools,
                 None,
@@ -1980,10 +2449,32 @@ impl Lock {
             ))
             .await?;
         }
+        // An install records the provenance it verified; `mise lock` checks the
+        // graphs it records the same way, so the first install leaves the
+        // lockfile as it is.
+        if run.setup.installed.is_none() {
+            Box::pin(lockfile::generate::record_npm_provenance(
+                run.setup.config,
+                &mut lockfile,
+                &graph_tools,
+            ))
+            .await?;
+        }
 
         // Prune stale versions AFTER provenance checks complete
         if !generate {
-            self.prune_stale_versions(&mut lockfile, tools)?;
+            if *unseen {
+                // A merge keeps what it does not see, but not the entry that
+                // a request moved off.
+                lockfile.remove_moved_entries(&previous);
+            } else {
+                self.prune_stale_versions(&mut lockfile, tools)?;
+            }
+        }
+        if self.json && *unseen {
+            outcome
+                .changes
+                .extend(version_changes_between(&previous, &lockfile, lockfile_path));
         }
         // A conda package record replaced under an entry the merge keeps,
         // such as a configured version whose refresh failed, leaves the
@@ -2011,7 +2502,7 @@ impl Lock {
         } else {
             // Normal lock runs preserve successful updates even if another
             // target reports a non-regressing resolution error.
-            lockfile.write(lockfile_path)?;
+            guard.write(&lockfile)?;
             // Only report a prune once the lockfile is on disk.
             self.show_stale_prune_message(lockfile_path, &stale_tools, false)?;
             self.show_stale_version_prune_message(lockfile_path, &stale_versions, false)?;
@@ -2172,26 +2663,24 @@ impl Lock {
         run: &LockRun<'_>,
         staged_upgrade_writes: &[StagedUpgradeWrite],
         deferred_config_bumps: &[crate::toolset::outdated_info::ConfigBump],
+        packages: &crate::packages::Plan,
     ) -> Result<()> {
         let config = run.setup.config;
         let generate = run.setup.generate;
         let config_snapshots = &run.inputs.config_snapshots;
         let initial_lockfiles = &run.inputs.initial_lockfiles;
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
-        let migration_paths = self.monorepo_migration_paths(config);
+        let migration_paths = self.monorepo_migration_paths(&run.setup);
         let mutation_paths: BTreeSet<PathBuf> = staged_upgrade_writes
             .iter()
             .map(|staged| staged.path.clone())
+            .chain(packages.paths().map(Path::to_path_buf))
             .chain(
                 deferred_config_bumps
                     .iter()
                     .map(|bump| bump.config_path.clone()),
             )
-            .chain(
-                migration_paths
-                    .iter()
-                    .flat_map(|(source, target)| [source.clone(), target.clone()]),
-            )
+            .chain(migration_paths.iter().map(|(_, target)| target.clone()))
             .collect();
         let prepared_writes = staged_upgrade_writes
             .iter()
@@ -2213,8 +2702,11 @@ impl Lock {
             .collect::<Result<Vec<_>>>()?;
         let transaction_paths =
             publication_lock_paths(&mutation_paths, config_snapshots, initial_lockfiles);
+        let targets = PublicationTargets::capture(transaction_paths)?;
+        run.inputs.generation_targets.verify()?;
+        let transaction_paths = targets.lock_paths();
         let mut transaction_locks = Vec::with_capacity(transaction_paths.len());
-        for path in transaction_paths.difference(&run.inputs.generation_lock_paths) {
+        for path in transaction_paths.difference(&run.inputs.generation_targets.lock_paths()) {
             transaction_locks.push(
                 crate::lock_file::LockFile::new(path)
                     .with_callback(|l| debug!("waiting for lock on {}", display_path(l)))
@@ -2222,6 +2714,7 @@ impl Lock {
             );
         }
 
+        targets.verify()?;
         // Lock acquisition may wait behind another writer. Recheck every input,
         // including bumped configs and migration sources, under the transaction locks.
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
@@ -2243,19 +2736,22 @@ impl Lock {
         // mutation. Recovery then only needs same-directory renames, so a
         // later disk-full failure cannot prevent restoration by requiring
         // more file data to be written.
-        let rollbacks = prepare_lockfile_rollback(&snapshots)?;
+        let rollbacks = targets.prepare_rollback(&snapshots)?;
         let mut graph_cleanups = Vec::new();
+        let mut migration = lockfile::MigrationCleanup::default();
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
-        publish_or_restore(rollbacks, || {
+        publish_or_restore(rollbacks, |rollback| {
             crate::toolset::outdated_info::apply_config_bumps(config, deferred_config_bumps)?;
             for prepared in prepared_writes.into_iter().flatten() {
                 graph_cleanups.push(prepared.publish_deferred()?);
             }
-            lockfile::migrate_monorepo_lockfiles_already_locked(
+            migration = lockfile::migrate_monorepo_lockfiles_already_locked(
                 config,
                 self.upgrade,
                 &migration_paths,
-                generate
+                // Each staged target already incorporated its legacy files.
+                // Re-merging them now would bring back the pins just pruned.
+                (generate || run.setup.merge_before_pruning)
                     .then(|| {
                         staged_upgrade_writes
                             .iter()
@@ -2263,10 +2759,25 @@ impl Lock {
                             .collect::<BTreeSet<_>>()
                     })
                     .as_ref(),
-            )
+                &targets,
+                rollback,
+            )?;
+            // The plan was resolved against the merged lock. Apply it after
+            // migration, under the same locks and rollback snapshots as tools.
+            for path in packages.paths().collect::<BTreeSet<_>>() {
+                let mut file = Lockfile::read(path)?;
+                let upgraded = self.prepare_lockfile_format(path, &mut file);
+                if (packages.apply_to(path, &mut file)? || upgraded)
+                    && let Some(write) = targets.prepare_write(&file, path)?
+                {
+                    graph_cleanups.push(write.publish_in_transaction(rollback)?);
+                }
+            }
+            migration.retire_sources(|| Ok(()))
         })?;
+        migration.finish()?;
         for cleanup in graph_cleanups {
-            cleanup.prune()?;
+            cleanup.prune_after_commit();
         }
         drop(transaction_locks);
 
@@ -2625,11 +3136,6 @@ impl Lock {
     /// Note: This must be called AFTER process_tools() so that provenance checks
     /// can compare against the old version entries before they are removed.
     fn prune_stale_versions(&self, lockfile: &mut Lockfile, tools: &[LockTool]) -> Result<()> {
-        // The versions, and the options, that a task file safe mode did not read pins are
-        // unknown, so every locked entry stays, dependency graphs included.
-        if crate::config::safe_mode_skipped_task_file() {
-            return Ok(());
-        }
         let current_versions = self.current_tool_versions(tools);
         // Entries that pin a package to more than one repository are what refuses
         // an install of a version they do not cover, so no cleanup below drops
@@ -2746,9 +3252,6 @@ impl Lock {
         lockfile: &Lockfile,
         tools: &[LockTool],
     ) -> BTreeMap<String, Vec<String>> {
-        if crate::config::safe_mode_skipped_task_file() {
-            return BTreeMap::new();
-        }
         let current_versions = self.current_tool_versions(tools);
         self.stale_versions_for_current(lockfile, &current_versions)
     }
@@ -3089,15 +3592,8 @@ impl Lock {
         target_lockfile_path: &Path,
         config_paths: &[PathBuf],
         effective_config_files: &ConfigMap,
+        merged: Option<&Lockfile>,
     ) -> Option<ToolSelectors> {
-        // The tools of a task file safe mode did not read are unknown, so no entry is stale.
-        if let Some(skipped) = crate::config::safe_mode_skipped_task_source() {
-            debug!(
-                "skipping stale-tool pruning for {}: safe mode skipped {skipped}",
-                display_path(target_lockfile_path)
-            );
-            return None;
-        }
         let (mut configured_tools, mut configured_backends) = self.configured_tool_selectors(tools);
         let config_path_set: BTreeSet<&PathBuf> = config_paths.iter().collect();
 
@@ -3132,7 +3628,7 @@ impl Lock {
             }
         }
 
-        let stubs = match live_tool_stubs(target_lockfile_path, config_paths) {
+        let stubs = match live_tool_stubs(target_lockfile_path, config_paths, merged) {
             Ok(stubs) => stubs,
             Err(err) => {
                 debug!(
@@ -3221,11 +3717,14 @@ impl Lock {
 
     /// Legacy monorepo lockfiles to migrate. A run restricted to particular
     /// lockfiles migrates none: its caller snapshots only those lockfiles.
-    fn monorepo_migration_paths(&self, config: &Config) -> Vec<(PathBuf, PathBuf)> {
+    fn monorepo_migration_paths(&self, setup: &LockSetup<'_>) -> Vec<(PathBuf, PathBuf)> {
         if self.lockfiles.is_some() {
             return vec![];
         }
-        lockfile::monorepo_lockfile_migration_paths(config)
+        lockfile::generate::migration_paths(
+            setup.config,
+            setup.installed.is_some() || !self.tool.is_empty(),
+        )
     }
 
     /// The lockfiles a run with these flags writes for the loaded config, each
@@ -3396,6 +3895,17 @@ impl Lock {
         targets
     }
 
+    fn target_platforms(&self, lockfile_path: &Path, after_install: bool) -> Result<Vec<Platform>> {
+        let platforms = self.determine_target_platforms(lockfile_path)?;
+        // An install records its own artifact, so a lockfile written elsewhere
+        // still gains an entry for this platform.
+        Ok(if after_install && self.platform.is_empty() {
+            with_platform(platforms, Platform::current())
+        } else {
+            platforms
+        })
+    }
+
     fn determine_target_platforms(&self, lockfile_path: &Path) -> Result<Vec<Platform>> {
         if !self.platform.is_empty() {
             // User specified platforms explicitly
@@ -3412,6 +3922,7 @@ impl Lock {
         context: &LockCollectionContext<'_>,
         target_lockfile_path: &Path,
         config_paths: &[PathBuf],
+        merged: Option<&Lockfile>,
     ) -> Result<Vec<LockTool>> {
         let config = context.config;
         let ts = context.toolset;
@@ -3482,7 +3993,11 @@ impl Lock {
             {
                 continue;
             }
-            let requests = match cf.to_tool_request_set() {
+            let requests = match context.projects {
+                Some(projects) => projects.tool_requests_of(cf.as_ref()),
+                None => cf.to_tool_request_set(),
+            };
+            let requests = match requests {
                 Err(error) if Settings::get().generate_lockfiles() => return Err(error),
                 result => result,
             };
@@ -3501,6 +4016,10 @@ impl Lock {
                                 for tv in &resolved_tv.versions {
                                     if request_matches(&tv.request, request)
                                         && locks_here(tv.request.source())
+                                        // The lockfile, or this file's project, chose it.
+                                        && (context.projects.is_none()
+                                            || tv.resolved_from_lockfile()
+                                            || tv.ba().full() == ba.full())
                                         && tv.version != "latest"
                                         && !ba.backend().is_ok_and(|backend| {
                                             backend.is_rolling_channel(&tv.version)
@@ -3509,10 +4028,11 @@ impl Lock {
                                         matched_resolved = true;
                                         let mut tv = tv.clone();
                                         tv.request.set_source(source.clone());
-                                        push_unique_lock_tool(
-                                            &mut all_tools,
-                                            (ba.as_ref().clone(), tv),
-                                        );
+                                        let ba = match context.projects {
+                                            Some(_) => tv.ba().clone(),
+                                            None => ba.as_ref().clone(),
+                                        };
+                                        push_unique_lock_tool(&mut all_tools, (ba, tv));
                                     }
                                 }
                             }
@@ -3626,7 +4146,7 @@ impl Lock {
         let python_named = self.tool.iter().any(|t| t.ba.short == "python");
         // The Pythons that stubs not named by a filtered `mise lock` select.
         let mut stub_python_requests = Vec::new();
-        for (path, stub) in live_tool_stubs(target_lockfile_path, config_paths)? {
+        for (path, stub) in live_tool_stubs(target_lockfile_path, config_paths, merged)? {
             // The error of a file that does not parse quotes its content, and the
             // file is one the lockfile names, so only the debug log carries it.
             let skip = |err: eyre::Report| {
@@ -3699,6 +4219,20 @@ impl Lock {
             )
             .await?;
 
+        let platforms = self.target_platforms(target_lockfile_path, context.after_install)?;
+        // Version arguments change what a tool is locked at, so those settle below.
+        if let Some(projects) = context.projects.filter(|_| self.tool.is_empty()) {
+            settle_lock_backends(
+                config,
+                projects,
+                &target_lockfile,
+                target_lockfile_path,
+                &platforms,
+                &mut all_tools,
+            )
+            .await?;
+        }
+
         if self.tool.is_empty() {
             let requests = selected_python_requests(&all_tools)?;
             self.add_selected_python_locks(
@@ -3726,11 +4260,6 @@ impl Lock {
                     })
                     .map(|t| t.tvr.clone())
             };
-            let mut python_requests = selected_python_requests(
-                all_tools
-                    .iter()
-                    .filter(|(ba, _)| specified_request(ba).is_some()),
-            )?;
             // The Pythons that the tools, stubs and task tools this run does not
             // name select.
             let mut other_python_requests = selected_python_requests(
@@ -3740,30 +4269,11 @@ impl Lock {
             )?;
             other_python_requests.extend(stub_python_requests);
             other_python_requests.extend(task_python_requests);
-            // The python entries are rebuilt from the returned set, so once it
-            // holds any python, the Pythons that other tools select must be in
-            // it too. `mise lock python` locks them; otherwise they keep the
-            // entry they have, as the tools that select them are not locked.
-            let kept_python_requests = if python_named {
-                python_requests.append(&mut other_python_requests);
-                Vec::new()
-            } else if python_requests.is_empty() {
-                Vec::new()
-            } else {
-                other_python_requests
-            };
-            // Generate rebuilds every tool in the returned set from scratch, so a
-            // pipx tool's Python would replace the project's own Python entries.
-            let project_python: Vec<LockTool> =
-                if !python_requests.is_empty() && Settings::get().generate_lockfiles() {
-                    all_tools
-                        .iter()
-                        .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
-                        .cloned()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+            let project_python: Vec<LockTool> = all_tools
+                .iter()
+                .filter(|(ba, _)| ba.short == "python" && specified_request(ba).is_none())
+                .cloned()
+                .collect();
             // For `tool@latest`, we want upgrade semantics: resolve "latest" to an
             // installed concrete version and lock that. Writing the literal "latest"
             // string to the lockfile would be a bug. Use the backend's own resolver so
@@ -3854,8 +4364,42 @@ impl Lock {
             for tool in tools {
                 push_unique_lock_tool(&mut unique_tools, tool);
             }
-            for tool in project_python {
-                push_unique_lock_tool(&mut unique_tools, tool);
+            let settle = async |tools: &mut Vec<LockTool>| match context.projects {
+                Some(projects) => {
+                    settle_lock_backends(
+                        config,
+                        projects,
+                        &target_lockfile,
+                        target_lockfile_path,
+                        &platforms,
+                        tools,
+                    )
+                    .await
+                }
+                None => Ok(()),
+            };
+            settle(&mut unique_tools).await?;
+            // A tool that now comes from another backend selects no Python there.
+            let mut python_requests = selected_python_requests(&unique_tools)?;
+            // The python entries are rebuilt from the returned set, so once it
+            // holds any python, the Pythons that other tools select must be in
+            // it too. `mise lock python` locks them; otherwise they keep the
+            // entry they have, as the tools that select them are not locked.
+            let kept_python_requests = if python_named {
+                python_requests.append(&mut other_python_requests);
+                Vec::new()
+            } else if python_requests.is_empty() {
+                Vec::new()
+            } else {
+                other_python_requests
+            };
+            // Generate rebuilds every tool in the returned set from scratch, so a
+            // pipx tool's Python would replace the project's own Python entries.
+            if !python_requests.is_empty() && Settings::get().generate_lockfiles() {
+                for tool in project_python {
+                    push_unique_lock_tool(&mut unique_tools, tool);
+                }
+                settle(&mut unique_tools).await?;
             }
             self.add_selected_python_locks(
                 config,
@@ -3906,7 +4450,7 @@ impl Lock {
         let mut unnamed_python_requests = Vec::new();
         for task in tasks.values() {
             let Some(config_path) =
-                self.task_config_path(task, config, config_paths, context.config_files)
+                task.tool_lock_config_path(config, context.config_files, config_paths)
             else {
                 continue;
             };
@@ -3995,46 +4539,6 @@ impl Lock {
             }
         }
         Ok(unnamed_python_requests)
-    }
-
-    fn task_config_path(
-        &self,
-        task: &Task,
-        config: &Config,
-        config_paths: &[PathBuf],
-        effective_config_files: &ConfigMap,
-    ) -> Option<PathBuf> {
-        if let Some(cf) = task.cf(config) {
-            let path = cf.get_path();
-            return config_paths
-                .iter()
-                .any(|candidate| candidate == path)
-                .then(|| path.to_path_buf());
-        }
-
-        let config_root = task.config_root.as_ref()?;
-        effective_config_files
-            .iter()
-            .filter(|(path, cf)| {
-                config_paths.iter().any(|candidate| candidate == *path)
-                    && cf.source().is_mise_toml()
-                    && cf
-                        .project_root()
-                        .unwrap_or_else(|| cf.config_root())
-                        .as_path()
-                        == config_root
-            })
-            .max_by_key(|(path, _)| {
-                let (lockfile_path, _) = lockfile::lockfile_path_for_config(
-                    path,
-                    config.monorepo_lockfile_root().as_deref(),
-                );
-                let is_base = lockfile_path
-                    .file_name()
-                    .is_some_and(|name| name == "mise.lock");
-                (is_base, path.components().count())
-            })
-            .map(|(path, _)| path.clone())
     }
 
     fn platform_selection(&self, settings: &Settings) -> Result<PlatformSelection> {
@@ -4209,6 +4713,39 @@ mod tests {
         assert!(!is_downgrade("a1b2c3d", "e4f5a6b"));
         assert!(!is_downgrade("2024.01.15", "2024.02.01"));
         assert!(!is_downgrade("nightly", "0.166.0"));
+    }
+
+    #[test]
+    fn task_snapshot_rejects_stale_inline_packages() -> Result<()> {
+        use crate::config::config_file::{ConfigFile, mise_toml::MiseToml};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mise.toml");
+        let source = "[tasks.build]\nrun = 'true'\npackages = { zlib = '1' }\n";
+        fs::write(&path, source)?;
+        let config = MiseToml::from_file(&path)?;
+        let tasks = BTreeMap::from([("build".to_owned(), config.tasks()[0].clone())]);
+        fs::write(&path, source.replace("'1'", "'2'"))?;
+        let mut snapshots = BTreeMap::from([(path.clone(), Some(fs::read(path)?))]);
+        assert!(snapshot_task_files(&tasks, &mut snapshots).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn task_snapshot_rejects_changes_before_and_after_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("build");
+        fs::write(&path, "#MISE packages = { zlib = '1' }\n")?;
+        let load = || Task::from_path_unrendered_with_cf(&path, dir.path(), dir.path(), None);
+        let tasks = BTreeMap::from([("build".to_owned(), load()?)]);
+        let mut snapshots = BTreeMap::new();
+        snapshot_task_files(&tasks, &mut snapshots)?;
+        fs::write(&path, "#MISE packages = { zlib = '2' }\n")?;
+        assert!(verify_generation_snapshots(snapshots.iter()).is_err());
+        assert!(snapshot_task_files(&tasks, &mut BTreeMap::new()).is_err());
+        let newer = BTreeMap::from([("build".to_owned(), load()?)]);
+        assert!(snapshot_task_files(&newer, &mut snapshots).is_err());
+        Ok(())
     }
 
     #[test]
@@ -4448,7 +4985,7 @@ mod tests {
         fs::remove_file(&second).unwrap();
         symlink("other.lock", &second).unwrap();
 
-        let result = super::publish_or_restore(rollbacks, || {
+        let result = super::publish_or_restore(rollbacks, |_| {
             for write in writes {
                 write.publish_deferred()?;
                 assert!(
@@ -4462,27 +4999,65 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(first).unwrap(), original);
+        assert_eq!(
+            fs::read_link(&second).unwrap(),
+            std::path::PathBuf::from("other.lock")
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn rollback_removes_file_that_replaced_dangling_symlink() {
+    fn native_rollback_restores_the_link_target_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.lock");
+        let path = dir.path().join("mise.lock");
+        fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink("real.lock", &path).unwrap();
+        let rollbacks = prepare_lockfile_rollback(&[LockfileSnapshot {
+            path: path.clone(),
+            content: Some(b"original".to_vec()),
+        }])
+        .unwrap();
+        let result = super::publish_or_restore(rollbacks, |_| {
+            fs::write(&target, "new contents")?;
+            eyre::bail!("later publication failed")
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_link(path).unwrap(),
+            std::path::PathBuf::from("real.lock")
+        );
+        assert_eq!(fs::read_to_string(target).unwrap(), "original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_restores_dangling_symlink_and_removes_new_file() {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
         let lockfile = temp.path().join("mise.lock");
         symlink("missing.lock", &lockfile).unwrap();
-        let snapshots = vec![LockfileSnapshot {
-            path: lockfile.clone(),
-            content: None,
-        }];
+        let absent = temp.path().join("absent.lock");
+        let snapshots = [&lockfile, &absent]
+            .into_iter()
+            .map(|path| LockfileSnapshot {
+                path: path.to_path_buf(),
+                content: None,
+            })
+            .collect::<Vec<_>>();
         let rollbacks = prepare_lockfile_rollback(&snapshots).unwrap();
 
         fs::remove_file(&lockfile).unwrap();
         fs::write(&lockfile, "created").unwrap();
+        fs::write(&absent, "created").unwrap();
         restore_lockfile_snapshots(rollbacks).unwrap();
 
-        assert!(fs::symlink_metadata(lockfile).is_err());
+        assert!(fs::symlink_metadata(absent).is_err());
+        assert_eq!(
+            fs::read_link(lockfile).unwrap(),
+            std::path::Path::new("missing.lock")
+        );
         assert!(!temp.path().join("missing.lock").exists());
     }
 
@@ -4502,6 +5077,7 @@ mod tests {
             upgrade: false,
             sidecars: false,
             check: false,
+            verify: false,
             lockfiles: None,
             json: false,
         }
@@ -4671,6 +5247,31 @@ mod tests {
         assert_eq!(tools[3].1.request.version(), "1");
         assert_eq!(tools[3].1.version, "1.0.0");
         assert_ne!(tools[0].1.request.options(), tools[1].1.request.options());
+    }
+
+    #[test]
+    fn a_request_moved_to_another_backend_keeps_its_platforms() {
+        let request = |backend: &str, options: &[(&str, &str)]| {
+            let mut request = lock_tool_with_options("dummy", backend, "1.0.0", "1.0.0", None)
+                .1
+                .request;
+            let mut parsed = crate::toolset::ToolVersionOptions::default();
+            for (key, value) in options {
+                let value = toml::Value::String(value.to_string());
+                parsed.insert_option(key.to_string(), value).unwrap();
+            }
+            request.set_options(parsed);
+            request
+        };
+        let used = request("http:one", &[("os", "linux"), ("exe", "one")]);
+        for os in [Some("macos"), None] {
+            let options: Vec<_> = os.map(|os| ("os", os)).into_iter().collect();
+            let own = request("http:two", &options);
+            let moved = own.clone().provided_by(&used);
+            assert_eq!(moved.ba().full_without_opts(), "http:one");
+            assert_eq!(moved.os().as_deref(), own.os().as_deref());
+            assert!(moved.options().opts.contains_key("exe"));
+        }
     }
 
     #[test]

@@ -189,7 +189,7 @@ impl InstallDependencyContext {
                         expected.full_without_opts()
                     );
                 }
-                let locked = config.invocation_locked_for(request.source(), Settings::get().locked)
+                let locked = config.invocation_locked_for_request(request, Settings::get().locked)
                     || request.tool_config_locked(config, true);
                 // `mise lock` records the Python a pipx tool selects; the Node an npm tool
                 // selects is not locked yet, so it resolves like any other request.
@@ -257,6 +257,9 @@ pub struct InstallContext {
     pub explicit_yes: bool,
     /// require lockfile URLs to be present; fail if not
     pub locked: bool,
+    /// `--verify`: check an installed version's files against the digest
+    /// mise.lock records, as the `verify_installs` setting does.
+    pub verify: bool,
     pub before_date: Option<Timestamp>,
     /// One install context belongs to exactly one tool request, so this cache is
     /// intentionally unkeyed. Every caller must use that same request.

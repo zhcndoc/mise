@@ -56,6 +56,7 @@ fn init() {
         safe_mode_ignores_bootstrap: |_| false,
         describe_command_setting: |_| Ok(None),
         mise_env_with_auto: || &[],
+        mise_env_for_child: Vec::new,
         verify_release_signature,
         parse_config_file: |path| {
             let body = mise_util::file::read_to_string(path)?;
@@ -146,6 +147,14 @@ struct TestConfig {
     config_files: ConfigMap,
 }
 
+/// A config of one file at `path` with `body`, for tests of code that reads a whole config.
+pub(crate) fn config_with_file(path: &Path, body: &str) -> Arc<dyn BootstrapConfig> {
+    let file: Arc<dyn ConfigFileView> = Arc::new(DeclaredFile::parse(body, path).unwrap());
+    let mut config_files = ConfigMap::default();
+    config_files.insert(path.to_path_buf(), file);
+    Arc::new(TestConfig { config_files })
+}
+
 static EMPTY_CONTEXT: LazyLock<tera::Context> = LazyLock::new(tera::Context::new);
 static NO_VARS: LazyLock<IndexSet<String>> = LazyLock::new(IndexSet::new);
 
@@ -178,6 +187,9 @@ impl BootstrapConfig for TestConfig {
     }
     async fn get_tracked_config_files(&self) -> Result<ConfigMap> {
         Ok(ConfigMap::default())
+    }
+    async fn get_tracked_config_files_and_unread(&self) -> Result<(ConfigMap, Vec<PathBuf>)> {
+        Ok(Default::default())
     }
     fn without_environments(&self, _: &[String]) -> Arc<dyn BootstrapConfig> {
         Arc::new(TestConfig {

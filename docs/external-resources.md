@@ -4,7 +4,7 @@ description: "查找社区发布的 mise 相关文章、播客和视频，以及
 
 # 外部资源
 
-本页收录关于 mise 的社区文章、播客和视频，以及同一作者开发的可配合使用的工具。较早的资料可能使用后来已更改的命令或选项。采用这些内容时，请查阅[配置](/configuration.html)和 [CLI 参考](/cli/)。
+社区发布的有关 mise 的文章、播客和视频，以及作者开发的可与 mise 配合使用的其他工具。旧文章中的命令或选项可能已经变更，参考使用时请查阅[配置](/configuration.html)和 [CLI 参考](/cli/)。
 
 ## 文章和教程
 
@@ -35,4 +35,4 @@ description: "查找社区发布的 mise 相关文章、播客和视频，以及
 - [pitchfork](https://pitchfork.jdx.dev/)：管理长期运行的开发进程。
 - [usage](https://usage.jdx.dev/)：定义 CLI 参数、帮助信息和补全；mise 使用它实现[任务参数](/tasks/task-arguments.html)。
 
-如需建议添加资源或更正链接，请参阅[贡献](/contributing.html)。
+如需推荐资源或报告失效链接，请在 [GitHub Discussions](https://github.com/jdx/mise/discussions) 中发起讨论，或参见[联系方式](/contact.html)。

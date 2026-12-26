@@ -1,13 +1,16 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::args::ToolArg;
 use crate::config::Config;
 use crate::skills::{OutdatedSkill, SkillsScope};
 use crate::toolset::outdated_info::OutdatedInfo;
+use crate::toolset::outdated_info::drop_replaced_inactive;
 use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, ToolsetBuilder};
 use crate::ui::table;
 use eyre::Result;
 use indexmap::IndexMap;
+use itertools::Itertools;
 use serde::Serialize;
 use tabled::Tabled;
 use tabled::builder::Builder;
@@ -89,7 +92,7 @@ pub(crate) struct Outdated {
     /// (~/.config/mise/config.toml, /etc/mise/config.toml), even where a project
     /// config or a `MISE_<TOOL>_VERSION` environment variable sets its own
     /// version of the tool: what `mise upgrade --global` would install.
-    #[usage(long, conflicts = ["local", "no_global", "inactive"])]
+    #[usage(long, short = 'g', conflicts = ["local", "no_global", "inactive"])]
     pub global: bool,
 
     /// Deprecated alias for --no-global
@@ -176,9 +179,12 @@ impl Outdated {
                 None,
             )
             .await;
-        let outdated = std::mem::take(&mut checked.outdated);
+        let mut outdated = std::mem::take(&mut checked.outdated);
+        if self.inactive {
+            drop_replaced_inactive(&config, &ts, &mut outdated).await?;
+        }
         let bump_available = if !self.json && !self.bump && outdated.is_empty() {
-            let bumps = ts
+            let mut bumps = ts
                 .list_outdated_versions_selecting(
                     &config,
                     true,
@@ -190,7 +196,6 @@ impl Outdated {
                         filter_tools: named,
                         exclude_tools: None,
                         named_tools: named,
-                        honor_bump_option: false,
                         show_progress: false,
                         select: &|_| true,
                     },
@@ -198,11 +203,14 @@ impl Outdated {
                 .await;
             // A tool whose backend-wide lookup failed may be out of date too.
             checked.unchecked.extend(bumps.unchecked);
+            if self.inactive {
+                drop_replaced_inactive(&config, &ts, &mut bumps.outdated).await?;
+            }
             let available = bumps.outdated.iter().filter(|o| o.bump.is_some());
             // A tool that sets `bump = false` shows up in `--bump` only when named.
             let names = available
                 .clone()
-                .map(|o| o.name.as_str())
+                .map(|o| quote_tool_name(&o.name))
                 .collect::<Vec<_>>();
             available.clone().next().is_some().then(|| {
                 if available
@@ -224,17 +232,51 @@ impl Outdated {
                 ConfigScope::LocalOnly => SkillsScope::Project,
                 ConfigScope::All => SkillsScope::Active,
             };
-            crate::skills::outdated_declared(&config, scope).await?
+            crate::skills::outdated_declared(&config, scope, self.bump).await?
         } else {
             Default::default()
         };
-        let all_checked = checked.unchecked.is_empty() && skills.unchecked.is_empty();
-        let skills = skills.outdated.into_iter().map(SkillRow::from).collect();
+        let plugins = if self.tool.is_empty() {
+            let global = match scope {
+                ConfigScope::GlobalOnly | ConfigScope::SystemOnly => Some(true),
+                ConfigScope::LocalOnly => Some(false),
+                ConfigScope::All => None,
+            };
+            crate::cli::bootstrap::plugin_updates(&config, global, self.bump).await?
+        } else {
+            Default::default()
+        };
+        let all_checked = checked.unchecked.is_empty()
+            && skills.unchecked.is_empty()
+            && plugins.unchecked.is_empty();
+        // Plugins are listed with the skills: neither is a tool.
+        let skills = skills
+            .outdated
+            .into_iter()
+            .map(SkillRow::from)
+            .chain(plugins.updates.into_iter().map(|plugin| SkillRow {
+                name: format!("plugin:{}", plugin.name),
+                requested: plugin.requested,
+                current: Some(plugin.current),
+                bump: plugin.bump,
+                latest: plugin.latest.tag,
+                source: ToolSource::MiseToml(plugin.declared.config),
+            }))
+            .collect();
         match self.json {
             true => self.display_json(outdated, skills)?,
             false => self.display_table(outdated, skills, bump_available, all_checked)?,
         }
         checked.warn_unchecked();
+        // A tool nobody maintains is never out of date, and the install warning is long past.
+        for (short, reason) in ts
+            .versions
+            .keys()
+            .filter_map(|ba| ba.registry_deprecation())
+            .unique()
+        {
+            warn!("{short} is deprecated: {reason}");
+        }
         Ok(())
     }
 
@@ -291,7 +333,7 @@ impl Outdated {
     }
 }
 
-/// A declared skill, in the columns of [`OutdatedInfo`].
+/// A declared skill or plugin, in the columns of [`OutdatedInfo`].
 #[derive(Serialize, Tabled)]
 struct SkillRow {
     name: String,
@@ -320,10 +362,28 @@ impl From<OutdatedSkill> for SkillRow {
             name: format!("skill:{}", skill.name),
             requested: skill.requested,
             current: skill.current,
-            bump: None,
+            bump: skill.bump,
             latest: skill.latest,
             source: ToolSource::MiseToml(skill.config),
         }
+    }
+}
+
+/// Quotes a tool name for a suggested command, which may be pasted into cmd.exe,
+/// PowerShell, or a POSIX shell. cmd.exe passes single quotes through, so prefer
+/// none, then double quotes.
+pub(super) fn quote_tool_name(name: &str) -> Cow<'_, str> {
+    // A leading `#` starts a comment, and a leading `@` splats in PowerShell.
+    if !name.starts_with(['#', '@'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/@+=,%#".contains(c))
+    {
+        name.into()
+    } else if !name.contains(['"', '$', '`', '\\', '!']) {
+        format!("\"{name}\"").into()
+    } else {
+        shell_words::quote(name)
     }
 }
 
@@ -336,3 +396,21 @@ Use `-b` or `--bump` instead.
 The `--local` flag is deprecated in favor of `--no-global`. mise warns about it from
 2027.1.0 and removes it in 2027.7.0."###
 );
+
+#[cfg(test)]
+mod tests {
+    use super::quote_tool_name;
+
+    #[test]
+    fn test_quote_tool_name() {
+        assert_eq!(quote_tool_name("gem:cocoapods"), "gem:cocoapods");
+        assert_eq!(
+            quote_tool_name("npm:git+https://h/r#v1"),
+            "npm:git+https://h/r#v1"
+        );
+        assert_eq!(quote_tool_name("http:a?x&y"), "\"http:a?x&y\"");
+        assert_eq!(quote_tool_name("a$b"), "'a$b'");
+        assert_eq!(quote_tool_name("#node"), "\"#node\"");
+        assert_eq!(quote_tool_name("@node"), "\"@node\"");
+    }
+}

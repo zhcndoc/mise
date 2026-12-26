@@ -23,14 +23,19 @@ work with or without it.
 
 ## Detect a mise install
 
-Resolve the real path of your executable (for a script, of the script, not of
-its interpreter) and walk up its parent directories. mise installed it if one
-of them contains either file:
+解析可执行文件的实际路径（对于脚本，请解析脚本本身的路径，而非解释器的路径），然后逐级检查父目录。如果任一目录包含以下两个文件之一，或其旁边有按标识布局的安装记录（表格下列出的第二个位置），则该程序由 mise 安装：
 
-| File                 | Layout                                                          | Tool name              |
-| -------------------- | --------------------------------------------------------------- | ---------------------- |
-| `.mise.backend.toml` | `installs/<tool>/<version>/`; the file is in `installs/<tool>/` | the `short` key        |
-| `.mise-install.toml` | the [identity layout](/dev-tools/install-layout.html)           | the `requested_as` key |
+| File                 | Layout                                                           | Tool name              |
+| -------------------- | ---------------------------------------------------------------- | ---------------------- |
+| `.mise.backend.toml` | `installs/<tool>/<version>/`; the file is in `installs/<tool>/`  | the `short` key        |
+| `.mise-install.toml` | [按标识布局](/dev-tools/install-layout.html)，见下文 | `requested_as` 键 |
+
+在按标识布局中，安装记录是一个 TOML 文件。请依次尝试以下位置，其中 `<store>` 是安装目录的父目录，`<dir>` 是安装目录的名称：
+
+1. `<store>/<dir>/.mise-install.toml`，位于安装目录内部，旧版 mise 将记录写在这里。
+2. `<store>/.mise-receipts/<dir>`，即安装记录文件本身。
+
+使用首个能成功解析且 `dir` 键等于 `<dir>` 的文件。如果第一个位置的文件指定了其他目录，它就不是本次安装的记录，请继续尝试第二个位置。
 
 Pass that tool name to the commands below. Don't detect mise from environment
 variables: child processes inherit them, so a tool started by yours would think

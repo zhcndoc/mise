@@ -6,6 +6,8 @@ description: "使用 depends、wait_for、depends_post 和 run 步骤安排任�
 
 运行任务时，mise 会为该任务及其所有依赖项构建依赖图，并在前置任务成功后立即启动任务，直到达到并行作业数上限。本页介绍如何选择依赖类型，以及如何排查执行顺序问题。
 
+<a id="how-mise-schedules-a-run"></a>
+
 ## mise 如何调度任务
 
 运行 `mise run deploy` 时，mise 会从所有生效的配置中加载任务，按名称或别名查找 `deploy`（或展开[通配符模式](/tasks/running-tasks.html#wildcards)），将其依赖项加入依赖图，检查并拒绝循环依赖，然后在各任务的前置条件满足后启动任务。在此依赖图中，箭头从前置任务指向依赖它的任务：
@@ -135,6 +137,78 @@ mise run --dry-run deploy          # each command, in execution order, without r
 ```
 
 [`mise tasks deps`](/cli/tasks/deps.html) 会显示 `depends`、`depends_post` 和 `wait_for` 关系，但不显示运行步骤。只有两个任务都被选中时，才会显示 `wait_for` 关系。后置依赖项会显示为 `<name> (post)`，单个任务的依赖树中也一样。
+
+### 规划一次运行 {#plan-a-run}
+
+[`mise tasks plan`](/cli/tasks/plan.html) 像 `mise run` 一样接收任务及其参数，并显示此次运行将发起的所有任务调用，但不执行它们。这是实验性功能，需要设置 `experimental = true`。与 `mise tasks deps` 不同，它能识别参数，会渲染 `depends`、`sources` 和 `outputs` 中的 <span v-pre>`{{usage.name}}`</span> 等模板，`run` 条目启动的任务也会纳入计划。
+
+```mise-toml [mise.toml]
+[tasks.package]
+usage = 'arg "<name>"'
+depends = ["compile {{usage.name}}"]
+run = [{ task = "checksum" }, "tar -cf {{usage.name}}.tar build"]
+sources = ["build/{{usage.name}}.o"]
+outputs = ["{{usage.name}}.tar"]
+
+[tasks.compile]
+usage = 'arg "<name>"'
+run = "cc -c src/{{usage.name}}.c -o build/{{usage.name}}.o"
+sources = ["src/{{usage.name}}.c"]
+outputs = ["build/{{usage.name}}.o"]
+
+[tasks.checksum]
+run = "sha256sum build/* > build/SHA256SUMS"
+outputs = ["build/SHA256SUMS"]
+```
+
+```sh
+$ mise tasks plan package app
+package app
+  dir: ~/src/myproj
+  depends: compile app
+  run: checksum
+  sources: build/app.o
+  outputs: app.tar
+compile app
+  dir: ~/src/myproj
+  sources: src/app.c
+    src/app.c
+  outputs: build/app.o
+checksum
+  dir: ~/src/myproj
+  outputs: build/SHA256SUMS
+```
+
+`sources` 下的文件是模式当前匹配到的文件。由于 `build/app.o` 尚不存在，`package` 没有列出任何文件。`outputs` 会列出所有模式，无论目前是否有匹配项。
+
+`mise tasks plan --json` 会打印相同的计划，供其他程序读取，例如先将声明的文件复制到另一台机器、再在那里运行任务的启动器：
+
+| 字段 | 内容 |
+| -------------- | ---------------------------------------------------------------------------------- |
+| `version` | `1`。字段含义发生变化或字段被移除时递增，添加字段时不变。 |
+| `config_files` | mise 加载的所有配置文件，以及定义计划中任务的文件。 |
+| `roots` | 命令行指定的每个任务的 `id`。 |
+| `tasks` | 每次调用对应一个条目。同一任务若参数或 `env` 不同，就会分别列出。 |
+| `edges` | `from` 声明了 `to`。`kind` 为 `depends`、`depends_post`、`wait_for` 或 `run`。 |
+
+类型为 `run` 的边还包含 `step`，表示该条目在任务的 `run` 中的位置。`tasks` 中每个条目都包含：
+
+| 字段 | 内容 |
+| --------------- | ------------------------------------------------------------------------------------------------ |
+| `id` | 调用在 `tasks` 中的位置，供 `roots` 和 `edges` 引用。 |
+| `name`、`args` | 任务和本次调用传给它的参数。 |
+| `env` | `depends` 或 `run` 条目为本次调用设置的环境变量，不含任务的完整环境。 |
+| `phase` | 作为 `depends_post` 执行的任务及其依赖项为 `post`，其他任务为 `normal`。 |
+| `skipped` | 当 `task.skip` 设置指定了该任务时为 `true`，表示不运行该任务，但仍会运行它依赖的任务。 |
+| `config_source` | 定义任务的文件。 |
+| `dir` | 任务运行的目录。`sources` 和 `outputs` 均相对于它解析。 |
+| `sources` | 渲染后的 `patterns` 以及 `files`，即当前匹配的文件。位于 `dir` 内的文件使用相对路径。 |
+| `outputs` | 渲染后的 `patterns` 和 `kind`，后者为 `files`、`auto`（`outputs = { auto = true }`）或 `none`。 |
+| `unresolved` | mise 在任务运行前无法确定的声明，每项包含 `field`、`value` 和 `reason`。 |
+
+`unresolved` 声明原本会添加的内容不会出现在计划中，因此在将计划作为完整依据之前，请先确认该列表为空。如果声明使用了本次调用未设置的 <span v-pre>`{{usage.*}}`</span> 值，就无法解析。如果声明是模板化的 `run` 条目，且 mise 必须等任务运行时才能对其 `env` 求值（例如模板、`$VAR`、文件或脚本），也无法解析。任务的 `vars` 同理。普通的 `KEY = "text"` 值会生效，通过 `run` 启动它的任务中的此类值也会生效。如果 `run` 条目的模板调用了 `exec()`，或多个任务用不同的 `env` 启动同一任务，该任务中相应的模板化条目也无法解析。
+
+此过程不会运行任务或安装工具。与其他 mise 命令一样，仍会加载配置文件，因此会对 `[env]` 及文件中的模板求值。计划不检查任务是否已是最新。实际运行时会跳过的任务及其 `run` 启动的任务仍会照常列出。读取任务参数也不会执行任何内容，脚本中的 `exec()` 会失败，也不会调用 `choices run=` 命令判断某个值是否允许。与其他 mise 命令一样，加载任务是个例外。如果其 `depends`、`sources` 或 `outputs` 是模板，mise 会对任务的 `vars` 和 `env` 求值以渲染它们，其中的 `exec()` 会执行。
 
 ### 任务运行或跳过的原因
 

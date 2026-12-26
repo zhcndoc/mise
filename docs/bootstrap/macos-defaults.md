@@ -187,6 +187,17 @@ mise bootstrap macos defaults apply --dry-run
 
 声明的值会替换整个偏好设置；mise 不会逐项合并数组或字典。若要更改字典中的单个值，请参见[更改字典中的单个值](#targeted-dictionary-updates)。TOML 日期和时间会被跳过并显示警告；TOML 没有二进制数据类型，因此也不支持此类值。
 
+### 在值中使用模板 {#templates}
+
+`[bootstrap.settings.macos.defaults]` 和 `[[bootstrap.settings.macos.defaults_entries]]` 中的字符串值都是[模板](/templates.html)，包括嵌套在数组和表中的字符串。因此多个用户和机器可以共用一份配置：
+
+```toml
+[bootstrap.settings.macos.defaults."com.apple.screencapture"]
+location = "{{ env.HOME }}/Pictures/Screenshots"
+```
+
+键不会被渲染，也不能使用 `exec()`。值渲染失败时会发出警告并跳过。<code v-pre>{{0, 0}, {800, 600}}</code> 等 macOS 几何字符串会原样保留。其他需要按字面使用的 <code v-pre>{{</code>、<code v-pre>{%</code> 或 <code v-pre>{#</code> 请用 <code v-pre>{% raw %}…{% endraw %}</code> 包裹。`[bootstrap.settings.macos.dock]` 等具名设置不支持模板。
+
 ### 查找偏好设置的域和键 {#finding-keys}
 
 在“系统设置”中更改选项，然后比较更改前后的 `defaults read` 输出；也可以直接读取某个域：
@@ -247,7 +258,22 @@ mise 会读取选定主机范围内已有的偏好设置，更改指定值后再
 
 Safari 等沙盒应用会将偏好设置保存在 `~/Library/Containers/<domain>/Data/Library/Preferences/<domain>.plist`，而不是 `~/Library/Preferences` 中。如果 `~/Library/Containers/<domain>` 存在，mise 就会读写该容器中的文件；当前主机条目则使用容器的 `ByHost` 目录。这些文件与 `defaults` 使用的文件相同。
 
-尚未启动过的应用还没有容器，因此请先启动一次，再应用其偏好设置。macOS 会保护其他应用的容器，所以终端可能需要“完全磁盘访问权限”（系统设置 > 隐私与安全性），`apply` 才能写入这些文件。
+从未启动过的应用还没有容器。如果某个域是已安装应用的包标识符，该应用拥有 App Sandbox 权限却还没有容器，mise 就不会将该域写入 `~/Library/Preferences`，因为应用永远不会从那里读取它。`status` 会显示偏好设置尚未设置，`apply` 会提示你先打开一次应用，再重新运行。macOS 会保护其他应用的容器，因此你可能需要先为终端授予完全磁盘访问权限（系统设置 > 隐私与安全性），`apply` 才能写入。
+
+容器无法写入或应用还没有容器时，运行不会中止。mise 会写入其他偏好设置，继续执行 `apply` 或 `mise bootstrap` 的其余步骤（包括 `post-defaults` 和 `final` 钩子），最后以错误退出，并列出无法写入的偏好设置。授予访问权限并重启终端，或打开相应应用，然后再运行一次。其他任何写入失败均会立即中止运行。
+
+要在初始化过程中创建容器，可以通过 `pre-defaults` 钩子在后台打开应用。macOS 会在应用启动后不久创建容器，因此请等待容器出现：
+
+```toml
+[bootstrap.hooks.pre-defaults]
+run = '''
+open -gj -b com.apple.Safari
+for _ in $(seq 20); do
+  [ -d ~/Library/Containers/com.apple.Safari ] && break
+  sleep 0.5
+done
+'''
+```
 
 ## 配置合并方式 {#semantics}
 

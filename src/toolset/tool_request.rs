@@ -9,7 +9,7 @@ use std::{
 use eyre::{Result, bail, eyre};
 use xx::file;
 
-use crate::args::BackendArg;
+use crate::args::{BackendArg, ProjectTools};
 use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::config::config_file::config_root;
@@ -18,6 +18,7 @@ use crate::env;
 use crate::lockfile::LockfileTool;
 use crate::path::PathExt;
 use crate::runtime_symlinks::is_runtime_symlink;
+use crate::toolset::install_state;
 use crate::toolset::tool_version::ResolveOptions;
 use crate::toolset::{
     ResolvedToolOptions, ToolOptionSource, ToolSource, ToolVersion, ToolVersionOptions,
@@ -29,7 +30,7 @@ use crate::{
 };
 
 /// Lockfile ownership is independent of the request's original provenance.
-#[derive(Debug, Default, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub enum LockfileScope {
     /// Preserve ordinary source-based reads, including merged reads for CLI requests.
     #[default]
@@ -38,6 +39,35 @@ pub enum LockfileScope {
     Source(ToolSource),
     /// An unconfigured runtime request must not adopt an unrelated pin.
     NoOwner,
+    /// A command-line request that borrows the lockfile like `Source` and whose
+    /// install the command then writes to it, as `mise upgrade tool@version` does.
+    Recorded(ToolSource),
+}
+
+impl LockfileScope {
+    /// Whether an install writes a lockfile does not change which request this
+    /// is, so `Recorded` compares equal to `Source`.
+    fn identity(&self) -> (u8, Option<&ToolSource>) {
+        match self {
+            Self::Default => (0, None),
+            Self::Source(source) | Self::Recorded(source) => (1, Some(source)),
+            Self::NoOwner => (2, None),
+        }
+    }
+}
+
+impl PartialEq for LockfileScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for LockfileScope {}
+
+impl std::hash::Hash for LockfileScope {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -234,6 +264,16 @@ impl ToolRequest {
             | Self::System { backend, .. } => backend,
         }
     }
+    fn ba_mut(&mut self) -> &mut Arc<BackendArg> {
+        match self {
+            Self::Version { backend, .. }
+            | Self::Prefix { backend, .. }
+            | Self::Ref { backend, .. }
+            | Self::Path { backend, .. }
+            | Self::Sub { backend, .. }
+            | Self::System { backend, .. } => backend,
+        }
+    }
     pub fn backend(&self) -> Result<ABackend> {
         self.ba().backend()
     }
@@ -255,15 +295,71 @@ impl ToolRequest {
         self.resolved_options()
             .extend_without_registry(&mut options);
         *self.resolved_options_mut() = options;
-        match &mut self {
-            Self::Version { backend: b, .. }
-            | Self::Prefix { backend: b, .. }
-            | Self::Ref { backend: b, .. }
-            | Self::Sub { backend: b, .. }
-            | Self::Path { backend: b, .. }
-            | Self::System { backend: b, .. } => *b = Arc::new(backend),
-        }
+        *self.ba_mut() = Arc::new(backend);
         self
+    }
+
+    /// This request as `project` resolves its tool name. The options of the project's
+    /// `[tool_alias]` replace those of the alias it was read with.
+    pub(crate) fn in_project(mut self, project: &Arc<ProjectTools>) -> Self {
+        let backend = self.ba().in_project(project, &self.version());
+        if backend.project().is_none() {
+            return self;
+        }
+        let written = |source| self.resolved_options().options_from_sources(&[source]);
+        let options = backend.resolve_opts_with_config_and_request(
+            Some(written(ToolOptionSource::Config)),
+            Some(written(ToolOptionSource::Request)),
+        );
+        *self.resolved_options_mut() = options;
+        *self.ba_mut() = Arc::new(backend);
+        self
+    }
+
+    /// This request with the backend `full` of a lockfile entry. It keeps its own options,
+    /// which select the entry.
+    pub fn with_recorded_backend(self, full: &str) -> Self {
+        // A lock names a URL backend without its credentials. When it is
+        // the request's own backend, the request's spelling, credentials
+        // included, is what an install uses.
+        let backend = BackendArg::new(
+            self.ba().short.clone(),
+            Some(install_state::with_request_credentials(
+                &self.ba().full(),
+                full.to_string(),
+            )),
+        );
+        // The registry's options are for the backend it chose; the lock's
+        // backend would read them as its own settings and record them.
+        let mut request = if self.registry_options_are_not_for(full) {
+            self.without_registry_options()
+        } else {
+            self
+        };
+        *request.ba_mut() = Arc::new(backend);
+        request
+    }
+
+    /// This request provided by the install of `other`: its backend, with its options,
+    /// since those written for another backend say nothing about this one. This request
+    /// still decides on which platforms it wants the tool and whether it is lazy.
+    pub fn provided_by(mut self, other: &Self) -> Self {
+        let mut options = other.resolved_options().clone();
+        options.copy_eligibility(self.resolved_options());
+        *self.resolved_options_mut() = options;
+        *self.ba_mut() = Arc::clone(other.ba());
+        self
+    }
+
+    /// This request for exactly `version`.
+    pub(crate) fn at_version(self, version: &str) -> Self {
+        Self::Version {
+            version: version.to_string(),
+            options: self.resolved_options().clone(),
+            backend: Arc::clone(self.ba()),
+            source: self.source().clone(),
+            lockfile_scope: self.lockfile_scope().clone(),
+        }
     }
 
     pub fn source(&self) -> &ToolSource {
@@ -290,7 +386,7 @@ impl ToolRequest {
     /// The source whose lockfile this request reads: the one it borrows, else its own.
     pub fn lockfile_owner_source(&self) -> &ToolSource {
         match self.lockfile_scope() {
-            LockfileScope::Source(source) => source,
+            LockfileScope::Source(source) | LockfileScope::Recorded(source) => source,
             _ => self.source(),
         }
     }
@@ -309,8 +405,18 @@ impl ToolRequest {
     pub(crate) fn lockfile_source(&self) -> Option<&ToolSource> {
         match self.lockfile_scope() {
             LockfileScope::Default => Some(self.source()),
-            LockfileScope::Source(source) => Some(source),
+            LockfileScope::Source(source) | LockfileScope::Recorded(source) => Some(source),
             LockfileScope::NoOwner => None,
+        }
+    }
+
+    /// Mark a command-line request whose install will be written to the
+    /// lockfile it reads.
+    pub fn record_in_lockfile(&mut self) {
+        if matches!(self.source(), ToolSource::Argument)
+            && let Some(owner) = self.lockfile_source().cloned()
+        {
+            self.set_lockfile_scope(LockfileScope::Recorded(owner));
         }
     }
 
@@ -384,6 +490,12 @@ impl ToolRequest {
 
     pub fn options(&self) -> ToolVersionOptions {
         self.resolved_options().effective().clone()
+    }
+
+    /// The options that go into the cache key of a task that sees this tool; see
+    /// [`ResolvedToolOptions::task_cache_options`].
+    pub(crate) fn task_cache_options(&self) -> Result<Option<serde_json::Value>> {
+        self.resolved_options().task_cache_options()
     }
 
     /// Whether this request's `lazy = true` may claim command names: bootstrap shims, the
@@ -486,11 +598,37 @@ impl ToolRequest {
         }
     }
 
+    /// Drop the options a `[tool_alias]` supplies, which stay in the alias
+    /// rather than in a `[tools]` entry written for this request.
+    pub fn remove_alias_options(&mut self) {
+        use ToolOptionSource::*;
+        let kept = self.resolved_options().options_from_sources(&[
+            Registry,
+            InstallManifest,
+            Config,
+            Request,
+            InlineBackendArg,
+        ]);
+        *self.options_mut() = kept;
+    }
+
+    /// Re-layer the options of a request named on the command line. It is parsed
+    /// before config is loaded, so it lacks the options of a `[tool_alias]`.
+    pub fn reapply_alias_options(&mut self) -> &mut Self {
+        if *self.source() != ToolSource::Argument {
+            return self;
+        }
+        let config_options = self
+            .resolved_options()
+            .options_from_sources(&[ToolOptionSource::Config]);
+        self.apply_config_options(config_options)
+    }
+
     /// Apply matching configuration through the canonical option precedence chain.
     ///
     /// Request provenance is retained internally, so an explicit value that
     /// equals a backend default still overrides configuration.
-    pub(super) fn apply_config_options(&mut self, config_options: ToolVersionOptions) -> &mut Self {
+    pub(crate) fn apply_config_options(&mut self, config_options: ToolVersionOptions) -> &mut Self {
         let request_options = self
             .resolved_options()
             .options_from_sources(&[ToolOptionSource::Request]);
@@ -594,6 +732,29 @@ impl ToolRequest {
         crate::backend::url_logins::ensure_safe_url_tool_key(self.ba())
     }
 
+    /// Asks for trust in the config that makes this request when its version may name a commit
+    /// nobody published in the git repository the tool is installed from. The config was
+    /// checked when it loaded, but the user's aliases were not known then: one may have been
+    /// pointed at a git source since the tool was installed (see
+    /// [`crate::backend::git_refs::names_unpublished_commit`]).
+    pub(crate) fn ensure_trusted_git_ref(&self) -> Result<()> {
+        match self.source() {
+            ToolSource::ToolVersions(path)
+            | ToolSource::MiseToml(path)
+            | ToolSource::MiseTomlDaemon(path)
+            | ToolSource::IdiomaticVersionFile(path)
+                if !crate::config::is_global_config(path)
+                    && crate::backend::git_refs::installs_unpublished_commit(
+                        &self.ba().full(),
+                        &self.version(),
+                    ) =>
+            {
+                crate::config::config_file::trust_check(path)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Rejects install options that can execute configuration-provided code in safe mode.
     pub(crate) fn ensure_safe_install_options(&self) -> Result<()> {
         if !Settings::safe_mode() {
@@ -625,9 +786,12 @@ impl ToolRequest {
         Ok(())
     }
 
-    pub async fn is_install_satisfied(&self, config: &Arc<Config>) -> bool {
+    /// Whether an installed version is what this asks for. With `settled`, it has to be
+    /// that version: see [`crate::toolset::SettledVersions`].
+    pub async fn is_install_satisfied(&self, config: &Arc<Config>, settled: Option<&str>) -> bool {
         if let Some(backend) = backend::get(self.ba()) {
             match self.resolve(config, &Default::default()).await {
+                Ok(tv) if settled.is_some_and(|version| version != tv.version) => false,
                 Ok(tv) if tv.uv_lock.is_some() || tv.aube_lock.is_some() => {
                     if self.tool_config_locked(config, true) {
                         return false;
@@ -775,7 +939,7 @@ impl ToolRequest {
         }
     }
 
-    pub(crate) fn lockfile_resolve(&self, config: &Config) -> Result<Option<LockfileTool>> {
+    pub fn lockfile_resolve(&self, config: &Config) -> Result<Option<LockfileTool>> {
         let (query, prefix_boundary) = self.lockfile_version_query();
         self.lockfile_resolve_with_prefix(config, &query, prefix_boundary, false)
     }
@@ -866,7 +1030,7 @@ impl ToolRequest {
             return Ok(Some(lt.version));
         }
         if let Some(backend) = backend::get(self.ba()) {
-            let matches = backend.list_installed_versions_matching(v);
+            let matches = backend.list_installed_versions_matching_for(v, &self.options());
             if matches.iter().any(|m| m == v) {
                 return Ok(Some(v.to_string()));
             }
@@ -1297,6 +1461,22 @@ mod tests {
     use pretty_assertions::assert_str_eq;
     use std::sync::Arc;
     use test_log::test;
+
+    #[test]
+    fn a_recorded_request_stays_the_same_request() {
+        let owner = ToolSource::MiseToml("mise.toml".into());
+        let mut request =
+            ToolRequest::new(Arc::new("node".into()), "22", ToolSource::Argument).unwrap();
+        request.set_lockfile_scope(LockfileScope::Source(owner.clone()));
+        let mut recorded = request.clone();
+        recorded.record_in_lockfile();
+        assert!(matches!(
+            recorded.lockfile_scope(),
+            LockfileScope::Recorded(_)
+        ));
+        assert_eq!(recorded, request);
+        assert_eq!(recorded.lockfile_source(), Some(&owner));
+    }
 
     #[test]
     fn only_a_global_config_request_is_a_global_config_tool() {

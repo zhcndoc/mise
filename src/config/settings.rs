@@ -1,3 +1,4 @@
+use crate::backend::{LoadedTools, swap_loaded_tools};
 use crate::duration;
 use crate::file::FindUp;
 use crate::platform::Platform;
@@ -74,19 +75,37 @@ pub(crate) struct DirView {
     pub(crate) cwd: Option<PathBuf>,
     /// The `no_env` setting.
     pub(crate) no_env: bool,
+    /// The `lockfile` setting.
+    pub(crate) lockfile: Option<bool>,
     /// The `env_file` setting's entries, as configured.
     pub(crate) names: Vec<PathBuf>,
     /// The files found for them, in the order they load.
     pub(crate) files: Vec<PathBuf>,
+    /// Warn about a missing required variable instead of failing, so that the rest
+    /// of the env still resolves.
+    pub(crate) tolerate_missing_required: bool,
+    /// The environments of the task whose `mise_env` this view is for.
+    pub(crate) environments: Option<crate::env::TaskEnvironments>,
 }
 
 impl DirView {
+    /// The env that config is resolved on top of.
+    pub(crate) fn base_env(&self) -> crate::env_diff::EnvMap {
+        match &self.environments {
+            Some(envs) => envs.base_env(),
+            None => crate::env::PRISTINE_ENV.clone(),
+        }
+    }
+
     fn from_settings(settings: &Settings, cwd: Option<PathBuf>, files: Vec<PathBuf>) -> Self {
         Self {
             cwd,
             no_env: settings.no_env.unwrap_or(false),
+            lockfile: settings.lockfile,
             names: settings.env_file.iter().flatten().cloned().collect(),
             files,
+            tolerate_missing_required: false,
+            environments: None,
         }
     }
 
@@ -105,6 +124,59 @@ impl DirView {
             Some(dir.to_path_buf()),
             settings.env_files_from(dir),
         ))
+    }
+}
+
+/// This run's settings, with the ones that decide which tools and skills a
+/// project has taken from what mise would use if it ran in `dir`.
+pub(crate) fn of_project(dir: &Path) -> Result<Arc<Settings>> {
+    let own = Settings::load_sources_from(Some(dir), SettingsLoadPolicy::TRUSTED_HIERARCHY)?;
+    let mut settings = Settings::clone(&Settings::get());
+    settings.disable_backends = own.disable_backends;
+    settings.disable_tools = own.disable_tools;
+    settings.enable_backends = own.enable_backends;
+    settings.enable_tools = own.enable_tools;
+    settings.experimental = own.experimental;
+    settings.lockfile = own.lockfile;
+    settings.lockfile_idiomatic_version_files = own.lockfile_idiomatic_version_files;
+    settings.locked = own.locked;
+    settings.locked_scopes = own.locked_scopes;
+    settings.nix.prefer = own.nix.prefer;
+    settings.skills = own.skills;
+    Ok(Arc::new(settings))
+}
+
+/// Has [`Settings::get`] return other settings until it is dropped, for work on
+/// another project once nothing else of this run is under way: every thread
+/// sees them. Where they allow other tools or backends, the loaded tools are set
+/// aside too, and `backend::load_tools` loads the ones they allow.
+pub(crate) struct ActingSettings {
+    previous: Arc<Settings>,
+    tools: Option<LoadedTools>,
+}
+
+impl ActingSettings {
+    pub(crate) fn new(settings: &Arc<Settings>) -> Self {
+        let previous = Settings::get();
+        let same_tools = previous.enable_tools == settings.enable_tools
+            && previous.disable_tools == settings.disable_tools
+            && previous.enable_backends == settings.enable_backends
+            && previous.disable_backends == settings.disable_backends
+            // these pick the backend a registry name stands for
+            && previous.experimental == settings.experimental
+            && previous.nix.prefer == settings.nix.prefer;
+        mise_settings::store(settings.clone());
+        let tools = (!same_tools).then(|| swap_loaded_tools(LoadedTools::default()));
+        Self { previous, tools }
+    }
+}
+
+impl Drop for ActingSettings {
+    fn drop(&mut self) {
+        mise_settings::store(self.previous.clone());
+        if let Some(tools) = self.tools.take() {
+            swap_loaded_tools(tools);
+        }
     }
 }
 
@@ -229,6 +301,56 @@ fn env_settings_layer() -> Result<SettingsPartial> {
     Ok(layer)
 }
 
+/// The `minimum_release_age` in effect before any project config: the one from the global
+/// and system files in `paths`, highest precedence first, or else the built-in default.
+fn global_minimum_release_age(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .filter(|path| crate::config::is_global_config(path))
+        .filter_map(|path| parse_settings_file_once(path).ok())
+        .find_map(|layer| layer.minimum_release_age)
+        .unwrap_or_else(|| crate::install_before::DEFAULT_MINIMUM_RELEASE_AGE.to_string())
+}
+
+/// The `minimum_release_age` the user's own flags, environment and global config set, or
+/// else the built-in default: what safe mode lets a project lengthen but not shorten.
+pub(crate) fn operator_minimum_release_age() -> String {
+    let own = |layer: SettingsPartial| layer.minimum_release_age.or(layer.install_before);
+    own(Settings::cli_settings_layer())
+        .or_else(|| env_settings_layer().ok().and_then(own))
+        .unwrap_or_else(|| {
+            global_minimum_release_age(&load_config_paths(&TOML_CONFIG_FILENAMES, false))
+        })
+}
+
+/// What safe mode takes from a project config file's `[settings]`: a `minimum_release_age`
+/// that holds releases back at least as long as `floor` does. Nothing else in the file is
+/// read as a setting.
+fn safe_mode_project_layer(path: &Path, floor: &str) -> Option<SettingsPartial> {
+    // The environment wins over any file. Its deprecated `install_before` is renamed only
+    // after the layers merge, where a project's `minimum_release_age` would replace it.
+    if env_settings_layer().is_ok_and(|env| env.install_before.is_some()) {
+        return None;
+    }
+    // Config loading reports a file that cannot be read or parsed.
+    let raw = file::read_config_to_string(path).ok()?;
+    let raw: toml::Value = toml::from_str(&raw).ok()?;
+    let settings = raw.get("settings")?;
+    let age = ["minimum_release_age", "install_before"]
+        .iter()
+        .find_map(|key| settings.get(key)?.as_str())?;
+    if !crate::install_before::is_at_least_as_strict(age, floor) {
+        debug!(
+            "ignoring minimum_release_age in {}: safe mode does not let a project shorten {floor}",
+            path.display()
+        );
+        return None;
+    }
+    let mut layer = SettingsPartial::empty();
+    layer.minimum_release_age = Some(age.to_string());
+    Some(layer)
+}
+
 fn parse_settings_file_once(path: &Path) -> Result<SettingsPartial> {
     let cached = LOAD_PARSE_CACHE
         .with_borrow(|cache| cache.as_ref().and_then(|cache| cache.get(path).cloned()));
@@ -264,6 +386,9 @@ pub(crate) fn is_bootstrapping() -> bool {
 /// Caches the resolved `safe` value from the most recent settings load so
 static CLI_SETTINGS: Mutex<Option<SettingsPartial>> = Mutex::new(None);
 static EXPLICIT_INLINE_SHELL: RwLock<Option<bool>> = RwLock::new(None);
+/// Cached answer of `Settings::lockfile_platforms_from_global_config_only`, which every
+/// tool an install locks asks. Cleared whenever settings change.
+static LOCKFILE_PLATFORMS_GLOBAL_ONLY: RwLock<Option<bool>> = RwLock::new(None);
 /// Resolved `trusted_config_paths` entries. Unlike `canonicalize_cached` this remembers entries
 /// that don't exist: each lookup can be a slow autofs/network call, and every config checked in
 /// the process would repeat it. Cleared whenever settings change, so a path created since is seen.
@@ -1077,6 +1202,9 @@ pub trait SettingsExt: Sized {
     /// Initialize a Git credential subprocess without reading project settings.
     fn init_git_credential() -> Result<()>;
 
+    /// Load operator settings for hooks running in a temporary project copy.
+    fn init_upgrade_hook() -> Result<()>;
+
     /// Select process-wide query isolation before parsing can trigger lazy settings or miserc reads.
     fn select_package_query_sources();
 
@@ -1099,6 +1227,10 @@ pub trait SettingsExt: Sized {
     fn add_cli_matches(cli: SettingsPartial);
 
     fn parse_settings_file(path: &Path) -> Result<SettingsPartial>;
+
+    /// [`Self::parse_settings_file`] as `mise settings ls` lists it: in safe mode, a
+    /// project's `minimum_release_age` is left out unless it applies.
+    fn parse_settings_file_for_listing(path: &Path) -> Result<SettingsPartial>;
 
     fn reset(cli_settings: Option<SettingsPartial>);
 
@@ -1126,6 +1258,10 @@ pub trait SettingsExt: Sized {
     /// Returns configured lockfile platforms parsed into Platform structs, or None for defaults.
     /// Errors on invalid platform strings (same validation as `mise lock --platform`).
     fn lockfile_platforms(&self) -> Result<Option<Vec<Platform>>>;
+    /// Whether `lockfile_platforms` comes only from global or system config: neither
+    /// `MISE_LOCKFILE_PLATFORMS` nor a project config sets it. Such a list is a
+    /// personal default, so it must not remove platforms from a project's lockfile.
+    fn lockfile_platforms_from_global_config_only() -> Result<bool>;
 
     /// The `trusted_config_paths` entries as written (with `~` expanded), without touching the
     /// filesystem. Entries that are not absolute are left out with a warning: they trust nothing.
@@ -1298,6 +1434,13 @@ impl SettingsExt for Settings {
         Some(settings.log_level())
     }
 
+    fn init_upgrade_hook() -> Result<()> {
+        super::miserc::init_global_only();
+        let settings = Self::load_sources_from(None, SettingsLoadPolicy::GLOBAL_HIERARCHY)?;
+        mise_settings::store(Arc::new(settings));
+        Ok(())
+    }
+
     fn init_git_credential() -> Result<()> {
         super::miserc::init_global_only();
         let mut builder = Self::builder().env();
@@ -1364,6 +1507,17 @@ impl SettingsExt for Settings {
         Self::reset(Some(cli));
     }
 
+    fn parse_settings_file_for_listing(path: &Path) -> Result<SettingsPartial> {
+        let mut settings = Settings::parse_settings_file(path)?;
+        if Settings::safe_mode() && !crate::config::is_global_config(path) {
+            let paths = load_config_paths(&TOML_CONFIG_FILENAMES, false);
+            let floor = global_minimum_release_age(&paths);
+            settings.minimum_release_age =
+                safe_mode_project_layer(path, &floor).and_then(|layer| layer.minimum_release_age);
+        }
+        Ok(settings)
+    }
+
     fn parse_settings_file(path: &Path) -> Result<SettingsPartial> {
         let raw = file::read_config_to_string(path)?;
         let mut raw: toml::Value = toml::from_str(&raw).map_err(|err| {
@@ -1417,6 +1571,7 @@ impl SettingsExt for Settings {
 
     fn reset(cli_settings: Option<SettingsPartial>) {
         *EXPLICIT_INLINE_SHELL.write().unwrap() = None;
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = None;
         *CLI_SETTINGS.lock().unwrap() = cli_settings;
         mise_settings::clear();
         // Clear caches that depend on settings and environment
@@ -1427,6 +1582,7 @@ impl SettingsExt for Settings {
 
     fn reload() -> Result<()> {
         *EXPLICIT_INLINE_SHELL.write().unwrap() = None;
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = None;
         crate::config::config_file::config_root::reset();
         crate::toolset::install_state::reset_tools();
         TRUSTED_PATHS_RESOLVED.lock().unwrap().clear();
@@ -1435,6 +1591,7 @@ impl SettingsExt for Settings {
 
     fn override_with(updater: impl FnOnce(&mut SettingsPartial)) -> Result<()> {
         *EXPLICIT_INLINE_SHELL.write().unwrap() = None;
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = None;
         let mut lock = CLI_SETTINGS.lock().unwrap();
         let previous = lock.clone();
         updater(lock.get_or_insert_with(SettingsPartial::empty));
@@ -1446,6 +1603,29 @@ impl SettingsExt for Settings {
             *CLI_SETTINGS.lock().unwrap() = previous;
         }
         result
+    }
+
+    fn lockfile_platforms_from_global_config_only() -> Result<bool> {
+        if let Some(cached) = *LOCKFILE_PLATFORMS_GLOBAL_ONLY.read().unwrap() {
+            return Ok(cached);
+        }
+        let global_only = env_settings_layer()?.lockfile_platforms.is_none() && {
+            // Settings warnings were already printed when these files were first loaded.
+            let _quiet = QuietIgnoredSettings::new();
+            let layers_setting_it = |trust| {
+                Self::settings_layers_from(None, trust)
+                    .iter()
+                    .filter(|layer| layer.lockfile_platforms.is_some())
+                    .count()
+            };
+            // The layers the loaded settings came from, so an untrusted project file
+            // counts no more here than it did there. Any beyond the global ones is a
+            // project's.
+            layers_setting_it(SettingsTrustPolicy::TrustedOnly)
+                == layers_setting_it(SettingsTrustPolicy::GlobalOnly)
+        };
+        *LOCKFILE_PLATFORMS_GLOBAL_ONLY.write().unwrap() = Some(global_only);
+        Ok(global_only)
     }
 
     fn lockfile_platforms(&self) -> Result<Option<Vec<Platform>>> {
@@ -1853,19 +2033,25 @@ impl SettingsInternal for Settings {
         root: Option<&Path>,
         trust_policy: SettingsTrustPolicy,
     ) -> Vec<SettingsPartial> {
-        // In safe mode, ignore `[settings]` from project (non-global) config so
-        // an untrusted repo cannot change mise's behavior during resolution
-        // (e.g. disable verification, redirect a backend/registry). Global and
-        // system config is operator-owned and still applies.
+        // In safe mode, project (non-global) config contributes only what
+        // [`safe_mode_project_layer`] takes from it, so an untrusted repo cannot
+        // change mise's behavior during resolution (e.g. disable verification,
+        // redirect a backend/registry). Global and system config is
+        // operator-owned and applies in full.
         let safe_mode = Settings::safe_mode();
         let paths = match root {
             Some(root) => load_config_paths_from(root, &TOML_CONFIG_FILENAMES, false),
             None => load_config_paths(&TOML_CONFIG_FILENAMES, false),
         };
+        let release_age_floor = safe_mode.then(|| global_minimum_release_age(&paths));
         let mut layers = paths
             .into_iter()
-            .filter(|path| !safe_mode || crate::config::is_global_config(path))
+            // What safe mode takes from a project needs no trust: it can only narrow what
+            // mise would do without the file.
             .filter(|path| match trust_policy {
+                _ if safe_mode && !crate::config::is_global_config(path) => {
+                    trust_policy != SettingsTrustPolicy::GlobalOnly
+                }
                 SettingsTrustPolicy::AsDiscovered => true,
                 SettingsTrustPolicy::TrustedOnly => {
                     let usable = crate::config::is_global_config(path)
@@ -1885,17 +2071,24 @@ impl SettingsInternal for Settings {
                     Some(super::config_file::ConfigFileType::ToolVersions)
                 )
             })
-            .filter_map(|path| match parse_settings_file_once(&path) {
-                Ok(config) => Some(config),
-                Err(err) => {
-                    // Name the file. mise reads several settings files and two of them can fail
-                    // with byte-identical parser text, which leaves the reports
-                    // indistinguishable -- to the reader, and to the queue that collapses repeats.
-                    warn_while_loading_settings(format!(
-                        "Error loading settings file {}: {err}",
-                        file::display_path(&path)
-                    ));
-                    None
+            .filter_map(|path| {
+                if let Some(floor) = &release_age_floor
+                    && !crate::config::is_global_config(&path)
+                {
+                    return safe_mode_project_layer(&path, floor);
+                }
+                match parse_settings_file_once(&path) {
+                    Ok(config) => Some(config),
+                    Err(err) => {
+                        // Name the file. mise reads several settings files and two of them can fail
+                        // with byte-identical parser text, which leaves the reports
+                        // indistinguishable -- to the reader, and to the queue that collapses repeats.
+                        warn_while_loading_settings(format!(
+                            "Error loading settings file {}: {err}",
+                            file::display_path(&path)
+                        ));
+                        None
+                    }
                 }
             })
             .collect::<Vec<_>>();
@@ -2174,6 +2367,7 @@ fn load() -> Result<Arc<Settings>> {
     trace!("Settings: {:#?}", redacted_settings_for_debug(&settings));
     let settings = Arc::new(settings);
     mise_tls::set_ipv4_only(settings.ipv4_only);
+    crate::ui::prompt::set_prompts_disabled(!settings.prompt);
     mise_tls::set_extra_ca_certs(
         settings
             .extra_ca_certs
@@ -2422,6 +2616,39 @@ mod tests {
         );
         assert!(layers[1].minimum_release_age_excludes.is_none());
         assert!(layers[2].minimum_release_age_excludes.is_none());
+    }
+
+    /// Idiomatic version file tools add up across files until one of them sets an empty set.
+    #[test]
+    fn test_merge_idiomatic_version_file_enable_tools() {
+        let layer = |tools: &[&str]| {
+            let mut layer = SettingsPartial::empty();
+            layer.idiomatic_version_file_enable_tools =
+                Some(tools.iter().map(|t| t.to_string()).collect());
+            layer
+        };
+        let merged = |mut layers: Vec<SettingsPartial>| {
+            merge_settings_file_layers(&mut layers);
+            layers.swap_remove(0).idiomatic_version_file_enable_tools
+        };
+
+        assert_eq!(
+            merged(vec![
+                layer(&["rust"]),
+                SettingsPartial::empty(),
+                layer(&["node", "ruby"]),
+            ]),
+            layer(&["node", "ruby", "rust"]).idiomatic_version_file_enable_tools
+        );
+        assert_eq!(
+            merged(vec![layer(&["rust"]), layer(&[]), layer(&["ruby"])]),
+            layer(&["rust"]).idiomatic_version_file_enable_tools
+        );
+        assert_eq!(
+            merged(vec![layer(&[]), layer(&["ruby"])]),
+            layer(&[]).idiomatic_version_file_enable_tools
+        );
+        assert_eq!(merged(vec![SettingsPartial::empty()]), None);
     }
 
     /// `normalize_verbosity` is the whole answer to "what level is this run at", and it is now

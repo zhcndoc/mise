@@ -28,7 +28,10 @@ struct Backend {
 }
 
 /// The backends mise only installs with when `experimental = true`, by `$defs` name.
-const EXPERIMENTAL: &[(&str, Experimental)] = &[("tool_spinel", experimental::SPINEL)];
+const EXPERIMENTAL: &[(&str, Experimental)] = &[
+    ("tool_nix", experimental::NIX),
+    ("tool_spinel", experimental::SPINEL),
+];
 
 impl Backend {
     /// The description, labelled when the backend is experimental.
@@ -91,7 +94,7 @@ const BACKENDS: &[Backend] = &[
         pattern: "^aqua:",
         description: "a tool installed with the aqua backend",
         options: &["tool_aqua_options"],
-        platforms: None,
+        platforms: Some("tool_http_platforms"),
     },
     Backend {
         def: "tool_cargo",
@@ -99,6 +102,13 @@ const BACKENDS: &[Backend] = &[
         description: "a tool installed with the cargo backend",
         options: &["tool_cargo_options"],
         platforms: Some("tool_cargo_platforms"),
+    },
+    Backend {
+        def: "tool_nix",
+        pattern: "^nix:",
+        description: "a tool installed from the Nix binary cache",
+        options: &[],
+        platforms: None,
     },
     Backend {
         def: "tool_npm",
@@ -185,6 +195,10 @@ const BACKENDS: &[Backend] = &[
         platforms: None,
     },
 ];
+
+/// Options every tool takes that mise also reads per platform, so each platform table
+/// accepts them whatever its backend.
+const SHARED_PLATFORM_KEYS: &[&str] = &["skills"];
 
 const PLATFORM_TABLES: &[PlatformTable] = &[
     PlatformTable {
@@ -360,6 +374,12 @@ fn platform_table(table: &PlatformTable) -> Schema {
             )
         })
         .collect();
+    for key in SHARED_PLATFORM_KEYS {
+        properties.insert(
+            (*key).to_string(),
+            json!({"$ref": format!("#/$defs/tool_options/properties/{key}")}),
+        );
+    }
     for (key, schema) in table.local {
         properties.insert(
             (*key).to_string(),
@@ -428,6 +448,14 @@ fn tool() -> Schema {
                                         }
                                     }
                                 ]
+                            },
+                            "preuninstall": {
+                                "description": "command to run before an installed version of the tool is removed",
+                                "type": "string"
+                            },
+                            "postuninstall": {
+                                "description": "command to run after an installed version of the tool is removed",
+                                "type": "string"
                             },
                             "postinstall": {
                                 "description": "command to run after tool installation, or on every install when requested",

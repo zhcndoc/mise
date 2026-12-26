@@ -26,6 +26,37 @@ socialDescription: "从你维护的来源链接、复制或渲染 dotfiles。"
 
 `mise dot diff` 会读取配置中声明的所有条目，包括通过 `mise dot add` 之外的方式创建的条目。它会打印每个待更改目标的差异。没有差异时，整文件条目显示 `files: all files are applied`，[编辑](/dotfiles/edits.html)显示 `edits: all edits are applied`。`track` 条目会跳过，由 [`mise dot history diff`](/cli/dotfiles/history/diff.html) 检查。
 
+### 源路径中的模板 {#source-templates}
+
+`source` 可以是模板，因此同一条目能根据 [`[vars]`](/configuration/vars.html) 部署不同的文件：
+
+<div v-pre>
+
+```toml
+[vars]
+theme = "dark"
+
+[dotfiles]
+"~/.config/kitty/kitty.conf" = "themes/{{ vars.theme }}/kitty.conf"
+```
+
+</div>
+
+要在某台机器上切换主题，请在更接近当前目录的配置文件（例如 `~/.config/mise/config.local.toml`）中覆盖该变量，然后重新应用：
+
+```toml
+[vars]
+theme = "light"
+```
+
+[编辑](/dotfiles/edits.html)和[组条目](/dotfiles/groups.html#group-entries)的 `source` 也适用相同规则。源路径模板可以使用 `vars` 和各配置文件共有的上下文（`env`、`xdg_config_home`、`config_root` 等），但不能使用 `exec()`。相对路径的渲染结果与字面路径一样，以配置文件所在目录为起点，组条目则以组的根目录为起点。不含模板语法的 `source` 按原样使用。
+
+如果源模板无法渲染，例如引用了未设置的变量，`apply`、`status`、`diff` 和 `unapply` 会失败并指出相应条目，历史命令则会警告并跳过它。mise 不会回退到范围更广的配置文件中的同名条目。对于不在本机部署的条目，例如设置了 `enabled = false`、位于本机未选中的组内，或被更接近当前目录的配置文件替换的条目，则不会报错。
+
+mise 每次读取配置时都会渲染路径，不会记住上一次的结果。变量更改后，`mise dot apply` 会将目标指向新源文件。有差异的 `copy` 和 `template` 目标会按通常的[冲突规则](#conflicts)替换。`mise dot add --source` 接受的是路径，不支持模板，因此请自行将模板写入 `[dotfiles]`。
+
+[`unapply`](#unapplying) 也读取当前值。如果某个变量在上次应用后发生了变化，请先运行 `mise dot apply`，否则 `unapply` 会发现目标与来源不匹配，要求传入 `--force`。
+
 ## 模式 {#modes}
 
 `mode` 决定 mise 如何根据来源创建目标。若未设置，mise 会使用 `dotfiles.default_mode`，其默认值为 `symlink`。
@@ -88,6 +119,8 @@ managed in `copy` mode, including the files a copy-mode
 be trusted. It skips other directory copies, symlinks, templates, and inline
 content.
 
+通过复制生成的目标也可以[跟踪](/dotfiles/history.html)其历史。`mise dot add` 仍会将其编辑内容保存到源文件，并保留原跟踪条目。
+
 A target inside a [group](/dotfiles/groups.html#adding-files-to-a-group)'s
 tree is captured into that group's root instead, without a new entry.
 
@@ -95,13 +128,14 @@ tree is captured into that group's root instead, without a new entry.
 
 ## Conflicts {#conflicts}
 
-A `symlink` or `symlink-each` entry never replaces a real file or directory
-where a link should go, or a directory where a file should go. Apply stops
-and lists the conflicting paths; `mise dot apply --force` replaces them. A
-real file needs `--force` even when its contents and permissions match the
-source. To keep the file's content instead, [adopt it](#capturing-changes)
-with `mise dot add`. An existing symlink that points elsewhere is repointed
-without `--force`.
+`symlink` 或 `symlink-each` 条目不会直接用链接替换已有的普通文件或目录，也不会在应放置文件的位置替换现有目录。应用会停止并列出冲突路径。`mise dot apply --force` 会先[保留原有内容](#backups)再替换它们。即使普通文件的内容和权限与源文件一致，也需要 `--force`。如果要保留该文件的内容，请使用 `mise dot add` [接管它](#capturing-changes)。
+
+对于已存在但指向其他位置的符号链接，无须 `--force` 即可重新指定目标。`--dry-run` 输出和确认列表会显示链接当前指向的位置，可能是 `dotfiles.root` 之外由其他工具管理的目录：
+
+```text
+ln -sf ~/.dotfiles/zshrc ~/.zshrc
+  ~/.zshrc currently links to ~/other-dotfiles/zshrc
+```
 
 `copy`、`template` 或行内 `content` 条目无需 `--force` 即可覆盖目标内容，也会将目标处的符号链接替换为普通文件。如果预期为复制、模板或行内文件的位置已有目录，或预期为目录副本的位置已有文件，仍属于冲突，需要 `--force`。
 
@@ -110,6 +144,35 @@ without `--force`.
 在没有终端的情况下（例如脚本、未使用 `ssh -t` 的 SSH 会话或代理 shell），如果 `copy` 目标与来源内容不同且文件未被[跟踪](/dotfiles/history.html)，`apply` 无法在覆盖前询问确认，因为 `mise dot undo` 无法恢复未跟踪的更改。此时命令会停止并提示使用 `--yes`；传入该选项即可替换内容。已与来源一致的副本和已跟踪文件会直接应用，无需确认。
 
 [Edit entries](/dotfiles/edits.html#conflicts) apply without `--force`.
+
+### 备份 {#backups}
+
+在 `--force`（或 `--force-dotfiles`）将实际文件或目录替换为链接、将目录替换为文件，或将文件替换为目录之前，mise 会先将原有内容移到状态目录中。如果设置了 `remove_empty` 的模板渲染结果为空，mise 在移除你的文件前也会这样做。每份备份都保留完整的原始路径：
+
+```text
+~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc
+~/.local/state/mise/dotfiles-backups/<time>/<full path>
+```
+
+在 Windows 上，第一级目录是盘符，例如 `<time>\C\Users\me\.zshrc`。`<time>` 使用本地时间，必要时会添加 `-2`、`-3` 等后缀，因此不会覆盖已有备份。应用时会打印每份备份的位置，`--dry-run` 和确认列表会显示将移动的内容，此时尚未填入 `<time>`。可通过 `MISE_STATE_DIR` 更改状态目录的位置。
+
+备份保证及特殊情况：
+
+- `dotfiles-backups` 仅你本人可读。
+- 在同一文件系统上，备份通过重命名原文件或目录来保留权限。跨文件系统时，mise 会复制权限模式、所有者、时间、链接和扩展属性，复制完成后才会移除原件（Windows 跨驱动器复制时采用备份目录的 ACL，macOS 不复制目录的 ACL）。
+- 如果无法备份（包括要替换的目录包含状态目录的情况），应用会停止，原有内容保持不变。
+- 如果跨文件系统复制时应用进程被强制终止，原件可能留在 `<target>.mise-moving-<number>`，请将它改回原名。
+
+要还原备份，请先从 `[dotfiles]` 中移除对应条目，避免下次应用时再次替换，然后执行：
+
+```sh
+rm ~/.zshrc # the link mise made
+mv ~/.local/state/mise/dotfiles-backups/20261222-101500/home/me/.zshrc ~/.zshrc
+```
+
+mise 从不删除备份，请自行移除不再需要的备份。[历史记录](/dotfiles/history.html)不会保存状态目录。
+
+`copy`、`template` 或内联 `content` 条目覆盖的文件不会备份，`mise dot unapply --force` 或 `--prune --force` 移除的任何内容也不会备份。
 
 ## 仅在文件不存在时创建 {#create-if-missing}
 
@@ -124,7 +187,7 @@ without `--force`.
 - 如果目标位置存在除目录以外的任何内容（包括符号链接），apply 都会原样保留，包括文件内容和权限。`status` 会将其报告为已应用，`diff` 不显示差异，因此你所做的修改不会被视为偏离。
 - 如果删除目标文件，下次 apply 会重新创建它。
 
-只要目标存在，就不会读取来源文件或渲染模板，因此即使删除了来源，`apply` 和 `status` 也不会失败。目标位置若存在目录，仍会视为[冲突](#conflicts)。`create_if_missing` 需要文件来源，因此不能与目录来源、`symlink`、`symlink-each`、`absent`、`track` 或仅设置权限的条目组合使用。
+只要目标存在，就不会读取源文件或渲染模板，因此删除源文件不会导致 `apply` 或 `status` 失败。目标位置存在目录时仍视为[冲突](#conflicts)。`create_if_missing` 要求使用文件来源（`copy`、`template` 或内联 `content`）。允许的键组合参见[模式和键](/dotfiles/reference.html#modes-and-keys)。
 
 如果应用会重写文件，而你只需要管理其中部分键，更适合使用 [`merge`](/dotfiles/edits.html#merge) 条目：它只设置随项目提供的键，并保留其他内容。
 
@@ -198,12 +261,7 @@ mise 为目标创建的父目录在变为空目录后会随目标一并删除。
 "~/.config/example.conf" = { content = "enabled = true\n" }
 ```
 
-`content` 会取代 `source` 和 `mode`。它可以与 `permissions` 和 [`create_if_missing`](#create-if-missing) 一起使用，但不能与 `source`、`mode`、`exclude`、`manifest`、
-`encrypt = true`, `remove_empty`, `dot_prefix`, `relative = true`, target
-`variants`, the track-only keys `include` and `allow_plaintext`, or the edit
-options `block`, `line`, `template`, and `comment`. The
-[modes and keys table](/dotfiles/reference.html#modes-and-keys) compares all
-entry kinds.
+`content` 替代 `source` 和 `mode`，可与 `permissions`、[`create_if_missing`](#create-if-missing)、`enabled`、`depends` 及仅含选择器的 `variants` 组合使用。完整的兼容性表参见[模式和键](/dotfiles/reference.html#modes-and-keys)。
 
 ## 将文件存储在 fnox 中 {#fnox}
 
@@ -277,7 +335,7 @@ mise 会先写入依赖项，再渲染或读取依赖它们的条目。没有设
 
 权限模式（例如 `0200`）若连所有者都无法读取目标内容，mise 就只能检查目标权限，因为无法重新读取内容。
 
-`permissions` 不能与 `symlink` 或 `symlink-each` 组合，因为这两种模式本身没有文件权限；也不能与会在历史记录中保存文件权限模式的 `track` 或目录来源组合。仅权限目标不能包含通配符。在 Windows 上，`permissions` 会被忽略并显示警告。
+`permissions` 仅适用于文件条目（`copy`、`template`、内联 `content`、`fnox` 或不带通配符的纯权限条目），不适用于符号链接、目录源或 `track`，参见[模式和键](/dotfiles/reference.html#modes-and-keys)。在 Windows 上会忽略 `permissions` 并发出警告。
 
 ## 删除文件 {#absent}
 
@@ -302,7 +360,7 @@ remove it yourself. The one exception is a parent directory that mise created
 when an earlier entry wrote this target: once the file is gone and the
 directory is empty, it goes too, as [for templates](#remove-empty).
 
-`absent` 条目不能设置 `source`、`content`、`exclude`、`manifest`、`permissions`、`encrypt = true`、`remove_empty`、`create_if_missing`、`relative = true`、`dot_prefix` 或块和行编辑键；若设置这些键，mise 会发出警告并忽略条目。其他条目不能在 `absent` 目标下放置文件，编辑条目也不能修改它要删除的文件。目标必须是单一路径，因此不能包含 `*`、`?` 或 `[`。若要删除名称中包含这些字符的文件，请在 [`[bootstrap.files]`](/bootstrap/files.html#removing-resources) 下声明 `state = "absent"`。
+`absent` 条目接受 `enabled`、`depends` 和 `variants`，还接受 `autosave`（无效果），并允许将 `encrypt`、`relative` 和 `main_checkout` 显式设为 `false`（参见[模式和键](/dotfiles/reference.html#modes-and-keys)）。如果设置了其他条目键或编辑键，mise 会发出警告并忽略整个条目。对于未知键（例如误写的 `enable = false`），则只警告并忽略该键，条目仍然生效。其他条目不能在 `absent` 目标下放置文件，编辑条目也不能更改它要移除的文件。目标只能指定一条路径，且不能包含 `*`、`?` 或 `[`。要移除名称中含有这些字符的文件，请在 [`[bootstrap.files]`](/bootstrap/files.html#removing-resources) 下声明 `state = "absent"`。
 
 When the removed path is [tracked](/dotfiles/history.html), the removal is
 recorded like any other apply, so `mise dot undo` restores the file.
@@ -421,7 +479,9 @@ mode = "symlink"
 variants = [{ default = true, target = "{{ mise_config_dir }}/conf.d/git-tools" }]
 ```
 
-该模板包含所有配置文件都可使用的上下文（`env`、`xdg_config_home`、`config_root` 等），但不包含 `exec()` 或 `vars`。渲染结果必须是绝对路径或以 `~/` 开头的路径。条目键不会经过渲染。
+模板可使用 `vars` 和每个配置文件都有的上下文（`env`、`xdg_config_home`、`config_root` 等），但不能使用 `exec()`。渲染结果必须是绝对路径或以 `~/` 开头的路径。条目的键不会被渲染。
+
+更改 `target` 读取的变量不会移除部署在旧路径的内容。如需移除，请在更改变量前运行 `mise dot unapply <old path>`。
 
 When every variant supplies a `target`, you can omit `source`, and mise reads
 the source from the entry key as a path under `dotfiles.root`:
@@ -435,7 +495,7 @@ variants = [
 ]
 ```
 
-两台机器上都会读取 `~/.dotfiles/vscode/settings.json`。此类键不能包含 `..`。显式指定的 `source` 在所有机器上相同；若为相对路径，则以配置文件所在目录为基准解析。如果任一变体省略 `target`，条目就必须显式指定 `source`，该变体会将表键用作目标路径：
+这会在两台机器上都读取 `~/.dotfiles/vscode/settings.json`。此类键不能包含 `..`。显式设置的 `source` 适用于所有变体（可以是[模板](#source-templates)），相对路径从配置文件所在目录解析。如果任一变体省略了 `target`，条目就需要显式指定 `source`，该变体会以表的键作为目标：
 
 ```toml
 [dotfiles."~/.config/example/settings.json"]
@@ -522,7 +582,7 @@ mise recorded about earlier applies to decide what each entry owns:
 | `absent`                                | 不移除内容。mise 不会重新创建它已删除的文件。                                                  |
 | 代码块和行编辑                          | 移除带标记的代码块。普通行没有标记，需要 `--force`。合并的键会保留。                            |
 
-`symlink-each` 或 `copy` 目录条目移除文件时，也会移除其目标下由 mise 创建且现在为空的目录。你创建的目录即使为空也会保留。旧版 mise 部署的目标，从升级后第一次通过 `mise dot apply` 应用该处条目时开始跟踪，即使无需更改也是如此。在此之前，因移除操作而变空的目录都会被移除。开始跟踪后，已经包含 mise 所部署内容的目录会被视为由 mise 管理。
+`symlink-each` 或 `copy` 目录条目移除文件时，也会移除目标下由 mise 创建的空子目录，但会保留你自己创建的目录。对于旧版 mise 部署的目标，从首次对该目标应用条目的 `mise dot apply` 开始跟踪目录（即使无须更改也一样）。在此之前，移除操作清空的目录都会被删除。开始跟踪后，已包含 `symlink-each` 链接或组记录文件的目录会被视为由 mise 管理。对于不属于组的普通 `copy` 目录条目，预先存在的目录仍不归 mise 管理，撤销应用时会保留（组目录清理规则参见[分组](/dotfiles/groups.html)）。
 
 移除 `symlink`、`copy`、`template` 或内联 `content` 目标时，mise 创建的父目录也会在变为空目录后随之移除。mise 写入目标前就已存在、包含其他文件或仍被其他条目使用的目录会保留。mise 只会删除物理位置位于主目录内的目录，绝不会删除主目录本身或其外部的内容，也不会通过符号链接父目录越界删除。
 
@@ -534,7 +594,10 @@ mise recorded about earlier applies to decide what each entry owns:
 
 mise 以运行它的用户身份写入 dotfiles，全程不使用 `sudo`。`/etc/hosts` 等目标只有在 mise 以 root 身份运行时才能写入，例如在容器中。否则 apply 会因权限不足而失败。要以普通用户身份管理 root 所有的文件，可以用 [`[bootstrap.files]`](/bootstrap/files.html) 声明。文件系统拒绝更改时，它会以 root 权限重试，并可写入整个文件或只维护其中的[一个代码块](/bootstrap/files.html#blocks)。`[dotfiles]` 的代码块或单行编辑没有这一重试机制，因此编辑 root 所有的文件时仍需以 root 运行 mise。
 
-与 [`[bootstrap.files]`](/bootstrap/files.html) 一样，mise 以 root 运行时，只有符号链接位于 root 所有且其他用户均不可写的目录下，才会沿它访问目标的上级目录。其他作为父目录的符号链接都会被拒绝，因为控制该链接的用户有可能改变 root 写入、编辑或删除的目标文件。`mise dot status` 和 apply 会报告目标路径经过的符号链接，apply 和 unapply 会对该条目报错。请声明解析后的路径。以其他用户运行时，mise 会正常跟随父目录的符号链接，因此 `~/.config` 仍可以是链接。
+以 root 身份运行时，mise 会拒绝跟随目标父目录的符号链接，除非该链接所在目录归 root 所有且仅 root 可写（与 [`[bootstrap.files]`](/bootstrap/files.html) 一致），以免其他用户重定向 root 的写入、编辑或移除操作：
+
+- `mise dot status` 和 `apply` 会报告该目标经过的符号链接，`apply` 和 `unapply` 会在处理该条目时失败。请改为声明解析后的路径。
+- 以任何非 root 用户运行时，mise 都会正常跟随父目录的符号链接，因此 `~/.config` 仍可以是链接。
 
 ## 托管 mise 配置本身 {#self-managing-mise-config}
 
@@ -558,17 +621,16 @@ apply it.
 
 ## Windows {#windows}
 
-Windows 允许时，文件型 `symlink` 条目会创建符号链接；启用开发者模式后，无需提权即可创建，否则会复制文件。目录链接会使用 junction。`symlink-each` 会复制每个文件，且副本不会跟随来源。来源更改后，副本仍是普通文件，而不是应有的链接；`mise dot apply` 会拒绝在未传入 `--force` 时覆盖它，因为你或应用可能已经修改了副本。可运行 `mise dot apply --force <target>` 刷新某个条目的副本；若希望 apply 始终覆盖文件，请使用 `mode = "copy"`；也可以启用 `dotfiles.windows_symlinks`（见下文），让目标跟随来源。`mise dot status` 接受磁盘上的任一形式。Windows 会忽略 `relative` 和 `permissions`。
+在 Windows 上，符号链接的默认行为如下（忽略 `relative` 和 `permissions`，`mise dot status` 接受链接或回退生成的副本）：
 
-Set [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks)
-to `true` to get real file links from both modes. `symlink-each` then links
-each file, and a file that cannot be linked fails the apply instead of
-becoming a copy, so Developer Mode or an elevated shell is required. Files
-earlier applies copied are regular files in the way, so replacing them with
-links needs `--force`. Turning the setting off again changes only what new
-files get: links already in place stay links, and `mise dot unapply` of a
-`symlink-each` entry that holds links needs `--force` unless the setting is
-on.
+- `symlink` 在 Windows 允许时为文件创建符号链接（开启开发人员模式后无须提权），否则回退为复制。目录链接则使用目录联接。
+- `symlink-each` 会复制每个文件。副本不会随源文件更新，因此源文件后来被编辑时，原本应为链接的位置就会留下一个普通文件，`mise dot apply` 会拒绝在没有 `--force` 的情况下覆盖它（旧副本会存入[备份](#backups)）。可使用 `mise dot apply --force <target>` 刷新单个条目，使用 `mode = "copy"` 始终覆盖，或启用 `dotfiles.windows_symlinks`。
+
+要求 `symlink` 和 `symlink-each` 都为文件创建真正的符号链接时，请将 [`dotfiles.windows_symlinks`](/configuration/settings.html#dotfiles.windows_symlinks) 设为 `true`（需要开发人员模式或已提权的 Shell）：
+
+- 无法创建链接的文件会导致 `apply` 失败，不会回退为复制。
+- 要将之前回退生成的副本替换为链接，需要 `--force`。
+- 之后关闭该设置只会影响新文件。已有链接仍是链接。对包含链接的 `symlink-each` 条目执行 `mise dot unapply` 时，除非该设置已开启，否则需要 `--force`。
 
 在 Windows 上，`~` 指向用户配置文件目录（`C:\Users\<user>`），即使在主目录另有位置的 MSYS2 或 Cygwin Shell 中也是如此。若需部署并跟踪该 Shell 主目录中的 dotfiles，请将 [`MISE_TILDE_HOME`](/configuration/environment-variables.html#mise-tilde-home) 指向该目录，例如在 `~/.bashrc` 中设置 `export MISE_TILDE_HOME="$(cygpath -w "$HOME")"`。请为每个运行 `mise dot` 的 Shell 设置它，例如使用 `setx MISE_TILDE_HOME C:\msys64\home\<user>`：未设置的 Shell 会将 `~` 解释为用户配置文件目录，因此在其中运行 `mise dot apply` 会部署到该目录。
 

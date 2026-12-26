@@ -326,6 +326,8 @@ function link(path) {
 }
 
 .keys tr:nth-child(2n) {
+  /* No stripe, so code keeps the shaded background custom.css takes off striped rows. */
+  --vp-code-bg: var(--vp-c-bg-soft);
   background: none;
 }
 

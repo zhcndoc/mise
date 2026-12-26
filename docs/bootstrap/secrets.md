@@ -42,11 +42,13 @@ Then [supply the values](#supply-values) when you apply.
 The short form maps a name to an environment variable, as in
 `cache_token = "MISE_CACHE_TOKEN"`. The table form takes these keys:
 
-| Key           | Default  | Meaning                                             |
-| ------------- | -------- | --------------------------------------------------- |
-| `env`         | Required | Environment variable that holds the value           |
-| `description` | None     | Text mise shows when it prompts for the value       |
-| `allow_empty` | `false`  | Accept an empty value, which mise otherwise rejects |
+| Key            | Default  | Meaning                                                          |
+| -------------- | -------- | ---------------------------------------------------------------- |
+| `env`          | Required | Environment variable that holds the value                        |
+| `description`  | None     | Text mise shows when it prompts for the value                    |
+| `allow_empty`  | `false`  | Accept an empty value, which mise otherwise rejects              |
+| `fnox` | 无 | `env` 没有值时要从 [fnox](#fetch-from-fnox) 获取的密钥 |
+| `fnox_profile` | 无 | `fnox` 使用的 fnox 配置档案 |
 
 Names use ASCII letters, digits, `.`, `_`, and `-`. The environment variable
 name must be a valid shell variable name.
@@ -76,10 +78,34 @@ changes anything, mise resolves those inputs and renders every template, so a
 missing value stops the run before it writes a partial file or runs earlier
 steps. 例外是 `merge = "missing"` 模板：只有目标缺少相应键时才需要密钥，这要等 apply 执行到该条目时才能确定。因此，密钥不可用时流程会在该条目处停止，之前的更改会保留。
 
+试运行不会产生更改，因此 `mise bootstrap --dry-run` 和 `mise bootstrap files apply --dry-run` 遇到无法获取密钥的 `[bootstrap.files]` 模板时不会停止，而是将其标记为未检查，继续预览其余内容。
+
 `secret()` inserts the value as it is. It does not quote or escape it for a
 shell, JSON, TOML, or any other format, so the `.env` example above works only
 for values that fit on one line without quoting. Encode the value for the format
 the service reads, especially when it can contain quotes or newlines.
+
+## 从 fnox 获取 {#fetch-from-fnox}
+
+将 `fnox` 设为 [fnox](https://fnox.jdx.dev/) 密钥的名称，mise 就会运行 `fnox get` 获取它，无须使用 `fnox exec` 包装命令：
+
+```toml
+[bootstrap.secrets.cache_token]
+env = "MISE_CACHE_TOKEN"
+fnox = "CACHE_TOKEN"
+fnox_profile = "prod" # optional
+
+[dotfiles."~/.config/example/credentials"]
+source = "dotfiles/credentials.tmpl"
+merge = "missing"
+template = "tera"
+```
+
+环境变量仍然优先，因此使用 CI 密钥或自行导出的值时会跳过 fnox。如果环境变量没有值，mise 只会向 fnox 请求模板实际使用的密钥。它会从声明密钥的配置根目录（对于 `/project/.mise/config.toml`，根目录是 `/project`）运行 `fnox get`，以便 fnox 找到项目的 `fnox.toml`。对于设置了 `merge = "missing"` 的点文件，只有目标缺少需要该密钥的键时，mise 才会请求密钥。如果所有键都已存在，fnox 就不会运行。其他钩子和安装器不会继承该值，`mise bootstrap secrets status` 会将输入列为 `fnox`，无须访问 fnox。
+
+mise 解析密钥时，`PATH` 中必须能找到 fnox。完整的 `mise bootstrap` 会在进行任何更改之前渲染大多数模板，因此请提前安装 fnox。例外是 `merge = "missing"` 模板，其密钥在应用该条目时才解析，因此可以在更早的初始化阶段安装 fnox。
+
+如果两个[配置根目录](/bootstrap.html)声明相同的 fnox 输入，即使设置完全相同也会发生冲突，因为两者各自读取自己的 `fnox.toml`。
 
 ## Supply values
 

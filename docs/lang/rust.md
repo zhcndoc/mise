@@ -6,9 +6,11 @@ description: "通过 rustup 使用 mise 安装 Rust 工具链，包括组件、�
 
 mise 通过 rustup 安装 Rust 工具链，必要时会先安装 rustup，并设置 `RUSTUP_TOOLCHAIN`，使 `cargo` 和 `rustc` 使用配置所选的工具链。
 
-## 快速开始
+## 快速开始 {#quick-start}
 
-为当前项目安装最新的稳定版 Rust 并检查版本：
+`mise.toml` 中已经有 Rust？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current rust` 检查结果。添加或更改版本请求时才需要 `mise use`。
+
+为当前项目请求稳定版 Rust，并进行检查：
 
 ```sh
 mise use rust
@@ -18,9 +20,27 @@ mise exec -- cargo --version
 
 在 Cargo 项目中运行 `mise exec -- cargo build` 或 mise 任务。这些命令会通过 mise 选择工具链，不需要激活 Shell。为 `mise use` 添加 `-g` 可设置个人默认版本。
 
-## 选择版本
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
 
-| 版本请求                  | 选择结果                                                       |
+对于 Cargo 工作区，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+rust = "1.99"
+
+[tasks.test]
+run = "cargo test --workspace"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which rustc`。
+
+检查 `mise exec -- rustup show active-toolchain` 的输出和语言服务器实际使用的工具链。仅凭 rustup 代理程序的路径无法识别当前工具链。
+
+## 选择版本 {#choosing-a-version}
+
+这些示例显示重新查询的结果。项目可以继续使用[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)。
+
+| 请求 | 重新查询结果 |
 | ------------------------- | -------------------------------------------------------------- |
 | `rust` 或 `rust@latest`   | 最新的稳定版本，例如 `1.99.0`                                  |
 | `rust@1.99`               | 最新的 1.99.x 版本                                             |
@@ -29,16 +49,22 @@ mise exec -- cargo --version
 | `rust@nightly`            | 当前 nightly，按日期工具链安装并锁定                            |
 | `rust@nightly-2026-08-13` | 对应的 nightly 版本                                             |
 
-配置中的 `nightly` 请求会保持为 `nightly`，但 mise 会安装当前日期对应的工具链，例如 `nightly-2026-10-07`，并将其记录在 `mise.lock` 中，确保锁定安装可复现。`mise upgrade rust` 或 `mise lock --bump` 可将已锁定的 nightly 更新到较新版本。带日期的 nightly 是精确版本固定；添加 `--bump`（例如运行 `mise upgrade --bump rust`）会将其替换为当前 nightly。
+A `nightly` request stays `nightly` in your config, but mise installs the
+current dated toolchain, such as `nightly-2026-10-07`, and records that in
+`mise.lock`, so locked installs are reproducible.
+[`mise upgrade rust`](/cli/upgrade.html) or `mise lock --bump` moves a locked
+nightly forward. A dated nightly is an exact pin; `--bump`, as in
+`mise upgrade --bump rust`, replaces it with the current nightly.
 
 mise 也会使 rustup 自身的 `nightly` 工具链与带日期的版本保持同步，因此 `cargo +nightly` 可以正常工作。如果你通过 rustup 为 `nightly` 添加了组件或目标，mise 不会替换它；之后运行 `rustup update nightly` 只会更新该工具链，不会触及 mise 安装的带日期版本。
 
-## 版本文件
+## 版本文件 {#version-files}
 
-如果项目中有 `rust-toolchain.toml`，可以让 mise 读取该文件，而不必在 `mise.toml` 中重复声明版本：
+要使用已有的 `rust-toolchain.toml`，请为 Rust 启用版本文件。如果 `mise.toml` 中也声明了 `rust`，请统一这两处请求，或在团队切换到工具链文件时移除重复条目。
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools rust
+mise ls --current rust
 mise install
 mise exec -- rustup show active-toolchain
 ```
@@ -65,7 +91,7 @@ cargo_home = "~/.local/share/cargo"
 
 该目录还包含 rustup 的 `rust-analyzer` 代理程序。如果工具链没有 `rust-analyzer` 组件，该代理就会失败。要独立于工具链更新 rust-analyzer，请运行 `mise use rust-analyzer`。这样无论两者谁列在前面，独立的二进制文件都会优先于代理程序。
 
-## 环境变量
+## 环境变量 {#environment-variables}
 
 | 变量               | 值                                       |
 | ------------------ | ---------------------------------------- |
@@ -75,7 +101,7 @@ cargo_home = "~/.local/share/cargo"
 
 mise 也会将 `$CARGO_HOME/bin` 或软件包管理器的代理目录加入 `PATH`。
 
-## 从镜像安装
+## 从镜像安装 {#install-from-a-mirror}
 
 mise 会将环境变量传递给 rustup，因此只要设置 rustup 自身的变量，就可以使用 [panamax](https://github.com/panamax-rs/panamax) 等 rustup 镜像：
 
@@ -85,7 +111,14 @@ RUSTUP_DIST_SERVER = "https://mirror.example.com"
 RUSTUP_UPDATE_ROOT = "https://mirror.example.com/rustup"
 ```
 
-`RUSTUP_DIST_SERVER` 是 rustup 下载工具链的服务器。mise 也会从 `$RUSTUP_DIST_SERVER/dist/channel-rust-nightly.toml` 读取 `nightly` 通道清单，以解析 `rust@nightly`。设置 `RUSTUP_UPDATE_ROOT` 后，mise 会从 `$RUSTUP_UPDATE_ROOT/dist/<host-triple>/rustup-init` 下载 `rustup-init`，而不是访问 `https://sh.rust.rs`。Triple 使用 mise 的构建目标；如果设置了 [`arch`](/configuration/settings.html#arch)，则使用该设置中的体系结构。
+`RUSTUP_DIST_SERVER` is where rustup downloads toolchains from. mise also reads
+the `nightly` channel manifest from `$RUSTUP_DIST_SERVER/dist/channel-rust-nightly.toml`
+to resolve `rust@nightly`. When
+`RUSTUP_UPDATE_ROOT` is set, mise also downloads `rustup-init` from
+`$RUSTUP_UPDATE_ROOT/dist/<host-triple>/rustup-init` instead of
+`https://sh.rustup.rs`. The triple is the one mise was built for, or the
+architecture from the [`arch`](/configuration/settings.html#arch) setting when
+you set it.
 
 设置 `RUSTUP_DIST_SERVER` 后，mise 不会向 GitHub 查询 Rust 版本。镜像没有发行索引，因此 `latest` 会解析为其 `stable` 通道指向的版本。如果镜像没有提供该版本的清单，`latest` 会回退到 `stable` 通道。若镜像提供 `dist/channel-rust-1.80.0.toml`，则接受 `1.80.0` 这样的精确版本。由于无法发现更旧版本，`1.80` 这样的前缀选择器只会匹配当前 stable 版本；如果 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 的截止时间晚于该构建，则解析会失败，而不会选择更旧的版本。
 
@@ -193,7 +226,7 @@ rust = { version = "latest", install_env = { RUSTUP_DIST_SERVER = "https://rust-
 
 其他通用选项请参阅[工具选项](/dev-tools/tool-options.html)。
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

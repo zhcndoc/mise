@@ -37,6 +37,10 @@ use crate::system;
     example("mise dot apply", help = "Deploy every entry that is out of date"),
     example("mise dot apply --dry-run", help = "Print what would change"),
     example(
+        "mise dot apply ~/.config/app",
+        help = "Apply only what deploys into one directory, such as part of a group"
+    ),
+    example(
         "mise dot apply --prune",
         help = "Also remove files left by dotfile groups"
     ),
@@ -46,7 +50,7 @@ use crate::system;
     )
 )]
 pub(crate) struct DotfilesApply {
-    /// Only apply these targets
+    /// Only apply these targets, or the files a group or directory entry deploys at or below a path
     #[usage(value_name = "TARGET")]
     targets: Vec<String>,
 
@@ -135,6 +139,7 @@ impl DotfilesApply {
         let secrets = system::secrets::resolve(config, self.prompt_secrets)?;
         let pass = ConfigPass {
             reload,
+            earlier: &[],
             dry_run: self.dry_run,
             files: self.file_opts(),
             edits: self.edit_opts(),
@@ -163,6 +168,9 @@ impl DotfilesApply {
             // a file the first pass wrote is not written again: a config edit
             // that pass made would otherwise be copied back over
             files.retain(|req| !done.contains(&format!("{req:?}")));
+        }
+        if !self.dry_run {
+            system::edits::forget_undeclared_keys(&config)?;
         }
         if files.is_empty() && edits.is_empty() && !self.prune {
             // nothing was configured at all, not just nothing left after the
@@ -304,6 +312,8 @@ pub(crate) fn prune_orphans(
 /// What [`apply_config_entries`] needs besides the requests.
 pub(crate) struct ConfigPass<'a> {
     pub(crate) reload: &'a IndexMap<String, String>,
+    /// what an earlier step of the run applied (see `files::apply_layers`)
+    pub(crate) earlier: &'a [system::files::FileRequest],
     pub(crate) dry_run: bool,
     pub(crate) files: system::files::ApplyOpts,
     pub(crate) edits: system::edits::ApplyOpts,
@@ -335,6 +345,7 @@ pub(crate) fn apply_config_entries(
             let applied = system::files::apply_layers(
                 config,
                 files,
+                pass.earlier,
                 &pass.files,
                 pass.secrets,
                 written,

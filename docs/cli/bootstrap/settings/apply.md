@@ -13,16 +13,30 @@ description: "写入与 `[bootstrap.settings]` 不同的设置值"
 
 此命令不会请求确认。
 
-## 参数
+## 参数 {#arguments}
 - **`[PLUGIN]…`** — 要应用其配置部分的插件；默认应用全部插件
 
-## 选项
+## 选项 {#flags}
 - **`-n --dry-run`** — 显示将要更改的设置，但不实际更改
 - **`-h --help`** — 显示帮助
 
+## Examples
+
+Preview settings that would change
+
+```
+mise bootstrap settings apply --dry-run
+```
+
+Apply only the [bootstrap.settings.git] section
+
+```
+mise bootstrap settings apply git
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Bootstrap 设置插件](/bootstrap/settings-plugins.html)。
 - [`mise bootstrap settings <SUBCOMMAND>`](/cli/bootstrap/settings.html).

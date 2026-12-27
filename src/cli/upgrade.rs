@@ -54,10 +54,13 @@ struct ExplicitConfigBump {
 
 /// Upgrade outdated tools
 ///
-/// By default, keeps the range in mise.toml: with `node = "20"`, it installs the
-/// newest 20.x release. Use `--bump` to upgrade to the newest release overall
-/// and update the version in mise.toml. Also updates mise.lock when lockfiles
-/// are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
+/// Run `mise upgrade --dry-run` to preview updates. With `node = "24"` in
+/// mise.toml, `mise upgrade node` installs the newest eligible 24.x release
+/// and keeps the request. Check the result with `mise ls --current node`.
+///
+/// Use `--bump` to upgrade to the newest release overall and update the
+/// request in mise.toml. mise also updates mise.lock when lockfiles are
+/// enabled. See https://mise.jdx.dev/dev-tools/mise-lock.html
 ///
 /// A run that names no tools also moves the skills `[skills]` declares to what
 /// their `ref` or `version` names now, unless it is `--interactive` or
@@ -253,7 +256,7 @@ pub(crate) struct Upgrade {
     ///
     /// On its own, `--pr` covers the whole project without any config: one pull
     /// request for the tools, one for each package manager with a lockfile, and
-    /// one each for GitHub Actions (with arbitre) and Docker images. It moves
+    /// one each for GitHub Actions and Docker images. It moves
     /// past the configured ranges, and gives each breaking package update a
     /// pull request of its own. Releases have to be 7 days old, or as old as
     /// `minimum_release_age` says when it is set, except for Go modules, a
@@ -1483,6 +1486,20 @@ impl Upgrade {
             // A new version, not a copy of the resolved one: lockfile metadata
             // such as a release tag describes the resolved release.
             let mut current = o.current.clone().and_then(|current| {
+                // Nothing in the config asks for this one, so its advisory
+                // source is in its install record, which only the listed
+                // version points at.
+                if o.tool_version.request.source() == &ToolSource::Unknown
+                    && let Some(listed) = installed.iter().find(|(_, tv)| {
+                        tv.request.source() == &ToolSource::Unknown
+                            && tv.version == current
+                            // Variants of one version can come from different
+                            // registries, so only the same installation counts.
+                            && tv.install_path() == o.tool_version.install_path()
+                    })
+                {
+                    return Some(listed.clone());
+                }
                 let tv = ToolVersion::new(o.tool_version.request.clone(), current);
                 Some((tv.backend().ok()?, tv))
             });

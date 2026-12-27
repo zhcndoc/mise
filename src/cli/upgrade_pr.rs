@@ -35,7 +35,7 @@ use super::deps::upgrade as deps_upgrade;
 
 mod closed;
 pub(super) mod links;
-mod lock_changes;
+pub(super) mod lock_changes;
 
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
@@ -220,6 +220,8 @@ pub(super) struct FixedAdvisory {
     pub id: String,
     pub tool: String,
     pub version: String,
+    /// The lockfile that no longer has the version. `None` for a tool.
+    pub lockfile: Option<PathBuf>,
     pub summary: String,
     pub url: String,
 }
@@ -316,7 +318,7 @@ struct Candidates {
 /// The dependency graph sidecar directories of the lockfiles among `paths`.
 /// One reached through a symlink, which can lead out of the checkout, is left
 /// out: mise writes no graphs there, so there is nothing to commit or restore.
-fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
+pub(super) fn sidecar_dirs(paths: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     paths
         .iter()
         .filter(|p| {
@@ -776,6 +778,31 @@ impl RebaseRequest {
         })
     }
 
+    /// Whether the pull request changes a file under `.github/workflows`.
+    pub(super) async fn changes_workflows(&self) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct File {
+            filename: String,
+        }
+        for page in 1.. {
+            let mut url = self.repo.url(&format!("pulls/{}/files", self.number))?;
+            url.query_pairs_mut()
+                .append_pair("per_page", "100")
+                .append_pair("page", &page.to_string());
+            let files: Vec<File> = self.repo.request(Method::GET, url, None).await?;
+            if files
+                .iter()
+                .any(|file| file.filename.starts_with(".github/workflows/"))
+            {
+                return Ok(true);
+            }
+            if files.len() < 100 {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
     /// Unticks the box once the run is over, so ticking it again retries. A
     /// run that published unticked it already; looking again could untick a
     /// request made since. So could a run whose box changed meanwhile, so it
@@ -957,17 +984,15 @@ impl UntrackedFiles {
     }
 }
 
-/// Creates the symlink `link` to `target` as it was. Links are only saved on
-/// Unix.
+/// Creates the symlink `link` to the file `target` as it was.
 fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (target, link);
-        Err(std::io::Error::other("links are not restored here"))
+        std::os::windows::fs::symlink_file(target, link)
     }
 }
 
@@ -1365,7 +1390,9 @@ where
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;
     }
-    let advisories = fixed_advisories(before, &after, &tools).await;
+    let mut advisories = fixed_advisories(before, &after, &tools).await;
+    let locks = &start.project.locks;
+    advisories.extend(fixed_package_advisories(git, &start.head.commit, &files, locks).await);
 
     let title = opts.title.clone().unwrap_or_else(|| {
         let locks = files
@@ -1653,7 +1680,7 @@ where
         && repo
             .open_pull(&target.branch, &target.base)
             .await?
-            .is_none()
+            .is_none_or(|now| now.number != open.number)
     {
         info!(
             "pull request #{} was closed during the run, so nothing was pushed to {}",
@@ -1762,12 +1789,12 @@ struct Target {
 /// The files under a directory and their bytes.
 type DirFiles = BTreeMap<PathBuf, Vec<u8>>;
 
-/// A file as it was: its bytes, if it was there, and whether its path was a
-/// symlink, which is written through rather than replaced.
+/// A file as it was: its bytes, if it was there, and the target of its path if
+/// that was a symlink, which is written through rather than replaced.
 struct SavedFile {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
-    link: bool,
+    link: Option<PathBuf>,
 }
 
 /// The files under `dir`, without reading them.
@@ -1805,7 +1832,7 @@ fn read_dir_links(entries: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, PathB
 }
 
 /// Files and directories as they were, to compare with and put back afterwards.
-struct SavedFiles {
+pub(super) struct SavedFiles {
     files: Vec<SavedFile>,
     /// Each directory's files, or none when the directory was not there.
     dirs: Vec<(PathBuf, Option<SavedDir>)>,
@@ -1851,7 +1878,7 @@ fn read_dir_files(dir: &Path) -> Result<Option<DirFiles>> {
 }
 
 impl SavedFiles {
-    fn read(
+    pub(super) fn read(
         files: impl IntoIterator<Item = PathBuf>,
         dirs: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self> {
@@ -1862,7 +1889,11 @@ impl SavedFiles {
             if path.is_dir() {
                 continue;
             }
-            let link = path.is_symlink();
+            let link = path
+                .is_symlink()
+                .then(|| std::fs::read_link(&path))
+                .transpose()
+                .wrap_err_with(|| format!("reading {}", display_path(&path)))?;
             saved.push(SavedFile {
                 bytes: read_file(&path)?,
                 path,
@@ -1927,7 +1958,7 @@ impl SavedFiles {
         let mut changed = vec![];
         for saved in &self.files {
             if read_file(&saved.path).ok().as_ref() != Some(&saved.bytes)
-                || (saved.path.is_symlink() && !saved.link)
+                || std::fs::read_link(&saved.path).ok() != saved.link
             {
                 changed.push(saved.path.clone());
             }
@@ -1965,31 +1996,50 @@ impl SavedFiles {
     }
 
     /// Puts every file back, and returns what could not be.
-    fn restore(&self) -> Result<()> {
+    pub(super) fn restore(&self) -> Result<()> {
         let mut failures = vec![];
-        // `link` says whether the path was a symlink. One that has become a
-        // symlink is removed rather than written through, so its target is
-        // left alone.
-        let put_back =
-            |path: &Path, saved: Option<&Vec<u8>>, link: bool, failures: &mut Vec<String>| {
-                let replaced = path.is_symlink() && !link;
-                let result = match (read_file(path), saved) {
-                    (Ok(now), saved) if now.as_ref() == saved && !replaced => Ok(()),
-                    (_, Some(bytes)) => (if replaced {
-                        std::fs::remove_file(path)
-                    } else {
-                        Ok(())
-                    })
-                    .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
-                    .and_then(|()| std::fs::write(path, bytes)),
-                    (_, None) => std::fs::remove_file(path),
-                };
-                if let Err(err) = result {
-                    failures.push(format!("{}: {err}", display_path(path)));
+        // `link` is what the path pointed to if it was a symlink. One that no
+        // longer is, or points elsewhere, is linked again before its target is
+        // written; one that has become a symlink is removed rather than
+        // written through, so its target is left alone.
+        let put_back = |path: &Path,
+                        saved: Option<&Vec<u8>>,
+                        link: Option<&Path>,
+                        failures: &mut Vec<String>| {
+            let result = (|| {
+                if std::fs::read_link(path).ok().as_deref() != link {
+                    if std::fs::symlink_metadata(path).is_ok() {
+                        std::fs::remove_file(path)?;
+                    }
+                    if let Some(target) = link {
+                        path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+                        file_symlink(target, path)?;
+                    }
                 }
-            };
+                match (read_file(path), saved) {
+                    (Ok(now), saved) if now.as_ref() == saved => Ok(()),
+                    (_, Some(bytes)) => {
+                        path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+                        std::fs::write(path, bytes)
+                    }
+                    // A link to nothing keeps pointing there.
+                    (_, None) if link.is_some() => {
+                        std::fs::remove_file(std::fs::canonicalize(path)?)
+                    }
+                    (_, None) => std::fs::remove_file(path),
+                }
+            })();
+            if let Err(err) = result {
+                failures.push(format!("{}: {err}", display_path(path)));
+            }
+        };
         for saved in &self.files {
-            put_back(&saved.path, saved.bytes.as_ref(), saved.link, &mut failures);
+            put_back(
+                &saved.path,
+                saved.bytes.as_ref(),
+                saved.link.as_deref(),
+                &mut failures,
+            );
         }
         for (dir, saved) in &self.dirs {
             match saved {
@@ -2000,13 +2050,13 @@ impl SavedFiles {
                     match list_dir_files(dir) {
                         Ok(now) => {
                             for path in now.iter().filter(|p| !saved.entries.contains(*p)) {
-                                put_back(path, None, false, &mut failures);
+                                put_back(path, None, None, &mut failures);
                             }
                         }
                         Err(err) => failures.push(format!("{}: {err}", display_path(dir))),
                     }
                     for (path, bytes) in &saved.files {
-                        put_back(path, Some(bytes), false, &mut failures);
+                        put_back(path, Some(bytes), None, &mut failures);
                     }
                     // A link that was removed, retargeted or replaced is made
                     // again as it was.
@@ -2150,6 +2200,7 @@ async fn fixed_advisories(
             id: f.id,
             tool: f.tool,
             version: f.version,
+            lockfile: None,
             summary: f.summary,
             url: f.url,
         })
@@ -2221,10 +2272,22 @@ fn pr_body(
     command: &str,
     updates: &closed::Updates,
 ) -> String {
+    let end = format!(
+        "\nOpened by {command}. A later run replaces this branch and description.\n\n{updates}{BODY_MARKER}\n"
+    );
+    // What the lists share: the end and the headings always fit.
+    let room = BODY_LIMIT.saturating_sub(end.len() + HEADINGS_LEN);
+    // The two tables share half of it, so neither takes the other's place.
+    let table = room
+        / if tools.is_empty() || changes.is_empty() {
+            2
+        } else {
+            4
+        };
     let mut body = String::new();
     if !tools.is_empty() {
         body.push_str("| Tool | From | To | Release notes |\n| --- | --- | --- | --- |\n");
-        for tool in tools {
+        let rows = tools.iter().map(|tool| {
             let notes = tool
                 .to
                 .iter()
@@ -2234,15 +2297,15 @@ fn pr_body(
                         .map(|url| format!("[{}]({url})", cell(version)))
                 })
                 .join(", ");
-            let _ = writeln!(
-                body,
-                "| {} | {} | {} | {} |",
+            format!(
+                "| {} | {} | {} | {} |\n",
                 cell(&tool.name),
                 cell(&versions_text(&tool.from)),
                 cell(&versions_text(&tool.to)),
                 notes
-            );
-        }
+            )
+        });
+        push_rows(&mut body, &rows.collect_vec(), table);
     }
     if !changes.is_empty() {
         if !tools.is_empty() {
@@ -2252,57 +2315,61 @@ fn pr_body(
             "| Dependency | From | To | Release | Files |\n| --- | --- | --- | --- | --- |\n",
         );
         let rows = dependency_rows(changes, lock_changes, lockfiles);
-        // Half the description at most, so the rest of it fits.
-        let limit = body.len() + BODY_LIMIT / 2;
-        let mut written = 0;
-        for row in &rows {
-            if body.len() + row.len() > limit {
-                break;
-            }
-            body.push_str(row);
-            written += 1;
-        }
-        if rows.len() > written {
-            let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
-        }
+        let limit = body.len() + table;
+        push_rows(&mut body, &rows, limit);
     }
     // The lockfile section goes here, sized to what the rest leaves over.
     let lock_at = body.len();
     if !advisories.is_empty() {
         body.push_str("\n### Fixed advisories\n\n");
-        for a in advisories {
+        let rows = advisories.iter().map(|a| {
             let summary = if a.summary.is_empty() {
                 String::new()
             } else {
                 format!(": {}", a.summary.replace('\n', " "))
             };
-            let _ = writeln!(
-                body,
-                "- [{}]({}) in {}@{}{summary}",
+            // Another lockfile can keep the version, so say which one lost it.
+            let lockfile = match &a.lockfile {
+                Some(file) => format!(" (`{}`)", file.display()),
+                None => String::new(),
+            };
+            format!(
+                "- [{}]({}) in {}@{}{lockfile}{summary}\n",
                 a.id, a.url, a.tool, a.version
-            );
-        }
+            )
+        });
+        let rows = rows.unique().collect_vec();
+        let limit = body.len() + room / 4;
+        push_rows(&mut body, &rows, limit);
     }
     body.push_str("\n### Files\n\n");
-    for file in files {
-        let _ = writeln!(body, "- `{}`", file.display());
-    }
-    let _ = write!(
-        body,
-        "\nOpened by {command}. A later run replaces this branch and description.\n\n"
-    );
-    // Without room for it, closing the pull request turns nothing down.
-    let updates = updates.to_string();
-    if body.len() + updates.len() + BODY_MARKER.len() < BODY_LIMIT {
-        body.push_str(&updates);
-    }
-    let _ = writeln!(body, "{BODY_MARKER}");
+    let files = files.iter().map(|file| format!("- `{}`\n", file.display()));
+    push_rows(&mut body, &files.collect_vec(), room);
+    body.push_str(&end);
     let locked = lock_changes::section(lock_changes, BODY_LIMIT.saturating_sub(body.len() + 1));
     if !locked.is_empty() {
         let gap = if lock_at == 0 { "" } else { "\n" };
         body.insert_str(lock_at, &format!("{gap}{locked}"));
     }
     body
+}
+
+/// More than the headings of a description and its "And N more." lines take.
+const HEADINGS_LEN: usize = 1024;
+
+/// Adds the `rows` that end before `limit` to `body`, and how many do not.
+fn push_rows(body: &mut String, rows: &[String], limit: usize) {
+    let mut written = 0;
+    for row in rows {
+        if body.len() + row.len() > limit {
+            break;
+        }
+        body.push_str(row);
+        written += 1;
+    }
+    if rows.len() > written {
+        let _ = write!(body, "\nAnd {} more.\n", rows.len() - written);
+    }
 }
 
 /// How many files a row of the dependency table names.
@@ -2391,28 +2458,10 @@ fn lockfile_changes(
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
 ) -> Vec<lock_changes::LockChange> {
-    files
-        .iter()
-        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
-        .flat_map(|file| {
-            let read = || -> Result<_> {
-                // A path in a tree is written with `/` on every platform.
-                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
-                let blob = git
-                    .cmd()
-                    .args(["cat-file", "blob", &format!("{base}:{path}")])
-                    .output()?;
-                // A lockfile the update created has nothing to compare with.
-                if !blob.status.success() {
-                    return Ok(vec![]);
-                }
-                lock_changes::changes(
-                    file,
-                    std::str::from_utf8(&blob.stdout)?,
-                    &std::fs::read_to_string(git.root.join(file))?,
-                )
-            };
-            read().unwrap_or_else(|err| {
+    changed_lockfiles(git, base, files, locks)
+        .into_iter()
+        .flat_map(|(file, before, after)| {
+            lock_changes::changes(&file, &before, &after).unwrap_or_else(|err| {
                 warn!(
                     "could not list the versions changed in {}: {err:#}",
                     file.display()
@@ -2421,6 +2470,68 @@ fn lockfile_changes(
             })
         })
         .collect()
+}
+
+/// Each lockfile mise can read that changed since `base`, as it was and as it
+/// is. One the update created has nothing to compare with.
+fn changed_lockfiles(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> Vec<(PathBuf, String, String)> {
+    files
+        .iter()
+        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
+        .filter_map(|file| {
+            let read = || -> Result<Option<(String, String)>> {
+                // A path in a tree is written with `/` on every platform.
+                let path = file.iter().map(|c| c.to_string_lossy()).join("/");
+                let blob = git
+                    .cmd()
+                    .args(["cat-file", "blob", &format!("{base}:{path}")])
+                    .output()?;
+                if !blob.status.success() {
+                    return Ok(None);
+                }
+                let after = std::fs::read_to_string(git.root.join(file))?;
+                Ok(Some((String::from_utf8(blob.stdout)?, after)))
+            };
+            let (before, after) = read().unwrap_or_else(|err| {
+                warn!("could not read {}: {err:#}", file.display());
+                None
+            })?;
+            Some((file.clone(), before, after))
+        })
+        .collect()
+}
+
+/// The advisories for packages in the changed lockfiles that the update fixes.
+/// A failed lookup leaves them out rather than the pull request.
+async fn fixed_package_advisories(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> Vec<FixedAdvisory> {
+    let mut fixed = vec![];
+    for (file, before, after) in changed_lockfiles(git, base, files, locks) {
+        match deps_upgrade::advisories::fixed(&git.root.join(&file), &before, &after).await {
+            Ok(found) => fixed.extend(found.into_iter().map(|found| FixedAdvisory {
+                id: found.advisory.id,
+                tool: found.package,
+                version: found.version,
+                lockfile: Some(file.clone()),
+                summary: found.advisory.summary,
+                url: found.advisory.url,
+            })),
+            Err(err) => warn!(
+                "could not look up advisories for {}: {err:#}",
+                file.display()
+            ),
+        }
+    }
+    fixed
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -2562,6 +2673,27 @@ struct PullCommitTree {
 struct OwnCommit {
     commit: String,
     fixups: Vec<String>,
+}
+
+/// Whether the token mise would push with is the one GitHub Actions gives a
+/// workflow, not one of a user or an App. False when that cannot be told.
+pub(super) async fn uses_workflow_token() -> bool {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return false;
+    }
+    let ask = async || -> Result<bool> {
+        let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
+        let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+        let bot = User {
+            login: "github-actions[bot]".into(),
+            kind: "Bot".into(),
+        };
+        repo.comments_as(Some(&bot)).await
+    };
+    ask().await.unwrap_or_else(|err| {
+        warn!("could not tell whether this is the workflow's own token: {err:#}");
+        false
+    })
 }
 
 /// Whether a commit with `message` by `author` (an email) is a fixup for
@@ -4105,6 +4237,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn saved_files_put_back_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name);
+        let link = |to: &str, name: &str| std::os::unix::fs::symlink(to, path(name)).unwrap();
+        std::fs::write(path("shared"), "mine").unwrap();
+        std::fs::write(path("other"), "other").unwrap();
+        for name in ["same", "replaced", "removed", "moved"] {
+            link("shared", name);
+        }
+        link("missing", "dangling");
+        let names = ["same", "replaced", "removed", "moved", "dangling"];
+        let saved = SavedFiles::read(names.map(path), []).unwrap();
+        assert!(saved.changed().is_empty());
+
+        // The first has the same bytes, so only the link is gone.
+        for name in ["same", "replaced", "removed", "moved"] {
+            std::fs::remove_file(path(name)).unwrap();
+        }
+        std::fs::write(path("same"), "mine").unwrap();
+        std::fs::write(path("replaced"), "new").unwrap();
+        link("other", "moved");
+        std::fs::write(path("dangling"), "new").unwrap();
+        assert_eq!(saved.changed(), names.map(path));
+
+        saved.restore().unwrap();
+        assert!(saved.changed().is_empty());
+        for name in ["same", "replaced", "removed", "moved"] {
+            assert_eq!(std::fs::read_link(path(name)).unwrap(), Path::new("shared"));
+        }
+        assert!(path("dangling").is_symlink());
+        assert!(!path("missing").exists());
+        assert_eq!(std::fs::read_to_string(path("shared")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(path("other")).unwrap(), "other");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn saved_files_skip_directories_and_replace_new_links() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join(".mise.toml");
@@ -4254,6 +4423,7 @@ mod tests {
                 id: "GHSA-1".into(),
                 tool: "node".into(),
                 version: "20.1.0".into(),
+                lockfile: None,
                 summary: "bad".into(),
                 url: "https://osv.dev/GHSA-1".into(),
             }],
@@ -4441,6 +4611,94 @@ mod tests {
             shown: None,
             release: None,
         }
+    }
+
+    #[test]
+    fn many_advisories_leave_room_for_the_rest_of_the_body() {
+        let advisories = (0..300).map(|i| FixedAdvisory {
+            id: format!("GHSA-{}", i / 2),
+            tool: "a".into(),
+            version: "1.0.0".into(),
+            lockfile: Some("Cargo.lock".into()),
+            summary: "s".repeat(500),
+            url: "https://osv.dev/x".into(),
+        });
+        let body = pr_body(
+            &[],
+            &[],
+            (&[], &BTreeSet::new()),
+            &advisories.collect_vec(),
+            &[PathBuf::from("Cargo.lock")],
+            "`mise upgrade --pr`",
+            &closed::Updates::default(),
+        );
+        assert!(body.len() < BODY_LIMIT / 3);
+        assert_eq!(body.matches("[GHSA-0]").count(), 1);
+        let listed = body.matches("- [GHSA-").count();
+        assert!(
+            body.contains(&format!("\nAnd {} more.\n", 150 - listed)),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_long_tool_table_leaves_room_for_the_dependencies() {
+        let tools = (0..3000).map(|i| change(&format!("tool-{i}"), &["1.0.0"], &["2.0.0"]));
+        let changes = (0..3000).map(|i| planned(&format!("package-{i}"), "1.0.0", "2.0.0"));
+        let body = pr_body(
+            &tools.collect_vec(),
+            &changes.collect_vec(),
+            (&[], &BTreeSet::new()),
+            &[],
+            &[PathBuf::from("Cargo.lock")],
+            "`mise upgrade --pr`",
+            &closed::Updates::default(),
+        );
+        assert!(body.contains("| tool-0 |"), "{body}");
+        assert!(body.contains("package-0"), "{body}");
+        assert!(body.contains("- `Cargo.lock`"), "{body}");
+        assert!(body.len() <= BODY_LIMIT);
+    }
+
+    #[test]
+    fn a_long_description_keeps_its_end() {
+        let many = |prefix: &str| {
+            let paths = (0..2000).map(|i| PathBuf::from(format!("{prefix}/{i}/Cargo.toml")));
+            paths.collect_vec()
+        };
+        let changes = (0..2000).map(|i| planned(&format!("package-{i}"), "1.0.0", "2.0.0"));
+        let changes = changes.collect_vec();
+        let advisories = (0..500).map(|i| FixedAdvisory {
+            id: format!("GHSA-{i}"),
+            tool: "a".into(),
+            version: "1.0.0".into(),
+            lockfile: Some("Cargo.lock".into()),
+            summary: "s".repeat(100),
+            url: "https://osv.dev/x".into(),
+        });
+        let updates =
+            closed::Updates::new(Path::new("."), &[], &BTreeSet::new(), &[], &changes, &[]);
+        assert!(!updates.to_string().is_empty());
+        let body = pr_body(
+            &[],
+            &changes,
+            (&[], &BTreeSet::new()),
+            &advisories.collect_vec(),
+            &many("a/long/path/to/a/member/of/the/workspace"),
+            "`mise deps upgrade --pr`",
+            &updates,
+        );
+        assert!(body.len() < BODY_LIMIT, "{}", body.len());
+        for part in [
+            "| package-0 |",
+            "- [GHSA-0]",
+            "/workspace/0/Cargo.toml`",
+            "\nOpened by `mise deps upgrade --pr`.",
+        ] {
+            assert!(body.contains(part), "{part}");
+        }
+        assert_eq!(body.matches("\nAnd ").count(), 3);
+        assert!(body.ends_with(&format!("{updates}{BODY_MARKER}\n")));
     }
 
     #[test]

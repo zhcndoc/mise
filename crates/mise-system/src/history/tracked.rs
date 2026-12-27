@@ -4093,6 +4093,8 @@ mod tests {
                 relative: false,
                 group: None,
                 depends: vec![],
+                requires_tools: false,
+                only: vec![],
             }]);
         }
         assert!(set.entries.is_empty());
@@ -5496,6 +5498,8 @@ mod tests {
             relative: false,
             group: None,
             depends: vec![],
+            requires_tools: false,
+            only: vec![],
         }]);
         assert_eq!(set.manifest.enrollment.len(), 1);
         assert_eq!(

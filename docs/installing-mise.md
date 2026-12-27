@@ -486,7 +486,7 @@ mise settings self_update.auto=true
 
 `mise self-update` 和自动更新会跳过发布未满
 [`self_update.minimum_release_age`](/configuration/settings.html#self_update.minimum_release_age)
-时长的版本；未设置时会回退到 [`minimum_release_age`](/security.html#minimum-release-age)。运行 `mise self-update 2026.10.4` 可不受此延迟限制，直接安装指定版本。替换二进制文件前，mise 会验证发行版本的签名；验证内容详见
+时长的版本；未设置时会回退到 [`minimum_release_age`](/security/release-age.html#minimum-release-age)。运行 `mise self-update 2026.10.4` 可不受此延迟限制，直接安装指定版本。替换二进制文件前，mise 会验证发行版本的签名；验证内容详见
 [packslip 验证说明](/dev-tools/packslip-verification.html#self-update)。
 
 组织可以通过镜像分发经批准的发行版本，配置

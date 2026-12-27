@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
-use crate::system::files::FileMode;
+use crate::system::files::{CopyKind, FileMode};
 use crate::system::history::OperationScope;
 use crate::system::history::tracked::{self, TrackedSet};
 use crate::ui::prompt;
@@ -158,16 +158,13 @@ impl EditTarget {
 /// copy, opens the editor, and stores the change, so mise never sees the
 /// content.
 fn edit_with_fnox(target: &Path) -> Result<()> {
-    let Some(fnox) = file::which_spawnable("fnox") else {
+    let Some(mut fnox) = system::tool_path::command("fnox") else {
         bail!(
             "{}: mode = \"fnox\" needs fnox 1.44.0 or newer on PATH; install it with `mise use -g fnox`",
             target.display_user()
         );
     };
-    let status = std::process::Command::new(&fnox)
-        .args(["edit", "--file"])
-        .arg(target)
-        .status()?;
+    let status = fnox.args(["edit", "--file"]).arg(target).status()?;
     if !status.success() {
         bail!(
             "`fnox edit --file {}` exited with {status}",
@@ -421,6 +418,17 @@ fn group_file_request(
             req.group.as_deref().unwrap_or_default()
         );
     };
+    // a single-file copy would follow the link and leave a file in its place
+    if req.mode == FileMode::Copy
+        && let CopyKind::Link(text) = system::files::copy_kind(req, &source)?
+    {
+        bail!(
+            "{}: dotfile group {} recreates this symlink to {}, so there is no file to apply; run `mise dot apply` to apply the group",
+            target.display_user(),
+            req.group.as_deref().unwrap_or_default(),
+            text.display_user()
+        );
+    }
     let mode = match req.mode {
         FileMode::SymlinkEach => FileMode::Symlink,
         mode => mode,

@@ -3,9 +3,10 @@ description: "调整 mise 安装工具、加载配置和运行任务的方式，
 outline: [2, 3]
 ---
 
-# 设置
+# 设置 {#settings}
 
 <script setup>
+import SettingsFinder from "/components/settings-finder.vue";
 import Settings from '/components/settings.vue';
 </script>
 
@@ -14,7 +15,9 @@ downloads are verified and how tasks print output. Set them with
 `mise settings` or under `[settings]` in a config file. Variables for your
 own programs belong in [`[env]`](/environments/) instead.
 
-## 更改设置
+<SettingsFinder />
+
+## 更改设置 {#change-a-setting}
 
 [`mise settings set`](/cli/settings/set.html) writes to the global config,
 `~/.config/mise/config.toml`. Add `--local` to write to the project config
@@ -128,8 +131,6 @@ global one. A `.miserc.toml` ignores them without a warning.
 Environment variables that are not settings, such as `MISE_DATA_DIR`, are
 listed in [`MISE_*` variables](/configuration/environment-variables.html).
 
-<a id="reference"></a>
-
-## 参考
+## Reference
 
 <Settings :level="3" index />

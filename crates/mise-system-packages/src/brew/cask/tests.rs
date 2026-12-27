@@ -10180,10 +10180,28 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         "bold",
     )?;
 
+    std::fs::write(repo.join("unrelated.ttf"), "another font")?;
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "fonts/sample/notes.txt text eol=crlf\n",
+    )?;
+    std::fs::write(repo.join("fonts/sample/notes.txt"), "notes\n")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("fonts", repo.join("current"))?;
+        std::fs::create_dir(repo.join("links"))?;
+        std::os::unix::fs::symlink("../unrelated.ttf", repo.join("links/escape"))?;
+    }
+    std::fs::create_dir(repo.join("fonts/[x]"))?;
+    std::fs::write(repo.join("fonts/[x]/literal"), "literal")?;
+    std::fs::create_dir(repo.join("fonts/x"))?;
+    std::fs::write(repo.join("fonts/x/other"), "other")?;
+
     // Use --initial-branch to avoid depending on the configured default branch name.
     let repo_str = repo.to_string_lossy().to_string();
     let run = |args: &[&str]| -> Result<()> {
         let mut cmd = std::process::Command::new("git");
+        mise_util::git::sanitize_git_command(&mut cmd);
         if !cmd.args(args).status()?.success() {
             bail!("git {} failed", args.join(" "));
         }
@@ -10233,6 +10251,16 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         "updated fonts",
     ])?;
 
+    run(&["-C", &repo_str, "checkout", "-q", "main"])?;
+    run(&["-C", &repo_str, "config", "uploadpack.allowFilter", "true"])?;
+    run(&[
+        "-C",
+        &repo_str,
+        "config",
+        "uploadpack.allowAnySHA1InWant",
+        "true",
+    ])?;
+
     let url = format!("file://{}", repo.display());
 
     let cask = Cask {
@@ -10261,16 +10289,99 @@ fn fetch_git_clone_and_stage_clones_and_restructures_only_path() -> Result<()> {
         appdir: None,
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let stage = rt.block_on(fetch_git_clone_and_stage(&cask, None))?;
+    // Inspect the clone before staging deletes it. A sparse working tree
+    // alone wouldn't prove we avoided downloading the unrelated font.
+    let checkout = tmp.path().join("checkout");
+    clone_cask(&cask, &checkout, None)?;
+    assert!(!checkout.join("unrelated.ttf").exists());
+    let git = |args: &[&str]| -> Result<String> {
+        let mut cmd = std::process::Command::new("git");
+        mise_util::git::sanitize_git_command(&mut cmd);
+        let output = cmd.current_dir(&checkout).args(args).output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    assert_eq!(
+        git(&["config", "--local", "core.hooksPath"])?.trim(),
+        "/dev/null"
+    );
+    let unrelated = git(&["rev-parse", "HEAD:unrelated.ttf"])?;
+    let objects = git(&["rev-list", "--objects", "--missing=print", "HEAD"])?;
+    assert!(
+        objects
+            .lines()
+            .any(|line| line.strip_prefix('?') == Some(unrelated.trim())),
+        "{objects}"
+    );
+
+    let staged = fetch_git_clone_and_stage(&cask, None)?;
+    let stage = staged.path();
 
     assert!(stage.join("font.ttf").is_file());
     assert!(stage.join("font-bold.ttf").is_file());
+    assert_eq!(std::fs::read(stage.join("notes.txt"))?, b"notes\r\n");
     // Verify the content from the dedicated branch, not the default branch.
     assert_eq!(
         std::fs::read_to_string(stage.join("font.ttf"))?,
+        "branch content"
+    );
+
+    #[cfg(unix)]
+    {
+        let mut escaped = cask.clone();
+        escaped.url_specs.only_path = Some("links".into());
+        let err = fetch_git_clone_and_stage(&escaped, None).unwrap_err();
+        assert!(err.to_string().contains("symlink escapes"), "{err}");
+
+        let mut linked = cask.clone();
+        linked.url_specs.only_path = Some("current/sample/".into());
+        let linked_stage = fetch_git_clone_and_stage(&linked, None)?;
+        let stage = linked_stage.path();
+        assert_ne!(stage, staged.path());
+        assert_eq!(
+            std::fs::read_to_string(stage.join("font.ttf"))?,
+            "branch content"
+        );
+    }
+
+    let mut literal = cask.clone();
+    literal.url_specs.only_path = Some("fonts/[x]".into());
+    let literal_checkout = tmp.path().join("literal");
+    clone_cask(&literal, &literal_checkout, None)?;
+    assert!(literal_checkout.join("fonts/[x]/literal").is_file());
+    assert!(!literal_checkout.join("fonts/x").exists());
+
+    let mut root = cask.clone();
+    root.url_specs.only_path = Some(String::new());
+    let root_stage = fetch_git_clone_and_stage(&root, None)?;
+    assert!(root_stage.path().join("fonts/sample/font.ttf").is_file());
+    assert!(!root_stage.path().join(".git").exists());
+    assert!(stage.join("font.ttf").is_file());
+
+    // Pinned casks use the original full-clone path and still stage only
+    // the requested directory.
+    let mut pinned = cask.clone();
+    pinned.url_specs.branch = Some(Git::new(&repo).current_sha()?);
+    let pinned_stage = fetch_git_clone_and_stage(&pinned, None)?;
+    assert_eq!(
+        std::fs::read_to_string(pinned_stage.path().join("font.ttf"))?,
+        "initial content"
+    );
+    assert!(!pinned_stage.path().join("unrelated.ttf").exists());
+
+    // A server can advertise filtering but reject the requested filter.
+    run(&[
+        "-C",
+        &repo_str,
+        "config",
+        "uploadpackfilter.blob:none.allow",
+        "false",
+    ])?;
+    let fallback = tmp.path().join("fallback");
+    clone_cask(&cask, &fallback, None)?;
+    assert!(fallback.join("unrelated.ttf").is_file());
+    assert_eq!(
+        std::fs::read_to_string(fallback.join("fonts/sample/font.ttf"))?,
         "branch content"
     );
     Ok(())
@@ -10898,8 +11009,28 @@ fn running_app_matches_bundle_processes_by_path_component() {
     ));
 }
 
-/// A process launched from inside the bundle is seen until it exits. The
-/// executable links to `/bin/sleep`; a copied platform binary is killed on exec.
+/// Runs `executable`, a link to `/bin/cat`, until it is killed or its stdin
+/// closes. A copied platform binary would be killed on exec, so it is a link.
+///
+/// Returns once the process has echoed a byte, which proves it is past its
+/// exec. Before that `ps` can miss its path, so a check made straight after
+/// `spawn` failed now and then.
+#[cfg(target_os = "macos")]
+fn launch_from_bundle(executable: &Path) -> Result<std::process::Child> {
+    use std::io::{Read, Write};
+
+    std::os::unix::fs::symlink("/bin/cat", executable)?;
+    let mut child = std::process::Command::new(executable)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    child.stdin.as_mut().unwrap().write_all(b"\n")?;
+    child.stdout.as_mut().unwrap().read_exact(&mut [0])?;
+    Ok(child)
+}
+
+/// A process launched from inside the bundle is seen until it exits.
 #[cfg(target_os = "macos")]
 #[test]
 fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
@@ -10907,14 +11038,8 @@ fn running_app_sees_a_process_launched_from_the_bundle() -> Result<()> {
     let app = tmp.path().join("Sleeper.app");
     let executable = app.join("Contents/MacOS/Sleeper");
     file::create_dir_all(executable.parent().unwrap())?;
-    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
     assert!(!app_is_running(&app));
-    let mut child = std::process::Command::new(&executable)
-        .arg("600")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let mut child = launch_from_bundle(&executable)?;
     let running = app_is_running(&app);
     child.kill()?;
     child.wait()?;
@@ -10934,19 +11059,9 @@ fn running_app_ignores_a_process_launched_from_an_app_extension() -> Result<()> 
     let executable = app.join("Contents/MacOS/Sleeper");
     file::create_dir_all(extension.parent().unwrap())?;
     file::create_dir_all(executable.parent().unwrap())?;
-    std::os::unix::fs::symlink("/bin/sleep", &extension)?;
-    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
-    let spawn = |path: &std::path::Path| {
-        std::process::Command::new(path)
-            .arg("600")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    };
-    let mut service = spawn(&extension)?;
+    let mut service = launch_from_bundle(&extension)?;
     let extension_only = app_is_running(&app);
-    let mut main = spawn(&executable)?;
+    let mut main = launch_from_bundle(&executable)?;
     let with_main = app_is_running(&app);
     for child in [&mut service, &mut main] {
         child.kill()?;
@@ -10975,18 +11090,12 @@ fn defers_a_running_self_updating_app_at_the_swap() -> Result<()> {
     file::write(stage.join("Example.app/Contents/app"), "downloaded")?;
     file::write(target.join("Contents/app"), "installed")?;
     let executable = target.join("Contents/MacOS/Example");
-    std::os::unix::fs::symlink("/bin/sleep", &executable)?;
     let app = AppArtifact {
         source: "Example.app".to_string(),
         target: Some("$HOMEBREW_PREFIX/Applications/Example.app".to_string()),
     };
 
-    let mut child = std::process::Command::new(&executable)
-        .arg("600")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let mut child = launch_from_bundle(&executable)?;
     let result = install_app(
         &stage,
         &caskroom,
@@ -11688,13 +11797,10 @@ fn staging_directories_are_scoped_per_manager() -> Result<()> {
     assert_eq!(declared.token, brewed.token);
     assert_eq!(declared.version, brewed.version);
 
-    for kind in ["cask-extract", "cask-git-clone"] {
-        assert_ne!(
-            cask_staging_dir(&declared, kind),
-            cask_staging_dir(&brewed, kind),
-            "{kind} is shared between managers"
-        );
-    }
+    assert_ne!(
+        cask_staging_dir(&declared, "cask-extract"),
+        cask_staging_dir(&brewed, "cask-extract"),
+    );
     Ok(())
 }
 

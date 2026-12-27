@@ -3,7 +3,7 @@ description: "让主机与配置仓库保持一致：root 服务定时获取仓�
 socialDescription: "从配置仓库拉取签名提交，让主机与仓库保持一致。"
 ---
 
-# 拉取模式
+# 拉取模式 {#pull-mode}
 
 拉取模式让主机自行更新。一个 root 服务定时获取配置仓库，并从每个新提交运行 `mise bootstrap`。无需在主机上打开终端或建立 SSH 会话。它适合管理自托管 CI 运行器等主机集群；使用 [`mise bootstrap remote`](/bootstrap/remote.html) 时，每次应用都需要有人在终端中为 sudo 提供授权。
 
@@ -74,7 +74,7 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... --user admin
 - 以下部分会以该账户身份运行，使用其用户和组 ID，以及从账户条目取得的环境：
   - Homebrew formula 和 cask（`brew:` 和 `brew-cask:` 软件包）
   - 各用户的 [macOS 偏好设置](/bootstrap/macos-defaults.html)和登录项
-  - [LaunchAgent](/bootstrap/launchd.html)
+  - [LaunchAgents](/bootstrap/launchd.html)
   - [dotfiles](/dotfiles.html)、[Shell 激活](/bootstrap/shell.html)和[仓库](/bootstrap/repos.html)
   - [工具](/dev-tools/index.html)，安装到该账户的 mise 目录
 - [主机检查](/bootstrap/macos-host.html)以 root 身份运行，但将该账户视为运行初始化的用户：`auto_login = true` 要求自动登录该账户，`screen_lock` 则在该账户的登录会话中（`launchctl asuser`）读取其锁屏设置。
@@ -83,7 +83,7 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... --user admin
 
 对于每个用户专属部分，root 会以该账户的身份启动一个 `mise` 进程，通过标准输入将检出目录的副本（不含 `.git`）发送给它。该进程将副本解压到自身[状态目录](/directories.html)中的 `bootstrap-user/config`，通常为 `~/.local/state/mise/bootstrap-user/config`，只有该账户可以读取。随后从该目录应用这一部分，不执行钩子。
 
-一次运行中的首个用户专属部分会替换该目录，后续各部分则根据 root 的检出目录刷新文件。因此，通过相对路径克隆到其中的[仓库](/bootstrap/repos.html)会保留到本次运行结束，下次运行时重新克隆。从仓库链接的点文件会指向该副本。试运行使用独立副本进行预览，因此不会改动已有链接，但会将所有通过链接管理的点文件列为有变化。
+一次运行中针对某个用户执行的第一个部分会替换该目录。后续每个部分只更新 root 的检出副本中此后发生的变化，例如钩子造成的改动：写入新文件和编辑过的文件，并移除已删除且该账号未改动的文件。如果双方都改了 root 仍持有的文件，就以 root 的版本为准。钩子在 root 的检出副本中创建的文件，无论权限模式如何，都会在下一部分传给该账号，因此只允许 root 读取的内容要放在别处。在该目录中以相对路径克隆的[仓库](/bootstrap/repos.html)，或由点文件就地编辑的 mise 配置，会在本次运行的剩余阶段保持原样，下次运行时再重新克隆或编辑。如果配置只通过设置了 [`requires_tools`](/dotfiles/lifecycle.html#requires-tools) 的点文件向该目录添加工具，这些工具不会安装，因为每次运行都在安装工具后才写入该点文件。从仓库链接的点文件会指向该副本中的文件。试运行使用另一个副本进行预览，因此保留现有链接，但会显示所有链接的点文件均已更改。
 
 该账户绝不会读取 root 的检出目录，root 也绝不会写入该账户拥有的目录，因此 root 不会在可能被该账户重定向的 Homebrew 前缀目录或主目录中操作。不会加载该账户自己的全局配置（仅应用经验证的检出内容），这些部分也无法使用只有 root 才能读取的密钥输入。
 

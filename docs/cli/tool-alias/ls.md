@@ -16,7 +16,7 @@ Lists version aliases from `[tool_alias.<tool>.versions]` in any loaded
 config file and the aliases that tool backends provide, such as node's
 `lts-*` names or an asdf plugin's `bin/list-aliases`. For example:
 
-```
+```toml
 [tool_alias.node.versions]
 project = "20"
 ```
@@ -31,7 +31,7 @@ Backend aliases (`[tool_alias] tool = "backend"`) are not listed; run
 - **`--no-header`** — Do not print the table header
 - **`-h --help`** — Print help
 
-## 示例
+## 示例 {#examples}
 
 List node's version aliases
 
@@ -45,8 +45,8 @@ node  project    20
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [工具版本别名](/dev-tools/aliases.html)。
-- [`mise tool-alias [-p --tool <TOOL>] [--no-header] [SUBCOMMAND]`](/cli/tool-alias.html)。
+- [`mise tool-alias [-p --tool <TOOL>] [--no-header] [SUBCOMMAND]`](/cli/tool-alias.html).
 - [全局标志和参数语法](/cli/#global-flags)。

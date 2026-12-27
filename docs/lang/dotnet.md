@@ -4,12 +4,13 @@ description: "使用 mise 安装 .NET SDK 和运行时，可通过 global.json �
 
 # .NET
 
-mise 使用 Microsoft 的 `dotnet-install` 脚本安装 .NET SDK，也可以只安装 .NET 运行时。默认情况
-下，所有 SDK 共用一个 `DOTNET_ROOT`；.NET 会根据项目的 `global.json` 选择 SDK。
+mise 通过 Microsoft 的 `dotnet-install` 脚本安装 .NET SDK，也可以只安装 .NET 运行时。默认情况下，所有 SDK 共享同一个 `DOTNET_ROOT`，.NET 根据项目的 `global.json` 选择 SDK。要让 mise 在安装 SDK 时读取此文件，请[启用版本文件](#version-files)。
 
-## 快速开始
+## 快速开始 {#quick-start}
 
-为当前项目安装最新的 .NET 10 SDK，并检查 .NET 实际选择的 SDK：
+`mise.toml` 中已经有 .NET？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current dotnet` 检查结果。添加或更改版本请求时才需要 `mise use`。
+
+为当前项目请求 .NET 10 SDK，并检查 .NET 选择了哪个 SDK：
 
 ```sh
 mise use dotnet@10
@@ -31,9 +32,27 @@ mise install dotnet@8
 若要安装 `dotnet-ef` 等 .NET 全局工具，请使用
 [`dotnet:` 后端](/dev-tools/backends/dotnet.html)，例如 `mise use dotnet:dotnet-ef`。
 
-## 选择版本
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
 
-| 版本请求                            | 安装内容                             |
+对于仅有一个 .NET 测试项目或解决方案的目录，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+dotnet = "10"
+
+[tasks.test]
+run = "dotnet test"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which dotnet`。
+
+如果 SDK 不一致，请在解决方案目录运行 `mise exec -- dotnet --info`，并检查 `global.json`。
+
+## 选择版本 {#choosing-a-version}
+
+这些示例显示重新查询的结果。项目可以继续使用[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)。
+
+| 请求 | 重新查询结果 |
 | ----------------------------------- | ------------------------------------ |
 | `dotnet@10`                         | 最新的 .NET 10 SDK                   |
 | `dotnet@lts`                        | 当前 LTS 通道中的最新 SDK            |
@@ -48,10 +67,9 @@ mise 会从[版本列表主机](/configuration/settings.html#use_versions_host)�
 `use_versions_host` 后，则从 Microsoft 的发布元数据获取。运行 `mise ls-remote dotnet` 查看
 版本。`dotnet-core` 是 `dotnet` 的别名。运行时请求的写法请参见[仅安装运行时](#runtime-only-installs)。
 
-## 版本文件
+## 版本文件 {#version-files}
 
-mise 可以从 `global.json` 读取 SDK 版本。请为 .NET 启用此功能。`settings add` 会在已启用的工具
-列表末尾追加内容：
+要从 `global.json` 读取 SDK 版本，请为 .NET 启用版本文件。`settings add` 会在已启用的工具列表中追加条目：
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools dotnet
@@ -99,7 +117,7 @@ mise settings dotnet.isolated=true
 设置[`dotnet.dotnet_root`](/lang/dotnet.html#dotnet.dotnet_root) 后，它会作为共享根目录。若未设置，
 mise 会依次使用环境中已有的 `DOTNET_ROOT` 和 `~/.local/share/mise/dotnet-root`。
 
-## 仅安装运行时
+## 仅安装运行时 {#runtime-only-installs}
 
 若要运行 .NET 应用而不构建它们，请使用 `runtime` 选项仅安装运行时：
 
@@ -126,7 +144,7 @@ mise exec -- dotnet --list-runtimes
 dotnet = ["10", { version = "8.0.14", runtime = "dotnet" }]
 ```
 
-## 环境变量
+## 环境变量 {#environment-variables}
 
 mise 会为所选 .NET 设置以下变量，并将 `DOTNET_ROOT` 加入 `PATH`：
 
@@ -136,7 +154,7 @@ mise 会为所选 .NET 设置以下变量，并将 `DOTNET_ROOT` 加入 `PATH`�
 | `DOTNET_MULTILEVEL_LOOKUP`    | `0`，使 .NET 不会在 `DOTNET_ROOT` 之外查找 SDK                                                            |
 | `DOTNET_CLI_TELEMETRY_OPTOUT` | 仅在设置[`dotnet.cli_telemetry_optout`](/lang/dotnet.html#dotnet.cli_telemetry_optout) 时为 `1` 或 `0`     |
 
-## mise 如何安装 .NET
+## mise 如何安装 .NET {#how-mise-installs-net}
 
 每次安装时，mise 都会从 `dot.net` 下载当前版本的 `dotnet-install` 脚本（Windows 上为
 `dotnet-install.ps1`，其他平台为 `dotnet-install.sh`），并传入请求的版本和安装目录来运行。SDK
@@ -146,7 +164,7 @@ SDK。从共享根目录卸载某个版本时，只会删除对应的 SDK 或运
 如果已安装名为 `dotnet` 的插件，它的优先级高于内置安装器。如果 mise 的行为与本文不符，请检查
 [`mise plugins ls`](/cli/plugins/ls.html)，并参见[选择其他实现](/core-tools.html#selecting-another-implementation)。
 
-## 工具选项
+## 工具选项 {#tool-options}
 
 ### `runtime`
 
@@ -162,9 +180,7 @@ SDK。从共享根目录卸载某个版本时，只会删除对应的 SDK 或运
 [`dotnet.cli_telemetry_optout`](/lang/dotnet.html#dotnet.cli_telemetry_optout)。其他通用选项
 参见[工具选项](/dev-tools/tool-options.html)。
 
-<a id="settings"></a>
-
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

@@ -3,13 +3,13 @@ description: "查阅 mise.lock 格式：格式版本、条目字段、平台键�
 socialDescription: "查阅 mise.lock 字段、格式版本、平台键和依赖旁文件。"
 ---
 
-# mise.lock 参考
+# mise.lock 参考 {#miselock-reference}
 
 `mise.lock` 是由 `mise lock` 和其他支持锁文件的命令写入的 TOML 文件。请使用
 `mise lock` 生成条目，不要手动编写。有关创建和更新锁文件的说明，请参阅
 [锁文件（mise.lock）](/dev-tools/mise-lock.html)。
 
-## 文件格式
+## 文件格式 {#file-format}
 
 例如，配置如下：
 
@@ -80,9 +80,7 @@ url = "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"
 
 软件包的 `checksum` 是频道公布的 sha256。频道没有公布 sha256 时使用 md5。mise 会据此验证每次下载。使用 `--locked` 时，mise 会拒绝这一节缺失的依赖，开启 [`locked_require_checksum`](/configuration/settings.html#locked_require_checksum) 后也会拒绝缺少校验和的依赖。如果工具的任何依赖没有校验和，`mise lock` 会重新解析该工具。
 
-<a id="format-versions"></a>
-
-## 格式版本
+## Format versions
 
 | `lockfile_version` | 新增内容                                                                              |
 | ------------------ | ------------------------------------------------------------------------------------ |
@@ -119,27 +117,27 @@ url = "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-arm64.tar.gz"
 | `provenance` | 4       | `{ repository }`：npm 工具的软件包来源仓库，由其[来源证明](#npm-package-provenance)显示 |
 | `unsupported_platforms` | 任意 | `mise lock` 尝试过但后端没有此版本构建的平台，例如 `["windows-x64"]` |
 
-如果后端报告某个平台没有构建，`mise lock` 会写入 `unsupported_platforms`，并省略该平台的条目。同一平台只能出现在其中一处。这样，[`mise lock --check`](/dev-tools/mise-lock.html#checking-the-lockfile) 会将缺失视为预期，自动锁定也会认为已处理该平台，无需每次安装都重试。`mise lock` 会重新尝试列出的平台，发现构建后将其换成平台条目。
+如果后端报告某个平台没有构建，`mise lock` 会写入 `unsupported_platforms`，并省略该平台的条目。同一平台只能出现在其中一处。这样，[`mise lock --check`](/dev-tools/lock-ci.html#checking-the-lockfile) 会将缺失视为预期，自动锁定也会认为已处理该平台，无需每次安装都重试。`mise lock` 会重新尝试列出的平台，发现构建后将其换成平台条目。
 
 使用简写形式时，即使注册表将工具迁移到其他后端，这里记录的 `backend` 也会保持不变；参阅
 [切换到新的注册表后端](/dev-tools/mise-lock.html#registry-backend-changes)。
 
 ### 平台字段 {#platform-information}
 
-| Field                  | Meaning                                                                                                                                                                                                                        |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `url`                  | Download URL of the artifact                                                                                                                                                                                                   |
-| `url_api`              | API URL of the same asset, for sources that need an authenticated API request to download it                                                                                                                                   |
-| `checksum`             | `<algorithm>:<hex>`, usually `sha256:`; `blake3:` when mise hashes the download itself, or the algorithm the aqua registry declares, such as `sha512:`                                                                         |
+| Field                  | Meaning                                                                                                                                                                                                                           |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`                  | Download URL of the artifact                                                                                                                                                                                                      |
+| `url_api`              | API URL of the same asset, for sources that need an authenticated API request to download it                                                                                                                                      |
+| `checksum`             | `<algorithm>:<hex>`, usually `sha256:`; `blake3:` when mise hashes the download itself, or the algorithm the aqua registry declares, such as `sha512:`                                                                            |
 | `checksum_source`      | 若 `mise lock` 未下载制品，而是从 mise-versions 获取校验和，则为 `"mise-versions"`；下载后会进行比较，但不会复用已有缓存（[详情](/dev-tools/mise-lock.html#checksums)） |
-| `provenance`           | The verification mise used: `slsa`, `cosign`, `minisign` or `github-attestations`; SLSA can carry its file URL as `{ slsa = { url = "…" } }`                                                                                   |
-| `install`              | `"source"` when the entry describes a source build (Node.js, Erlang)                                                                                                                                                           |
-| `additional_artifacts` | Further release assets extracted into the same installation, from [`additional_asset_patterns`](/dev-tools/backends/github.html#additional-asset-patterns), each with its own `url` and `checksum`                             |
+| `provenance`           | The verification mise used: `slsa`, `cosign`, `minisign` or `github-attestations`; SLSA can carry its file URL as `{ slsa = { url = "…" } }`                                                                                      |
+| `install`              | `"source"` when the entry describes a source build (Node.js, Erlang)                                                                                                                                                              |
+| `additional_artifacts` | Further release assets extracted into the same installation, from [`additional_asset_patterns`](/dev-tools/backends/github.html#additional-asset-patterns), each with its own `url` and `checksum`                                |
 | `conda_deps` | 工具依赖的软件包在 `[conda-packages]` 中的键 |
-| `signer`               | packslip: the signer the project committed to, as `scheme:identity`                                                                                                                                                            |
-| `attested_by`          | packslip: `"repackager"` when a repackager signed the packslip instead of the vendor                                                                                                                                           |
-| `repository_ids`       | packslip, version 3: the forge's repository ID from the signing certificate, such as `{ repository = "922514152" }`; see [renamed repositories](/dev-tools/backends/packslip.html#renamed-repositories)                        |
-| `tree` | 实验性功能，在 `postinstall` 之前对解包后的安装文件计算的摘要，启用 [`verify_installs`](/configuration/settings.html#verify_installs) 时记录（[详情](/dev-tools/mise-lock.html#verifying-installed-tools)） |
+| `signer`               | packslip: the signer the project committed to, as `scheme:identity`                                                                                                                                                               |
+| `attested_by`          | packslip: `"repackager"` when a repackager signed the packslip instead of the vendor                                                                                                                                              |
+| `repository_ids`       | packslip, version 3: the forge's repository ID from the signing certificate, such as `{ repository = "922514152" }`; see [renamed repositories](/dev-tools/backends/packslip.html#renamed-repositories)                           |
+| `tree` | 实验性功能，在 `postinstall` 之前对解包后的安装文件计算的摘要，启用 [`verify_installs`](/configuration/settings.html#verify_installs) 时记录（[详情](/dev-tools/verify-tools.html#verifying-installed-tools)） |
 | `tree_source` | 如果 `tree` 根据 mise-versions 文件列表计算，而非在本地解包得到，则为 `"mise-versions"`。非锁定安装会确认或替换摘要并清除此字段（`--locked` 不会改动它） |
 
 mise still reads some fields that it no longer writes. `size` is ignored.
@@ -280,7 +278,7 @@ A 平台键采用 `os-arch` 格式，也可附加限定符。创建新锁文件�
 `--platform` 接受以下限定符：`gnu`、`glibc`、`musl`、`msvc`、`baseline` 和
 `musl-baseline`。
 
-## 原生依赖旁文件
+## 原生依赖旁文件 {#native-dependency-sidecars}
 
 从格式版本 2 起，npm 和 PyPI 工具的依赖关系图会以各自包管理器的原生文件保存，每个依赖图
 对应一个目录：
@@ -308,14 +306,15 @@ uv = { path = ".mise/locks/pypi-black/24.10.0", digest = "sha256:…" }
 之后增加其他变体也不会改变已记录的路径。Python 依赖图会保留适用于所有平台的 wheel，
 因此一份旁文件可供所有机器使用。
 
-`mise lock` 和 `generate` 模式的自动锁定会删除没有条目引用的旁文件目录。`merge` 模式的自动
-锁定会写入旁文件，但不会删除它们；清理操作也不会移除其他锁文件的旁文件。
+`mise lock` and generate-mode automatic locking delete sidecar directories that
+no entry references. Merge-mode automatic locking writes sidecars but never
+deletes them, and cleanup never removes another lockfile's sidecars.
 
-### 旁文件位置
+### 旁文件位置 {#sidecar-locations}
 
 | 锁文件                                          | 旁文件目录                |
 | ----------------------------------------------- | ------------------------- |
-| `mise.lock` 或 `.mise/mise.lock`                | `.mise/locks/`            |
+| `mise.lock` or `.mise/mise.lock`                | `.mise/locks/`            |
 | `.config/mise.lock` or `.config/mise/mise.lock` | `.config/mise/locks/`     |
 | `~/.config/mise/mise.lock`（全局）               | `~/.config/mise/locks/`   |
 | `mise.local.lock`                               | `.mise/locks/mise.local/` |
@@ -352,7 +351,7 @@ mise.lock (sidecars in .mise/locks)
 路径；符号链接锁文件的旁文件可能使用指向目录外部的绝对路径。与 `mise lock` 一样，可使用
 `--local` 或 `--global` 选择锁文件。
 
-### 检查和编辑旁文件
+### 检查和编辑旁文件 {#inspecting-and-editing-sidecars}
 
 如果扫描范围包含旁文件目录，Renovate 等读取 `pyproject.toml` 和 `uv.lock` 的工具就能检查
 Python 旁文件。`aube-lock.yaml` 是 aube 自有格式，并非 npm 的 `package-lock.json`，因此扫描器
@@ -368,7 +367,7 @@ Python 旁文件。`aube-lock.yaml` 是 aube 自有格式，并非 npm 的 `pack
 要重新生成缺失或无法读取的旁文件，请运行 `mise lock`；相应工具必须已配置，且安装器可用。所需
 旁文件缺失时，锁定安装会失败。
 
-## 完整生成锁文件
+## 完整生成锁文件 {#complete-lockfile-generation}
 
 默认情况下，mise 根据当前请求重建整个锁文件，并复用未变更的构件。[`lockfile_mode`](/configuration/settings.html#lockfile_mode) 的 `merge` 模式仅在安装工具时更新条目：
 
@@ -387,9 +386,10 @@ set `lockfile = true`.
 安装期间，`lock` 进度条会显示后台元数据下载、哈希计算和验证进度。首次运行可能会下载其他平台的
 制品；后续运行会复用未更改的条目，从而减少不同平台之间的锁文件变动。
 
-如需仅对某条命令切回 `merge`，请设置 `MISE_LOCKFILE_MODE=merge`；两个方向切换都无需迁移格式。
+Set `MISE_LOCKFILE_MODE=merge` to switch back for one command; no format
+migration is needed in either direction.
 
-### 共享锁文件
+### 共享锁文件 {#shared-lockfiles}
 
 完整运行 `mise lock` 时，会删除活动配置中已不再声明的工具条目。如果多个声明不同工具的配置方案
 共用同一份已提交锁文件，可通过 [`lockfile_auto_prune`](/configuration/settings.html#lockfile_auto_prune)

@@ -17,9 +17,23 @@ Create, update, or remove the configured system files and directories
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
 - **`-h --help`** — Print help
 
+## Examples
+
+Show which system files and directories would change
+
+```
+mise bootstrap files apply --dry-run
+```
+
+Apply changes without a confirmation prompt
+
+```
+mise bootstrap files apply --yes
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [System files and directories](/bootstrap/files.html).
 - [`mise bootstrap files <SUBCOMMAND>`](/cli/bootstrap/files.html).

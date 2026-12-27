@@ -41,7 +41,7 @@ mise dot track ~/.config/app/credentials --encrypt
 "~/.config/app/config" = { mode = "template", source = "~/templates/private/app.tera" }
 ```
 
-渲染后的文件不会加密。请单独设置其[权限](/dotfiles/managed.html#permissions)，并决定是否跟踪该文件。
+渲染后的文件不会加密。请单独设置其[权限](/dotfiles/lifecycle.html#permissions)，并决定是否跟踪该文件。
 
 ## 加密范围 {#what-encryption-covers}
 

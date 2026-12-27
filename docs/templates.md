@@ -3,11 +3,11 @@ description: "使用 Tera 模板渲染配置值，了解 mise.toml、任务和 .
 socialDescription: "在 mise 配置中使用 Tera 模板提供的变量、函数、过滤器和测试。"
 ---
 
-# Tera 模板
+# Tera 模板 {#tera-templates}
 
 mise 会在配置值中渲染 [Tera](https://keats.github.io/tera/) 模板，因此值可以来自项目目录、环境变量、[`[vars]`](/configuration/vars.html) 或命令输出。这类字符串模板不同于通过 `extends` 共享任务定义的[任务模板](/tasks/templates.html)。
 
-## 模板渲染位置
+## 模板渲染位置 {#where-templates-are-rendered}
 
 | 文件或配置段                                                  | 渲染内容                                                                                                                                                        | 额外上下文                                                      |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
@@ -19,9 +19,19 @@ mise 会在配置值中渲染 [Tera](https://keats.github.io/tera/) 模板，因
 | `.tool-versions`                                            | The whole file                                                                                                                                                  | `config_source`                                               |
 | `.miserc.toml`                                              | The whole file, before it is parsed                                                                                                                             | Limited; see [below](#miserc-template-support)                |
 
-当 `mise use`、`mise unuse` 或 `mise upgrade --bump` 编辑包含模板的 `.tool-versions` 时，未更改的行会连同模板原样写回。渲染成注释或空内容的模板行也是如此，即使删掉它上一行的工具也会保留。在修改的行中，保留的版本按原写法留下，新增版本则替代由模板生成的版本。如果工具名由模板生成，或保留的版本可能来自模板，mise 会要求手动编辑。后者包括模板渲染为多个版本、与旁边的版本拼接（<span v-pre>`2 {{- ... }}`</span>），或该行含有多个模板。如果 `.tool-versions` 包含模板标签（<span v-pre>`{% ... %}`</span> 或 <span v-pre>`{# ... #}`</span>）、跨行的 <span v-pre>`{{ ... }}`</span> 或值、行首的 <span v-pre>`{{- ... }}`</span>，或行尾的 <span v-pre>`{{ ... -}}`</span>，mise 会跳过整个文件的写入。
+When `mise use`, `mise unuse` or `mise upgrade --bump` edits a `.tool-versions` that has templates,
+the lines it does not change are written back with their templates, including a template line that
+renders to a comment or to nothing, which stays when the tool above it is removed. On the line it
+changes, a version it keeps stays as written and a new version replaces the templated ones. mise
+asks you to edit the file by hand instead when the line's tool name is a template, or when a kept
+version may come from a template: a template renders to several versions or joins a version
+written next to it (<span v-pre>`2 {{- ... }}`</span>), or the line has more than one template. A
+`.tool-versions` with a template tag (<span v-pre>`{% ... %}`</span>, <span v-pre>`{# ... #}`</span>),
+with a <span v-pre>`{{ ... }}`</span> or a value that spans lines, or with a
+<span v-pre>`{{- ... }}`</span> that starts a line or a <span v-pre>`{{ ... -}}`</span> that ends
+one, is not written at all.
 
-## 示例
+## 示例 {#example}
 
 ```toml [mise.toml]
 [env]
@@ -37,7 +47,7 @@ node = "{{ env.NODE_VERSION | default(value='24') }}"
 
 在名为 `myproj` 的项目目录中，`mise env` 会包含 `export PROJECT_NAME=myproj`。在项目内构造路径时请使用 `config_root`：即使从子目录运行 mise，它仍指向项目根目录；`cwd` 则指向运行 mise 时所在的目录。
 
-## 语法
+## 语法 {#syntax}
 
 模板使用 Tera v2 语法，有三种定界符：
 
@@ -69,7 +79,13 @@ node = "{{ env.NODE_VERSION | default(value='24') }}"
 | 拼接             | `~`                                                                      | <span v-pre>`{{ config_root ~ "/bin" }}`</span>       |
 | 成员判断         | `in`                                                                     | <span v-pre>`{{ os() in ["linux", "macos"] }}`</span> |
 
-使用 `|` 应用过滤器，例如 <span v-pre>`{{ name | lower }}`</span>。函数可以使用命名参数调用，例如 <span v-pre>`{{ exec(command="date") }}`</span>。使用 `is` 检查值，例如 <span v-pre>`{% if path is dir %}`</span>。过滤器可以串联使用。完整语法请参阅 Tera 的[表达式](https://keats.github.io/tera/#expressions)和[控制结构](https://keats.github.io/tera/#control-structures)文档。
+Apply a filter with `|`, as in <span v-pre>`{{ name | lower }}`</span>. Call a
+function with named arguments, as in
+<span v-pre>`{{ exec(command="date") }}`</span>. Check a value with `is`, as in
+<span v-pre>`{% if path is dir %}`</span>. Filters can be chained. See Tera's
+[expressions](https://keats.github.io/tera/#expressions) and
+[control structures](https://keats.github.io/tera/#control-structures) for the
+full syntax.
 
 Tera v2 还支持切片（`parts[0:2]`、`parts[-1]`）、展开（`[first, ...rest]`、`{...base, "key": value}`）、列表推导式（`[t.name for t in tools if t.active]`）、可选链（`env?.NODE_ENV or "development"`）和条件表达式（`"prod" if release else "dev"`）。
 
@@ -137,7 +153,7 @@ _.path = "{{ config_source | canonicalize | dirname }}/bin"
 
 ### exec() 与 read_file() {#exec}
 
-`exec()` 的运行目录以及 `read_file()` 相对路径的解析目录，都是包含该模板的配置文件所在目录。对于 `.config/mise.toml`，该目录是 `.config/`，而不是项目根目录。在任务运行脚本中，它们使用任务的工作目录（即 `dir`；默认是配置根目录）。这两者都不会使用你运行 mise 时所在的目录。在 `[env]` 中，`exec()` 还能读取之前 `[env]` 条目设置的变量；其他位置则只能读取 mise 启动时已有的环境变量。
+`exec()` 的运行目录和相对 `read_file()` 路径的起点，都是含有模板的配置文件所在目录。对于 `.config/mise.toml`，该目录是 `.config/`，不是项目根目录。在任务运行脚本中，使用的是任务工作目录（它的 `dir`，默认为配置根目录）。始终不使用启动 mise 时所在的目录。在 `[env]` 中，`exec()` 还能看到更早的 `[env]` 条目设置的变量；在其他位置，它只能看到启动 mise 时的环境，不包括 mise 自身做出的改动。因此，`mise activate` 或 `mise exec` 放入 `PATH` 的工具和 Shim 在此不可用；要调用来自 `[tools]` 的工具，请使用 `mise exec -- <command>`。[`[dotfiles]`](/dotfiles/content.html#templates) 中的模板例外，可在 `PATH` 上找到已安装的工具。
 
 ```toml
 [env]
@@ -173,11 +189,15 @@ pulumi = "{{ read_yaml(path='Pulumi.yaml')['requiredPulumiVersion'] }}"
 mytool = "{{ read_toml(path='pyproject.toml')['tool']['mytool']['version'] }}"
 ```
 
-Tera 不支持在函数调用后直接使用 `.key`。如需从同一文件读取多个值，请先用 `set` 绑定结果，此时可以使用 `.key`：<span v-pre>`{% set pkg = read_json(path='package.json') %}{{ pkg.volta.node }}`</span>。
+Tera does not parse `.key` straight after a call. To read several values from one
+file, bind the result with `set` first, where `.key` works:
+<span v-pre>`{% set pkg = read_json(path='package.json') %}{{ pkg.volta.node }}`</span>.
 
-- 文件无法读取或解析时会报错，并指出函数名和文件名。
-- 指定的键不存在时会报错；可添加 <span v-pre>`| default(value="...")`</span> 设置回退值。
-- TOML 日期和时间会作为字符串处理。
+- A file that cannot be read or parsed fails with an error naming the function
+  and the file.
+- A key that is not there is an error. Add
+  <span v-pre>`| default(value="...")`</span> for a fallback.
+- TOML dates and times are strings.
 - YAML 的布尔值规则与 mise 的其他 YAML 读取方式相同：只有 `true` 和 `false` 会识别为布尔值，因此 `yes` 和 `on` 仍是字符串。未加引号的数字（例如 `3.270`）会解析为数字并显示为 `3.27`，因此应在文件中将版本号加上引号。
 
 与 `read_file()` 一样，这些函数需要[受信任](/security.html#configuration-trust)的配置，在[安全模式](/security.html#safe-mode)下会被禁用，且不能用于 `.miserc.toml`。
@@ -188,7 +208,7 @@ Tera 不支持在函数调用后直接使用 `.key`。如需从同一文件读�
 
 ### 字符串 {#string-manipulation}
 
-| 过滤器                                                                                               | 说明                                                                                                                                                                                                   |
+| 过滤器                              | 说明                                                                                                                                                                       |
 | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `quote`                                                                                            | 为 POSIX shell 中的字符串添加引号。字符串中的单引号使用 `'\''` 形式，因此 `it's` 会变成 `'it'\''s'`。                                                                                                  |
 | `lower`、`upper`                                                                                   | 转换为小写或大写                                                                                                                                                                                       |
@@ -197,7 +217,7 @@ Tera 不支持在函数调用后直接使用 `.key`。如需从同一文件读�
 | `replace(from, to)`                                                                                | 将所有 `from` 替换为 `to`                                                                                                                                                                              |
 | `trim([pat])`、`trim_start([pat])`、`trim_end([pat])`                                                      | 删除两端、开头或末尾的空白字符或 `pat`：<span v-pre>`{{ "v1.2.3" \| trim_start(pat="v") }}`</span> 会得到 `1.2.3`                                                                                 |
 | `truncate(length, [end])`                                                                          | 将字符串截断至 `length` 个字符，并在末尾添加 `end`（默认为 `…`）                                                                                                                                       |
-| `split(pat)`                                                                                       | 按 `pat` 将字符串拆分为列表                                                                                                                                                                            |
+| `split(pat)`                                                                                       | Splits a string into a list                                                                                                                                                                            |
 | `regex_replace(pattern, rep)`                                                                      | 替换匹配正则表达式的内容                                                                                                                                                                               |
 | `default(value, [boolean])`                                                                        | 输入未定义时返回 `value`。输入已定义但为空或为 false 时会保留原值；传入 `boolean=true` 后除外，例如 <span v-pre>`{{ env.NAME \| default(value="x", boolean=true) }}`</span>。 |
 | `kebabcase`、`lowercamelcase`、`uppercamelcase`、`snakecase`、`shoutysnakecase`、`shoutykebabcase` | 转换命名格式：`kebab-case`、`lowerCamelCase`、`UpperCamelCase`、`snake_case`、`SHOUTY_SNAKE_CASE`、`SHOUTY-KEBAB-CASE`                                                                                |
@@ -246,7 +266,7 @@ RSPACK_PORT = "{{ 9111 + (config_root | worktree_slot) }}"
 
 ### 哈希 {#hash}
 
-| 过滤器                     | 说明                                                                                                                             |
+| 过滤器                              | 说明                                                                                                                                                                       |
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `hash([algorithm], [len])` | 使用 `sha256`（默认）或 `blake3` 计算字符串哈希。`len` 可截短结果：<span v-pre>`{{ "foo" \| hash(len=8) }}`</span>。 |
 | `hash_file([len])`         | 计算指定路径中文件的 BLAKE3 哈希。`len` 可截短结果。                                                                      |
@@ -275,7 +295,7 @@ RSPACK_PORT = "{{ 9111 + (config_root | worktree_slot) }}"
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `defined`                                                   | 变量已定义                                                                                                                                                            |
 | `string`、`number`                                          | 值是字符串或数字                                                                                                                                                      |
-| `starting_with(pat)`、`ending_with(pat)`、`containing(pat)` | 值以 `pat` 开头、以 `pat` 结尾或包含 `pat`                                                                                                                             |
+| `starting_with(pat)`, `ending_with(pat)`, `containing(pat)` | The value starts with, ends with, or contains `pat`                                                                                                                  |
 | `divisible_by(divisor)`                                     | 数字可以被 `divisor` 整除                                                                                                                                              |
 | `matching(pat)`                                             | 字符串匹配正则表达式 `pat`                                                                                                                                              |
 | `dir`、`file`、`exists`                                     | 路径是目录、是文件或存在                                                                                                                                               |
@@ -291,7 +311,9 @@ VENV_STATUS = "{% if config_root ~ '/.venv' is dir %}present{% else %}missing{% 
 
 </div>
 
-## 任务中的模板
+## 任务中的模板 {#templates-in-tasks}
+
+试试[任务会读取哪个值？](/concepts/task-values.html)，比较加载配置和运行任务时同一表达式的结果。
 
 任务运行时才会渲染其 `run` 脚本，因此脚本可以使用 [`tools`](#variables) 映射和下文介绍的辅助函数。
 
@@ -330,7 +352,7 @@ tag=b
 
 ### task_source_files() {#task-source-files}
 
-`task_source_files([only_changed])` 会返回任务的 [`sources`](/tasks/task-configuration.html#sources) 所匹配的文件，并展开 glob 和模板。未匹配任何文件的模式会被忽略；未声明 sources 的任务会得到空列表。
+`task_source_files([only_changed])` 会返回任务的 [`sources`](/tasks/incremental-builds.html#sources) 所匹配的文件，并展开 glob 和模板。未匹配任何文件的模式会被忽略；未声明 sources 的任务会得到空列表。
 
 ```mise-toml
 [tasks.list-sources]
@@ -352,15 +374,13 @@ run = "eslint{% for file in task_source_files(only_changed=true) %} {{ file | qu
 
 任务从未成功运行时会返回所有 source。如果 source 均未更改，但任务仍然运行（例如传入 `--force` 或某项依赖任务执行过），也会返回所有 source。运行失败不会重置基准，因此这些文件会继续保留在列表中，直到任务成功为止。变更根据修改时间检测，因此 `touch` 和恢复缓存都会影响结果，与[任务缓存](/tasks/caching.html)的情况相同。
 
-### 任务 env 中的密钥 <Badge type="warning" text="实验性" /> {#secrets}
+### Secrets in a task's env <Badge type="warning" text="experimental" /> {#secrets}
 
 ::: warning 实验性功能
 mise 密钥功能仍处于实验阶段。请在 `[settings]` 下设置 `experimental = true` 启用。
 :::
 
 在任务自身的 `env` 值中，<span v-pre>`{{ secrets.NAME }}`</span> 会在任务启动时渲染 mise 密钥，并将对应键授予该任务。`secrets` 不能在其他位置使用。参见[组合值](/environments/secrets/fnox.html#compose-values)。
-
-<a id="使用组件生成带参数的代码片段"></a>
 
 ### 使用组件生成带参数的代码片段 {#parameterized-snippets-with-components}
 
@@ -380,7 +400,7 @@ aws ecs update-service --region {{ region | quote }} --cluster prod --service {{
 
 每次调用会展开为一条命令，并使用该任务的工具、环境、工作目录和 shell 运行。`service` 是必填参数，`region` 默认为 `us-east-1`。字符串参数使用引号；表达式则放在花括号中传入，例如 `region={vars.region}`。
 
-组件必须定义在调用它的同一个模板字符串中；mise 没有共享组件库。在 `[vars]` 中定义的组件会在配置加载时渲染，而不是等到任务运行时渲染（参见[变量的解析时机](/configuration/vars.html#when-vars-are-resolved)）。要共享整个任务，请使用[任务模板](/tasks/templates.html)；要在多个脚本间共享 shell 逻辑，请加载 shell 文件。组件要求使用默认的 Tera v2 引擎，不能与 `tera_v1` 配合使用。
+请在调用组件的同一个模板字符串中定义组件。只有[点文件模板](/dotfiles/content.html#template-includes)可以通过引入定义文件来共享组件。在 `[vars]` 中定义的组件会在加载配置时渲染，不会等到运行任务时才渲染（见[变量何时解析](/configuration/vars.html#when-vars-are-resolved)）。要共享整个任务，请使用[任务模板](/tasks/templates.html)；要在脚本之间共享 Shell 逻辑，请加载同一个 Shell 文件。组件需要默认的 Tera v2 引擎，不支持 `tera_v1`。
 
 ## 设置中的模板 {#settings-templates}
 
@@ -474,25 +494,28 @@ mise 使用 Tera v2 渲染模板。大多数 Tera v1 辅助项仍可使用，但
 
 | Tera v1 写法                                                                                   | Tera v2 替代写法                                                               |
 | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `value \| trim_start_matches(pat="v")`                                                        | 使用 `value \| trim_start(pat="v")` 替代                                      |
-| `value \| trim_end_matches(pat="-beta")`                                                      | 使用 `value \| trim_end(pat="-beta")` 替代                                    |
-| `items \| slice(start=0, end=2)`                                                              | 改用 `items[0:2]`                                                             |
-| `[base] \| concat(with="file.txt")`                                                           | 改用 `[base, "file.txt"]`                                                     |
-| `[...items] \| concat(with=extra_items)`                                                      | 改用 `[...items, ...extra_items]`                                             |
-| `items \| map(attribute="name")`                                                              | 改用 `[item.name for item in items]`                                          |
-| `items \| filter(attribute="active")`                                                         | 改用 `[item for item in items if item.active]`                                |
+| `value \| trim_start_matches(pat="v")`                                                        | `value \| trim_start(pat="v")`                                                |
+| `value \| trim_end_matches(pat="-beta")`                                                      | `value \| trim_end(pat="-beta")`                                              |
+| `items \| slice(start=0, end=2)`                                                              | `items[0:2]`                                                                  |
+| `[base] \| concat(with="file.txt")`                                                           | `[base, "file.txt"]`                                                          |
+| `[...items] \| concat(with=extra_items)`                                                      | `[...items, ...extra_items]`                                                  |
+| `items \| map(attribute="name")`                                                              | `[item.name for item in items]`                                               |
+| `items \| filter(attribute="active")`                                                         | `[item for item in items if item.active]`                                     |
 | `value \| as_str`                                                                             | `value \| str`                                                                |
 | `value \| escape`                                                                             | `value \| escape_html`                                                        |
 | `value \| linebreaksbr`                                                                       | `value \| newlines_to_br`                                                     |
 | `value \| addslashes`                                                                         | 显式调用 `replace(from=..., to=...)`                                           |
-| `value is divisibleby(divisor=3)`                                                             | 改用 `value is divisible_by(divisor=3)`                                       |
-| `value is object`                                                                             | 改用 `value is map`                                                           |
+| `value is divisibleby(divisor=3)`                                                             | `value is divisible_by(divisor=3)`                                            |
+| `value is object`                                                                             | `value is map`                                                                |
 | `value \| indent(prefix=">")`                                                                 | 改用 `value \| indent(width=1)`；仅适用于空格缩进                              |
-| `value \| truncate`                                                                           | 改用 `value \| truncate(length=255)`                                          |
+| `value \| truncate`                                                                           | `value \| truncate(length=255)`                                               |
 | `value \| int(default=0)`、`float(default=0)`，或对非数字输入使用 `int`/`float`                     | 先验证输入；Tera 2 会报错，而不是返回默认值或 0                                |
 | 对空列表或元素不足的列表使用 `items \| first`、`last` 或 `nth(n=...)`                             | 先检查 `items \| length`；Tera 2 会返回 null，而不是 `""`                    |
 
-在 mise 2027.4.0 之前，`unique` 过滤器仍会像 Tera v1 一样忽略大小写；之后将改为 Tera 2 的区分大小写行为。`unique(case_sensitive=...)` 会发出警告，且没有能继续忽略大小写的替代写法。
+mise's `unique` filter still compares case-insensitively, as Tera v1 did, until
+2027.4.0, when it becomes Tera 2's case-sensitive `unique`.
+`unique(case_sensitive=...)` warns and has no replacement that keeps
+case-insensitive matching.
 
 Tera v2 中的 `now()` 接受 `[timezone]` 参数。使用 `tera_v1` 时，则仍采用原来的 `now([timestamp], [utc])` 签名。
 

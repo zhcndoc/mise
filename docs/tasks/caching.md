@@ -3,7 +3,7 @@ description: "跳过输入未变化的任务，或从 mise 的实验性制品缓
 socialDescription: "跳过输入未变化的任务，或从实验性制品缓存中恢复先前结果。"
 ---
 
-# 任务缓存
+# 任务缓存 {#task-caching}
 
 当任务输入未变化时，mise 可以通过两种方式跳过任务。新鲜度检查比较文件修改时间，只需要配置 `sources` 和 `outputs`。制品缓存还可以恢复已删除的输出，以及较早输入对应的结果，例如切回此前已经构建过的分支时。
 
@@ -14,9 +14,9 @@ socialDescription: "跳过输入未变化的任务，或从实验性制品缓存
 
 若要在 CI 与开发机器之间共享制品缓存结果，请参阅[远程任务缓存](/tasks/remote-cache.html)。
 
-<a id="skip-up-to-date-tasks"></a>
+试试[共享构建](/tasks/web-api.html)，了解一个源文件变化后，如何重跑两个其他任务依赖的构建。
 
-## 跳过最新任务
+## Skip up-to-date tasks
 
 为任务配置 `sources` 和 `outputs`：
 
@@ -29,11 +29,9 @@ outputs = ["target/debug/mycli"]
 
 首次运行 [`mise run build`](/cli/run.html) 时会执行 `cargo build`。之后只要任务未变为[过期](#what-makes-a-task-stale)，就会输出 `[build] sources up-to-date, skipping`。使用 `mise run --force build` 可强制运行；`--force` 也会重新运行任务依赖项。
 
-[`sources`](/tasks/task-configuration.html#sources) 和 [`outputs`](/tasks/task-configuration.html#outputs) 接受 glob、`!` 排除项和 usage 参数；模式语法见任务配置参考。 [`mise watch`](/cli/watch.html) 使用相同的 `sources` 来决定监视哪些文件。
+[`sources`](/tasks/incremental-builds.html#sources) 和 [`outputs`](/tasks/incremental-builds.html#outputs) 接受 glob、`!` 排除项和 usage 参数；模式语法见任务配置参考。 [`mise watch`](/cli/watch.html) 使用相同的 `sources` 来决定监视哪些文件。
 
-<a id="what-makes-a-task-stale"></a>
-
-### 任务何时过期
+### What makes a task stale
 
 配置了 `sources` 的任务只有在满足以下所有条件时才算最新：
 
@@ -49,17 +47,13 @@ mise 会将定义任务的配置文件以及 `file` 指定的脚本加入来源�
 
 失败的运行不会记录任何内容，因此任务会一直过期，直到运行成功。
 
-<a id="outputs"></a>
-
-### 输出
+### Outputs
 
 - `outputs = ["dist"]` 这样的显式路径或 glob 会按照[新鲜度规则](#what-makes-a-task-stale)进行比较。
 - 任务配置了 `sources` 但未配置 `outputs` 时，mise 会使用 `outputs = { auto = true }`。每次成功运行后，它会在状态目录中更新一个标记文件；此后只要来源发生变化，任务就会重新运行。
 - `outputs = []` 表示任务不会写入文件，因此新鲜度检查永远不会跳过它。启用[制品缓存](#enable-artifact-caching)后，mise 会改为缓存任务结果和日志。
 
-<a id="dependencies"></a>
-
-### 依赖项
+### Dependencies
 
 配置了 `sources` 的依赖项运行或从制品缓存恢复输出时（包括因 `--force` 而运行），所有依赖它的任务也会运行，即使这些任务自己的来源没有变化：
 
@@ -80,7 +74,7 @@ depends = ["core:build"]
 
 依赖任务不必在同一次 `mise run` 中运行。mise 会记录任务上次完成时每个带 `sources` 的依赖任务的状态，因此改动后单独运行 `mise run core:build`，仍会让下一次 `mise run frontend:build` 执行 `frontend:build`。从未记录这些状态的 mise 版本升级后，首次运行时这类任务会执行一次。
 
-#### 读取依赖任务的输出 {#reading-a-dependency-s-outputs}
+#### Reading a dependency's outputs
 
 启用 [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 后，任务可将依赖任务的输出列入自己的 `sources`。如果覆盖了该依赖的 `outputs` 所选中的全部文件，就会改按这些文件的内容判断：依赖运行后若写入相同的字节（例如只编辑了注释），任务仍是最新的；如果内容变化，任务就会过期。无论依赖是在同一次 `mise run` 中还是之前运行的，该规则都成立。mise 会在任务启动时记录输出的内容，因此任务运行期间若被另一个 `mise run` 改动了输出，下次仍会重新运行。
 
@@ -111,19 +105,20 @@ outputs = { auto = true }
 - 任务使用[产物缓存](#enable-artifact-caching)，其键仍随依赖变化；
 - `source_freshness_hash_contents` 未启用。此时重写输出会更新其修改时间，无论如何都会让任务过期。
 
-<a id="inputs-shared-by-every-task"></a>
-
-### 所有任务共用的输入
+### Inputs shared by every task
 
 [`task_config.global_inputs`](/tasks/task-configuration.html#task_config.global_inputs)
-<Badge type="warning" text="实验性" /> 会将来源模式添加到配置范围内的每个任务，例如添加会使所有任务失效的锁文件。未自行配置 `sources` 的任务也会继承这些输入和自动输出，因此只要它们未变化，mise 就会跳过任务。
+<Badge type="warning" text="experimental" /> adds source patterns to every task
+in a config scope, such as lockfiles that should invalidate everything. A task
+without its own `sources` then gets those inputs and automatic outputs, so mise
+skips it while they are unchanged.
 
-### 新鲜度设置
+### 新鲜度设置 {#freshness-settings}
 
 - [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 将源内容的 BLAKE3 哈希与上次成功运行后记录的哈希进行比较，忽略修改时间。若输出在上次运行后发生变化，任务也会过期。启用后第一次总会执行任务。产物缓存对[运行时发生变更的源](#sources-changed-during-a-run)也会做内容比较。
 - [`task.source_freshness_equal_mtime_is_fresh`](/configuration/settings.html#task.source_freshness_equal_mtime_is_fresh) 会将修改时间相同的来源和输出视为最新。时间戳精度较低的文件系统可启用此设置。
 
-## 启用制品缓存 <Badge type="warning" text="实验性" /> {#enable-artifact-caching}
+## Enable the artifact cache <Badge type="warning" text="experimental" /> {#enable-artifact-caching}
 
 ::: warning 实验性功能
 使用制品缓存需要设置 `experimental = true`。
@@ -160,18 +155,16 @@ outputs = []
 cache = { enabled = true }
 ```
 
-<a id="requirements"></a>
+### Requirements
 
-### 要求
-
-- [`experimental`](/configuration/settings.html#experimental) 为 `true`。
+- [`experimental`](/configuration/settings.html#experimental) is `true`.
 - 任务至少配置一项 `sources`。
 - 任务显式设置了 `outputs` 或 `outputs = []`。自动输出无法存储，只含 `!` 排除项的列表不会选中任何文件。
 - 每个输出模式（包括 `!` 排除项之后的部分）都必须是任务目录内的相对路径，且任何输出都不能包含来源。
 
 任务设置 `cache.enabled = true` 却不满足这些要求时会失败，例如报错 `task build cache requires at least one source`。
 
-### mise 不使用缓存的情况
+### mise 不使用缓存的情况 {#when-mise-does-not-use-the-cache}
 
 - `mise run --task-cache off` 或 `MISE_TASK_CACHE=off` 会在本次运行中关闭制品缓存，但新鲜度检查仍会生效。
 - `mise run --dry-run` 不会读取、写入或计算缓存键，除非同时请求[缓存键说明](#inspect-and-diagnose-cached-results)。
@@ -180,7 +173,7 @@ cache = { enabled = true }
 - `raw` 或 `interactive` 任务，以及通过 `--raw` 运行的任务，会直接使用终端。mise 无法捕获日志，因此不存储或恢复这些任务的结果。mise 仍会计算缓存键。如果缓存键和输出自上次运行后都没变，会跳过任务。否则会发出警告并运行任务。
 - 同一次 `mise run` 中，如果依赖项配置了 `sources` 但未启用制品缓存，任务会运行而不会恢复缓存。
 
-### 为项目中所有符合条件的任务启用缓存
+### 为项目中所有符合条件的任务启用缓存 {#cache-every-eligible-task-in-a-project}
 
 设置 `task_config.cache` 可为配置范围内的所有任务提供默认 `cache` 值。只有至少配置一个来源，且显式设置输出或 `outputs = []` 的任务会采用该值；其他任务仍不缓存。任务自身的 `cache` 值会完全替代默认值。
 
@@ -248,11 +241,11 @@ mise 会先计算缓存键，因此即使之后跳过任务，`cache.command_inp
 
 默认情况下，即使源文件的字节相同或已恢复，仅时间戳发生变化也算作变更。启用 [`task.source_freshness_hash_contents`](/configuration/settings.html#task.source_freshness_hash_contents) 后，mise 改为比较文件内容与缓存键中的内容，因此代码生成器用相同字节重写源文件时仍可缓存。在运行中发生过变化又恢复的源文件也可缓存。
 
-<a id="what-goes-into-the-cache-key"></a>
+## What goes into the cache key
 
-## 缓存键包含哪些内容
-
-- 来源文件的路径和内容，以及定义该任务的配置文件。路径相对于最外层配置根目录，因此位于不同位置的检出目录也能共用缓存条目。
+- The paths and contents of the source files, plus the config file that defines
+  the task. Paths are relative to the outermost config root, so checkouts at
+  different locations share entries.
 - 任务定义：任务名称、`run` 项、参数、shell、输出模式、目录，以及它是否作为 `depends_post` 依赖运行。
 - 任务自身 `env` 项的值。
 - `cache.env` 和 `task_config.global_env` 中指定的变量值，或变量未设置这一状态。
@@ -281,7 +274,7 @@ cache = { enabled = true }
 
 当声明了从客户端指向 API 的边，`routes.json` 更改时，`--affected` 会选中客户端，源文件变化会使已缓存的测试结果过期。缺少源文件条目时，mise 会恢复之前的通过结果。
 
-## 外部依赖与锁文件
+## 外部依赖与锁文件 {#external-dependencies-and-lockfiles}
 
 将依赖清单和锁文件声明为来源，这样依赖项更新时缓存就会失效。可以将它们列入任务的 `sources`，通过输入组共享，或者用 `task_config.global_inputs` 将它们应用于配置范围内的所有任务：
 
@@ -324,9 +317,7 @@ sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 
 对于在工作区根运行的任务，或者项目未列入锁文件或当前未被工作区的 `members` 与 `exclude` 选中时，都会对两个文件计算完整的哈希。文件无法解析时也会对它计算完整哈希。未开启 `source_freshness_hash_contents` 时，任一文件的任何变更都会让任务过期。任务缓存键的行为相同，仍会对两个文件计算完整哈希。
 
-<a id="command-inputs"></a>
-
-### 命令输入
+### Command inputs
 
 对于已提交文件无法反映的外部状态（例如软件包注册表选择或编译器包装器版本），可使用 `cache.command_inputs`：
 
@@ -342,9 +333,7 @@ cache = { enabled = true, command_inputs = ["pnpm config get registry"] }
 
 命令输入不能为空，且必须成功退出。它继承任务的 `timeout`，未设超时时使用 30 秒。标准输出和标准错误的总输出量最多为 16 MiB。请让命令输入保持快速、确定且无副作用，因为每次计算键都会运行它，包括处理 `raw` 和 `interactive` 任务时。试运行会跳过这些命令，除非通过 `--task-cache-explain` 或 `--task-cache-explain-json` 请求缓存键说明。
 
-<a id="environment-variables-and-cache-keys"></a>
-
-### 环境变量与缓存键
+### Environment variables and cache keys
 
 `task_config.global_env` 会将变量名加入配置范围内每个启用了缓存的任务的 `cache.env`，包括自行设置 `cache` 的任务：
 
@@ -367,7 +356,7 @@ pass_through_env = ["NPM_TOKEN"]
 
 透传变量可能在不改变缓存键的情况下改变任务行为，因此不要将会影响输出的值设为透传变量。mise 不会存储透传变量的值，但任务仍可能将其写入日志或输出文件。
 
-## 缓存正确性与确定性任务
+## 缓存正确性与确定性任务 {#cache-correctness-and-deterministic-tasks}
 
 启用 `cache` 就意味着相同的缓存键输入始终会产生相同的日志和输出。所有可能改变结果的值都必须纳入缓存键：来源或输入组、已解析的 mise 工具、`cache.env`、`cache.command_inputs`，或已缓存的依赖项。其中包括配置和锁文件、区域设置与功能开关、编译器包装器、生成的输入，以及任务读取的外部服务状态。操作系统和体系结构会自动加入；机器的其他信息不会加入。
 
@@ -413,7 +402,7 @@ task build: cache.sandbox cannot confine writes for output "*.o": ~/project also
 
 沙箱缩小了任务的访问范围。时钟、随机性、`/dev`、mise 安装的工具和系统路径仍然可用，任务依然可能产生不确定的结果。在 macOS 和 Windows 上，mise 会发出警告，并在沙箱外运行任务。
 
-## 按次运行控制缓存访问
+## 按次运行控制缓存访问 {#per-run-cache-access}
 
 `mise run --task-cache <mode>` 或 `MISE_TASK_CACHE` 可控制单次运行的制品缓存：
 
@@ -438,9 +427,9 @@ mise run --task-cache off --force build
 
 `--task-cache` 只影响制品缓存。另一个用途不同的 `--no-cache` 标志会重新获取远程任务文件。
 
-## 检查和诊断缓存结果
+## 检查和诊断缓存结果 {#inspect-and-diagnose-cached-results}
 
-### 说明缓存键
+### 说明缓存键 {#explain-a-cache-key}
 
 `mise run --task-cache-explain <task>` 会列出生成缓存键的输入。添加 `--dry-run` 可查看这些输入，而不会运行任务、恢复缓存或存储任何内容：
 
@@ -472,7 +461,7 @@ mise run --dry-run --task-cache-explain build
 
 `mise run --dry-run --task-cache-explain-json <task>` 会在标准输出中为每个任务打印一个紧凑 JSON 对象，信息相同且同样会进行脱敏。每个对象都包含不透明的 `cache_key`，因此工具可以区分同一任务的不同运行，而无需看到其参数或环境。
 
-### 统计命中情况
+### 统计命中情况 {#measure-hits}
 
 `mise run --task-cache-stats <task>` 会在运行结束后打印摘要：
 
@@ -482,13 +471,13 @@ Task cache: 1/2 hits (50%), 11 B restored, 5.5ms saved
 
 该统计会计算制品缓存查找次数、恢复的输出和日志字节数，以及创建每个恢复条目时记录的运行时间。被新鲜度检查跳过的任务不会查找缓存，因此如果所有任务都已是最新状态，会显示 `Task cache: no lookups`。
 
-### 列出和清除条目
+### 列出和清除条目 {#list-and-clear-entries}
 
 [`mise cache task <task>`](/cli/cache/task.html) 会列出某个任务的所有本地条目，包括其缓存键、是否为当前条目、存储大小和可还原大小、记录的运行时间、上次访问时间以及输出根目录。添加 `--json` 可获得包含每个条目校验和的数组。
 
 [`mise cache clear --task <task>`](/cli/cache/clear.html) 会删除该任务的本地条目和当前条目记录，但会保留工作目录中的输出、其他任务的条目以及远程服务器上的副本。对于无法验证所有者的条目会跳过；不带 `--task` 的 `mise cache clear` 会删除所有内容。
 
-### 在 Linux 上查找未声明的输入
+### 在 Linux 上查找未声明的输入 {#find-undeclared-inputs-on-linux}
 
 设置 `cache.audit = true`，让 mise 使用 `strace` 跟踪任务，并对未声明的文件发出警告：
 

@@ -3,7 +3,7 @@ description: "管理由其他程序维护的文件中的代码块、单行或少
 socialDescription: "在由其他程序维护的文件中管理代码块、行或键值。"
 ---
 
-# 编辑文件片段
+# 编辑文件片段 {#edit-part-of-a-file}
 
 编辑条目只管理文件中的一部分，其余内容保持不变：可以是标记注释之间的代码块、单行，或 JSON、TOML、YAML、INI 文件中的少量键值。适用于你或应用也会手动编辑的文件。
 
@@ -87,8 +87,8 @@ the application wrote. A missing target is created from the source.
 ### 键的合并方式 {#how-keys-merge}
 
 - 两边均存在的表和对象会递归合并。其他所有值（包括数组）均由源文件的值替换。
-- 只存在于目标中的键会保持原样。从源文件移除键也不会将其从目标中移除。
-- `mise dot status` 和 `mise dot diff` 只检查源文件中存在的键，因此应用自行添加的键不会显示为偏差。
+- 仅存在于目标中的键保持原样。从源中删除键时，该键仍保留在目标中，除非该条目设置了 [`prune = true`](#merge-prune)。
+- `mise dot status` 和 `mise dot diff` 只检查仍在源中的键，以及使用 `prune` 时从源中移除的键。因此，应用自行添加的键不会显示为配置偏差。
 - 与块编辑一样，`template = "tera"` 会在合并前渲染源文件。
 - 省略 `source` 时，会在 [`dotfiles.root`](/configuration/settings.html#dotfiles.root) 下按目标路径读取文件（例如 `"~/.codex/config.toml/shared" = { merge = true }` 会读取 `<dotfiles.root>/.codex/config.toml`）。
 - 如果两个合并条目将同一文件中的同一个键设为不同的值，就会被拒绝。对于 `template = "tera"` 条目，只有在同一次运行中应用两个条目时才会检查冲突（筛选到单个目标时不检查）。mise 不会比较同一文件上的合并条目与块编辑或行编辑，因此请勿让两者管理同一个键。
@@ -103,6 +103,39 @@ the application wrote. A missing target is created from the source.
 | INI | `.ini`、`format = "ini"` | 遵循 Python `configparser` 的规则，使用 `[name]` 节（顶层键不属于任何节）、`key = value` 或 `key: value`（也接受无值的键）、缩进的续行（包括空行），仅支持以 `#` 或 `;` 开头的整行注释（`a = b ; c` 会在值中保留 `; c`）。节和键均为扁平结构且区分大小写，重复时以最后一个值为准，未改动的行绝不会被重写。 |
 
 如果目标文件无法按配置的格式解析，mise 会报告问题，绝不会覆盖它。
+
+### 移除已从源中删除的键 {#merge-prune}
+
+默认情况下，从源中删除键后，它仍会保留在所有曾合并它的目标中。设置 `prune = true` 可以同步移除这些键：
+
+```toml
+[dotfiles]
+"~/.codex/config.toml/shared" = { source = "codex/shared.toml", merge = true, prune = true }
+```
+
+假设 `codex/shared.toml` 启用了一个插件：
+
+<!-- schema: skip -->
+
+```toml
+[plugins."old@market"]
+enabled = true
+```
+
+从源中删除该表后，`mise dot status` 会将条目报告为 `differs (no longer in the source: plugins."old@market".enabled)`，而 `mise dot apply` 会移除该键及因此变空的表。
+
+- mise 会记录该条目写入的键及每个值的摘要。从首次启用 `prune = true` 的应用开始记录，因此此前已从源中移除的键会保留。删除键之前，先用 `prune = true` 应用一次。
+- 只有键的值仍与 mise 上次写入的值相同时，才会移除该键。如果值已改变，应用时会保留它并提示一次，之后不再将它视为由 mise 管理。
+- 如果同一文件的另一个合并条目会设置某个键，该键就会保留。只应用部分条目，而同一文件还对应一个模板条目时，会等到两者一起应用才移除。向 `status` 和 `diff` 传入目标参数，也会显示相同的结果。
+- 对于 YAML，非文本键（例如 `80:`）、带标签的映射以及内部含标签的列表会保留，并提示同样的信息，因为 mise 无法判断应用是否更改过它们。
+- 数组作为单个值处理，所以移除其中一项属于普通的数组变更。
+- 源中的每个键都视为由 mise 管理，即使目标文件原先已有该键。[从符号链接切换到合并](#switch-from-symlink-to-merge)时，先删去源中不归你管理的键，再添加 `prune`。
+- `prune` 需要设置 `merge = true`。当 `merge = "missing"` 时，值可能由应用选择，所以 mise 会忽略同时使用这两个设置的条目并发出警告。
+- 删除整个条目不会移除任何键。要移除它写入的所有键，请清空源文件并应用，然后再删除条目。
+- `mise dot unapply` 会保留文件中的键，但不再将它们视为由 mise 管理。使用 `--group` 时，这也适用于该分组中的合并操作所写入的内容。
+- 条目的身份由目标、ID 和声明它的配置文件共同确定，因此其他项目中的条目不会删除当前条目写入的内容。将某个条目移到另一个配置文件时，请先应用一次，再从源中删除键。
+- 下一次加载配置文件的 `mise dot apply` 或 `mise bootstrap` 会丢弃已删除条目的记录。如果在此之前加回该条目，它仍管理原来的键。
+- 在通过 [`mise bootstrap remote`](/bootstrap/remote.html) 接收项目副本的主机上，配置文件由它在项目内的路径标识。在不同项目中为同一个文件定义条目时，请为这些条目使用不同的 ID。
 
 ### 从符号链接切换到合并 {#switch-from-symlink-to-merge}
 
@@ -140,11 +173,15 @@ for, next to a regular `merge = true` entry for the keys you enforce:
 "~/.config/mise/conf.d/private.local.toml/seed" = { source = "templates/private.toml", merge = "missing", permissions = "0600" }
 ```
 
-首次 apply 会根据来源创建文件，并设为 `0600`。之后的 apply 只会添加缺少的键，因此你填写的令牌会保留；如果文件被删除，也会重新创建。若还要保留现有文件的权限，请为同一路径添加[仅设置权限的条目](/dotfiles/managed.html#permissions)。同一文件的 merge 条目若声明了不同权限，mise 会拒绝应用；在 Windows 上，`permissions` 会被忽略并显示警告。代码块和单行编辑不支持 `permissions`。
+首次 apply 会根据来源创建文件，并设为 `0600`。之后的 apply 只会添加缺少的键，因此你填写的令牌会保留；如果文件被删除，也会重新创建。若还要保留现有文件的权限，请为同一路径添加[仅设置权限的条目](/dotfiles/lifecycle.html#permissions)。同一文件的 merge 条目若声明了不同权限，mise 会拒绝应用；在 Windows 上，`permissions` 会被忽略并显示警告。代码块和单行编辑不支持 `permissions`。
 
 ### 为缺失的键填入密钥 {#merge-secrets}
 
-设置 `template = "tera"` 的 `merge = "missing"` 条目可通过 <code v-pre>{{ secret(name="...") }}</code> 读取已声明的[密钥输入](/bootstrap/secrets.html)。只有当目标缺少待填写的键时，mise 才会读取或提示输入密钥；已设置的键不会再次要求输入：
+A `merge = "missing"` entry with `template = "tera"` can call
+<code v-pre>{{ secret(name="...") }}</code> for a declared
+[secret input](/bootstrap/secrets.html). mise reads or prompts for a secret only
+when the key it fills is missing from the target, so a key you have already
+set never asks for its value again:
 
 ```toml
 [bootstrap.secrets]
@@ -175,12 +212,8 @@ NPM_TOKEN = "{{ secret(name='npm_token') }}"
 
 ## Conflicts and removal {#conflicts}
 
-应用编辑无需 `--force`。代码块标记损坏或目标为符号链接时，mise 会报错。请将编辑指向实际要更改的文件。要通过 `[dotfiles]` 编辑 `/etc/hosts` 等 root 所有的文件，需以 root 身份运行 mise，详见[主目录以外的文件](/dotfiles/managed.html#root-owned-files)。若要以普通用户身份在此类文件中维护代码块，请在 [`[bootstrap.files]`](/bootstrap/files.html#blocks) 中声明。文件系统拒绝更改时，它会使用 root 权限执行。
+应用编辑无需 `--force`。代码块标记损坏或目标为符号链接时，mise 会报错。请将编辑指向实际要更改的文件。要通过 `[dotfiles]` 编辑 `/etc/hosts` 等 root 所有的文件，需以 root 身份运行 mise，详见[主目录以外的文件](/dotfiles/targets.html#root-owned-files)。若要以普通用户身份在此类文件中维护代码块，请在 [`[bootstrap.files]`](/bootstrap/files.html#blocks) 中声明。文件系统拒绝更改时，它会使用 root 权限执行。
 
-Deleting an edit entry from your config leaves its block, line, or keys in the
-file. [`mise dot unapply`](/cli/dotfiles/unapply.html) removes a block
-together with its markers. A plain line has no marker to prove mise added it,
-so removing one needs `mise dot unapply --force`. Merged keys stay, because
-the application may have changed them since.
+从配置中删除编辑条目后，文件会保留该条目写入的内容块、行或键。[`mise dot unapply`](/cli/dotfiles/unapply.html) 会同时移除内容块和标记。普通行没有标记可以证明是 mise 添加的，因此需要 `mise dot unapply --force` 才能移除。合并的键会保留，因为应用可能已经更新过它们；`unapply` 也会清除 [`prune`](#merge-prune) 使用的记录。
 
 编辑条目按目标路径和 ID 在各配置文件间合并，更具体的配置会替换相同 ID 的编辑。在 [dotfile 组](/dotfiles/groups.html#group-edits)中声明的编辑只在选中该组时应用。[参考](/dotfiles/reference.html#edit-keys)列出了所有编辑键。若编辑条目使用 `mode`、`variants`、`enabled` 等整文件条目的键，mise 会发出警告并忽略该条目。

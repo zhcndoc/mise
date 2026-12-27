@@ -3,7 +3,7 @@ description: 根据项目的 mise.toml 构建容器镜像，每种工具对应�
 socialDescription: 根据项目的 mise.toml 构建容器镜像，每种工具各占一层。
 ---
 
-# OCI 镜像 <Badge type="warning" text="实验性" />
+# OCI images <Badge type="warning" text="experimental" />
 
 `mise oci build` 会将项目 `mise.toml` 中声明的工具打包到容器镜像中，每种工具各占一个 [OCI](https://github.com/opencontainers/image-spec) 层，因此更改某个工具的版本时只需重建该工具对应的层。`mise oci run` 会通过 Docker 或 Podman 在镜像中运行命令；`mise oci push` 则会将镜像上传到镜像仓库。
 
@@ -11,7 +11,7 @@ socialDescription: 根据项目的 mise.toml 构建容器镜像，每种工具�
 `mise oci` 目前仍处于实验阶段。可在 `[settings]` 下设置 `experimental = true` 启用，也可以设置 `MISE_EXPERIMENTAL=1`。不同发行版之间，命令标志和输出布局可能发生变化。
 :::
 
-## 要求
+## 要求 {#requirements}
 
 - A Linux host with the image's architecture. mise copies the tools installed on
   the host into the image and does not cross-compile them, so an image built on
@@ -28,11 +28,9 @@ socialDescription: 根据项目的 mise.toml 构建容器镜像，每种工具�
   registry client.
 - A base image with a compatible libc. See [Base images](#registry-base-image-support).
 
-<a id="quick-start"></a>
+## 快速开始 {#quick-start}
 
-## 快速开始
-
-在 Linux 上，可先创建如下项目配置：
+On Linux, start with a project config such as:
 
 ```toml [mise.toml]
 [settings]
@@ -128,21 +126,21 @@ mount_point = "/mise"          # where tools live in the image
 
 `entrypoint`、`cmd` 和 `user` 默认沿用基础镜像中的值；若基础镜像和 `[oci]` 均未设置 `workdir`，则默认为 `/workspace`。`user` 会设置镜像的 `USER`，但不会创建用户账户、主目录或可写工作区，因此请使用数字 UID 和 GID，或基础镜像中已有的用户。`user_id` 和 `group_id` 用于设置生成层中文件的所有者（未设置时为 `0:0`）；`--owner UID[:GID]` 可覆盖这两个值。
 
-### 优先级
+### 优先级 {#precedence}
 
 命令行标志优先于 `[oci]`；`[oci]` 又优先于
 [`oci.default_from`](/configuration/settings.html#oci.default_from) 与
 [`oci.default_mount_point`](/configuration/settings.html#oci.default_mount_point)
 设置。如果多个项目配置文件都设置了 `[oci]`（例如 monorepo 根目录和子项目），mise 会逐字段合并，并以更具体的文件中对应字段为准；`[oci.env]` 和 `[oci.labels]` 则按键合并。只有传入 `--include-global` 时才会应用全局配置中的 `[oci]`。
 
-### 镜像中的环境变量
+### 镜像中的环境变量 {#environment-variables-in-the-image}
 
 镜像环境按以下顺序构建，后面的条目会覆盖前面的条目：
 
 1. 基础镜像的环境变量。
 2. 每个已加载配置中的 `[env]`，包括全局 `~/.config/mise/config.toml`，即使未传入 `--include-global` 也会读取。模板会展开，`.env` 文件也会读取。
 3. 各工具设置的变量，例如 `JAVA_HOME`、`GOROOT` 或 `GEM_HOME`；其中的宿主机路径会改写为镜像路径。
-4. `[oci.env]`。
+4. `[oci.env]`.
 5. `PATH`：先列出镜像中各工具的 bin 目录，再附加以上配置中的 `PATH`。
 6. `MISE_DATA_DIR`（挂载点）和 `MISE_CONFIG_DIR=/etc/mise`。以上配置均无法覆盖它们。
 
@@ -203,13 +201,11 @@ Debian 或 Ubuntu 基础镜像可以使用 `apt:` 软件包条目；Alpine 或 W
 
 - `symlink` and `symlink-each` entries are copied as file contents, because a
   link to the build host's checkout would be broken in the container.
+- 目录 `copy` 在以下情况下保留源中的符号链接：链接指向同一条目放入镜像的文件、指向目录，或指向尚不存在的目标。其他指向文件的链接，例如绝对链接或指向被 `exclude` 排除的文件的链接，会按文件内容复制。
 - Targets that start with `~/` are written under `/root/`.
 - An `absent` entry, or a `remove_empty` template that renders empty, adds an
   OCI whiteout, so a file the base image has at that path is hidden.
-- Templates that call `secret()` fail the build. Templates render without the
-  `env` context, and calling `get_env()`, `exec()`, `read_file()`, `read_json()`, `read_yaml()`, or
-  `read_toml()` fails the
-  build, because those values could be recovered from an image layer.
+- 调用 `secret()` 的模板会导致构建失败。渲染模板时不提供 `env` 上下文。调用 `get_env()`、`exec()`、`read_file()`、`read_json()`、`read_yaml()` 或 `read_toml()`，或者引入其他文件，也会导致构建失败，因为这些值可能会从镜像层中被恢复。
 - Tracked files and permissions-only entries are left out.
 - `create_if_missing` 条目总会写入，因为构建时没有机器状态；它不会检查基础镜像中是否已有该文件。例外是渲染结果为空的 `remove_empty` 模板：它会像上文所述添加 whiteout，而不会写入内容。
 
@@ -250,11 +246,11 @@ mise 会按以下顺序从 Docker 和 Podman 使用的相同文件中读取镜�
 1. `$REGISTRY_AUTH_FILE`
 2. `$XDG_RUNTIME_DIR/containers/auth.json`
 3. `~/.config/containers/auth.json`
-4. `~/.docker/config.json` 或 `$DOCKER_CONFIG/config.json`
+4. `~/.docker/config.json`, or `$DOCKER_CONFIG/config.json`
 
 内嵌的 `auths` 条目和凭据助手（`credsStore`、`credHelpers`，例如 `docker-credential-osxkeychain` 或 `docker-credential-ecr-login`）都受支持，因此只需运行 `docker login ghcr.io` 或 `podman login ghcr.io` 即可完成设置。没有凭据时，mise 会发出警告并匿名推送，适用于本地镜像仓库。推送到 ghcr.io 时，令牌需要 `write:packages` 范围。
 
-### HTTP 镜像仓库
+### HTTP 镜像仓库 {#plain-http-registries}
 
 与 Docker 一样，mise 会通过明文 HTTP 访问 `localhost:5000` 等回环地址上的镜像仓库。其他使用明文 HTTP 的仓库请列入
 [`oci.insecure_registries`](/configuration/settings.html#oci.insecure_registries):
@@ -264,7 +260,7 @@ mise 会按以下顺序从 Docker 和 Podman 使用的相同文件中读取镜�
 insecure_registries = ["registry.lan:5000"]
 ```
 
-### 复用镜像仓库中的镜像层
+### 复用镜像仓库中的镜像层 {#reuse-layers-from-the-registry}
 
 `mise oci push` 会复用目标位置已有镜像中的工具层。工具、版本、挂载点、文件所有者均匹配时即可复用；对于 vfox 工具，插件内容也必须匹配。复用的工具不会重新打包，也无需在本地安装，因此 CI 推送时只需安装和打包已更改的工具。
 
@@ -278,7 +274,7 @@ mise oci push --cache-from ghcr.io/me/dev:latest "ghcr.io/me/dev:$GIT_SHA"
 
 `JAVA_HOME` 等工具环境变量根据本地安装计算。对于未在本地安装但从镜像仓库复用的工具，大多数后端也能正确计算这些变量；不过，如果 vfox 插件的环境钩子会检查安装目录，生成的值可能不完整。如果镜像环境看起来不正确，请先安装该工具，再使用 `--no-cache` 推送。
 
-## 多架构镜像
+## 多架构镜像 {#multi-arch-images}
 
 一台宿主机只能构建一个平台。要发布多架构标签，请针对每种架构各运行一次
 `mise oci push --update-index`：每次推送都会按摘要上传该平台的清单，并将标签指向 OCI
@@ -323,7 +319,7 @@ jobs:
 
 `mise oci build --no-cache` 和 `mise oci push --no-cache` 会跳过本地缓存。`mise oci run` 没有对应标志；请先使用 `--no-cache` 构建，再通过 `mise oci run --image-dir` 使用构建结果。`mise cache clear TOOL` 会删除某个工具的缓存层，`mise cache clear` 则会全部清除。缓存条目位于 mise 缓存目录中，因此 CI 作业可以通过缓存 `MISE_CACHE_DIR` 来保留这些条目。
 
-### 可复现性
+### 可复现性 {#reproducibility}
 
 在同一台宿主机上，输入不变时重新构建会生成逐字节相同的工具层。不同机器构建出的镜像层摘要可能不同，因为 Python 字节码或 node-gyp 输出等编译文件可能包含绝对路径。若要让镜像配置中的时间戳可复现，请设置 `SOURCE_DATE_EPOCH`：
 

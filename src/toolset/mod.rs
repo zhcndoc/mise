@@ -1,8 +1,8 @@
 use crate::args::BackendArg;
 use crate::backend::Backend;
-use crate::config::Config;
 use crate::config::settings::{Settings, SettingsExt, SettingsStatusMissingTools};
 use crate::config::tracking::Tracker;
+use crate::config::{Config, ReadProblem, tracked_needs};
 use crate::daemons::glue::DaemonSetExt;
 use crate::env::TERM_WIDTH;
 use crate::errors::Error;
@@ -14,7 +14,7 @@ use crate::{backend, parallel};
 pub use builder::{ConfigScope, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ToolsetBuilder};
 use console::truncate_str;
 use eyre::{Result, WrapErr, bail};
-pub use flake_layer::FlakeEnv;
+pub use flake_layer::{FlakeEnv, FlakePosition};
 use helpers::TVTuple;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
@@ -35,6 +35,7 @@ use tokio::sync::OnceCell;
 
 pub use install_options::{InstallOptions, SettledVersions};
 pub use running::RunningProcess;
+pub(crate) use running::hides_processes;
 pub use tool_deps::{ensure_compatible_install_requests, tool_key};
 pub use tool_request::{ToolRequest, validate_installable_version};
 pub(crate) use tool_request::{record_safe_mode_credential_hosts, with_safe_mode_tool_scope};
@@ -48,12 +49,12 @@ pub use tool_version::{ResolveOptions, ToolVersion};
 pub(crate) use tool_version::{lock_query, reset_install_path_cache};
 pub use tool_version::{names_a_release, resolve_sub_base};
 pub(crate) use tool_version_list::ToolVersionList;
-pub(crate) use tool_version_options::fill_registry_defaults;
 pub use tool_version_options::{
     CoreToolOptions, EPHEMERAL_OPT_KEYS, RawBackendOptions, ResolvedToolOptions, ToolOptionSource,
     ToolOptions, ToolVersionOptions, parse_toml_keeping_float_spelling, parse_tool_options,
     redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
+pub(crate) use tool_version_options::{fill_registry_defaults, without_credential_opts};
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
@@ -102,11 +103,35 @@ pub struct Toolset {
     pub source: Option<ToolSource>,
     /// Original declarations for tools whose active requests were replaced by an environment override.
     pre_env_requests: tool_request_set::RuntimeOptionCandidates,
+    /// See [`Toolset::take_options_from`]. Behind a pointer because only `mise use --path` has
+    /// it, while a nested task run holds many toolsets on a stack that is nearly full.
+    unloaded: Option<Arc<UnloadedEntries>>,
     tera_ctx: OnceCell<tera::Context>,
-    /// An explicitly selected flake development shell, the top layer.
+    /// The selected flake development shell. Its position says which layers it
+    /// is above.
     pub flake: Option<Arc<FlakeEnv>>,
     /// Tools that only global or system config declares were left out.
     pub project_tools_only: bool,
+}
+
+impl Toolset {
+    /// The flake shell when it is the top layer, selected for this command.
+    pub fn explicit_flake(&self) -> Option<&Arc<FlakeEnv>> {
+        self.flake.as_ref().filter(|flake| flake.is_explicit())
+    }
+
+    /// The flake shell when it is the base of the project's environment.
+    fn project_flake(&self) -> Option<&Arc<FlakeEnv>> {
+        self.flake.as_ref().filter(|flake| !flake.is_explicit())
+    }
+}
+
+/// Entries of a config file that is not loaded, whose options late requests take.
+struct UnloadedEntries {
+    requests: tool_request_set::RuntimeOptionCandidates,
+    /// The config of the project they belong to, when one has a `postinstall` hook.
+    /// See [`Toolset::hook_view`].
+    hook_view: Option<Arc<Config>>,
 }
 
 impl Debug for Toolset {
@@ -184,6 +209,31 @@ impl Toolset {
             .entry(tvr.ba().clone())
             .or_insert_with(|| ToolVersionList::new(ba.clone(), self.source.clone().unwrap()));
         tvl.requests.push(tvr);
+    }
+
+    /// Give late requests for the tools of `requests` the options of those entries rather
+    /// than the ones of this toolset. For `mise use --path`, which rewrites a file that may
+    /// not be loaded from the current directory. The active versions stay as they are.
+    /// `hook_view` is the config that `postinstall` hooks of those tools run with.
+    pub fn take_options_from(&mut self, requests: &ToolRequestSet, hook_view: Option<Arc<Config>>) {
+        self.unloaded = Some(Arc::new(UnloadedEntries {
+            requests: requests
+                .iter()
+                .map(|(ba, requests, _)| (ba.clone(), requests.clone()))
+                .collect(),
+            hook_view,
+        }));
+    }
+
+    /// The config the `postinstall` hook of `ba` runs with, when that is not the config of the
+    /// current directory: a hook from another project's file must not see the env and tools of
+    /// this one, nor miss its own.
+    pub(crate) fn hook_view(&self, ba: &BackendArg) -> Option<&Arc<Config>> {
+        let unloaded = self.unloaded.as_ref()?;
+        unloaded
+            .hook_view
+            .as_ref()
+            .filter(|_| unloaded.requests.contains_key(ba))
     }
 
     /// Keeps only the tools `keep` accepts, as if the others had never been requested.
@@ -1170,7 +1220,11 @@ pub async fn get_versions_needed_by_tracked_configs_excluding_locks(
     exclude_locked_config_paths: &HashSet<PathBuf>,
     defer_missing_lazy: bool,
 ) -> Result<NeededVersions> {
-    get_versions_needed_by_tracked_configs_with_progress(
+    let NeededByConfigs {
+        mut needed,
+        remembered,
+        unknown,
+    } = get_versions_needed_by_tracked_configs_with_progress(
         config,
         use_locked_version,
         offline,
@@ -1178,7 +1232,104 @@ pub async fn get_versions_needed_by_tracked_configs_excluding_locks(
         defer_missing_lazy,
         None,
     )
-    .await
+    .await?;
+    report_unknown_needs(&unknown);
+    add_remembered(&mut needed, remembered);
+    Ok(needed)
+}
+
+/// What tracked configs need now, and what is only known from an earlier read of them.
+struct NeededByConfigs {
+    needed: NeededVersions,
+    remembered: RememberedVersions,
+    /// Configs that mise neither warned about nor remembers anything of, so that what they
+    /// need goes unprotected.
+    unknown: Vec<(PathBuf, ReadProblem)>,
+}
+
+/// Versions that a tracked config needed when mise last read it, by the same key as
+/// [`NeededVersions`], and why that config does not say so now.
+type RememberedVersions = HashMap<(String, String), BTreeMap<PathBuf, ReadProblem>>;
+
+fn add_remembered(needed: &mut NeededVersions, remembered: RememberedVersions) {
+    for (key, sources) in remembered {
+        needed.entry(key).or_default().extend(sources.into_keys());
+    }
+}
+
+fn remember(
+    keys: BTreeSet<(String, String)>,
+    path: &Path,
+    problem: &ReadProblem,
+    remembered: &mut RememberedVersions,
+) {
+    for key in keys {
+        remembered
+            .entry(key)
+            .or_default()
+            .insert(path.to_path_buf(), problem.clone());
+    }
+}
+
+/// Says that versions which these configs need can go, before they do.
+fn report_unknown_needs(unknown: &[(PathBuf, ReadProblem)]) {
+    const SHOWN: usize = 10;
+    let mut shown = vec![];
+    for (path, problem) in unknown {
+        let config = format!("{} ({problem})", display_path(path));
+        debug!("it is not known what {config} needs");
+        if !crate::config::count_quiet_tracked_problem() {
+            shown.push(config);
+        }
+    }
+    if shown.is_empty() {
+        return;
+    }
+    let more = shown.len().saturating_sub(SHOWN);
+    shown.truncate(SHOWN);
+    if more > 0 {
+        shown.push(format!("{more} more (listed with --verbose)"));
+    }
+    warn!(
+        "tool versions needed by configs that mise cannot read are not protected: {}",
+        shown.join(", ")
+    );
+}
+
+/// Adds what the loaded configs need to what is remembered of them, for when one of them
+/// cannot be read. Called after a command that installs tools. Only a scan of all tracked
+/// configs drops something again.
+pub(crate) async fn remember_needs_of_loaded_configs(config: &Arc<Config>) {
+    if Settings::safe_mode() {
+        return;
+    }
+    // This looks at one config at a time, so it must not replace what the command noted of
+    // the whole project.
+    let _suspended = crate::install_layout::snapshots::suspend();
+    let files = &config.config_files;
+    let stale_locks = HashSet::new();
+    let mut scan = NeedsScan::new(config, files, true, true, &stale_locks, false);
+    scan.ask_remotes = false;
+    // Installing a tool must not run the templates of `task_config`. The tools of the task
+    // files it may name are then recorded by the next scan of all tracked configs.
+    scan.with_task_includes = !files.values().any(|cf| {
+        let task_config = cf.task_config();
+        [&task_config.includes, &task_config.excludes]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|pattern| crate::tera::contains_template_syntax(pattern))
+    });
+    // The command has reported what is wrong with its own configs.
+    crate::config::with_quiet_tracked_config_errors(async {
+        for (path, cf) in files {
+            match scan.read(path, cf).await {
+                Ok((needed, _)) => tracked_needs::add(path, needed.into_keys().collect()),
+                Err(err) => debug!("not remembering what {} needs: {err:#}", display_path(path)),
+            }
+        }
+    })
+    .await;
 }
 
 /// Like [`get_versions_needed_by_tracked_configs_excluding_locks`], reporting
@@ -1190,33 +1341,25 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
     exclude_locked_config_paths: &HashSet<PathBuf>,
     defer_missing_lazy: bool,
     progress: Option<&dyn crate::ui::progress_report::SingleReport>,
-) -> Result<NeededVersions> {
-    let mut needed = NeededVersions::new();
+) -> Result<NeededByConfigs> {
     // `mise prune` should keep versions pinned by lockfiles. `mise upgrade`
     // also protects lockfiles for other tracked projects, but excludes configs
     // it just upgraded so stale locks there do not keep the old version alive.
     // Prune also passes offline=true: it only protects installed versions, so
     // remote resolution can never affect the outcome and just adds latency.
-    let tracked = config.get_tracked_config_files().await?;
-    let projects = crate::config::TrackedProjects::new(&tracked);
-    let mut workspace_graphs = crate::config::WorkspaceGraphCache::new();
-    // Many projects lock the same versions, and each lookup reads the install catalogs.
-    let mut installs_matching = HashMap::new();
-    // Configs in one directory (`conf.d/*.toml`, `config.local.toml`) share a lockfile, so
-    // excluding a config's lock must exclude the file, not just the config's own path.
-    // A unified monorepo lock also records pins of roots that are not checked out, so a
-    // config under the monorepo root only excludes its own read, never the shared file.
-    let monorepo_root = config.monorepo_lockfile_root();
-    let excluded_lockfiles: HashSet<PathBuf> = exclude_locked_config_paths
-        .iter()
-        .filter(|path| {
-            monorepo_root
-                .as_ref()
-                .is_none_or(|root| !path.starts_with(root))
-        })
-        .map(|path| lockfile_path_for_config(path, None).0)
-        .collect();
-    for (done, (path, cf)) in tracked.clone().into_iter().enumerate() {
+    let tracked = config.get_tracked_config_files_and_unread().await?;
+    tracked_needs::clean();
+    let mut scan = NeedsScan::new(
+        config,
+        &tracked.files,
+        use_locked_version,
+        offline,
+        exclude_locked_config_paths,
+        defer_missing_lazy,
+    );
+    let mut needed = NeededVersions::new();
+    let mut remembered = RememberedVersions::new();
+    for (done, (path, cf)) in tracked.files.iter().enumerate() {
         // Without the animated display each message is a separate log line, so
         // a long list of configs would flood CI logs and piped output.
         if let Some(progress) = progress.filter(|_| {
@@ -1225,23 +1368,149 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
             progress.set_message(format!(
                 "{}/{} {}",
                 done + 1,
-                tracked.len(),
-                display_path(&path)
+                tracked.files.len(),
+                display_path(path)
             ));
         }
-        let use_locked_version = use_locked_version && !exclude_locked_config_paths.contains(&path);
+        let (needs, problem) = scan.read(path, cf).await?;
+        let problem = tracked.unread.get(path).cloned().or(problem);
+        let earlier = scan.note(path, &needs, problem.is_none());
+        if let Some(problem) = &problem {
+            remember(earlier, path, problem, &mut remembered);
+        }
+        for (key, sources) in needs {
+            needed.entry(key).or_default().extend(sources);
+        }
+    }
+    let mut unknown = vec![];
+    for (path, problem) in &tracked.unread {
+        if tracked.files.contains_key(path) {
+            continue;
+        }
+        match tracked_needs::of_unread(path) {
+            Some(keys) => remember(keys, path, problem, &mut remembered),
+            // Loading the others has reported what is wrong with them.
+            None if matches!(problem, ReadProblem::Untrusted | ReadProblem::Inaccessible) => {
+                unknown.push((path.clone(), problem.clone()));
+            }
+            None => {}
+        }
+    }
+    keep_daemon_provider_tools(config, offline, &mut needed).await?;
+    Ok(NeededByConfigs {
+        needed,
+        remembered,
+        unknown,
+    })
+}
+
+/// The directory name and checksum of each installation of one backend and version.
+type InstallsMatching = Vec<(String, Option<String>)>;
+
+/// Works out which versions configs need, one config at a time.
+struct NeedsScan<'a> {
+    config: &'a Arc<Config>,
+    projects: crate::config::TrackedProjects<'a>,
+    workspace_graphs: crate::config::WorkspaceGraphCache,
+    /// Many projects lock the same versions, and each lookup reads the install catalogs.
+    installs_matching: HashMap<(String, String), InstallsMatching>,
+    use_locked_version: bool,
+    offline: bool,
+    exclude_locked_config_paths: &'a HashSet<PathBuf>,
+    excluded_lockfiles: HashSet<PathBuf>,
+    monorepo_root: Option<PathBuf>,
+    defer_missing_lazy: bool,
+    /// Whether the remote of a rolling channel may be asked for its head, even if `offline`.
+    ask_remotes: bool,
+    /// Whether to read the task files that `task_config.includes` names.
+    with_task_includes: bool,
+}
+
+impl<'a> NeedsScan<'a> {
+    fn new(
+        config: &'a Arc<Config>,
+        files: &'a crate::config::ConfigMap,
+        use_locked_version: bool,
+        offline: bool,
+        exclude_locked_config_paths: &'a HashSet<PathBuf>,
+        defer_missing_lazy: bool,
+    ) -> Self {
+        // Configs in one directory (`conf.d/*.toml`, `config.local.toml`) share a lockfile, so
+        // excluding a config's lock must exclude the file, not just the config's own path.
+        // A unified monorepo lock also records pins of roots that are not checked out, so a
+        // config under the monorepo root only excludes its own read, never the shared file.
+        let monorepo_root = config.monorepo_lockfile_root();
+        let excluded_lockfiles = exclude_locked_config_paths
+            .iter()
+            .filter(|path| {
+                monorepo_root
+                    .as_ref()
+                    .is_none_or(|root| !path.starts_with(root))
+            })
+            .map(|path| lockfile_path_for_config(path, None).0)
+            .collect();
+        Self {
+            config,
+            projects: crate::config::TrackedProjects::new(files),
+            workspace_graphs: crate::config::WorkspaceGraphCache::new(),
+            installs_matching: HashMap::new(),
+            use_locked_version,
+            offline,
+            exclude_locked_config_paths,
+            excluded_lockfiles,
+            monorepo_root,
+            defer_missing_lazy,
+            ask_remotes: true,
+            with_task_includes: true,
+        }
+    }
+
+    fn lockfile_of(&self, config: &Path) -> PathBuf {
+        lockfile_path_for_config(config, self.monorepo_root.as_deref()).0
+    }
+
+    /// Remembers what [`Self::read`] found for the config at `path`. Returns what it needed
+    /// before and may still need.
+    fn note(
+        &self,
+        path: &Path,
+        needed: &NeededVersions,
+        complete: bool,
+    ) -> BTreeSet<(String, String)> {
+        // Safe mode reads configs without trust, and a read without the lockfile is not
+        // what the project uses.
+        let save = !Settings::safe_mode()
+            && !self.exclude_locked_config_paths.contains(path)
+            && !self.excluded_lockfiles.contains(&self.lockfile_of(path));
+        tracked_needs::note_read(path, needed.keys().cloned().collect(), complete, save)
+    }
+
+    /// The versions that the config at `path` needs, and why there may be more of them.
+    async fn read(
+        &mut self,
+        path: &Path,
+        cf: &Arc<dyn crate::config::config_file::ConfigFile>,
+    ) -> Result<(NeededVersions, Option<ReadProblem>)> {
+        let config = self.config;
+        let offline = self.offline;
+        let reported = crate::config::tracked_problems_reported();
+        let mut needed = NeededVersions::new();
+        let mut problem = cf
+            .unknown_field()
+            .map(|field| ReadProblem::UnknownField(field.to_string()));
+        let use_locked_version =
+            self.use_locked_version && !self.exclude_locked_config_paths.contains(path);
         let opts = ResolveOptions {
             use_locked_version,
             offline,
-            defer_missing_lazy_tools: defer_missing_lazy,
-            defer_missing_lazy_online: defer_missing_lazy,
+            defer_missing_lazy_tools: self.defer_missing_lazy,
+            defer_missing_lazy_online: self.defer_missing_lazy,
             ..Default::default()
         };
-        let (lockfile_path, _) =
-            lockfile_path_for_config(&path, config.monorepo_lockfile_root().as_deref());
+        let lockfile_path = self.lockfile_of(path);
         if use_locked_version
             && Settings::get().lockfile_enabled()
-            && !excluded_lockfiles.contains(&lockfile_path)
+            && !self.excluded_lockfiles.contains(&lockfile_path)
         {
             match Lockfile::read(&lockfile_path) {
                 Ok(lockfile) => {
@@ -1265,7 +1534,8 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                                 .platforms
                                 .get(&crate::platform::Platform::current().to_key())
                                 .and_then(|p| p.checksum.clone());
-                            let installs = installs_matching
+                            let installs = self
+                                .installs_matching
                                 .entry((backend_name.clone(), tool.version.clone()))
                                 .or_insert_with(|| {
                                     crate::install_layout::resolver::installs_matching(
@@ -1290,10 +1560,13 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                         }
                     }
                 }
-                Err(err) => crate::config::tracked_warn!(
-                    "error loading tracked lockfile {}: {err:#}",
-                    lockfile_path.display()
-                ),
+                Err(err) => {
+                    crate::config::tracked_warn!(
+                        "error loading tracked lockfile {}: {err:#}",
+                        lockfile_path.display()
+                    );
+                    problem.get_or_insert(ReadProblem::Lockfile);
+                }
             }
         }
         // The identity layout snapshots what a config's templated versions render
@@ -1309,35 +1582,36 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         };
         // A tool version that no longer parses is skipped like a config that no
         // longer parses, so one broken project does not stop the whole prune.
-        let project = projects.around(&cf);
+        let project = self.projects.around(cf);
         let keep_templated = |short: &str, needed: &mut NeededVersions| {
-            for ba in crate::config::templated_backends(config, &project, &cf, short) {
-                keep_every_installation(&ba, &path, needed);
+            for ba in crate::config::templated_backends(config, &project, cf, short) {
+                keep_every_installation(&ba, path, needed);
             }
         };
         let mut requests = match requests {
             Ok(requests) => {
-                crate::config::route_project_tool_aliases(config, &project, &cf, requests)
+                crate::config::route_project_tool_aliases(config, &project, cf, requests)
             }
             // A template that cannot render here (a fragment's `vars` are not the ones of the
             // directory prune runs in) must not hide the tools the file declares outright:
             // they stay, and so does every installation of the tools whose version it is.
             Err(err) => match cf.to_tool_request_set_skipping_templated() {
                 Ok(requests) => {
-                    crate::config::report_tracked_config_error(&path, &err);
+                    crate::config::report_tracked_config_error(path, &err);
                     for short in cf.templated_tool_backends() {
                         keep_templated(&short, &mut needed);
                     }
-                    crate::config::route_project_tool_aliases(config, &project, &cf, requests)
+                    crate::config::route_project_tool_aliases(config, &project, cf, requests)
                 }
                 Err(_) => {
-                    crate::config::report_tracked_config_error(&path, &err);
-                    continue;
+                    crate::config::report_tracked_config_error(path, &err);
+                    problem.get_or_insert(ReadProblem::Tools);
+                    return Ok((needed, problem));
                 }
             },
         };
         if templated {
-            let current = crate::install_layout::snapshots::current(&path, &cf.source());
+            let current = crate::install_layout::snapshots::current(path, &cf.source());
             for request in current.requests {
                 requests.add_version(request, &cf.source());
             }
@@ -1350,17 +1624,22 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
                 keep_templated(short, &mut needed);
             }
         }
-        let files = [(path.clone(), cf.clone())].into_iter().collect();
+        let files = [(path.to_path_buf(), cf.clone())].into_iter().collect();
         // As with a tool version that no longer parses, daemons that no longer load,
         // such as ones selecting a removed provider, are that project's problem.
         if let Err(err) = crate::daemons::glue::load_among(&files, &config.config_files)
             .and_then(|daemons| daemons.add_tool_requests(&mut requests))
         {
-            crate::config::report_tracked_config_error(&path, &err);
+            crate::config::report_tracked_config_error(path, &err);
         }
         // Tools scoped to a task are still referenced by the config.
-        let (task_requests, task_templated) =
-            crate::config::task_tool_requests(config, &project, &cf, &mut workspace_graphs);
+        let (task_requests, task_templated) = crate::config::task_tool_requests(
+            config,
+            &project,
+            cf,
+            &mut self.workspace_graphs,
+            self.with_task_includes,
+        );
         for tvr in task_requests {
             requests.add_version(tvr, &cf.source());
         }
@@ -1369,10 +1648,17 @@ async fn get_versions_needed_by_tracked_configs_with_progress(
         }
         let mut ts = Toolset::from(requests);
         ts.resolve_with_opts(config, &opts).await?;
-        collect_needed_versions(config, &ts, offline, &path, &mut needed).await?;
+        let options = CollectOptions {
+            offline,
+            ask_remotes: self.ask_remotes,
+        };
+        collect_needed_versions(config, &ts, options, path, &mut needed).await?;
+        // Whatever failed to load, such as a task file, may need versions as well.
+        if crate::config::tracked_problems_reported() != reported {
+            problem.get_or_insert(ReadProblem::Tools);
+        }
+        Ok((needed, problem))
     }
-    keep_daemon_provider_tools(config, offline, &mut needed).await?;
-    Ok(needed)
 }
 
 /// A shared server in global `[daemon_providers]` runs a tool that is in no
@@ -1420,7 +1706,8 @@ async fn keep_daemon_provider_tools(
             // incomplete, and prune must not remove anything on that basis.
             Ok(resolved) => {
                 for (source, (provider_config, ts)) in resolved {
-                    collect_needed_versions(&provider_config, &ts, offline, &source, needed)
+                    let options = CollectOptions::new(offline);
+                    collect_needed_versions(&provider_config, &ts, options, &source, needed)
                         .await?;
                 }
             }
@@ -1478,7 +1765,7 @@ pub async fn get_versions_needed_by_tracked_stubs(config: &Arc<Config>) -> Resul
             );
             continue;
         }
-        collect_needed_versions(config, &ts, true, &path, &mut needed).await?;
+        collect_needed_versions(config, &ts, CollectOptions::new(true), &path, &mut needed).await?;
     }
     Ok(needed)
 }
@@ -1589,6 +1876,9 @@ pub struct PrunableTools {
     /// Versions no tracked config or stub needs, kept because processes are
     /// still running from them.
     pub running: Vec<(ToolVersion, Vec<RunningProcess>)>,
+    /// Versions kept only because a config that cannot be read now, or not with certainty,
+    /// needed them when mise last read it.
+    pub remembered: Vec<(ToolVersion, BTreeMap<PathBuf, ReadProblem>)>,
 }
 
 /// Like [`prunable_tools`], but also returns why the other versions are kept:
@@ -1601,6 +1891,28 @@ pub async fn prunable_tools_with_sources(
     tools: Vec<&BackendArg>,
     scope: PruneScope,
     progress: Option<&dyn crate::ui::progress_report::SingleReport>,
+) -> Result<PrunableTools> {
+    find_prunable_tools(config, tools, scope, progress, None).await
+}
+
+/// Warns if one of the installations in `paths` could be pruned, were it not for
+/// processes that are hidden from mise.
+pub(crate) async fn warn_if_hidden_processes_keep(
+    config: &Arc<Config>,
+    paths: &HashSet<PathBuf>,
+) -> Result<()> {
+    let scope = PruneScope::UserAndSystem;
+    find_prunable_tools(config, vec![], scope, None, Some(paths)).await?;
+    Ok(())
+}
+
+/// `only` limits the candidates to the installations at these paths.
+async fn find_prunable_tools(
+    config: &Arc<Config>,
+    tools: Vec<&BackendArg>,
+    scope: PruneScope,
+    progress: Option<&dyn crate::ui::progress_report::SingleReport>,
+    only: Option<&HashSet<PathBuf>>,
 ) -> Result<PrunableTools> {
     // Resolving the toolset of this directory inspects it from the environment
     // prune runs in; it must not replace what the project's snapshots say.
@@ -1649,12 +1961,19 @@ pub async fn prunable_tools_with_sources(
     if !tools.is_empty() {
         to_delete.retain(|_, (_, tv)| tools.contains(&tv.ba()));
     }
+    if let Some(only) = only {
+        to_delete.retain(|(_, path), _| only.contains(path));
+    }
 
     // Tools the user excluded from pruning are never candidates.
     to_delete.retain(|_, (_, tv)| !is_excluded_from_pruning(tv.ba()));
 
     // Remove versions that are still needed by tracked configs
-    let mut needed = get_versions_needed_by_tracked_configs_with_progress(
+    let NeededByConfigs {
+        mut needed,
+        remembered: remembered_keys,
+        unknown,
+    } = get_versions_needed_by_tracked_configs_with_progress(
         config,
         true,
         true,
@@ -1686,6 +2005,21 @@ pub async fn prunable_tools_with_sources(
                 .iter()
                 .any(|key| needed.contains_key(key))
     });
+    let mut remembered = vec![];
+    to_delete.retain(|(_, path), (_, tv)| {
+        let sources = keys_by_path[path]
+            .iter()
+            .filter_map(|key| remembered_keys.get(key))
+            .flatten()
+            .map(|(path, problem)| (path.clone(), problem.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let keep = !sources.is_empty();
+        if keep {
+            remembered.push((tv.clone(), sources));
+        }
+        !keep
+    });
+    add_remembered(&mut needed, remembered_keys);
 
     // Safe mode left out a task file, so the tools its tasks name are missing from
     // `needed`, and any candidate may be one of them.
@@ -1704,7 +2038,10 @@ pub async fn prunable_tools_with_sources(
         progress.set_message("checking running processes".into());
     }
     let candidates = to_delete.values().map(|(_, tv)| tv).collect::<Vec<_>>();
-    let mut processes = running::processes_running_from(&candidates);
+    let running::Running {
+        mut processes,
+        incomplete,
+    } = running::processes_running_from(&candidates);
     let mut running = vec![];
     to_delete.retain(|_, (_, tv)| match processes.remove(&tv.install_path()) {
         Some(procs) => {
@@ -1713,6 +2050,12 @@ pub async fn prunable_tools_with_sources(
         }
         None => true,
     });
+    if incomplete && !to_delete.is_empty() {
+        warn!(
+            "not pruning: some of your running processes are hidden from mise, for example by a sandbox or container, so any version may still be in use"
+        );
+        to_delete.clear();
+    }
 
     // A system installation that needs sudo is removed by the privileged helper,
     // which cannot remove every one; that one is left for its owner. This comes
@@ -1734,11 +2077,15 @@ pub async fn prunable_tools_with_sources(
 
     keep_nodes_of_kept(&installed, &mut to_delete, &mut needed)?;
     keep_released_env_pythons(&mut to_delete, &mut needed)?;
+    if !to_delete.is_empty() {
+        report_unknown_needs(&unknown);
+    }
 
     Ok(PrunableTools {
         to_delete: to_delete.into_values().collect(),
         needed,
         running,
+        remembered,
     })
 }
 
@@ -2570,13 +2917,30 @@ async fn rolling_head(config: &Arc<Config>, backend: &Arc<dyn Backend>) -> Optio
     head
 }
 
+#[derive(Clone, Copy)]
+struct CollectOptions {
+    offline: bool,
+    /// See [`NeedsScan::ask_remotes`].
+    ask_remotes: bool,
+}
+
+impl CollectOptions {
+    fn new(offline: bool) -> Self {
+        Self {
+            offline,
+            ask_remotes: true,
+        }
+    }
+}
+
 async fn collect_needed_versions(
     config: &Arc<Config>,
     ts: &Toolset,
-    offline: bool,
+    options: CollectOptions,
     source: &Path,
     needed: &mut NeededVersions,
 ) -> Result<()> {
+    let offline = options.offline;
     // Which version a request that did not resolve stands for is unknown, so none of the
     // tool's versions may go.
     for (ba, tvl) in &ts.versions {
@@ -2624,7 +2988,11 @@ async fn collect_needed_versions(
             && let Ok(backend) = tv.backend()
             && backend.is_rolling_channel("latest")
         {
-            let head = rolling_head(config, &backend).await;
+            let head = if options.ask_remotes {
+                rolling_head(config, &backend).await
+            } else {
+                None
+            };
             let mut current = tv.clone();
             let installed = head.is_some_and(|head| {
                 current.version = head;

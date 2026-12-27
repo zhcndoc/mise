@@ -16,11 +16,12 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 
   Shorthand for `mise run <TASK>`.
 
-<a id="global-flags"></a>
+## Global Flags
 
-## 全局标志
-
-这些标志提供共享上下文。命令可以定义同名标志，因此请参阅该命令的页面以了解其位置和含义。效果标签描述命令预期执行的操作；配置评估、缓存和所需工具安装仍可能产生副作用。它们不保证提供沙箱隔离。
+These flags provide shared context. A command can define its own flag with the same
+name, so consult that command's page for placement and meaning. Effect labels describe
+the command's intended operation; configuration evaluation, caches, and required tool
+installation can still have side effects. They are not sandbox guarantees.
 
 - **`-C --cd <DIR>`** — Run as if mise were started in DIR
 - **`-E --env <ENV>`** — Load the `mise.<ENV>.toml` config files (same as MISE_ENV)
@@ -44,7 +45,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
   Installing fails when the lockfile has no pre-resolved URL for a tool on the current platform, so mise does not call the GitHub or aqua registry APIs to find one. Same as `MISE_LOCKED=1` or the `locked` setting.
 - **`--silent`** — Suppress all task output and mise non-error messages
 
-## 标志
+## 标志 {#flags}
 - **`--no-config`** — 不加载任何配置文件
 
   Same as `MISE_NO_CONFIG=1`.
@@ -56,11 +57,11 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
   Same as `MISE_NO_HOOKS=1`.
 - **`-h --help`** — Print help
 
-## 子命令
+## 子命令 {#subcommands}
 
 选择下面的命令系列。其页面列出了可用的子命令。
 
-### 安装和检查工具
+### 安装和检查工具 {#install-and-inspect-tools}
 
 - [`mise use`](/cli/use.html) — Install a tool and add it to configuration
 - [`mise install`](/cli/install.html) — Install the tools in your config, or specific tool versions
@@ -72,6 +73,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 - [`mise outdated`](/cli/outdated.html) — Show outdated tool versions
 - [`mise lock`](/cli/lock.html) — Create or refresh lockfile versions, checksums, and download URLs
 - [`mise sbom`](/cli/sbom.html) — Print a software bill of materials (SBOM) for the project's tools
+- [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
 - [`mise latest`](/cli/latest.html) — Print the latest version that matches a version request
 - [`mise ls`](/cli/ls.html) — List installed and active tool versions
 - [`mise ls-remote`](/cli/ls-remote.html) — List tool versions available to install
@@ -88,9 +90,10 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 - [`mise reshim`](/cli/reshim.html) — Create shims for executables provided by installed tools
 - [`mise tool-stub`](/cli/tool-stub.html) — Run a tool stub file
 - [`mise packslip`](/cli/packslip.html) — Inspect and reset the signers mise has pinned for packslip tools
+- [`mise packages`](/cli/packages.html) — [experimental] Manage native libraries for a project or task
 - [`mise nix`](/cli/nix.html) — [experimental] Develop, build, run, lock and inspect local flakes, and manage mise's Nix store
 
-### Shell 和环境
+### Shell 和环境 {#shell-and-environment}
 
 - [`mise activate`](/cli/activate.html) — Print the script to activate mise in an interactive shell
 - [`mise deactivate`](/cli/deactivate.html) — Print the script to disable mise in the current shell session
@@ -108,7 +111,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 - [`mise token`](/cli/token.html) — Show which Git provider token mise uses
 - [`mise ssh`](/cli/ssh.html) — Open an SSH session, optionally borrowing read-only GitHub access
 
-### 任务和项目自动化
+### 任务和项目自动化 {#tasks-and-project-automation}
 
 - [`mise run`](/cli/run.html) — Run tasks and their dependencies
 - [`mise tasks`](/cli/tasks.html) — Manage tasks
@@ -117,13 +120,13 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 - [`mise daemons`](/cli/daemons.html) — [experimental] Manage project daemons with pitchfork
 - [`mise generate`](/cli/generate.html) — Generate project files such as CI workflows, git hooks, and scripts
 
-### 机器设置和镜像
+### 机器设置和镜像 {#machine-setup-and-images}
 
 - [`mise bootstrap`](/cli/bootstrap.html) — Set up this machine from your mise config
 - [`mise dotfiles`](/cli/dotfiles.html) — Deploy, track, and sync dotfiles
 - [`mise oci`](/cli/oci.html) — [experimental] Build, push, and run OCI images of a project's tools
 
-### 配置和诊断
+### 配置和诊断 {#configuration-and-diagnostics}
 
 - [`mise config`](/cli/config.html) — Manage config files
 - [`mise edit`](/cli/edit.html) — Edit mise.toml interactively
@@ -132,6 +135,7 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 - [`mise trust`](/cli/trust.html) — Mark a config file as trusted
 - [`mise untrust`](/cli/untrust.html) — Remove explicit trust for a config
 - [`mise doctor`](/cli/doctor.html) — Check your mise setup for problems
+- [`mise status`](/cli/status.html) — Summarize what mise sets up here
 - [`mise cache`](/cli/cache.html) — Manage the mise cache
 - [`mise version`](/cli/version.html) — Show the version of mise
 - [`mise self-update`](/cli/self-update.html) — Update mise itself
@@ -145,17 +149,11 @@ description: "探索用于管理工具、环境、任务和机器设置的 mise 
 ### Integrations and community
 
 - [`mise mcp`](/cli/mcp.html) — Run the Model Context Protocol server over stdin/stdout
+- [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
 - [`mise skills`](/cli/skills.html) — Add, remove, list and link agent skills
 - [`mise patrons`](/cli/patrons.html) — Show the individuals supporting mise as Patron-tier members
 - [`mise sponsors`](/cli/sponsors.html) — Show the companies sponsoring mise and the jdx.dev open source tools
 
-### Other commands
-
-- [`mise audit`](/cli/audit.html) — Check tool versions for known vulnerabilities
-- [`mise lsp`](/cli/lsp.html) — Run the language server for mise config files over stdin/stdout
-- [`mise packages`](/cli/packages.html) — [experimental] Manage native libraries for a project or task
-- [`mise status`](/cli/status.html) — Summarize what mise sets up here
-
 ## Configuration
 
-- [Settings](/cli/configuration.html)
+- [Settings](/configuration/settings.html)

@@ -1,91 +1,57 @@
 <script setup lang="ts">
+import TomlTokens from "../../components/toml-tokens.vue";
 import { computed, onUnmounted, ref } from "vue";
+import { copyText } from "../../components/clipboard";
+import { playgroundUrl } from "../../components/playground-url";
 import { data as showreel } from "../showreel.data";
 
-// With a rendered showreel, "Watch the demo" goes to the player under the
-// hero; builds without one keep the recorded demo page.
-const demoLink = showreel ? "/#showreel" : "/demo";
+// Preview builds without MP4s can still link to the published player.
+const videoLink = showreel ? "/#showreel" : "https://mise.jdx.dev/#showreel";
 
 const examples = [
   {
-    name: "工具",
-    section: "[tools]",
-    lines: ['node = "24"', 'python = "3.14"'],
-    command: "mise install",
-    output: ["✓ 在 6.2 秒内安装了 2 个工具：node@24.21.0、python@3.14.8"],
-    caption: "此项目的工具版本",
-    link: "/dev-tools/",
+    name: "Node.js",
+    tool: "node",
+    version: "24",
+    variable: "NODE_ENV",
+    value: "development",
+    run: "node -p process.env.NODE_ENV",
   },
   {
-    name: "环境",
-    section: "[env]",
-    lines: [
-      'DATABASE_URL = "postgres://localhost/app"',
-      '_.file = ".env.local"',
-    ],
-    command: "mise set",
-    output: [
-      "键           值                       来源",
-      "DATABASE_URL  postgres://localhost/app ~/my-project/mise.toml",
-      "API_KEY       dev-key                  ~/my-project/.env.local",
-    ],
-    caption: "项目环境变量",
-    link: "/environments/",
+    name: "Python",
+    tool: "python",
+    version: "3.14",
+    variable: "PYTHONUSERBASE",
+    value: "./.local",
+    run: "python -m site --user-base",
   },
   {
-    name: "任务",
-    section: "[tasks.lint]",
-    lines: ['run = "ruff check"'],
-    command: "mise run lint",
-    output: ["[lint] $ ruff check", "所有检查均通过！"],
-    caption: "用于检查项目的命名命令",
-    link: "/tasks/",
-  },
-  {
-    name: "引导",
-    section: "[bootstrap.packages]",
-    lines: ['"apt:tmux" = "latest"', '"apt:tree" = "latest"'],
-    command: "mise bootstrap status",
-    output: [
-      "部分      项目      当前状态",
-      "软件包    apt:tmux           缺失",
-      "软件包    apt:tree           缺失",
-    ],
-    caption: "本机的系统软件包",
-    link: "/bootstrap.html",
+    name: "Bun",
+    tool: "bun",
+    version: "1",
+    variable: "PORT",
+    value: "3000",
+    run: "bun -p Bun.env.PORT",
   },
 ];
-const selected = ref(0);
-const active = computed(() => examples[selected.value]);
+const active = ref(examples[0]);
+const lines = computed(() => [
+  "[tools]",
+  `${active.value.tool} = "${active.value.version}"`,
+  "",
+  "[env]",
+  `${active.value.variable} = "${active.value.value}"`,
+  "",
+  "[tasks.check]",
+  `run = "${active.value.run}"`,
+]);
 const copyState = ref("复制");
 const installCommand = "curl -fsSL https://mise.run | sh";
 const installCode = ref<HTMLElement | null>(null);
 let copyTimeout: ReturnType<typeof setTimeout> | undefined;
 
 async function copyInstall() {
-  let copied = false;
-  try {
-    await navigator.clipboard.writeText(installCommand);
-    copied = true;
-  } catch {
-    // Keep copy working when the Clipboard API is unavailable or denied.
-    const button = document.activeElement;
-    const textarea = document.createElement("textarea");
-    textarea.value = installCommand;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.select();
-    try {
-      copied = document.execCommand("copy");
-    } catch {
-      // Select the visible command below if neither clipboard method works.
-    } finally {
-      textarea.remove();
-      if (button instanceof HTMLElement) button.focus({ preventScroll: true });
-    }
-  }
+  const copied = await copyText(installCommand);
   clearTimeout(copyTimeout);
   if (!installCode.value) return;
   if (copied) {
@@ -111,102 +77,142 @@ onUnmounted(() => clearTimeout(copyTimeout));
 <template>
   <section class="home-hero" aria-labelledby="home-title">
     <div class="hero-copy">
-      <a class="hero-song" href="/mise-en-place.html">
-        <span class="hero-song-play" aria-hidden="true">▶</span>
-        <span
-          ><strong>mise run</strong>，主题曲<span
-            class="hero-song-extra"
-          >
-            与音乐视频</span
-          ></span
+      <div class="hero-top">
+        <p class="hero-name">mise-en-place <span>/meez/</span></p>
+        <a href="/mise-en-place.html"
+          ><span aria-hidden="true">♫</span> mise run 主题曲视频</a
         >
-        <span class="hero-song-arrow" aria-hidden="true">→</span>
-      </a>
-      <h1 id="home-title" class="hero-title">mise-en-place</h1>
-      <p class="hero-meaning">CLI 中的开发工具、环境变量和任务</p>
-      <p class="hero-pronunciation">
-        mise 的发音是 <strong>“meez”</strong>
-      </p>
+      </div>
+      <h1 id="home-title">
+        你的开发环境，<br />
+        <em
+          >一个文件搞定。<svg aria-hidden="true" viewBox="0 0 330 18" fill="none">
+            <path
+              d="M4 15C87 2 205 -1 326 10C229 6 99 9 22 17Z"
+              fill="currentColor"
+            /></svg
+        ></em>
+      </h1>
       <p class="hero-lede">
-        mise 从一个能在 shell、编辑器和 CI 中通用的
-        <code>mise.toml</code> 安装项目工具、设置环境变量并运行任务。借助
-        <code>mise bootstrap</code>，它还可以配置整台机器，包括软件包、点文件和服务。
+        mise 通过一个 <code>mise.toml</code> 安装工具、加载环境变量并运行任务。Shell、编辑器和 CI 均可使用这份配置。
       </p>
       <div class="hero-actions">
-        <a class="action-btn action-btn-brand" href="/getting-started.html">
-          开始使用 <span aria-hidden="true">→</span>
-        </a>
-        <a class="action-btn action-btn-alt" :href="demoLink">观看演示</a>
+        <a class="hero-start" href="/learn/"
+          >开始使用 <span aria-hidden="true">→</span></a
+        >
+        <a :href="videoLink"
+          ><svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18">
+            <circle
+              cx="9"
+              cy="9"
+              r="8"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+            />
+            <path d="M7 5.5v7L13 9Z" fill="currentColor" /></svg
+          >观看视频演示</a
+        >
       </div>
       <div class="hero-install">
-        <span class="install-prompt" aria-hidden="true">$</span>
+        <span aria-hidden="true">$</span>
         <code ref="installCode" tabindex="-1">{{ installCommand }}</code>
         <button
           type="button"
           aria-label="复制 mise 安装命令"
           @click="copyInstall"
         >
-          <span aria-live="polite">{{ copyState }}</span>
+          <svg
+            v-if="copyState === '复制'"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            aria-hidden="true"
+          >
+            <rect x="8" y="8" width="13" height="13" rx="2" />
+            <path
+              d="M15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"
+            />
+          </svg>
+          <span aria-live="polite">{{
+            copyState === "复制" ? "" : copyState
+          }}</span>
         </button>
       </div>
       <p class="hero-install-note">
-        macOS &amp; Linux <span aria-hidden="true">·</span>
-        <a href="/installing-mise.html#windows">正在 Windows 上安装？</a>
+        macOS &amp; Linux ·
+        <a href="/installing-mise.html#windows">Windows</a> ·
+        <a href="/installing-mise.html">所有安装方式</a>
       </p>
     </div>
-    <div class="hero-workbench">
-      <div class="workbench-bar">
-        <span class="workbench-file"
-          ><span aria-hidden="true">≡</span> mise.toml</span
-        >
-        <span>示例配置</span>
-      </div>
-      <div
-        class="workbench-select"
-        role="group"
-        aria-label="探索 mise 功能"
-      >
-        <button
-          v-for="(example, index) in examples"
-          :key="example.name"
-          type="button"
-          :aria-pressed="selected === index"
-          aria-controls="workbench-example"
-          @click="selected = index"
-        >
-          {{ example.name }}
-        </button>
-      </div>
-      <div id="workbench-example" aria-live="polite" aria-atomic="true">
-        <div class="workbench-config">
-          <p class="workbench-comment"># {{ active.caption }}</p>
-          <pre
-            :aria-label="`${active.name} 配置示例`"
-          ><code><span class="workbench-section">{{ active.section }}</span>
-<span v-for="line in active.lines" :key="line" class="workbench-line">{{ line.split(' = ')[0] }}<span class="workbench-equals"> = </span><span class="workbench-value">{{ line.split(' = ')[1] }}</span>
-</span></code></pre>
-        </div>
-        <div class="workbench-terminal">
-          <p class="workbench-terminal-label">
-            输出示例 <span>~/my-project</span>
-          </p>
-          <pre><code><span class="workbench-prompt">$</span> {{ active.command }}
-<span v-for="line in active.output" :key="line" class="workbench-output">{{ line }}
-</span></code></pre>
+    <div class="hero-editor">
+      <div class="editor-head">
+        <span>mise.toml</span>
+        <div role="group" aria-label="运行时示例">
+          <button
+            v-for="example in examples"
+            :key="example.tool"
+            type="button"
+            :aria-pressed="active.tool === example.tool"
+            @click="active = example"
+          >
+            {{ example.name }}
+          </button>
         </div>
       </div>
-      <a class="workbench-guide" :href="active.link"
-        >探索 {{ active.name }}
-        <span aria-hidden="true">→</span></a
-      >
+      <div aria-live="polite" aria-atomic="true">
+        <pre><code><span v-for="(line, i) in lines" :key="i" class="editor-line"><TomlTokens :code="line" />
+</span></code></pre>
+        <div class="editor-result">
+          <code
+            ><span aria-hidden="true">$</span> mise run check<br />{{
+              active.value
+            }}</code
+          >
+          <a :href="playgroundUrl(lines.join('\n'))"
+            >在交互试验场中编辑 <span aria-hidden="true">→</span></a
+          >
+        </div>
+      </div>
     </div>
   </section>
-  <div class="hero-footnote">
-    <span>开源，采用 MIT 许可证</span>
-    <ul aria-label="关于 mise">
-      <li>macOS、Linux 和 Windows</li>
-      <li>使用 Rust 编写</li>
-      <li>每周发布数次</li>
-    </ul>
-  </div>
+  <nav class="hero-guides" aria-label="mise 管理的内容">
+    <a href="/dev-tools/" class="pillar-tools">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="m12 2 9 5v10l-9 5-9-5V7l9-5ZM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"
+        />
+      </svg>
+      <strong>开发工具</strong>
+      按项目固定版本
+    </a>
+    <a href="/environments/" class="pillar-env">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M3 7h3m6 0h9M3 17h9m6 0h3" />
+        <circle cx="9" cy="7" r="3" />
+        <circle cx="15" cy="17" r="3" />
+      </svg>
+      <strong>环境</strong>
+      加载变量和密钥
+    </a>
+    <a href="/tasks/" class="pillar-tasks">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="4" width="20" height="16" rx="3" />
+        <path d="m6 9 3 3-3 3m6 0h5" />
+      </svg>
+      <strong>任务</strong>
+      并行运行命令
+    </a>
+    <a href="/bootstrap.html" class="pillar-boot">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2" y="3" width="20" height="14" rx="2" />
+        <path d="M12 17v4m-5 0h10M9 10l2 2 4-4" />
+      </svg>
+      <strong>初始化</strong>
+      设置新机器
+    </a>
+  </nav>
 </template>

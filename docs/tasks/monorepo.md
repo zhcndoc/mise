@@ -3,11 +3,13 @@ description: "使用 //path:task 名称跨仓库项目运行任务，并为各�
 socialDescription: "使用 //path:task 名称跨仓库项目运行任务，并为各项目配置工具。"
 ---
 
-# Monorepo 任务
+# Monorepo 任务 {#monorepo-tasks}
 
 当一个仓库包含多个各自需要不同工具、环境变量或任务的项目时，可以使用 monorepo 模式。将根配置标记为 monorepo 根目录，并列出各项目目录。之后，每个项目的任务都会获得基于路径的名称，例如 `//projects/frontend:build`；在仓库中的任意位置运行时，都会使用定义该任务的项目所配置的工具和环境。
 
-## 设置 monorepo
+[试用包含三个软件包的工作区](/tasks/workspace-example.html)，比较根目录和软件包中的命令。如果已经有两个 npm 项目，可[从一个任务运行两组测试脚本](/mise-cookbook/team.html#monorepo)。
+
+## 设置 monorepo {#set-up-a-monorepo}
 
 在仓库根目录的 `mise.toml` 中声明根目录及其项目：
 
@@ -66,7 +68,7 @@ config_roots = [
 `config_roots`。
 :::
 
-### 信任配置
+### 信任配置 {#trust}
 
 在普通模式下，信任 monorepo 根目录也会信任其下的所有配置，因此运行 [`mise trust`](/cli/trust.html) 前请先检查整个仓库。在[偏执模式](/paranoid.html)下，信任根目录不会延伸至其下的配置，即使你在启用偏执模式前已经信任了根目录也一样；请逐个信任配置。一般规则请参阅[配置的信任机制](/security.html#configuration-trust)。
 
@@ -81,7 +83,7 @@ mise run //projects/frontend:build
 
 脚本通常应使用 `mise run`，因为未来新增的 mise 子命令可能与任务同名。mise 不会添加以 `//` 或 `:` 开头的子命令，因此在 monorepo 任务中使用简写是安全的。包含 `*` 的模式应加引号，以免被 Shell 展开。
 
-### 绝对路径
+### 绝对路径 {#absolute-paths}
 
 以 `//` 开头的名称表示从 monorepo 根目录开始的路径：
 
@@ -101,7 +103,7 @@ mise :build # runs //projects/frontend:build
 
 如果当前目录不在任何配置根目录内，则会相对于 monorepo 根目录解析名称。
 
-### 不带前缀的任务名称
+### 不带前缀的任务名称 {#bare-task-names}
 
 在配置根目录内，无论在命令行还是 `depends` 中，`build` 这样的名称都与 `:build` 解析方式相同。因此，现有项目切换到 monorepo 模式时无需重命名依赖项。新配置建议使用 `:build`，明确表示该名称相对于当前项目。
 
@@ -145,7 +147,7 @@ config_roots = ["foo/bar/baz/abc/123"]
 
 别名必须是单个路径段，只能包含字母、数字、`-`、`_` 和 `.`，且不能包含 `...`。它必须直接或通过 glob 指向 `config_roots` 中列出的根目录。别名不能与配置根目录的首段相同，例如当 `projects/frontend` 是根目录时，不能将 `projects` 用作别名。
 
-## 依赖其他项目中的任务
+## 依赖其他项目中的任务 {#depend-on-tasks-in-other-projects}
 
 在 `depends` 中使用路径指定其他项目的任务：
 
@@ -158,7 +160,7 @@ run = "npm run build"
 
 `//libs/shared:build` 会先于 frontend 的 `build` 运行，并使用 `libs/shared` 项目的工具和环境。如果 Turborepo、Cargo 或 Bazel 等其他构建系统已经安排了构建顺序，请让一个 mise 任务调用该构建系统，而不要在 `depends` 中重复声明相同的依赖关系。
 
-### 相对依赖路径
+### 相对依赖路径 {#relative-dependency-paths}
 
 以 `./` 开头的依赖路径会相对于声明它的项目解析，因此无论项目嵌套多深，都可以使用同一声明：
 
@@ -169,7 +171,7 @@ depends = [{ task = "./...:groups:tests:*", optional = true }]
 
 如果由 `//apps/frontend:test` 声明，该路径会解析为 `//apps/frontend/...:groups:tests:*`。它会匹配该项目及其下级项目，但不会匹配同级项目。
 
-## 工具、环境与 vars 的分层
+## 工具、环境与 vars 的分层 {#tool-environment-and-vars-layering}
 
 项目任务会使用其上层所有配置中的工具和环境变量，项目自身的配置可以覆盖或补充这些设置。大多数项目共用的工具应放在根配置中，只有项目需要使用不同版本时才覆盖。
 
@@ -277,13 +279,13 @@ mise install --monorepo node
 
 加上 `--include-task-tools` 还可安装任务在自身 `tools` 中声明的工具。`mise ls --monorepo` 会列出各配置根目录的工具，方便查看哪些配置根目录引入了某个工具。如果所有配置根目录都覆盖了根目录的版本，该版本就不会列出，但 `install` 仍会安装它，因此不要只依据此列表生成 CI 缓存键。
 
-<a id="lockfiles"></a>
-
-## 锁文件
+## 锁文件 {#lockfiles}
 
 设置 `[monorepo] lockfile = true`，可在 monorepo 根目录集中保存所有项目工具的一套锁文件（`mise.lock`、`mise.ci.lock`、`mise.local.lock`）；设置 `lockfile = false`，则在每个项目的配置旁分别保存锁文件。切换为 `true` 后，下一个读取或写入锁文件的命令会将各项目锁文件合并到根目录锁文件中并删除原文件；发生冲突时保留根目录条目。默认值和逐步启用计划详见[锁文件（mise.lock）](/dev-tools/mise-lock.html#monorepos)。
 
-## 嵌套 monorepo 根目录
+每个项目都有锁文件时，`mise install --monorepo` 会更新所有锁文件，效果与分别在每个项目执行 `mise install` 相同。`mise install --monorepo node` 会更新在 `[tools]` 中请求 `node` 的项目的锁文件。采用默认的 `lockfile_mode` 时，也会更新那些有任务请求 `node` 的项目，以及运行该命令的项目的锁文件。命令当前目录的 `lockfile` 设置适用于所有项目，包括项目自身也设置了 `lockfile` 的情况。几个项目共同请求的工具只安装一次，并记录在各项目的锁文件中。如果各锁文件为同一个请求（例如 `node = "22"`）固定了不同版本，则会安装每个固定的版本。
+
+## 嵌套 monorepo 根目录 {#nested-monorepo-roots}
 
 如果配置层级中有多个配置将 `monorepo_root = true`，则以最近的一个为准。将 Git worktree 检出到主检出目录内部时就会出现这种情况：
 
@@ -294,7 +296,10 @@ myproject/.worktrees/feature-x/mise.toml  # monorepo_root = true (same repositor
 myproject/.worktrees/feature-x/packages/api/mise.toml
 ```
 
-在 `myproject/.worktrees/feature-x` 中，该目录就是 monorepo 根目录：`//packages/api:build` 会解析到 worktree 中的副本，<code v-pre>{{ config_root }}</code> 也会指向 worktree 内部，并且展开的是 worktree 自身的 `[monorepo].config_roots`。
+From inside `myproject/.worktrees/feature-x`, that directory is the monorepo
+root: `//packages/api:build` resolves to the worktree's copy,
+<code v-pre>{{ config_root }}</code> points inside the worktree, and the
+worktree's own `[monorepo].config_roots` are the ones expanded.
 
 不会加载外层 monorepo 的任务。它们属于另一个 monorepo 的任务集；若加载这些任务，就会将其放到 `//` 命名空间之外，使主检出中的 `build` 与 worktree 中的 `//:build` 并列。全局配置或 `$HOME/mise.toml` 等外层根目录上方的配置仍会像往常一样提供任务。
 
@@ -305,7 +310,7 @@ myproject/.worktrees/feature-x/packages/api/mise.toml
 在根配置中定义[任务模板](/tasks/templates.html#monorepo-usage)，然后由每个项目通过 `extends` 继承。若要为所有项目中同名任务设置一致的默认值，而不修改各项目配置，请使用
 [`[monorepo.task_defaults]`](/tasks/workspace-graph.html#root-task-defaults).
 
-## `[monorepo]` 参考
+## `[monorepo]` 参考 {#monorepo-reference}
 
 `monorepo_root = true` 用于标记配置根目录。以下键应放在该根目录配置的 `[monorepo]` 段中：
 
@@ -317,7 +322,7 @@ myproject/.worktrees/feature-x/packages/api/mise.toml
 | `task_defaults` | 任务定义表                 | `{}`    | 按任务名称设置默认值。参见[根任务默认值](/tasks/workspace-graph.html#root-task-defaults)                 |
 | `projects`      | 项目覆盖表                 | `{}`    | 修正项目图。参见[项目覆盖](/tasks/workspace-graph.html#project-overrides)                                |
 
-## 后续步骤
+## 后续步骤 {#next-steps}
 
 - [工作区项目图](/tasks/workspace-graph.html)：
   根据 Cargo、uv、Go、Gradle 和 Node.js 工作区推断项目及其依赖关系，只运行受影响的任务，并导入软件包脚本。

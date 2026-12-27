@@ -1,4 +1,4 @@
-# 社交预览
+# 社交预览 {#social-previews}
 
 文档构建会根据每个页面的标题和 mise 现有的 logo，以及一条简短副标题，为每个页面生成一张 1200×630 的 PNG 图片。主页使用产品宣传标题。图片通过 resvg 在本地渲染，并使用随附的采用 OFL 许可的 Space Grotesk 字体；无需渲染服务或系统字体。图片 URL 包含最终 PNG 字节内容的哈希值，因此标题、图稿、字体和渲染器发生变化时都会生成新的 URL。
 
@@ -15,6 +15,15 @@ socialDescription: Signed releases and verified downloads.
 
 `docs:build` 会测试文本换行和 PNG 渲染，然后检查构建后的 HTML，确认其 Open Graph／Twitter 元数据与每个页面标题和副标题所对应的预期图片相匹配。检查还涵盖描述一致性、规范 URL、图片类型和尺寸，以及错误页面的 noindex 指令。回归测试会拒绝图片错配和空 alt 文本。编辑 `social-images.mjs` 可调整颜色或布局。
 
-## 将 showreel 用作 og:video
+## 将 showreel 用作 og:video {#the-showreel-as-ogvideo}
 
-当构建生成 showreel（由文档部署运行的 `mise run docs:showreel`）时，主页会使用 Open Graph 的 `video.other` 类型，并将带有 `?v=` 内容哈希的 60 fps `showreel.mp4` 作为 `og:video`，使链接预览可以播放视频。X 会忽略 `og:video`，继续使用大图卡片。其他页面，以及未生成 showreel 的构建中的主页，都是没有视频标签的 `website`，因此 `og:type` 会在 `transformHead` 中按页面设置，而不是设置在全站 head 中。构建页面检查还要求主页播放器从部署后的视频和海报开始播放，播放器脚本切换到的文件必须是 120 fps 版本，并且只有在播放器存在时，“观看演示”才链接到 `/#showreel`。
+When the build has a rendered showreel (`mise run docs:showreel`, which the
+docs deploy runs), the homepage is an Open Graph `video.other` and offers the
+60 fps `showreel.mp4` as `og:video`, with a `?v=` content hash, for link
+previews that play video. X ignores `og:video` and keeps the large image
+card. Every other page, and the homepage in a build without a render, is a
+`website` with no video tags, so `og:type` is set per page in `transformHead`
+rather than in the site-wide head. The built-page check also requires the
+homepage player to start on the deployed video and poster, the 120 fps file
+to be the one the player's script switches to, and "Watch video tour" to link
+`/#showreel` only when the player is there.

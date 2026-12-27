@@ -16,9 +16,23 @@ Show whether your login shell matches `[bootstrap.user]`
 - **`--missing`** — Exit with status 1 if your login shell differs from the config
 - **`-h --help`** — Print help
 
+## Examples
+
+Show whether your login shell matches the config
+
+```
+mise bootstrap user status
+```
+
+Exit with status 1 if your login shell differs
+
+```
+mise bootstrap user status --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Login shell](/bootstrap/shell.html#set-your-login-shell).
 - [`mise bootstrap user <SUBCOMMAND>`](/cli/bootstrap/user.html).

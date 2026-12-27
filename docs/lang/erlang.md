@@ -8,6 +8,8 @@ description: "通过 mise 安装 Erlang/OTP：优先使用可用的预编译版�
 
 ## 快速开始 {#quick-start}
 
+`mise.toml` 中已经有 Erlang？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current erlang` 检查结果。添加或更改版本请求时才需要 `mise use`。
+
 为项目安装 Erlang，然后在不启动交互式 shell 的情况下输出 OTP 发行版本：
 
 ```sh
@@ -18,9 +20,26 @@ mise exec -- erl -noshell -eval 'io:format("~s~n", [erlang:system_info(otp_relea
 
 使用 `mise use -g erlang@29` 可设置个人默认版本。若要使用 Elixir，请参阅 [Elixir 指南](/lang/elixir.html)，了解如何为你的 OTP 主版本选择 Elixir 构建。
 
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
+
+对于包含 EUnit 测试的 Rebar3 项目，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+rebar = "latest"
+erlang = "29"
+
+[tasks.test]
+run = "rebar3 eunit"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which erl`。
+
+如果更改 OTP 后旧版本无法构建，请将 `mise exec -- rebar3 --version` 打印的 OTP 发行版与上面的快速入门对照。
+
 ## 选择版本 {#choosing-a-version}
 
-`erlang@29` 会选择最新的 29.x 版本，`erlang@29.1.1` 会选择指定版本，`erlang@latest` 则会选择最新发行版。运行 `mise ls-remote erlang` 可列出可用版本。完整语法请参阅[版本请求](/dev-tools/versions.html)。
+在项目的日常使用中，[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)可以满足请求。重新查询时，`erlang@29` 会选择最新的 29.x 发行版，`erlang@29.1.1` 会选择指定版本，`erlang@latest` 会选择最新发行版。用 `mise ls-remote erlang` 列出可用版本。完整语法请参阅[版本请求](/dev-tools/versions.html)。
 
 ## 版本文件 {#version-files}
 
@@ -46,7 +65,7 @@ mise 不设置 Erlang 环境变量，安装目录的 `bin` 会加入 `PATH`。
 
 如果已安装名为 `erlang` 的插件，它会优先于内置安装器。如果 mise 的行为与本文描述不符，请检查 [`mise plugins ls`](/cli/plugins/ls.html)，并参阅[选择其他实现](/core-tools.html#selecting-another-implementation)。
 
-### 在其他发行版上使用 Bob 的 Ubuntu 构建 {#bob-s-ubuntu-builds-on-other-distributions}
+### Bob's Ubuntu builds on other distributions
 
 Bob 的构建面向 Ubuntu，但也可能在系统库兼容的其他 glibc Linux 发行版上运行。Ubuntu 26.04 目前不会被自动识别。设置 [`erlang.precompiled_os`](/lang/erlang.html#erlang.precompiled_os) 可指定 Bob 的一个目标版本：
 

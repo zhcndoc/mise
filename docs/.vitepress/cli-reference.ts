@@ -1,5 +1,6 @@
 // Add mise-specific website navigation after usage generates docs/cli.
 // Command prose, arguments, flags, and visibility still come from mise.usage.kdl.
+import MarkdownIt from "markdown-it";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -51,6 +52,7 @@ const guides: Record<string, [string, string]> = {
     "软件物料清单",
     "/security.html#software-bill-of-materials",
   ],
+  audit: ["Security overview", "/security.html"],
   "shell-alias": ["Shell 别名", "/shell-aliases.html"],
   vars: ["配置变量", "/configuration/vars.html"],
   env: ["环境变量", "/environments/"],
@@ -77,6 +79,10 @@ const guides: Record<string, [string, string]> = {
     "/bootstrap/command-line-tools.html",
   ],
   "bootstrap macos launchd-agents": ["LaunchAgents", "/bootstrap/launchd.html"],
+  "bootstrap macos launchd-daemons": [
+    "LaunchDaemons",
+    "/bootstrap/launchd.html#launchdaemons",
+  ],
   "bootstrap mise-shell-activate": [
     "Shell 激活和登录 Shell",
     "/bootstrap/shell.html",
@@ -85,6 +91,10 @@ const guides: Record<string, [string, string]> = {
   "bootstrap packages brew": [
     "Homebrew 软件包和 tap",
     "/bootstrap/packages/brew.html#third-party-taps",
+  ],
+  "bootstrap packages where": [
+    "Locate an installed formula",
+    "/bootstrap/packages/brew.html#locate-an-installed-formula",
   ],
   "bootstrap settings": [
     "初始化设置插件",
@@ -131,6 +141,7 @@ const guides: Record<string, [string, string]> = {
   "bootstrap repos": ["Git 仓库", "/bootstrap/repos.html"],
   "bootstrap secrets": ["机密输入", "/bootstrap/secrets.html"],
   "bootstrap services": ["服务", "/bootstrap/services.html"],
+  "bootstrap ssh": ["SSH keys and agents", "/bootstrap/ssh.html"],
   "bootstrap user": [
     "登录 Shell",
     "/bootstrap/shell.html#set-your-login-shell",
@@ -169,15 +180,15 @@ const guides: Record<string, [string, string]> = {
   mcp: ["AI 助手（MCP）", "/mcp.html"],
   nix: ["Nix 后端和 flake", "/dev-tools/backends/nix.html"],
   "nix build": [
-    "运行独立的 flake 命令",
+    "Run standalone flake commands",
     "/dev-tools/backends/nix.html#mise-nix-commands",
   ],
   "nix dev": [
-    "运行独立的 flake 命令",
+    "Run standalone flake commands",
     "/dev-tools/backends/nix.html#mise-nix-commands",
   ],
   "nix eval": [
-    "运行独立的 flake 命令",
+    "Run standalone flake commands",
     "/dev-tools/backends/nix.html#mise-nix-commands",
   ],
   "nix lock": [
@@ -185,7 +196,7 @@ const guides: Record<string, [string, string]> = {
     "/dev-tools/backends/nix.html#flake-lock",
   ],
   "nix run": [
-    "运行独立的 flake 命令",
+    "Run standalone flake commands",
     "/dev-tools/backends/nix.html#mise-nix-commands",
   ],
   "nix update": [
@@ -222,6 +233,7 @@ const guides: Record<string, [string, string]> = {
   ],
   oci: ["OCI 镜像", "/dev-tools/mise-oci.html"],
   outdated: ["升级工具", "/dev-tools/#upgrade-tools"],
+  packages: ["Configuration reference", "/configuration/reference.html"],
   packslip: ["签名者验证", "/dev-tools/packslip-verification.html"],
   patrons: ["支持 mise", "/about.html#supporting-mise"],
   plugins: ["插件", "/plugins.html"],
@@ -235,6 +247,7 @@ const guides: Record<string, [string, string]> = {
   skills: ["代理技能", "/dev-tools/skills.html"],
   sponsors: ["支持 mise", "/about.html#supporting-mise"],
   ssh: ["GitHub 中继", "/bootstrap/github-relay.html"],
+  status: ["What mise covers in a project", "/agents.html#mise-status"],
   sync: ["开发工具", "/dev-tools/"],
   "sync node": [
     "Node.js",
@@ -274,10 +287,26 @@ const guides: Record<string, [string, string]> = {
   which: ["垫片和可执行文件查找", "/dev-tools/shims.html"],
 };
 
+const examples: Record<string, string> = {
+  use: "tools",
+  install: "tools",
+  exec: "tools",
+  ls: "tools",
+  which: "tools",
+  set: "env",
+  unset: "env",
+  env: "env",
+  "tasks add": "tasks",
+  "tasks info": "tasks",
+  run: "tasks",
+  lock: "settings",
+  upgrade: "settings",
+};
+
 const categories = [
   [
     "安装和检查工具",
-    "use install install-into installs uninstall unuse upgrade outdated lock sbom latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip nix",
+    "use install install-into installs uninstall unuse upgrade outdated lock sbom audit latest ls ls-remote tool where which bin-paths registry search backends link sync prune reshim tool-stub packslip packages nix",
   ],
   [
     "Shell 和环境",
@@ -287,11 +316,53 @@ const categories = [
   ["机器设置和镜像", "bootstrap dotfiles oci"],
   [
     "配置和诊断",
-    "config edit fmt settings trust untrust doctor cache version self-update implode",
+    "config edit fmt settings trust untrust doctor status cache version self-update implode",
   ],
   ["插件", "plugins test-tool"],
-  ["集成和社区", "mcp skills patrons sponsors"],
+  ["集成和社区", "mcp lsp skills patrons sponsors"],
 ];
+
+export function guideForCommand(name: string): [string, string] {
+  const parts = name.split(" ");
+  for (let i = parts.length; i > 0; i--) {
+    const guide = guides[parts.slice(0, i).join(" ")];
+    if (guide) return guide;
+  }
+  return ["Getting started", "/getting-started.html"];
+}
+
+// usage turns indented help into unlabeled fences. Mark config blocks in the
+// Markdown itself so the site, the parser checks and the bundled docs agree.
+const markdown = new MarkdownIt();
+export function labelConfigExamples(page: string): string {
+  const lines = page.split("\n");
+  for (const fence of markdown.parse(page, {})) {
+    if (
+      fence.type === "fence" &&
+      fence.map &&
+      !fence.info.trim() &&
+      /^\[[\w.-]+\]\n[ \t]*[\w.-]+[ \t]*=/.test(fence.content)
+    ) {
+      const start = fence.map[0];
+      lines[start] = lines[start].replace(/^```(?=\s*$)/, "```toml");
+    }
+  }
+  return lines.join("\n");
+}
+
+export function rewriteSettingsLink(page: string): string {
+  return page.replace(
+    "- [Settings](/cli/configuration.html)",
+    "- [Settings](/configuration/settings.html)",
+  );
+}
+
+export function removeGeneratedConfigPage(cliDir: string): boolean {
+  const configPage = resolve(cliDir, "configuration.md");
+  if (!existsSync(configPage)) return false;
+  rmSync(configPage);
+  return true;
+}
 
 export function commandIndex(root: Command): string {
   const remaining = new Map(
@@ -313,7 +384,7 @@ export function commandIndex(root: Command): string {
     }
     if (rows.length) sections.push(`### ${heading}\n\n${rows.join("\n")}`);
   }
-  return `## 子命令\n\n请选择下面的命令类别。对应页面会列出可用的子命令。\n\n${sections.join("\n\n")}`;
+  return `## Subcommands\n\nChoose a command family below. Its page lists the available subcommands.\n\n${sections.join("\n\n")}`;
 }
 
 export function replaceCommandIndex(page: string, index: string): string {
@@ -428,13 +499,12 @@ function main(cliDir = resolve(docsDir, "cli")) {
       removed++;
       continue;
     }
-    let page = readFileSync(file, "utf8").split(navigationMarker)[0].trimEnd();
+    let page = labelConfigExamples(
+      readFileSync(file, "utf8").split(navigationMarker)[0].trimEnd(),
+    );
     if (name) {
       const parts = name.split(" ");
-      let guide: [string, string] | undefined;
-      for (let i = parts.length; i > 0 && !guide; i--)
-        guide = guides[parts.slice(0, i).join(" ")];
-      guide ??= ["入门指南", "/getting-started.html"];
+      const guide = guideForCommand(name);
       let parent = parts.slice(0, -1);
       while (
         parent.length &&
@@ -446,7 +516,10 @@ function main(cliDir = resolve(docsDir, "cli")) {
       const parentLink = parent.length
         ? `[\`mise ${parentUsage}\`](/cli/${parent.join("/")}.html)`
         : "[All commands](/cli/)";
-      page += `\n\n${navigationMarker}\n\n## 相关文档\n\n- [${guide[0]}](${guide[1]})。\n- ${parentLink}。\n- [全局选项和参数语法](/cli/#global-flags)。\n`;
+      const example = examples[name]
+        ? `- [Command and mise.toml example](/reference/#${examples[name]}).\n`
+        : "";
+      page += `\n\n${navigationMarker}\n\n## Related documentation\n\n${example}- [${guide[0]}](${guide[1]}).\n- ${parentLink}.\n- [Global flags and argument syntax](/cli/#global-flags).\n`;
     } else {
       page = page.replace(
         /^(?:- )?\*\*Usage:\*\* `[^\n]+`/m,
@@ -462,6 +535,7 @@ function main(cliDir = resolve(docsDir, "cli")) {
         "## Global Flags",
         "## 全局选项\n\n这些选项提供共享上下文。命令可以定义同名的自有选项，因此请参考该命令的页面\n了解放置位置和含义。效果标签描述命令的预期操作；配置求值、缓存和所需工具\n安装仍可能产生副作用。它们不构成沙箱保证。\n",
       );
+      page = rewriteSettingsLink(page);
     }
     writeFileSync(
       file,
@@ -469,19 +543,9 @@ function main(cliDir = resolve(docsDir, "cli")) {
     );
     count++;
   }
-  // usage generates a page for the spec's `config` block; it has no command to
-  // take a description from.
-  const configPage = resolve(cliDir, "configuration.md");
-  if (existsSync(configPage)) {
-    const body = readFileSync(configPage, "utf8").replace(
-      /^---\r?\ndescription: [^\r\n]*\r?\n---\r?\n\r?\n/,
-      "",
-    );
-    writeFileSync(
-      configPage,
-      `---\ndescription: ${JSON.stringify("Settings that mise reads from CLI flags and environment variables")}\n---\n\n${body}`,
-    );
-  }
+  // usage generates a partial configuration.md from the spec's `config` block;
+  // remove it and point the CLI index at the full settings reference instead.
+  removeGeneratedConfigPage(cliDir);
   removeEmptyDirs(cliDir);
   console.log(
     `Added reference navigation to ${count} CLI pages; removed ${removed} under hidden commands`,

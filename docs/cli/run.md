@@ -11,7 +11,9 @@ description: "运行任务及其依赖项"
 
 运行任务及其依赖项
 
-Run one task with `mise run TASK [ARGS...]`, or several with `:::` between them. Put mise flags before the task name; everything after it goes to the task. With no task, mise runs the `default` task if there is one, or opens a task picker in an interactive terminal.
+Run `mise run test` to run the project's `test` task and its prerequisites. Use `mise tasks deps test` to see its declared dependencies first. To run several tasks, separate them with `:::` as in `mise run lint ::: test`.
+
+Put mise flags before the task name. Everything after the name goes to the task. With no task, mise runs the `default` task if there is one, or opens a task picker in an interactive terminal.
 
 Tasks come from `[tasks]` in `mise.toml` and from task directories such as `mise-tasks/`. A task with `sources` and `outputs` is skipped while its outputs are up to date; `--force` runs it anyway. For example:
 
@@ -198,8 +200,11 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   stdenv setup runs once in a sandbox, and what it exports becomes the
   top layer of the environment: its variables win over every tool,
   [env] and task variable, and its PATH entries come first. The shell
-  hook does not run unless `mise x` is given --hook.
+  hook does not run unless `mise x` is given --hook. To use a shell in
+  a whole project, set `[flake] shell = "default"` in its mise.toml.
 - **`--no-flake`** — Run without a flake development shell
+
+  Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
 - **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
 
   Only `mise x` runs the hook. For tasks, use
@@ -211,7 +216,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   project's mise config by itself. In paranoid mode's config category
   mise asks you to approve its exact text first.
 
-## 示例
+## 示例 {#examples}
 
 Run the "lint" task, defined in mise.toml or as a script
 
@@ -255,7 +260,7 @@ Run every task that matches a pattern
 mise run 'test:*'
 ```
 
-运行所有带有 `lint` 标签的任务
+Run every task tagged "lint"
 
 ```
 mise run --tag lint
@@ -267,7 +272,7 @@ Run a task in a monorepo project
 mise run //services/api:build
 ```
 
-在临时 Git worktree 中运行 `main` 上的 test
+Run "test" as it is on main, in a temporary git worktree
 
 ```
 mise run --at main test
@@ -281,8 +286,9 @@ mise run --secrets DEPLOY_KEY deploy
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#tasks).
 - [运行任务](/tasks/running-tasks.html)
 - [所有命令](/cli/)
 - [全局标志和参数语法](/cli/#global-flags)

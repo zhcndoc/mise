@@ -3,7 +3,7 @@ description: "向 mise 注册表添加常用工具的简写名称：了解受欢
 outline: [2, 3]
 ---
 
-# 向注册表添加工具
+# 向注册表添加工具 {#adding-tools-to-the-registry}
 
 注册表条目为常用工具提供简短名称，让 `mise use ripgrep` 无需后端标识即可使用。大多数新增提议都会被拒绝，提交前请检查[流行度门槛](#popularity-bar)和[后端接纳分级](#backend-acceptance-tiers)。
 
@@ -111,7 +111,7 @@ your-tool = "your-tool completion {shell}"
 | `description`     | 建议填写        | 一行说明，显示在 `mise search` 和[注册表页面](/registry.html)                                       |
 | `test`            | 新条目必填      | 安装检查；参阅[工具测试](#tool-testing)                                                              |
 | `bins`            | 通常需要        | 可执行文件名称，用于在工具安装前创建 shims；参阅[可执行文件](#executables)                           |
-| `completions` | 否 | 工具的命令如何输出 Shell 补全脚本，参见[补全](#completions) |
+| `completions` | 否 | Shell 补全文件，或打印补全脚本的命令；见[补全](#completions) |
 | `aliases`         | 否              | 解析到此条目的其他名称                                                                             |
 | `os`              | 否              | 工具支持的操作系统（`linux`、`macos`、`windows`）；mise 会在其他系统上跳过该工具                    |
 | `url`             | 否              | 后端无法推断链接或推断错误时使用的项目主页                                                         |
@@ -181,7 +181,9 @@ url = "https://teamwork-graph.atlassian.com/cli/twg-windows-x64-v{{ version }}.e
 
 ### 补全 {#completions}
 
-如果工具可以输出自己的 Shell 补全脚本，请设置 `completions`。每个键是该工具的一条命令，值是输出脚本的命令行，其中 `{shell}` 代表 `bash`、`zsh`、`fish` 或 `powershell`：
+对于随附脚本的工具，可使用与 mise.toml 相同的 [`file` 或 `files` 形式](/dev-tools/packslip-resources.html#declared-completions)。路径从解析后的可执行文件目录开始，且必须留在安装目录之内。示例见 `registry/hyperfine.toml`。
+
+对于自行打印 Shell 补全脚本的工具，请设置 `completions`。键为该工具的命令之一，值为打印脚本的命令行，其中 `{shell}` 代表 `bash`、`zsh`、`fish` 或 `powershell`：
 
 <!-- schema: skip -->
 
@@ -200,7 +202,7 @@ uvx = "uvx --generate-shell-completion {shell}"
 bat = { run = "bat --completion {shell}", shells = ["bash", "zsh", "fish"] }
 ```
 
-对于通过简写安装该工具的用户，mise 会将此条目用作默认的 [`[completions]` 声明](/dev-tools/packslip-resources.html#registry-completions)，并在 Shell 为工具提供补全时在用户机器上运行命令。因此，命令行必须以该工具自身的某个可执行文件开头，不接受 Shell 语法（mise 会将其拆分成单词，不经过 Shell 就直接运行），并且只应输出脚本，不应访问网络或写入文件。如果工具没有这样的命令，或脚本必须在工具另行安装其他内容后才能使用，请省略此键。
+用户通过短名称安装工具时，mise 会将此条目用作默认的 [`[completions]` 声明](/dev-tools/packslip-resources.html#registry-completions)，并在其 Shell 补全该工具时在本机运行命令。因此，命令行必须以工具自身的可执行文件开头，不能使用 Shell 语法（mise 会将其拆成多个词，并在没有 Shell 的情况下运行），也应该只打印脚本，不访问网络、不写入文件。如果脚本必须先通过工具安装其他内容才能运行，请省略该键。
 
 请填写最新发行版接受的命令行。条目不与版本范围绑定。遇到缺少该命令的旧版本时，mise 会发现没有脚本，转由 Shell 原有的机制处理补全。
 
@@ -258,7 +260,12 @@ version_order = "semver"
 
 `mise ls-remote tool` 会列出每个版本范围，并从对应后端获取版本：1.x 来自 `tool-legacy`，2.x 及更高版本来自 `tool-next`。如果某个后端列出的版本超出自身范围，该版本会被排除，因为安装时会选择另一个后端。仅设置 `min_version` 时也遵循相同规则：hk 的 1.58.1 及更高版本来自 packslip，更早的版本来自 aqua。指定某个范围内的版本前缀（例如 `mise ls-remote tool 1`）时，只会列出该范围对应后端提供的版本。
 
-如果工具不应超过某个发行版，例如更名之前以旧名称发布的最后一个版本，请在每个后端设置相同的 `max_version`。所有后端均不提供大于或等于此值的版本，因此即使上游最新版本更高，`latest`、`mise ls-remote` 和 `mise outdated` 也只会使用低于上限的版本。`tool@3` 会报错“none of its backends ... are supported”，以免安装未经注册表认可的发行版：
+To stop a tool at a release it should not go past, such as the last version
+published under a name that was later renamed, set the same `max_version` on
+every backend. No backend serves a version at or above it, so `latest`, `mise
+ls-remote` and `mise outdated` stop below it, even when the upstream's own
+latest release is newer, and `tool@3` fails with "none of its backends ... are
+supported" instead of installing a release the registry does not vouch for:
 
 <!-- schema: skip -->
 
@@ -306,12 +313,31 @@ backends = [
 version_order = "semver"
 ```
 
-从该版本起，mise 只会安装或锁定通过 GitHub 证明验证的资源，包括 `github:` 上通过 `additional_asset_patterns` 添加的资源。对 `aqua:` 后端，mise 会按配方声明的位置验证构件或其校验和文件的证明。如果找不到证明，mise 会将其视为可能的降级并报错，即使共享的 mise-versions 缓存或锁文件也显示证明缺失。SLSA 等其他来源证明不计入此项。
-在 `github:` 后端，请求的版本和查询发行版时实际解析出的版本都会参与比较。因此，即使镜像用更早或无法判定顺序的发行版名称响应 `aube@2.3.0`，仍需证明。
-完全由点分隔数字组成的版本按各段数字与界限比较，缺少的段按 0 计算。若 `attestations_since = "0.71.1"`，标签为 `v0.72` 或 `0.72.0.1` 的发行版需要证明，`0.71` 则不需要。
-旧版本以及请求与解析结果均未满足门槛的版本（如 `nightly`、`ref:main`，或以 `1.0.0` 为界时的 `1.0.0-rc.1`）不受影响。停用 [`github_attestations`](/configuration/settings.html#github_attestations) 或 [`github.github_attestations`](/configuration/settings.html#github.github_attestations) 的用户也不受影响。
+From that version on, mise refuses to install or lock an asset, including
+`additional_asset_patterns` assets on `github:`, unless a GitHub attestation for
+it verifies. For an `aqua:` backend the attestation is checked where the recipe
+declares it, on the artifact or on its checksum file. Finding none fails as a
+possible downgrade instead of skipping verification, also when the shared
+mise-versions cache or a lockfile reported the missing attestation. Other
+provenance, such as SLSA, does not count.
+On a `github:` backend both the requested version and the version the release
+lookup resolves it to are compared, so `aube@2.3.0` still needs an attestation
+when a mirror answers for it with an older or unplaceable release name.
+A version made only of dot-separated numbers is placed against the boundary by
+those numbers, a missing one counting as 0, so with `attestations_since =
+"0.71.1"` a release tagged `v0.72` or `0.72.0.1` needs an attestation and
+`0.71` does not.
+Earlier versions, versions that are neither (`nightly`, `ref:main`,
+`1.0.0-rc.1` below a `1.0.0` boundary), and users who turn off
+[`github_attestations`](/configuration/settings.html#github_attestations) or
+[`github.github_attestations`](/configuration/settings.html#github.github_attestations)
+are unaffected.
 
-不支持 aqua 的旧版 mise 会拒绝 `aqua:` 后端中的 `attestations_since`；浮动注册表中的某个条目被拒绝时，mise 会回退到内置注册表。请等这些旧版本不再使用后，再为 aqua 配置此版本门槛。
+mise releases from before aqua support reject `attestations_since` on an
+`aqua:` backend, and a release that rejects one entry of the
+[floating registry](/configuration/settings.html#registry_floating) falls back
+to its built-in registry. Hold aqua cutoffs back until those releases are no
+longer in use.
 
 The value must be a complete semantic version. The tool's `version_order` can be
 anything: mise compares only the version being installed with the boundary.
@@ -406,7 +432,7 @@ test = { cmd = "your-tool --version", expected = "your-tool {{version}}" }
 
 `expected` 是普通子字符串，不是模式。mise 会先将其作为模板渲染，<code v-pre>{{version}}</code> 会被替换为已安装的版本，而不是通配符。如果命令会输出该版本，请使用 <code v-pre>{{version}}</code>；否则应选取输出中的其他稳定内容。
 
-如果条目包含 [`completions`](#completions)，测试还会针对列出的每种 Shell 执行相应命令。任何一条命令以非零状态退出或输出的不是相应 Shell 的补全脚本，都会导致测试失败。
+条目含有 [`completions`](#completions) 时，测试会读取各文件或运行各命令，并检查是否为每种列出的 Shell 提供了补全脚本。
 
 如果 `cmd` 需要将其他由 mise 管理的工具加入 `PATH`，请在 `tools` 中列出它们。这些工具仅供 `mise test-tool` 使用，不会改变目标工具的安装方式。
 

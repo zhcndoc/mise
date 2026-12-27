@@ -62,7 +62,8 @@
             "state": {
               "const": "absent"
             }
-          }
+          },
+          "additionalProperties": true
         },
         "else": {
           "oneOf": [
@@ -73,6 +74,7 @@
                   "type": "string"
                 }
               },
+              "additionalProperties": true,
               "not": {
                 "anyOf": [
                   {
@@ -95,6 +97,7 @@
             },
             {
               "required": ["uris", "key", "fingerprint"],
+              "additionalProperties": true,
               "not": {
                 "required": ["ppa"]
               }
@@ -7617,6 +7620,48 @@
               }
             },
             "required": ["run"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "file": {
+                "type": "string",
+                "description": "script relative to the resolved executable's directory, inside the tool installation. {shell} stands for bash, zsh, fish or powershell",
+                "pattern": ".*\\S.*"
+              },
+              "shells": {
+                "type": "array",
+                "description": "shells to load the script in, all four when omitted",
+                "items": {
+                  "type": "string",
+                  "description": "a shell mise registers completions in",
+                  "enum": ["bash", "zsh", "fish", "powershell"]
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              }
+            },
+            "required": ["file"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "type": "object",
+                "description": "scripts by shell, each relative to the resolved executable's directory inside the tool installation",
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": ".*\\S.*"
+                },
+                "minProperties": 1,
+                "propertyNames": {
+                  "enum": ["bash", "zsh", "fish", "powershell"]
+                }
+              }
+            },
+            "required": ["files"]
           }
         ]
       },
@@ -8155,6 +8200,11 @@
                   }
                 ]
               },
+              "prune": {
+                "type": "boolean",
+                "description": "merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay",
+                "default": false
+              },
               "variants": {
                 "type": "array",
                 "description": "OS/profile variants: history streams for track mode, or optional destinations for deployment modes",
@@ -8201,6 +8251,11 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "requires_tools": {
+                "type": "boolean",
+                "description": "`mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Not for track modes",
+                "default": false
               }
             },
             "allOf": [
@@ -8649,6 +8704,40 @@
                 ]
               },
               {
+                "anyOf": [
+                  {
+                    "properties": {
+                      "prune": false
+                    }
+                  },
+                  {
+                    "properties": {
+                      "merge": {
+                        "const": true
+                      }
+                    },
+                    "required": ["merge"]
+                  }
+                ]
+              },
+              {
+                "if": {
+                  "properties": {
+                    "mode": {
+                      "enum": ["track", "track-local"]
+                    }
+                  },
+                  "required": ["mode"]
+                },
+                "then": {
+                  "properties": {
+                    "requires_tools": {
+                      "const": false
+                    }
+                  }
+                }
+              },
+              {
                 "if": {
                   "properties": {
                     "merge": {
@@ -8719,6 +8808,11 @@
             "items": {
               "type": "string"
             }
+          },
+          "requires_tools": {
+            "type": "boolean",
+            "description": "`mise bootstrap` applies this group and its entries after it installs [tools] instead of before, for files that need one of the tools; `mise dot apply` treats it like any other. What depends on it waits too",
+            "default": false
           },
           "mode": {
             "type": "string",
@@ -8903,6 +8997,11 @@
                         "type": "string"
                       }
                     },
+                    "requires_tools": {
+                      "type": "boolean",
+                      "description": "`mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Always true in a group that sets it",
+                      "default": false
+                    },
                     "block": {
                       "type": "string",
                       "description": "edit entry: block content, maintained between marker comments"
@@ -8962,6 +9061,11 @@
                           "type": "string"
                         }
                       ]
+                    },
+                    "prune": {
+                      "type": "boolean",
+                      "description": "merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay",
+                      "default": false
                     }
                   },
                   "allOf": [
@@ -9408,6 +9512,40 @@
                           }
                         }
                       ]
+                    },
+                    {
+                      "anyOf": [
+                        {
+                          "properties": {
+                            "prune": false
+                          }
+                        },
+                        {
+                          "properties": {
+                            "merge": {
+                              "const": true
+                            }
+                          },
+                          "required": ["merge"]
+                        }
+                      ]
+                    },
+                    {
+                      "if": {
+                        "properties": {
+                          "mode": {
+                            "enum": ["track", "track-local"]
+                          }
+                        },
+                        "required": ["mode"]
+                      },
+                      "then": {
+                        "properties": {
+                          "requires_tools": {
+                            "const": false
+                          }
+                        }
+                      }
                     }
                   ],
                   "anyOf": [
@@ -10654,56 +10792,64 @@
                 "type": "object",
                 "description": "[bootstrap.files] entries keyed by target path, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "directories": {
                 "type": "object",
                 "description": "[bootstrap.directories] entries keyed by target path, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "services": {
                 "type": "object",
                 "description": "[bootstrap.services] entries keyed by service name, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "compose": {
                 "type": "object",
                 "description": "[bootstrap.compose] entries keyed by project name, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "repos": {
                 "type": "object",
                 "description": "[bootstrap.repos] entries keyed by target path, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "groups": {
                 "type": "object",
                 "description": "[bootstrap.groups] entries keyed by group name, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "users": {
                 "type": "object",
                 "description": "[bootstrap.users] entries keyed by user name, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "tools": {
                 "type": "object",
                 "description": "[bootstrap.tools] entries keyed by account name, one set per item; keys and strings are templates",
                 "additionalProperties": {
-                  "type": "object"
+                  "type": "object",
+                  "additionalProperties": true
                 }
               },
               "macos": {
@@ -10718,14 +10864,16 @@
                         "type": "object",
                         "description": "[bootstrap.macos.launchd.agents] entries keyed by name, one set per item; keys and strings are templates",
                         "additionalProperties": {
-                          "type": "object"
+                          "type": "object",
+                          "additionalProperties": true
                         }
                       },
                       "daemons": {
                         "type": "object",
                         "description": "[bootstrap.macos.launchd.daemons] entries keyed by name, one set per item; the label is dev.mise.<name>, and keys and strings are templates",
                         "additionalProperties": {
-                          "type": "object"
+                          "type": "object",
+                          "additionalProperties": true
                         }
                       }
                     },
@@ -10746,7 +10894,8 @@
                         "type": "object",
                         "description": "[bootstrap.linux.systemd.units] entries keyed by name, one set per item; keys and strings are templates",
                         "additionalProperties": {
-                          "type": "object"
+                          "type": "object",
+                          "additionalProperties": true
                         }
                       }
                     },
@@ -10846,7 +10995,8 @@
                   "const": true
                 }
               },
-              "required": ["bare"]
+              "required": ["bare"],
+              "additionalProperties": true
             },
             "then": {
               "not": {
@@ -10863,7 +11013,8 @@
                     "required": ["submodules"]
                   }
                 ]
-              }
+              },
+              "additionalProperties": true
             },
             "additionalProperties": false
           }
@@ -10946,7 +11097,8 @@
                         "type": "array"
                       },
                       {
-                        "type": "object"
+                        "type": "object",
+                        "additionalProperties": true
                       }
                     ]
                   }
@@ -11058,6 +11210,11 @@
                       "keep_alive_on_failure": {
                         "type": "boolean",
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
+                        "default": false
+                      },
+                      "keep_alive_crashed": {
+                        "type": "boolean",
+                        "description": "write KeepAlive = { Crashed = true }, so launchd relaunches the job only after a crash signal such as SIGSEGV or SIGABRT, not after an exit with an error; cannot be combined with keep_alive",
                         "default": false
                       },
                       "keep_alive_path_state": {
@@ -11226,6 +11383,17 @@
                           }
                         },
                         {
+                          "required": ["keep_alive", "keep_alive_crashed"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_crashed": {
+                              "const": true
+                            }
+                          }
+                        },
+                        {
                           "required": ["keep_alive", "keep_alive_path_state"],
                           "properties": {
                             "keep_alive": {
@@ -11233,7 +11401,8 @@
                             },
                             "keep_alive_path_state": {
                               "type": "object",
-                              "minProperties": 1
+                              "minProperties": 1,
+                              "additionalProperties": true
                             }
                           }
                         }
@@ -11315,6 +11484,11 @@
                       "keep_alive_on_failure": {
                         "type": "boolean",
                         "description": "write KeepAlive = { SuccessfulExit = false }, so launchd relaunches the job only after a failure; cannot be combined with keep_alive",
+                        "default": false
+                      },
+                      "keep_alive_crashed": {
+                        "type": "boolean",
+                        "description": "write KeepAlive = { Crashed = true }, so launchd relaunches the job only after a crash signal such as SIGSEGV or SIGABRT, not after an exit with an error; cannot be combined with keep_alive",
                         "default": false
                       },
                       "keep_alive_path_state": {
@@ -11483,6 +11657,17 @@
                           }
                         },
                         {
+                          "required": ["keep_alive", "keep_alive_crashed"],
+                          "properties": {
+                            "keep_alive": {
+                              "const": true
+                            },
+                            "keep_alive_crashed": {
+                              "const": true
+                            }
+                          }
+                        },
+                        {
                           "required": ["keep_alive", "keep_alive_path_state"],
                           "properties": {
                             "keep_alive": {
@@ -11490,7 +11675,8 @@
                             },
                             "keep_alive_path_state": {
                               "type": "object",
-                              "minProperties": 1
+                              "minProperties": 1,
+                              "additionalProperties": true
                             }
                           }
                         }
@@ -12035,7 +12221,8 @@
                               "properties": {
                                 "environment": {
                                   "type": "object",
-                                  "minProperties": 1
+                                  "minProperties": 1,
+                                  "additionalProperties": true
                                 }
                               }
                             },
@@ -12729,7 +12916,8 @@
                             "type": "array"
                           },
                           {
-                            "type": "object"
+                            "type": "object",
+                            "additionalProperties": true
                           }
                         ]
                       }
@@ -12876,7 +13064,8 @@
           },
           "additionalProperties": {
             "type": "object",
-            "description": "[experimental] settings for the bootstrap settings plugin of this name"
+            "description": "[experimental] settings for the bootstrap settings plugin of this name",
+            "additionalProperties": true
           }
         }
       },
@@ -13016,12 +13205,12 @@
           },
           "frontmatter": {
             "type": "object",
-            "description": "keys to set in the YAML frontmatter of the fetched skill's SKILL.md, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's",
+            "description": "keys to set in the YAML frontmatter of the SKILL.md mise links, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's",
             "additionalProperties": true
           },
           "frontmatter_remove": {
             "type": "array",
-            "description": "keys to remove from the YAML frontmatter of the fetched skill's SKILL.md",
+            "description": "keys to remove from the YAML frontmatter of the SKILL.md mise links",
             "items": {
               "type": "string",
               "minLength": 1
@@ -13048,7 +13237,8 @@
               "pattern": "^(path|node_modules):"
             }
           },
-          "required": ["source"]
+          "required": ["source"],
+          "additionalProperties": true
         },
         "then": {
           "properties": {
@@ -13061,16 +13251,9 @@
             "patches": {
               "type": "array",
               "maxItems": 0
-            },
-            "frontmatter": {
-              "type": "object",
-              "maxProperties": 0
-            },
-            "frontmatter_remove": {
-              "type": "array",
-              "maxItems": 0
             }
-          }
+          },
+          "additionalProperties": true
         },
         "dependentSchemas": {
           "path": {
@@ -13081,7 +13264,56 @@
                   "pattern": "^path:"
                 }
               }
-            }
+            },
+            "additionalProperties": true
+          },
+          "frontmatter": {
+            "anyOf": [
+              {
+                "properties": {
+                  "frontmatter": {
+                    "type": "object",
+                    "maxProperties": 0
+                  }
+                },
+                "additionalProperties": true
+              },
+              {
+                "properties": {
+                  "source": {
+                    "not": {
+                      "type": "string",
+                      "pattern": "^path:"
+                    }
+                  }
+                },
+                "additionalProperties": true
+              }
+            ]
+          },
+          "frontmatter_remove": {
+            "anyOf": [
+              {
+                "properties": {
+                  "frontmatter_remove": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                },
+                "additionalProperties": true
+              },
+              {
+                "properties": {
+                  "source": {
+                    "not": {
+                      "type": "string",
+                      "pattern": "^path:"
+                    }
+                  }
+                },
+                "additionalProperties": true
+              }
+            ]
           },
           "patches": {
             "anyOf": [
@@ -13091,7 +13323,8 @@
                     "type": "array",
                     "maxItems": 0
                   }
-                }
+                },
+                "additionalProperties": true
               },
               {
                 "properties": {
@@ -13099,7 +13332,8 @@
                     "type": "string",
                     "pattern": "^(?!(.*/)?\\*$)"
                   }
-                }
+                },
+                "additionalProperties": true
               }
             ]
           },
@@ -13111,7 +13345,8 @@
                   "pattern": "^git::"
                 }
               }
-            }
+            },
+            "additionalProperties": true
           }
         }
       },
@@ -13571,6 +13806,27 @@
         }
       }
     },
+    "flake": {
+      "type": "object",
+      "description": "[experimental] the flake development shell this project's environment includes, below the project's tools and [env]. `mise activate`, `mise exec`, `mise run` and `mise env` use it; `mise install` prepares it. Only for project config",
+      "additionalProperties": false,
+      "properties": {
+        "shell": {
+          "description": "which development shell to load: the name of one in the flake of this directory, such as \"default\"; a flake directory with an optional #name, such as \"./nix#ci\"; or false for none, which turns off one that a config further up selects",
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^([^#]+#?|[^#]*#[^#]+)$",
+              "examples": ["default", "ci", "./nix", "./nix#ci"]
+            },
+            {
+              "const": false
+            }
+          ]
+        }
+      },
+      "required": ["shell"]
+    },
     "_": {
       "type": "object",
       "description": "free-form data for your own use; mise never reads it",
@@ -13613,7 +13869,8 @@
                     "description": "Pitchfork's structured port configuration, forwarded verbatim.",
                     "not": {
                       "required": ["auto"]
-                    }
+                    },
+                    "additionalProperties": true
                   },
                   {
                     "type": "array",
@@ -13750,7 +14007,8 @@
                     "description": "Pitchfork's structured port configuration, forwarded verbatim.",
                     "not": {
                       "required": ["auto"]
-                    }
+                    },
+                    "additionalProperties": true
                   },
                   {
                     "type": "array",
@@ -13917,7 +14175,8 @@
               },
               "options": {
                 "type": "object",
-                "description": "Preset options, such as `database`."
+                "description": "Preset options, such as `database`.",
+                "additionalProperties": true
               },
               "run": {
                 "type": "string",
@@ -14209,7 +14468,8 @@
               },
               "options": {
                 "type": "object",
-                "description": "Preset options, such as `database`."
+                "description": "Preset options, such as `database`.",
+                "additionalProperties": true
               },
               "ports": {
                 "type": "object",
@@ -14222,7 +14482,8 @@
                       "minimum": 1
                     },
                     {
-                      "type": "object"
+                      "type": "object",
+                      "additionalProperties": true
                     }
                   ]
                 },
@@ -14274,7 +14535,8 @@
                     "description": "Pitchfork's structured port configuration, forwarded verbatim.",
                     "not": {
                       "required": ["auto"]
-                    }
+                    },
+                    "additionalProperties": true
                   },
                   {
                     "type": "array",
@@ -14448,7 +14710,8 @@
           },
           "options": {
             "type": "object",
-            "description": "Preset options, such as `database`."
+            "description": "Preset options, such as `database`.",
+            "additionalProperties": true
           },
           "data_dir": {
             "type": "string",
@@ -14491,7 +14754,8 @@
               "required": ["resource"]
             }
           ]
-        }
+        },
+        "additionalProperties": true
       }
     },
     "daemons_settings": {

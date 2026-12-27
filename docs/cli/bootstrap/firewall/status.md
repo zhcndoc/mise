@@ -16,9 +16,23 @@ Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.
 - **`--missing`** — Exit with status 1 if the firewall differs from the config
 - **`-h --help`** — Print help
 
-<!-- 生成的参考导航 -->
+## Examples
 
-## 相关文档
+Show the firewall's state
+
+```
+mise bootstrap firewall status
+```
+
+Exit with status 1 if the firewall differs from the config
+
+```
+mise bootstrap firewall status --missing
+```
+
+<!-- generated reference navigation -->
+
+## 相关文档 {#related-documentation}
 
 - [Host firewall](/bootstrap/firewall.html).
 - [`mise bootstrap firewall <SUBCOMMAND>`](/cli/bootstrap/firewall.html).

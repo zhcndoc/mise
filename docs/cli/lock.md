@@ -11,10 +11,18 @@ description: "创建或刷新锁文件版本、校验和及下载 URL"
 
 创建或刷新锁文件版本、校验和及下载 URL
 
-Operates on the current config root, including tools declared by tasks.
-Existing matching locked versions are preserved unless `--bump` re-resolves
-their requests. This command does not install tools; `--dry-run` previews
-changes.
+Run `mise lock --dry-run` to preview changes, then `mise lock` to write
+the project lockfile. Review the diff in `mise.lock`. This records
+versions for the current config root, including task tools, without
+installing them. Use `--bump` to resolve matching locked versions again.
+
+Run `mise install --locked` to install from lockfiles. Add
+`--include-task-tools` to prepare task tools and `--include-lazy` for
+tools marked lazy. Locked installs also check inherited tools by default.
+If a parent project supplies a tool from a separate config root, run
+`mise lock` in that root too. Use `mise lock --global` only for global
+and system configs. To choose which scopes must be locked, see
+<https://mise.jdx.dev/dev-tools/lock-ci.html#locking-selected-scopes>
 
 `mise lock TOOL@VERSION` locks that exact version. When the version falls
 outside the configured request, such as `tiny@3.0.1` with `tiny = "2"`, mise
@@ -118,7 +126,7 @@ also updates the request in mise.toml to match.
   For each platform, downloads and unpacks the locked artifacts and records
   the digest of the files an install there would have, as `tree`. The same
   as the `verify_installs` setting, for this run; see
-  <https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools>.
+  <https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools>.
   Experimental: needs `experimental = true`.
 - **`-h --help`** — Print help
 
@@ -186,8 +194,9 @@ mise lock --global
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#settings).
 - [锁文件与严格安装](/dev-tools/mise-lock.html)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

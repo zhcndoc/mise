@@ -31,6 +31,7 @@ dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target
 - `dotfiles.<target>.comment` (`string`): comment prefix for edit marker lines; inferred from the file extension when omitted.
 - `dotfiles.<target>.merge` (`boolean | string`): tracked file (mode = "track"): "union" keeps both sides' lines when this machine and another changed the same lines, instead of pausing sync on a conflict; for append-only files. edit entry: true sets the keys of source (default: the target's path under dotfiles.root) on a JSON, JSONC, TOML, YAML, or INI target and leaves the target's other keys to the application that also writes it; "missing" sets only the keys the target has no value for; the format comes from the target's extension unless "format" names it. Choices: `"missing"`, `"union"`, `true`.
 - `dotfiles.<target>.format` (`string`): merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file. Choices: `"json"`, `"jsonc"`, `"toml"`, `"yaml"`, `"ini"`.
+- `dotfiles.<target>.prune` (`boolean`): merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay. Default: `false`.
 - `dotfiles.<target>.variants` (`table[]`): OS/profile variants: history streams for track mode, or optional destinations for deployment modes.
 - `dotfiles.<target>.variants[].os` (`string | string[]`): operating system (linux, macos, windows, or unix), optionally with an architecture such as linux/arm64; a list matches any of its values.
 - `dotfiles.<target>.variants[].profile` (`string`): mise environment selected with -E or MISE_ENV.
@@ -38,6 +39,7 @@ dotfiles applied with `mise dotfiles apply` or `mise bootstrap`, keyed by target
 - `dotfiles.<target>.variants[].machine` (`boolean`): track mode only: a separate stream on every machine, never applied on another machine; must be the only variant and cannot be combined with encrypt.
 - `dotfiles.<target>.variants[].target` (`string`): deployment destination override; requires either an explicit source or a safe relative entry key when every variant has a target, and is not supported in track mode.
 - `dotfiles.<target>.depends` (`string[]`): dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, so a template, a fnox file or a copy can use files they create. A dependency that fails stops this entry and everything after it; a cycle or a name that is neither is an error. Not for edits or track modes.
+- `dotfiles.<target>.requires_tools` (`boolean`): `mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Not for track modes. Default: `false`.
 
 ## Examples
 

@@ -4,9 +4,11 @@ description: "通过 mise 安装 Node.js、读取 .nvmrc 或 package.json，并�
 
 # Node.js
 
-mise 从 nodejs.org 官方构建下载 Node.js，并为每个项目选择对应版本。它也能读取 `.nvmrc`、`.node-version` 和 `package.json`，因此使用其他版本管理器配置的项目也能继续使用。
+mise 安装 nodejs.org 上的官方 Node.js 构建，并按项目选择版本。要读取 `.nvmrc`、`.node-version` 或 `package.json`，请[启用 Node 版本文件](#nvmrc-node-version-and-package-json-support)。
 
-## 快速开始
+## 快速开始 {#quick-start}
+
+`mise.toml` 中已经有 Node.js？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current node` 检查结果。添加或更改版本请求时才需要 `mise use`。
 
 为当前项目选择 Node.js，并在不依赖 Shell 激活的情况下检查版本：
 
@@ -19,9 +21,29 @@ mise exec -- node --version
 
 `nodejs` 是 `node` 的别名，详见[常见问题](/faq.html#what-is-the-difference-between-nodejs-and-node-or-golang-and-go)。项目配置示例请参阅 [Node.js 指南](/mise-cookbook/nodejs.html)。
 
-## 选择版本
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
 
-| 版本请求           | 选择结果                                                          |
+对于带测试脚本且已安装软件包的 npm 项目，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+node = "26"
+
+[tasks.test]
+run = "npm test"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which node`。
+
+运行 `mise exec -- node -p process.execPath`，并将输出的路径与调试器使用的运行时对照。要根据已提交的软件包锁文件从头安装，请先运行 `mise exec -- npm ci`。
+
+## 选择版本 {#choosing-a-version}
+
+假设项目请求 `node = "24"`。你已安装 24.10.0，而 24.11.0 已发布。如果没有锁文件，`mise exec -- node --version` 仍可能打印 `v24.10.0`。已安装的版本满足请求。
+
+比较 `mise ls --current node` 和 `mise latest node@24`。如果项目锁定了 Node，请先检查 `mise.lock`。表中显示的是[重新查询](/dev-tools/versions.html#how-requests-resolve)时会选用的版本。
+
+| 请求 | 重新查询结果 |
 | ------------------ | ----------------------------------------------------------------- |
 | `node@26`          | 最新的 26.x 版本                                                  |
 | `node@26.10.0`     | 指定版本                                                          |
@@ -31,7 +53,7 @@ mise exec -- node --version
 
 使用 `mise ls-remote node` 列出所有可用版本，或使用 `mise ls-remote node 26` 查看某个主版本系列。完整语法请参阅[版本请求](/dev-tools/versions.html)。
 
-版本发布后，mise 会等待 24 小时才允许 `latest` 或版本前缀选中它。关于如何更改这一时长以及 mise 如何确定 Node.js 版本的发布日期，请参见[最短发布时间](/security.html#minimum-release-age)。
+版本发布后，mise 会等待 24 小时才允许 `latest` 或版本前缀选中它。关于如何更改这一时长以及 mise 如何确定 Node.js 版本的发布日期，请参见[最短发布时间](/security/release-age.html#minimum-release-age)。
 
 ## 版本文件 {#nvmrc-node-version-and-package-json-support}
 
@@ -71,7 +93,7 @@ mise 不会读取 `engines.node`，因为它描述的是软件包兼容的 Node.
 mise use node@24
 ```
 
-## 软件包管理器
+## 软件包管理器 {#package-managers}
 
 npm 随 Node.js 一同提供。mise 也可以不依赖 Corepack，将 npm、pnpm 和 Yarn 作为独立工具安装并选择版本；此外还支持 [aube](https://aube.sh/)，它可以使用现有的 npm、pnpm 和 Yarn 锁文件。pnpm 和 aube 的项目配置示例请参阅 [Node.js 指南](/mise-cookbook/nodejs.html)。
 
@@ -93,9 +115,7 @@ mise use --pin node@lts npm@latest
 
 此命令会将解析后的版本写入 `mise.toml`。在 mise 环境中，单独配置的 npm 优先于 Node.js 自带的 npm；可运行 `mise exec -- npm --version` 检查版本。此配置只决定使用哪个 npm 可执行文件；项目依赖仍由锁文件控制。
 
-<a id="package-manager-versions-in-package-json"></a>
-
-### package.json 中的软件包管理器版本
+### Package-manager versions in `package.json`
 
 mise 可以从 `package.json` 读取 npm、pnpm 或 Yarn 版本。请启用仓库可能声明的每种软件包管理器：
 
@@ -144,7 +164,7 @@ global config.
 
 mise 会自行安装软件包管理器，因此不需要 Corepack。如果仍想使用 Corepack 的 shims，请将 [`node.corepack`](/lang/node.html#node.corepack) 设为 `true`；这样每次安装包含 Corepack 的 Node.js 版本后，mise 都会运行 `corepack enable`。
 
-## 全局 npm 软件包
+## 全局 npm 软件包 {#global-npm-packages}
 
 除非 `.npmrc` 设置了其他 `prefix`，否则 `npm install -g` 会将软件包安装到当前启用的 Node.js 版本中。因此，切换 Node.js 版本后，全局安装的命令将无法使用。
 
@@ -152,7 +172,7 @@ mise 会自行安装软件包管理器，因此不需要 Corepack。如果仍想
 
 若要在不同 Node.js 版本间保留某个 CLI，请使用 [npm 后端](/dev-tools/backends/npm.html)将其作为独立工具安装，例如 `mise use -g npm:typescript`。
 
-## mise 如何安装 Node.js
+## mise 如何安装 Node.js {#how-mise-installs-nodejs}
 
 mise 从 [`node.mirror_url`](/lang/node.html#node.mirror_url)（默认为 `https://nodejs.org/dist/`）下载适用于当前平台的官方二进制归档，用发行版的 `SHASUMS256.txt` 校验（[`node.verify`](/lang/node.html#node.verify)），并验证该文件的 OpenPGP 签名（[`node.gpg_verify`](/lang/node.html#node.gpg_verify)）。缺少签名会使安装失败，unofficial-builds 的 musl 构建除外，因为它不提供签名。随后会运行 `node -v` 和 `npm -v`。mise 不设置 Node.js 专用环境变量，所选版本的 `bin` 目录会加入 `PATH`。
 
@@ -160,7 +180,12 @@ mise 从 [`node.mirror_url`](/lang/node.html#node.mirror_url)（默认为 `https
 
 如果当前平台没有可用二进制文件，除非 [`node.compile`](/lang/node.html#node.compile) 为 `false`，mise 会从源码编译 Node.js。如果 [`mise.lock`](/dev-tools/mise-lock.html) 为二进制文件固定了校验和，而下载请求返回 404，安装就会失败；请运行 `mise lock node` 固定其他制品。
 
-在 Alpine 和 NixOS 上，由于 [`all_compile`](/configuration/settings.html#all_compile) 默认值为 `true`，mise 目前默认从源码编译。此默认行为已弃用，mise 2027.8.0 将改用预编译二进制文件。若现在就要使用预编译版本，请将 `node.compile` 或 `all_compile` 设为 `false`；在 NixOS 上还需先启用 [nix-ld](https://github.com/Mic92/nix-ld)。若要继续编译，请显式设置 `all_compile = true`。
+On Alpine and NixOS, mise currently compiles from source by default, because
+[`all_compile`](/configuration/settings.html#all_compile) defaults to `true`
+there. This default is deprecated, and mise 2027.8.0 switches to precompiled
+binaries. To use precompiled binaries now, set `node.compile = false` or
+`all_compile = false`; on NixOS, enable [nix-ld](https://github.com/Mic92/nix-ld)
+first. To keep compiling, set `all_compile = true` explicitly.
 
 已安装且名为 `node` 的插件优先于内置安装器。如果 mise 的行为与本页所述不同，请检查 [`mise plugins ls`](/cli/plugins/ls.html)，并参阅[选择其他实现](/core-tools.html#selecting-another-implementation)。
 
@@ -175,7 +200,7 @@ mise install node@26
 
 如果 `PATH` 中存在 `ninja`，mise 会使用它。可通过 [`node.ninja`](/lang/node.html#node.ninja)、[`node.concurrency`](/lang/node.html#node.concurrency)、[`node.configure_opts`](/lang/node.html#node.configure_opts)、[`node.cflags`](/lang/node.html#node.cflags) 和 [`node.apply_patches`](/lang/node.html#node.apply_patches) 设置调整构建过程。
 
-### 非官方构建
+### 非官方构建 {#unofficial-builds}
 
 非官方构建项目 [unofficial builds](https://unofficial-builds.nodejs.org/) 为官方构建未覆盖的平台发布 Node.js。
 
@@ -193,7 +218,7 @@ mise settings node.mirror_url=https://unofficial-builds.nodejs.org/download/rele
 mise settings node.flavor=glibc-217
 ```
 
-## 从 nvm、nodenv 或 Homebrew 迁移
+## 从 nvm、nodenv 或 Homebrew 迁移 {#migrating-from-nvm-nodenv-or-homebrew}
 
 若要复用已安装的 Node.js 版本，可使用 [`mise sync node`](/cli/sync/node.html) 将其链接到 mise：
 
@@ -205,7 +230,7 @@ mise sync node --brew    # reads Homebrew's versioned node@NN formulae
 
 `mise sync` 不会覆盖由 mise 自行安装的版本。然后按[版本文件](#nvmrc-node-version-and-package-json-support)中的说明启用 `.nvmrc` 和 `.node-version`。
 
-## 工具选项
+## 工具选项 {#tool-options}
 
 Node.js 没有专用工具选项。`install_env` 会应用于源码构建、`node -v` 和 `npm -v` 检查、默认软件包安装、`corepack enable` 以及 `postinstall` 命令。例如，以下配置会覆盖源码构建所用的编译器标志：
 
@@ -220,7 +245,7 @@ node = { version = "26", install_env = { CFLAGS = "-O2" } }
 
 mise 会将 `~/.default-npm-packages`（[`node.default_packages_file`](/lang/node.html#node.default_packages_file)）中按行列出的软件包，通过 `npm install --global` 安装到每个新安装的 Node.js 版本中。自 2026.11.0 起，mise 会对此文件发出警告，并将在 2027.11.0 停止读取。请改用 [npm 后端](/dev-tools/backends/npm.html)安装 npm CLI，例如配置 `"npm:typescript" = "latest"`；也可以对每个 Node.js 版本都需要的软件包使用 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令。
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

@@ -3,7 +3,7 @@ description: "将整个 dotfiles 目录树作为命名组部署，并为每台�
 socialDescription: "将 dotfiles 目录树作为组部署，并为每台机器选择要应用的组。"
 ---
 
-# 文件组
+# 文件组 {#groups}
 
 组是一棵有名称的 dotfiles 目录树，可按应用或机器角色划分。mise 无需逐项列出，就能部署树中的所有文件；每台机器可以选择要应用哪些组。
 
@@ -27,17 +27,18 @@ mise 遍历组的源目录，将每个文件部署到目标目录下相同的相
 
 ### 组键 {#group-keys}
 
-| Key          | Default        | Meaning                                                                                                                                                                           |
-| ------------ | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Key              | Default        | Meaning                                                                                                                                                                                                                    |
+| ---------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `root` | 组名 | 要部署的目录树。相对路径以 `dotfiles.root` 为基准。 |
 | `target` | `~` | 部署目录树的目标目录。此值是模板，见[目标路径模板](#group-target-templates)。 |
-| `mode`       | `symlink-each` | `symlink-each` links each file, `copy` copies each file, and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`.               |
-| `exclude`    |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                      |
-| `dot_prefix` | `false`        | Deploy `dot-<name>` names as `.<name>`, as described in [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                |
-| `manifest`   |                | `"git"` deploys only files in Git's index, as described in [Deploy only files committed to Git](/dotfiles/managed.html#git-tracked-directories).                                  |
-| `relative`   |                | Link by relative paths, as described in [Relative symlinks](/dotfiles/managed.html#relative).                                                                                     |
-| `depends`    |                | 按名称指定组、按目标路径指定整文件条目；mise 会先写入这些依赖，再写入此组及其条目。详见[等待其他条目](/dotfiles/managed.html#depends)。 |
-| `entries`    |                | Whole-file entries for parts of the tree; see [Group entries](#group-entries). Requires `symlink-each` or `copy`.                                                                 |
+| `mode` | `symlink-each` | `symlink-each` 会逐个链接文件，`copy` 会逐个复制文件并[重建符号链接](/dotfiles/managed.html#modes)，`symlink` 则链接整个目录树。`dot_prefix`、`manifest` 和 `entries` 需要使用 `symlink-each` 或 `copy`。 |
+| `exclude`        |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                                                               |
+| `dot_prefix` | `false` | 将名为 `dot-<name>` 的文件部署为 `.<name>`，见[可见的源文件名](/dotfiles/targets.html#dot-prefix)。 |
+| `manifest` | | `"git"` 仅部署 Git 索引中的文件，见[仅部署已提交到 Git 的文件](/dotfiles/targets.html#git-tracked-directories)。 |
+| `relative` | | 使用相对路径建立链接，见[相对符号链接](/dotfiles/targets.html#relative)。 |
+| `depends`    |                | 按名称指定组、按目标路径指定整文件条目；mise 会先写入这些依赖，再写入此组及其条目。详见[等待其他条目](/dotfiles/lifecycle.html#depends)。 |
+| `requires_tools` | `false` | `mise bootstrap` 会在安装 `[tools]` 后部署此分组及其条目，见[初始化时等待工具安装](/dotfiles/lifecycle.html#requires-tools)。 |
+| `entries`        |                | Whole-file entries for parts of the tree; see [Group entries](#group-entries). Requires `symlink-each` or `copy`.                                                                                                          |
 
 A group with `mode = "symlink"` and an `entries` table is invalid: mise warns
 and ignores the whole group. With `symlink`, mise also ignores `dot_prefix`
@@ -45,7 +46,7 @@ and `manifest`.
 
 ### 目标路径模板 {#group-target-templates}
 
-组的 `target` 是一个模板，其渲染方式与[变体的目标](/dotfiles/managed.html#platform-specific-destinations)相同，因此可根据机器的环境决定组的部署目录：
+组的 `target` 是一个模板，其渲染方式与[变体的目标](/dotfiles/targets.html#platform-specific-destinations)相同，因此可根据机器的环境决定组的部署目录：
 
 ```toml
 [dotfile_groups.home]
@@ -89,7 +90,7 @@ dot_prefix = true
   `~/git/config.tmpl`.
 - An entry without `mode` deploys like the group: a directory the group's way,
   a file as one link, or as one copy in a `copy` group.
-  例外情况是仅设置 `permissions` 的条目：它不会继承组的 `mode`，也不会部署文件，只会调整现有目标的权限（详见[权限](/dotfiles/managed.html#permissions)）。若要部署文件并设置权限，也要设置 `mode`，例如 `{ mode = "copy", permissions = "0600" }`。
+  例外情况是仅设置 `permissions` 的条目：它不会继承组的 `mode`，也不会部署文件，只会调整现有目标的权限（详见[权限](/dotfiles/lifecycle.html#permissions)）。若要部署文件并设置权限，也要设置 `mode`，例如 `{ mode = "copy", permissions = "0600" }`。
 - An entry that walks a directory inherits the group's `dot_prefix` and
   `manifest`, and the group's `exclude` patterns that contain no `/`, unless
   it sets its own.
@@ -183,6 +184,23 @@ exclude = ["README.md"]
 ```
 
 未通过表声明的组只在列表选中时存在。已声明的组即使没有设置列表也会应用。如果列表中指定的名称既未声明也没有对应目录，mise 会发出警告。
+
+## 应用分组中的部分文件 {#apply-part-of-a-group}
+
+`mise dot apply`、`diff` 和 `status` 接受分组部署的文件或目录作为参数，仅处理该路径下的内容：
+
+```sh
+mise dot diff ~/.config/app/a.conf   # one file of the group
+mise dot apply ~/.config/app         # one directory; the rest of the group is left as it is
+```
+
+适用于 `symlink-each` 和 `copy` 分组，以及按这些模式部署目录的 `[dotfiles]` 条目。选定一个目录时，也涵盖位于其中的[分组条目](#group-entries)、其他条目和[编辑](/dotfiles/edits.html)。如果某个路径本身就是条目的目标，则只选择该条目。相对路径从当前目录开始。
+
+mise 保留分组其余部分的记录，因此随后运行 `mise dot apply --prune` 或 `mise dot unapply --group` 仍可找到它们。`symlink` 分组只有一个链接，无法部分应用。如果整个 `symlink-each` 分组目录由一个链接代替，如 [Stow](#coming-from-gnu-stow) 所做的那样，应用内部的某个文件时，会将链接换成实际目录，并部署配置为该目录定义的全部内容。指向其他位置的目录链接会产生冲突，`--force` 会按同样方式替换它。
+
+分组排除或不包含某个路径时，即使另有参数匹配，也会报错，且不应用任何改动。如果路径位于某个条目内，但该条目的源尚未存在（例如，需要由另一个条目创建），也会报错；请先应用两个条目或应用完整配置。
+
+`unapply` 只接受条目的目标，或通过 `--group` 接受整个分组。
 
 ## 取消选择并移除组 {#deselecting-and-removing-groups}
 

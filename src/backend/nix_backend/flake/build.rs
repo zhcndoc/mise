@@ -25,6 +25,8 @@ pub(super) struct Local<'a> {
     trees: Option<&'a jdix_nix_build::ShallowGitSources<'a>>,
     // Trees the evaluation fetched for this selection, planned with it.
     fetched: &'a super::fetches::Fetches<'a>,
+    // Where the locked inputs are, for a build that uses one.
+    cache: &'a super::cache::Cache,
 }
 
 /// Whether a missing output may be fetched or built locally, as Nix does by
@@ -180,7 +182,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
         target,
         grants,
         move |root| go::Approvals::for_snapshot(root, options),
-        move |selection, _, project, flake, fetched, go| {
+        move |selection, _, project, flake, (fetched, cache), go| {
             let trees = selection.build_trees(grant_count)?;
             let root = NixRoot::for_project(&project.root)?;
             finish(
@@ -193,6 +195,7 @@ pub(super) async fn with_selection<T: Send + 'static>(
                     go: go.as_ref(),
                     trees: trees.as_ref(),
                     fetched,
+                    cache,
                 }),
             )
         },
@@ -204,7 +207,7 @@ impl Selection {
     // Check before opening the output cache, including fully signed hits.
     fn build_trees(&self, count: usize) -> Result<Option<jdix_nix_build::ShallowGitSources<'_>>> {
         match self {
-            Self::Plain(_) if count == 0 => Ok(None),
+            Self::Plain(..) if count == 0 => Ok(None),
             Self::Git(answer) if count > 0 && answer.pins().count() == count => {
                 Ok(Some(answer.sources()?))
             }

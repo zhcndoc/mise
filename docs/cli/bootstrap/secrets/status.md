@@ -16,9 +16,23 @@ description: "显示已声明的引导密钥输入是否可用"
 - **`--missing`** — Exit with status 1 if a declared secret input is unset, empty, or not valid Unicode
 - **`-h --help`** — Print help
 
+## Examples
+
+Show whether declared secret inputs are set
+
+```
+mise bootstrap secrets status
+```
+
+Exit with status 1 if any secret input is missing
+
+```
+mise bootstrap secrets status --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Secret inputs](/bootstrap/secrets.html).
 - [`mise bootstrap secrets <SUBCOMMAND>`](/cli/bootstrap/secrets.html).

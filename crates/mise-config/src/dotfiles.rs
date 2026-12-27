@@ -110,10 +110,16 @@ pub struct DotfileTableDecl {
     /// merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file
     #[schemars(extend("anyOf" = [{"enum": ["json", "jsonc", "toml", "yaml", "ini"]}, {"type": "string"}]))]
     pub format: Option<String>,
+    /// merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay
+    #[serde(default)]
+    pub prune: bool,
     /// OS/profile variants: history streams for track mode, or optional destinations for deployment modes
     pub variants: Option<Vec<DotfileVariantDecl>>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, so a template, a fnox file or a copy can use files they create. A dependency that fails stops this entry and everything after it; a cycle or a name that is neither is an error. Not for edits or track modes
     pub depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Not for track modes
+    #[serde(default)]
+    pub requires_tools: bool,
 }
 
 /// The value of an entry's `merge` key: `true`, or `"missing"` to set only absent keys.
@@ -163,6 +169,9 @@ pub struct DotfileGroupDecl {
     pub target: Option<String>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it deploys this group and its entries
     pub depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this group and its entries after it installs [tools] instead of before, for files that need one of the tools; `mise dot apply` treats it like any other. What depends on it waits too
+    #[serde(default)]
+    pub requires_tools: bool,
     /// how the tree is deployed
     #[schemars(extend("enum" = ["symlink-each", "copy", "symlink"], "default" = "symlink-each"))]
     pub mode: Option<String>,
@@ -247,6 +256,9 @@ pub struct DotfileGroupEntryTableDecl {
     pub variants: Option<Vec<DotfileVariantDecl>>,
     /// dotfile groups (by name) and whole-file entries (by target path) mise writes before it renders or reads this entry, in addition to the group's own. Not for edits or track modes
     pub depends: Option<Vec<String>>,
+    /// `mise bootstrap` applies this entry after it installs [tools] instead of before, for a template, a fnox file or an edit that runs one of the tools; `mise dot apply` treats it like any other. What depends on it waits too. Always true in a group that sets it
+    #[serde(default)]
+    pub requires_tools: bool,
     /// edit entry: block content, maintained between marker comments
     pub block: Option<String>,
     /// template engine to render block content with; currently only "tera"
@@ -269,4 +281,7 @@ pub struct DotfileGroupEntryTableDecl {
     /// merge only: the format of the target and source when the target's extension doesn't name it, such as "jsonc" for VS Code's settings.json or "ini" for an extensionless INI file
     #[schemars(extend("anyOf" = [{"enum": ["json", "jsonc", "toml", "yaml", "ini"]}, {"type": "string"}]))]
     pub format: Option<String>,
+    /// merge = true only: also remove a key from the target when it leaves the source, if it still holds the value mise last wrote there; a key whose value changed since stays, with a warning. mise records the keys it writes from the first apply with prune = true, so keys that left the source earlier stay
+    #[serde(default)]
+    pub prune: bool,
 }

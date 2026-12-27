@@ -11,17 +11,31 @@ description: "显示 `[bootstrap.settings]` 中每项设置及其当前值"
 
 显示 `[bootstrap.settings]` 中每项设置及其当前值。
 
-## 参数
+## 参数 {#arguments}
 - **`[PLUGIN]…`** — 要显示其配置部分的插件；默认显示全部插件
 
-## 选项
+## 选项 {#flags}
 - **`--missing`** — 设置值与配置不一致或插件无法运行时，以状态码 1 退出
 - **`-J --json`** — 以 JSON 格式输出
 - **`-h --help`** — 显示帮助
 
+## Examples
+
+Show all configured bootstrap settings and their current values
+
+```
+mise bootstrap settings status
+```
+
+Exit with status 1 if any git setting differs
+
+```
+mise bootstrap settings status git --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Bootstrap 设置插件](/bootstrap/settings-plugins.html)。
 - [`mise bootstrap settings <SUBCOMMAND>`](/cli/bootstrap/settings.html).

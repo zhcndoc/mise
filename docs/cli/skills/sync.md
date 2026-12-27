@@ -12,7 +12,7 @@ description: "Link skills where an agent looks for them"
 Link skills where an agent looks for them
 
 Writes one symlink per skill into DIR, named after the skill and pointing
-at the directory of the tool version that is active here, at the fetched
+at the directory of the tool version that is active here, at mise's
 copy of a skill `[skills]` declares, or at the directory its `path:` or
 `node_modules:` source leads to. DIR defaults to each directory of the
 `skills.dirs` setting, or to the `skills.dir` setting, under the project
@@ -48,7 +48,7 @@ first.
   For agents that read `AGENTS.md` and load no skills. The line says the project uses mise for its tools, environment variables and tasks, and to run `mise status` before adding a version manager, an `.envrc`, or a Makefile target. It goes at the end of `AGENTS.md` in the project root, of `CLAUDE.md` when only that exists, or into a new `AGENTS.md` when neither does. A file that already mentions `mise status` is left alone, and nothing else in the file changes. A `CLAUDE.md` that links to `AGENTS.md` is written through, so the line appears once. Any other link, or a file with other hard links, is refused, and mise prints the line to add by hand.
 - **`-h --help`** — Print help
 
-## 示例
+## 示例 {#examples}
 
 Link skills into the project's skill directories (default .agents/skills)
 
@@ -74,10 +74,10 @@ Also add a line pointing agents at `mise status` to the project's AGENTS.md
 mise skills sync --agents-md
 ```
 
-<!-- 生成的参考导航 -->
+<!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Agent skills](/dev-tools/skills.html).
-- [`mise skills [SUBCOMMAND]`](/cli/skills.html)。
+- [`mise skills [SUBCOMMAND]`](/cli/skills.html).
 - [全局标志和参数语法](/cli/#global-flags)。

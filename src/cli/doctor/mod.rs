@@ -44,7 +44,7 @@ use strum::IntoEnumIterator;
 /// records for it, without reinstalling anything. A tool whose files differ is
 /// a problem; one whose files differ from a digest from mise-versions that no
 /// install has confirmed is only a warning. See
-/// https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools.
+/// https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_alias = "dr",
@@ -722,14 +722,15 @@ impl Doctor {
 
         if !env::is_activated() && !shims_on_path() {
             let shims = style::ncyan(display_path(dirs::shims()));
+            let url = style::nunderline("https://mise.jdx.dev/diagnose.html#activation");
             if cfg!(windows) {
                 self.errors.push(formatdoc!(
                     r#"mise shims are not on PATH
-                    Add this directory to PATH: {shims}"#
+                    Add this directory to PATH: {shims}
+                    Check shell setup at {url}"#
                 ));
             } else {
                 let cmd = style::nyellow("mise help activate");
-                let url = style::nunderline("https://mise.jdx.dev");
                 self.errors.push(formatdoc!(
                     r#"mise is not activated, run {cmd} or
                         read documentation at {url} for activation instructions.

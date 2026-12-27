@@ -27,7 +27,7 @@ Check that the aube tool in mise.lock is the release whose crates mise embeds
 
 ## `docs`
 
-- 依赖：docs:setup
+- Depends: docs:setup
 
 - **用法：** `docs`
 
@@ -35,7 +35,7 @@ Check that the aube tool in mise.lock is the release whose crates mise embeds
 
 ## `docs:build`
 
-- 依赖：docs:setup
+- Depends: docs:setup
 
 - **用法：** `docs:build`
 
@@ -46,6 +46,14 @@ Check that the aube tool in mise.lock is the release whose crates mise embeds
 - **用法：** `docs:demos`
 
 使用 vhs 创建录制内容。
+
+## `docs:examples`
+
+- Depends: docs:setup
+
+- **用法：** `docs:examples`
+
+安装并测试可下载的文档示例项目
 
 ## `docs:preview`
 
@@ -246,10 +254,10 @@ Generate docs/public/llms.txt and the mise.toml reference as Markdown (docs for 
 
 - **用法：** `test-tool-retry [--grace-period] [--check-only] <tools>…`
 
-### 参数
+### 参数 {#arguments}
 - **`<tools>…`** — 要重试的失败工具
 
-### 标志
+### 标志 {#flags}
 - **`--grace-period`** — 忽略上游在不到 7 天前发布的工具所产生的失败
 - **`--check-only`** — 跳过重试工具，仅检查宽限期（与 --grace-period 一起使用）
 

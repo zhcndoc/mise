@@ -2,34 +2,27 @@
 description: "安装 Node.js、Python 等工具，为各项目选择版本，并升级或移除工具。"
 ---
 
-# 开发工具
+# 开发工具 {#dev-tools}
 
-mise 可以安装 Node.js、Python、Go 等工具，并为每个项目选择对应版本。在项目的 `mise.toml` 中声明所需版本后，mise 会在你于该目录中工作时将这些工具加入 `PATH`。
+**项目已指定 Node？**[审阅检出副本](/learn/join.html)后，运行 `mise install` 安装项目工具。如果团队要求[锁定安装](/dev-tools/lock-ci.html)，使用 `mise install --locked`。用 `mise ls --current node` 检查选中的版本和源文件。
 
 ## 为项目添加工具 {#add-a-tool-to-a-project}
 
-在项目目录中：
-
-```sh
-mise use node@24 python@3.14
-```
-
-这会安装这两个工具，并将版本请求写入项目配置：
+要添加 Node，请在项目目录运行 `mise use node@24`。需要时会安装匹配的发行版，并在配置中记录请求。提交前请审查差异。在新项目中，文件如下。
 
 ```toml [mise.toml]
 [tools]
 node = "24"
-python = "3.14"
 ```
 
-使用这些工具运行命令：
+两种情况下，都可以在不更改 Shell 的情况下检查可执行文件。
 
 ```sh
 mise exec -- node --version
 # v24.x.x
 ```
 
-启用 [Shell 激活](/shell-setup.html) 后，可以直接运行 `node --version`；在不同项目间切换时，mise 会自动切换版本。克隆仓库或修改其 `mise.toml` 后，运行 `mise install` 安装其中声明的工具。
+如果直接运行 `node --version` 打印了不同版本，请[检查激活状态和 PATH](/diagnose.html#activation)。如果两条命令的结果一致，但你原本预期使用更新的发行版，请[追踪版本请求](/dev-tools/versions.html#how-requests-resolve)。
 
 ## 常用命令 {#choose-the-right-command}
 
@@ -99,7 +92,7 @@ mise upgrade --global       # upgrade only tools in global config
 
 升级后，mise 会等到 [`upgrade.prune_after`](/configuration/settings.html#upgrade.prune_after) 指定的时间过去后，再安排删除被替换的版本，让仍在运行的程序可以继续使用它。传入 `--prune` 可立即删除，传入 `--no-prune` 可保留；将 [`upgrade.auto_prune`](/configuration/settings.html#upgrade.auto_prune) 设为 `false`，可默认保留被替换的版本。
 
-要通过定期创建 GitHub 拉取请求替代 Renovate 或 Dependabot，让仓库中的工具、`mise.lock` 和项目依赖保持最新，请使用 `mise upgrade --pr`，参见[自动更新拉取请求](/dev-tools/upgrade-prs.html)。
+要在 GitHub 上定期更新，可用 `mise upgrade --pr --dry-run` [预览自动拉取请求](/dev-tools/upgrade-prs.html)（实验性）。已经在用 Renovate 或 Dependabot？请先[比较一个更新分组](/dev-tools/update-migration.html#pilot)，再切换。
 
 ## 自动更新工具 {#automatic-tool-updates}
 
@@ -132,7 +125,7 @@ python = { version = "3.13", auto_update = false }
 ```
 
 ::: tip 24 小时的延迟可能意味着最长 48 小时
-更新会遵循 [`minimum_release_age`](/security.html#minimum-release-age)，所有[后端](/security.html#which-backends-have-a-default)默认值均为 `24h`。若后端会报告发布日期，某个版本需在发布 24 小时后才符合更新条件，而 mise 要到下次检查时才会发现它。因此，如果至少每个检查间隔启动一次工具，更新会在发行版发布后的 24 至 48 小时内完成；如果没有启动，则还会更晚。无法确定发布日期的版本不会被延迟，mise 在安装时会发出警告。
+更新会遵循 [`minimum_release_age`](/security/release-age.html#minimum-release-age)，所有[后端](/security/release-age.html#which-backends-have-a-default)默认值均为 `24h`。若后端会报告发布日期，某个版本需在发布 24 小时后才符合更新条件，而 mise 要到下次检查时才会发现它。因此，如果至少每个检查间隔启动一次工具，更新会在发行版发布后的 24 至 48 小时内完成；如果没有启动，则还会更晚。无法确定发布日期的版本不会被延迟，mise 在安装时会发出警告。
 :::
 
 要延长等待时间，可在工具条目中设置 `minimum_release_age`：
@@ -175,9 +168,11 @@ builtin = "tool-update"
 
 [`mise uninstall`](/cli/uninstall.html) 会删除已安装版本，但保留配置；因此，下次运行 `mise install` 时，仍在配置中的工具会再次安装。
 
-[`mise prune`](/cli/prune.html) 会删除所有已使用过的配置文件和已运行过的工具存根都不再需要的版本。mise 会将这些文件记录在 `~/.local/state/mise/tracked-configs` 和 `tracked-stubs` 中。正在运行的进程已启动的版本会保留。运行 `mise ls --prunable` 或 `mise prune --dry-run` 可预览待删除内容。
+[`mise prune`](/cli/prune.html) 会删除 mise 用过的配置文件和运行过的工具存根均不再需要的版本。mise 在 `~/.local/state/mise/tracked-configs` 和 `tracked-stubs` 中记录这些文件。它会保留有进程正在运行的版本。如果 mise 无法看到你的部分进程，例如 Linux 和 macOS 上使用 `mise exec --deny-write` 或 macOS 上使用 `mise exec --deny-env` 时，它不会删除任何内容。用 `mise ls --prunable` 或 `mise prune --dry-run` 查看将删除哪些版本。
 
-已记录的文件一旦删除，就会立即失去对其工具版本的保护。如果文件没有恢复，mise 会在一周后移除记录，运行 `mise prune` 则立即移除。在 [`prune.forget_unused_after`](/configuration/settings.html#prune.forget_unused_after)（默认 90 天）内没有 mise 命令加载或运行过的文件，记录也会被移除。之后回到该项目时，下次运行 mise 会重新记录它。期间如果有工具被清理，请在项目中运行 `mise install` 重新安装。
+如果 mise 无法读取某份已记录的配置，例如配置无效、未受信任或无法访问，它会保留上次读取时该配置所需的版本。对于含有未知顶层字段（如误将 `[tools]` 写成 `[tool]`）或任务文件加载失败的配置，其中缺失的工具同样会被保留。此类配置中也包括曾被 `mise upgrade` 或 `mise unuse` 替换或移除的版本。`mise prune` 会列出为这些配置保留的内容及原因。要让旧版本可以被清理，请修复、信任或删除该文件，或将其加入 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)。在项目中安装工具时，以及 mise 检查全部已记录配置时，会记住所需的版本；`mise prune`、`mise upgrade` 和 `mise unuse` 都会执行这种检查。
+
+删除已记录的文件后，对应版本会立即失去保护，包括位于未挂载驱动器上的项目。如果此后文件没有恢复，mise 会在一周后忘记它；运行 `mise prune` 时则会立即忘记。如果连续 [`prune.forget_unused_after`](/configuration/settings.html#prune.forget_unused_after) 指定的时间（默认 90 天）内没有 mise 命令加载或运行某文件，mise 也会忘记它。以后回到项目并再次运行 mise 时，项目会重新被记录；可以在那里运行 `mise install`，重新安装期间被清理的工具。
 
 ## 自动安装 {#auto-install-mechanisms}
 

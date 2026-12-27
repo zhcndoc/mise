@@ -30,7 +30,7 @@ directory. Use `--global` or `--file` to pick another file.
   详见 <https://mise.jdx.dev/configuration.html#override-file>
 - **`-h --help`** — 打印帮助
 
-## 示例
+## 示例 {#examples}
 
 Remove NODE_ENV from the project config
 
@@ -46,8 +46,9 @@ mise unset -g NODE_ENV
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#env).
 - [环境变量](/environments/)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

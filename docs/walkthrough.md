@@ -3,11 +3,11 @@ description: "在现有仓库中引入 mise，与团队共享配置，并将项�
 socialDescription: "在现有仓库中引入 mise，并与团队共享配置。"
 ---
 
-# 在现有项目中使用 mise
+# 在现有项目中使用 mise {#use-mise-in-an-existing-project}
 
-将 mise 引入正在使用的项目：声明项目所需的工具，将个人设置与共享配置分开，与团队共享环境，并通过 mise 运行项目命令。如果尚未安装 mise，请先阅读[开始使用](/getting-started.html)。
+从队友可以在干净克隆中验证的小改动开始。选择团队已经在用的一条命令，例如 `npm test`。改动前记录运行时版本和测试结果。
 
-本页示例使用 `mise exec` 和 `mise run`，因此无需启用 Shell 激活。启用[激活功能](/getting-started.html#activate-mise)后，也可以直接在提示符下运行所选工具。
+试用期间保留现有设置。有需要的话，请[安装 mise](/installing-mise.html)。这些示例使用 `mise exec` 和 `mise run`，无需修改 Shell 启动文件。如果团队已经采用 mise，请[按检出副本指南操作](/learn/join.html)。
 
 ## 声明项目所需的工具 {#installing-dev-tools}
 
@@ -57,8 +57,10 @@ mise 支持的其他安装来源请参阅[后端](/dev-tools/backends/)。[`mise
 `mise.toml` 会与所有克隆项目的人共享。请将个人覆盖项（例如用于测试的其他版本或本机的 `DATABASE_URL`）放入同目录下的 `mise.local.toml`，并将该文件加入 `.gitignore`：
 
 ```sh
-mise use --env local node@26
 echo 'mise.local.toml' >> .gitignore
+echo 'mise.local.lock' >> .gitignore
+echo '.mise/locks/mise.local/' >> .gitignore
+mise use --env local node@26
 ```
 
 mise 会合并当前目录及所有父目录中的配置文件，以及全局配置。越接近当前目录的文件优先级越高：
@@ -74,12 +76,7 @@ mise 会合并当前目录及所有父目录中的配置文件，以及全局配
 
 ## 共享项目配置 {#share-the-setup}
 
-将 `mise.toml` 提交到版本库。若要记录版本请求解析出的精确版本和下载校验和，请生成锁文件并一同提交：
-
-```sh
-mise lock
-git add mise.toml mise.lock
-```
+如果团队希望记录确切的版本和下载校验和，请运行 `mise lock`。添加任务后，将生成的 `mise.lock` 与最终配置一起提交。
 
 如何更新和强制使用锁文件，请参阅[锁文件](/dev-tools/mise-lock.html)。如果配置使用了近期 mise 版本新增的功能，请通过 [`min_version`](/configuration.html#minimum-mise-version) 声明最低版本，而不是要求所有人安装同一个精确版本：
 
@@ -138,6 +135,16 @@ _.path = "./node_modules/.bin"
 ```
 
 该路径相对于 `mise.toml` 所在目录，因此从子目录运行时也有效。更多信息请参阅[环境变量](/environments/)。
+
+## 在另一份检出副本中验证改动 {#prove-the-change-in-a-second-checkout}
+
+暂存完成的 `mise.toml`、忽略规则及新增的任务文件。如果团队使用锁文件，请再次运行 `mise lock` 将任务所需工具纳入锁定，然后暂存 `mise.lock` 及其[共享附属文件](/dev-tools/mise-lock-reference.html#sidecar-locations)。
+
+查看 `git diff --cached` 和 `git status --short`。确认最后修改的任务已暂存，且 `mise.local.toml`、`mise.local.lock` 和 `.mise/locks/mise.local/` 均未纳入 Git。将设置改动与应用改动分别提交。
+
+重新克隆该提交，[审阅并安装项目](/learn/join.html)。重复原本的依赖安装和测试步骤。例如，对于已提交 `package-lock.json` 且带有测试脚本的 npm 项目，运行 `mise exec -- npm ci` 和 `mise exec -- npm test`，然后与基线对照。如果不一致，请[检查 PATH 和选中的运行时](/diagnose.html)。
+
+在团队和 CI 都验证试用成功之前，请保留原来的说明。要撤回改动，请还原设置提交，再次运行原来的命令。还原会保留本机已经安装的工具和个人配置。
 
 ## 保持工具为最新版本 {#upgrading-dev-tools}
 

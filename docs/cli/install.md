@@ -12,13 +12,15 @@ description: "安装配置中的工具或指定的工具版本"
 
 Install the tools in your config, or specific tool versions
 
-With no arguments, installs every tool version your config requests that is not
-installed yet. With TOOL@VERSION arguments, installs those versions; a bare tool
-name installs the version your config requests for it.
+In a checkout you trust, run `mise install` to install missing tools from
+the loaded config. Check `mise ls --current` for the versions and their
+source files. Use `mise install --locked` when the project requires an
+exact match with its lockfile.
 
-Installing does not add a tool to your config, so a tool you have not configured
-is not on PATH. Use `mise use` to install a tool and add it to mise.toml, or
-`mise exec <TOOL>@<VERSION> -- <COMMAND>` to run it once.
+`mise install node` installs the configured Node version. An explicit
+request such as `mise install node@24` installs a matching release without
+adding it to your config. Use `mise use node@24` to select it for the
+project, or `mise exec node@24 -- node --version` to try it once.
 
 Versions install in parallel (see --jobs) under the mise data directory, by
 default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
@@ -71,10 +73,13 @@ default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.
   May require elevated permissions, depending on the path.
 - **`--system`** — Install into the system-wide shared directory
 
-  安装到 `/usr/local/share/mise/installs`（或 `MISE_SYSTEM_DATA_DIR/installs`）。在 Unix 上，除非禁用 `system_packages.sudo`，二进制下载后端会调用 sudo 将文件发布到受保护的系统目录。请以普通用户身份运行 mise，不要使用 sudo。
+  Installs to /usr/local/share/mise/installs (or MISE_SYSTEM_DATA_DIR/installs).
+  On Unix, binary-download backends invoke sudo to publish into protected
+  system directories unless system_packages.sudo is disabled. Run mise as
+  your user, without sudo.
 - **`-h --help`** — 打印帮助
 
-## 示例
+## 示例 {#examples}
 
 Install every tool the config requests
 
@@ -114,8 +119,9 @@ mise install --include-task-tools
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#tools).
 - [安装和选择工具](/dev-tools/)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

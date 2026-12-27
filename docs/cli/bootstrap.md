@@ -23,7 +23,8 @@ parts as `--only` and `--skip` accept them, followed by any condition.
    `macos-launchd-daemons`
 6. `linux-systemd-units`, then `user` (the login shell)
 7. `tools`, then `[bootstrap.tools]` for other accounts
-8. Plugin `packages`, then user `services` with `requires_tools = true`
+8. `dotfiles` with `requires_tools = true`, plugin `packages`, then user
+   `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 
 Hooks run before and after packages, repos, dotfiles, macOS defaults, the
@@ -73,7 +74,7 @@ resource-level changes.
   A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See <https://mise.jdx.dev/bootstrap/services.html#restart-when>.
 - **`--prune-dotfiles`** — 移除 dotfile 组已部署、但当前没有任何活动条目继续部署的文件
 
-  与 `mise dot apply --prune` 执行相同的清理，在 dotfiles 阶段结束、运行 post hook 之前执行：清理不再被选中或声明的组所部署的文件，以及组因新增 `exclude` 或删除源文件而不再部署的文件。已修改的副本会保留；除非传入 `--yes` 或当前没有终端，否则 mise 会在移除文件前询问。使用 `--dry-run` 时不会移除任何内容。
+  The same pruning as `mise dot apply --prune`, run at the end of the dotfiles phase before its post hook, or after the tools when entries with `requires_tools` wait for them: files of a group that is no longer selected or declared, and files a group stopped deploying because of a new `exclude` or a deleted source. Changed copies stay in place, and mise asks before removing anything unless `--yes` is given or there is no terminal. With `--dry-run`, nothing is removed.
 - **`--only <PART>`** — Run only these parts
 
   Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
@@ -182,7 +183,7 @@ Refresh package metadata and fast-forward repositories first
 mise bootstrap --update
 ```
 
-## 子命令
+## 子命令 {#subcommands}
 
 - [`mise bootstrap accounts <SUBCOMMAND>`](/cli/bootstrap/accounts.html)
 - [`mise bootstrap compose <SUBCOMMAND>`](/cli/bootstrap/compose.html)
@@ -207,7 +208,7 @@ mise bootstrap --update
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Bootstrap 工作流](/bootstrap.html)。
 - [所有命令](/cli/)。

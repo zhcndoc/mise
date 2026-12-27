@@ -23,7 +23,7 @@ exits with a nonzero status. Works on macOS on Apple silicon and on Linux
 ## Arguments
 - **`<PACKAGE>`** — Formula to locate, as `brew:<formula>` or `brew:<owner>/<tap>/<formula>`
 
-## 标志
+## 标志 {#flags}
 - **`-h --help`** — 打印帮助
 
 ## Examples
@@ -38,8 +38,8 @@ fi
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
-- [Bootstrap packages](/bootstrap/packages/).
+- [Locate an installed formula](/bootstrap/packages/brew.html#locate-an-installed-formula).
 - [`mise bootstrap packages <SUBCOMMAND>`](/cli/bootstrap/packages.html).
 - [Global flags and argument syntax](/cli/#global-flags).

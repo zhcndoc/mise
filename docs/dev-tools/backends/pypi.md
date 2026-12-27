@@ -2,7 +2,7 @@
 description: "从 PyPI 或 Git 安装 Python 命令行应用，每个应用都使用隔离环境。"
 ---
 
-# PyPI 后端
+# PyPI 后端 {#pypi-backend}
 
 `pypi` 后端会从 PyPI 或 Git 仓库安装 Python 命令行应用，每个应用都使用独立虚拟环境和依赖。
 它通过 uv 安装；uv 不可用时则使用 pipx。应用所需的 NumPy、requests 等库应放在由 uv 或 pip
@@ -11,7 +11,7 @@ description: "从 PyPI 或 Git 安装 Python 命令行应用，每个应用都�
 `pipx:` 是此后端的另一种名称：`pipx:black` 和 `pypi:black` 安装的是同一个软件包。参阅
 [`pipx:` 兼容性](#compatibility-with-pipx)。
 
-## 前置条件
+## 前置条件 {#requirements}
 
 <span id="dependencies"></span>
 
@@ -108,7 +108,7 @@ mise install --locked
 
 `mise lock` 不安装 uv。需要生成依赖图但找不到 uv 时，行为取决于配置。若已将 uv 配置为工具但尚未安装，`mise lock` 会失败并保留锁文件原状，请先运行 `mise install uv`。如果没有将 uv 配置为工具，在 `PATH` 中也找不到它，`mise lock` 会发出警告，只记录版本。其他工具的 `depends = ["uv"]` 条目不视为配置了 uv：它只指定安装顺序。已经记录且仍然有效的依赖图无需 uv 即可复用。
 
-### 更新依赖
+### 更新依赖 {#updating-dependencies}
 
 普通的 `mise lock` 会复用已记录的依赖关系图。若工具本身的版本未变，但要更新其依赖：
 
@@ -128,7 +128,7 @@ mise lock
 
 编辑旁文件后，请先运行 `mise lock` 接受其新摘要，再使用 `mise install --locked`。
 
-### 要求和限制
+### 要求和限制 {#requirements-and-limitations}
 
 依赖关系图要求目标 Python 版本和平台上的每个依赖项都有已发布的 wheel。`mise lock` 和锁定安装
 不会构建源代码分发包；若无法生成只含 wheel 的依赖关系图，普通的 `mise install` 会退回到仅锁定
@@ -146,7 +146,7 @@ Git 来源和 pipx 安装始终只锁定版本；pipx 也无法重放 uv 生成�
 wheel 平台，因此旁文件可能较大。锁定安装会复用 uv 的制品缓存。不同的依赖关系图和 Python
 解释器会使用独立安装目录；`mise ls` 仍显示软件包版本。
 
-## 私有索引
+## 私有索引 {#private-indexes}
 
 <span id="private-indexes-and-release-age"></span>
 
@@ -173,15 +173,20 @@ scheme = "basic"
 
 mise 自行列出版本时会发送这些凭据，并且在安装和运行 `mise lock` 时只在 uv 的环境中将它们作为索引 URL 的用户名和密码传给 uv。工具 [`indexes`](#indexes-and-sources) 选项中的索引则通过 `UV_INDEX_<NAME>_USERNAME` 和 `UV_INDEX_<NAME>_PASSWORD` 接收凭据。uv 只能接收 HTTP Basic 凭据，因此 `bearer` 凭据会用于 mise 自身的请求，不会传给 uv。参见 [`http.credentials`](/configuration/settings.html#http.credentials)。
 
-<a id="minimum-release-age"></a>
-
-## 最低发行时长
+## Minimum release age
 
 mise 解析依赖关系图时， [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 会筛选该工具的依赖项；
 重放已有依赖关系图时则不会筛选。对于仅锁定版本的安装，mise 会向 uv 传递 `--exclude-newer`
 （需 uv 0.2.22 或更新版本），或通过 pipx 向 pip 传递 `--uploaded-prior-to`。
 
 上传时间在索引协议中是可选项，许多自托管注册表并不提供。mise 允许使用无法确定发布日期的版本，因此如果工具自身的发行版没有上传时间，`mise lock` 会在传给 uv 的时间限制中豁免这个包（`--exclude-newer-package <name>=false`）。有日期的发行版和工具依赖仍受时间限制，uv 会排除没有上传时间的依赖。如果因此无法锁定依赖图，mise 会发出警告，仅保留版本条目。要锁定依赖图，请为工具设置 `minimum_release_age = "0s"`。使用 uv 0.9.25 或更高版本时，从工具自身的 [`registry_url`](#registry-url) 仅按版本安装也会以相同方式豁免没有日期的发行版。
+
+通过全局 [`pypi.registry_url`](/configuration/settings.html#pypi.registry_url) 指定的索引，即使仅按版本安装也不会豁免检查。这时 uv 会报告不存在该版本，mise 还会指出索引未提供上传时间。可为该工具设置 `minimum_release_age = "0s"`，跳过发布时长检查再安装：
+
+```toml [mise.toml]
+[tools]
+"pypi:my-tool" = { version = "latest", minimum_release_age = "0s" }
+```
 
 uv 对包的豁免不区分索引来源。因此，当某个工具获得豁免时，`mise lock` 和仅按版本安装都会先搜索工具的注册表，再搜索 `UV_INDEX`、`UV_EXTRA_INDEX_URL` 以及安装时 `uv.toml` 中的索引。如果注册表和其中某个索引都托管了该包，就会从注册表获取。
 
@@ -214,9 +219,7 @@ uv = "0.12.10"
 
 此选择器同时适用于 uv 和 pipx 安装，也会将依赖关系图限定为所选运行时能够满足的 Python 版本范围。它不能与 `uvx_args` 或 `pipx_args` 中的 `--python` 或 `-p` 组合使用。
 
-<a id="python-upgrades"></a>
-
-## Python 升级
+## Python upgrades
 
 使用 [`mise upgrade`](/cli/upgrade.html) 升级 `python` 时，mise 会自动重新安装所有已安装的 PyPI 工具。
 在 Unix 上，未使用依赖关系图安装的工具会通过 Python 次版本路径（例如 `.../python/3.14/bin/python`）
@@ -261,9 +264,7 @@ chmod g-w,o-w ~/.local/share/mise ~/.local/share/mise/installs
 
 安装失败时，mise 会列出组或其他用户可写入的父目录。
 
-<a id="compatibility-with-pipx"></a>
-
-### 与 `pipx:` 的兼容性
+### Compatibility with `pipx:`
 
 `pipx:` 前缀仍然有效，已有配置无需更改。不过，对 mise 来说，`pypi:black` 和 `pipx:black` 是
 两个不同的工具：切换前缀会单独安装一份副本，并新增独立的锁文件条目。mise 会在输出和锁文件中
@@ -272,7 +273,7 @@ chmod g-w,o-w ~/.local/share/mise ~/.local/share/mise/installs
 `uvx` 和 `uvx_args` 这两个选项名称用于控制通过 uv 进行的安装；它们并不表示 mise 会运行
 `uvx` 命令。
 
-## 工具选项
+## 工具选项 {#tool-options}
 
 可在 `[tools]` 中的工具条目上设置这些选项，也可以像
 `'pypi:psf/black[extras=jupyter]@latest'` 这样直接写在工具标识中。所有后端通用的选项请参阅
@@ -450,14 +451,14 @@ mise 不会从注册表读取固定索引的 `with` 包的 Python 要求，以�
 ansible = { version = "latest", uvx = false, expose = [], pipx_args = "--include-deps" }
 ```
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';
 </script>
 <Settings child="pypi" :level="3" />
 
-## 故障排除
+## 故障排除 {#troubleshooting}
 
 | 提示                                                                     | 处理方法                                                                                  |
 | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |

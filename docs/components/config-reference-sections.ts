@@ -1,6 +1,6 @@
 // How the mise.toml reference groups its top-level sections, and the guide that explains
 // each one. The page and its Markdown copy both read this; the keys themselves come from
-// schema/mise.json. A section missing here is listed under "其他", so a new top-level key
+// schema/mise.json. A section missing here is listed under "Other", so a new top-level key
 // still shows up, but give it a group and a guide.
 
 export type Guide = { text: string; link: string };
@@ -9,7 +9,7 @@ export type Group = { title: string; sections: string[] };
 
 export const groups: Group[] = [
   {
-    title: "工具",
+    title: "Tools",
     sections: [
       "tools",
       "tool_alias",
@@ -20,11 +20,11 @@ export const groups: Group[] = [
     ],
   },
   {
-    title: "环境",
+    title: "Environment",
     sections: ["env", "vars", "redactions", "secrets"],
   },
   {
-    title: "任务",
+    title: "Tasks",
     sections: [
       "tasks",
       "task_config",
@@ -34,15 +34,15 @@ export const groups: Group[] = [
     ],
   },
   {
-    title: "钩子与 Shell",
+    title: "Hooks and shell",
     sections: ["hooks", "watch_files", "shell_alias"],
   },
   {
-    title: "配置文件",
+    title: "Config file",
     sections: ["settings", "include", "min_version", "doctor", "_"],
   },
   {
-    title: "项目服务",
+    title: "Project services",
     sections: [
       "deps",
       "oci",
@@ -53,7 +53,7 @@ export const groups: Group[] = [
     ],
   },
   {
-    title: "机器初始化",
+    title: "Machine setup",
     sections: ["bootstrap", "dotfiles", "dotfile_groups", "history"],
   },
 ];
@@ -100,7 +100,7 @@ export const guides: Record<string, Guide> = {
   oci: { text: "OCI 镜像", link: "/dev-tools/mise-oci.html" },
   plugins: { text: "插件", link: "/configuration.html#plugins" },
   redactions: {
-    text: "敏感值脱敏",
+    text: "脱敏",
     link: "/environments/secrets/#redaction",
   },
   secrets: { text: "fnox", link: "/environments/secrets/fnox.html" },
@@ -133,7 +133,7 @@ export const guides: Record<string, Guide> = {
 type Named = { path: string; deprecated: boolean };
 
 // `keys` in the groups above, with deprecated sections in a group of their own at the end
-// and any section no group names under "其他".
+// and any section no group names under "Other".
 export function grouped<K extends Named>(
   keys: K[],
 ): { title: string; keys: K[] }[] {
@@ -148,10 +148,10 @@ export function grouped<K extends Named>(
     if (members.length > 0) out.push({ title: group.title, keys: members });
   }
   const other = keys.filter((k) => !placed.has(k.path) && !k.deprecated);
-  if (other.length > 0) out.push({ title: "其他", keys: other });
+  if (other.length > 0) out.push({ title: "Other", keys: other });
   const deprecated = keys.filter((k) => k.deprecated);
   if (deprecated.length > 0)
-    out.push({ title: "已弃用", keys: deprecated });
+    out.push({ title: "Deprecated", keys: deprecated });
   return out;
 }
 
@@ -366,35 +366,35 @@ const keyGuides: Record<string, Guide> = {
   },
   "upgrade_prs.minimum_release_age": {
     text: "发布后经过的时间",
-    link: "/dev-tools/upgrade-prs.html#release-age",
+    link: "/dev-tools/update-groups.html#release-age",
   },
   "upgrade_prs.commit_message": {
     text: "提交消息",
-    link: "/dev-tools/upgrade-prs.html#commit-messages",
+    link: "/dev-tools/update-automation.html#commit-messages",
   },
   "upgrade_prs.fixup_authors": {
     text: "让 CI 作业修复拉取请求",
-    link: "/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request",
+    link: "/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request",
   },
   "upgrade_prs.automerge": {
     text: "自动合并",
-    link: "/dev-tools/upgrade-prs.html#auto-merge",
+    link: "/dev-tools/update-automation.html#auto-merge",
   },
   "upgrade_prs.groups.<key>.minimum_release_age": {
     text: "发布后经过的时间",
-    link: "/dev-tools/upgrade-prs.html#release-age",
+    link: "/dev-tools/update-groups.html#release-age",
   },
   "upgrade_prs.groups.<key>.commit_message": {
     text: "提交消息",
-    link: "/dev-tools/upgrade-prs.html#commit-messages",
+    link: "/dev-tools/update-automation.html#commit-messages",
   },
   "upgrade_prs.groups.<key>.automerge": {
     text: "自动合并",
-    link: "/dev-tools/upgrade-prs.html#auto-merge",
+    link: "/dev-tools/update-automation.html#auto-merge",
   },
 };
 
-// The ids of the headings in /tasks/task-configuration.html, by the property they describe.
+// Task guide pages and heading ids, by the property they describe.
 const taskProperties: Record<string, string> = {
   run: "run",
   run_windows: "run-windows",
@@ -408,19 +408,20 @@ const taskProperties: Record<string, string> = {
   alias: "alias",
   hide: "hide",
   confirm: "confirm",
-  depends: "depends",
-  depends_post: "depends-post",
-  wait_for: "wait-for",
-  daemons: "daemons",
+  depends: "dependency-order.html#depends",
+  depends_post: "dependency-order.html#depends-post",
+  wait_for: "dependency-order.html#wait-for",
+  daemons: "dependency-order.html#daemons",
   env: "env",
   vars: "task-vars",
   secrets: "secrets",
   tools: "tools",
-  skip_if: "skip-if",
-  sources: "sources",
-  outputs: "outputs",
-  watch: "watch",
-  cache: "cache",
+  skip_if: "incremental-builds.html#skip-if",
+  sources: "incremental-builds.html#sources",
+  outputs: "incremental-builds.html#outputs",
+  watch: "incremental-builds.html#watch",
+  cache: "incremental-builds.html#cache",
+  lock: "resource-locks.html#lock",
   timeout: "timeout",
   raw: "raw",
   interactive: "interactive",
@@ -434,8 +435,10 @@ function ruleGuide(path: string): Guide | undefined {
   const id = task && taskProperties[task[1]];
   if (id) {
     return {
-      text: `任务属性 ${task[1]}`,
-      link: `/tasks/task-configuration.html#${id}`,
+      text: `${task[1]} 属性`,
+      link: id.includes("#")
+        ? `/tasks/${id}`
+        : `/tasks/task-configuration.html#${id}`,
     };
   }
   const config = path.match(/^task_config\.([a-z_]+)$/);

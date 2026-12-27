@@ -3,7 +3,7 @@ description: 在多个 Git worktree 中同时运行相同的守护进程，并�
 socialDescription: 为每个 Git worktree 分配独立的守护进程 ID、端口和 HTTPS 主机名。
 ---
 
-# 端口、URL 与 worktree <Badge type="warning" text="实验性" />
+# Ports, URLs, and worktrees <Badge type="warning" text="experimental" />
 
 在同一项目的多个 Git worktree 中同时运行相同的 daemon。每个检出目录都有独立的 daemon ID、端口和数据；pitchfork 代理还会为每个 HTTP daemon 分配固定主机名，即使端口发生变化也不会改变。
 
@@ -27,6 +27,8 @@ daemon looks like this in the primary checkout and in a linked worktree:
 | 端口           | `3000`                        | 根据路径分配 `3001` 至 `3511` 之一      |
 | URL            | `https://api.shop.localhost`  | `https://api.shop-pr-42.shop.localhost` |
 | 状态与数据     | 独立目录                      | 独立目录                                |
+
+[同时运行 Web 应用和 API](/tasks/web-api.html#ports)，了解同一项目的两个服务器如何使用各自的端口范围。
 
 ## 命名空间 {#namespaces}
 
@@ -152,9 +154,20 @@ ports.http_port = { auto = true, base = 27000 }
 
 主检出目录会使用 `27000`；每个关联工作树会像主端口一样加上相同的槽位，因此无论主端口的 `base` 如何设置，每个检出目录都会获得独立的 HTTP 端口。省略 `base` 时会从预设为该端口设置的默认值开始（本例为 `8080`）。即使主端口是固定整数，也可以使用此方式；此时槽位取自项目根目录。与[自动端口](#automatic-ports)一样，`stride` 用于拉开槽位间距，默认值为 `1`。未设置 `auto` 的命名端口仍为整数或预设默认值，因此不会影响现有配置。
 
-mise 加载配置时会拒绝以下自动分配的命名端口：解析后与同一项目中的其他守护进程端口冲突，或在工作树中超过 65535。此检查仅覆盖单个检出目录中的一个项目。不同检出目录中的范围仍可能重叠并发生冲突：槽位最多会达到 `511 * stride`，所以一个工作树中的 `27000` 可能等于另一检出目录中其他守护进程的 `27000 + n`。请为每个守护进程及命名端口设置相隔至少 512 个端口的 `base`；`stride` 更大时还需增加间距。
+When mise loads the config it rejects an allocated named port that resolves to
+a port another daemon in the same project uses, or that runs past 65535 in a
+worktree. That check covers one project in one checkout. Ranges that overlap can still
+collide across checkouts: slots run up to 511 times the `stride`, so one
+daemon's `27000` in a worktree can equal another daemon's `27000 + n` in a
+different checkout. Give each daemon, and each named port, a `base` at least 512
+ports (more with a larger `stride`) away from the others.
 
-如果某个工作树槽位会让自定义 daemon 的一个端口与主检出目录中另一个端口相同，mise 会发出警告。例如，`app` 的基准端口为 `5173`，`db` 的基准端口为 `5432`；工作树槽位 259 会使 `app` 的端口变为 `5432`，因此两者无法同时运行。启动 daemon 时，mise 还会将其命名端口与其他检出目录中正在运行的 daemon 比较；若冲突，错误会指出 daemon、端口和占用它的检出目录。
+mise warns when a worktree's slot moves one of a custom daemon's ports onto the
+number the primary checkout uses for another of its ports, for example `app`
+at `5173` and `db` at `5432` in a worktree on slot 259, because both cannot run
+at once. When you start a daemon, mise also checks its named ports against the
+daemons other checkouts are running, as it does for `port`; the error names the
+daemon, the port and the checkout holding it.
 
 mise 会将每个命名端口导出为 `<NAME>_<PORT_NAME>`，daemon 名称按[端口变量](#port-variables)中的规则转换：使用 `cockroachdb` 预设的 `crdb` daemon 会导出 `CRDB_HTTP_PORT`，名为 `authz` 的 `spicedb` daemon 则会导出 `AUTHZ_HTTP_PORT` 和 `AUTHZ_METRICS_PORT`。这些变量的值就是 daemon 使用的端口，因此请直接读取，而不要自行增加偏移量：
 
@@ -190,6 +203,8 @@ DB_PORT = "{{ env.STACK_DB_PORT }}"
 命名端口与预设中的端口采用相同的冲突检测。
 
 ### 自动端口 {#automatic-ports}
+
+如果项目能在两个检出副本中运行，请[为每个工作树分配端口](/mise-cookbook/services.html#ports)。
 
 设置 `port = "auto"`，即可在主检出目录和链接的 worktree 中运行同一守护进程，无需手动分配端口：
 
@@ -228,7 +243,12 @@ mise 会将解析后的端口导出为 `API_PORT`，详见[端口变量](#port-v
 
 带有整数或自动 `port` 的自定义守护进程会导出 `<NAME>_PORT`。mise 会将守护进程名转为大写，并将标点替换为下划线。`[daemons.api]` 导出 `API_PORT`，`[daemons.web-ui]` 导出 `WEB_UI_PORT`。预设使用解析后的端口导出自己的连接变量，例如 `PGPORT` 和 `REDIS_URL`。可通过 `mise env`、`mise exec` 及守护进程自身的环境读取这些变量。显式设置的 `[env]` 值优先。
 
-命名端口会像预设端口一样参与冲突检查。
+If a daemon name starts with a digit, or two names fold to the same variable
+(`web-ui` and `web_ui`), mise warns and exports no `<NAME>_PORT` or
+`<NAME>_URL` for them. The daemons still run, and pitchfork still sets `$PORT`
+in the process. A preset's own variables win over a derived one, so a custom
+daemon whose `<NAME>_PORT` matches a preset's named-port variable gives way to
+the preset.
 
 ### 项目布局与端口稳定性 {#project-layout-and-port-stability}
 
@@ -267,9 +287,9 @@ run = "exec npm run dev -- --port $API_PORT"
 port = 3100
 ```
 
-### 无法按工作树拆分的资源
+### 无法按工作树拆分的资源 {#resources-worktrees-cannot-split}
 
-有些资源在整台机器上只有一份：测试未按名称隔离的数据库、测试套件写死的端口、模拟器或设备。请为使用这些资源的任务添加[`锁`](/tasks/task-configuration.html#lock)，让不同工作树中的运行依次执行，避免冲突。
+一些资源在机器上只有一份，例如测试未隔离的数据库、测试套件写死的端口、模拟器或设备。给使用这类资源的任务设定 [`lock`](/tasks/resource-locks.html#lock)，以便不同工作树中的任务依次运行，避免互相冲突。
 
 ## Stable URLs per worktree
 
@@ -314,7 +334,12 @@ label = "billing"         # hostname: api.billing.localhost
 
 mise 通过 `pitchfork config add --label billing --shared` 注册项目。标签下的所有项目都必须共享该标签，因此请在每个项目中设置 `label`，不要手动注册单个项目。添加或更改项目的标签后，请启动一次该项目的守护进程以完成注册。
 
-这些项目共享一组主机名。如果两个守护进程通过名称或 `proxy` 键占用了相同的守护进程部分，pitchfork 就不会为其中任何一个提供路由。mise 每次只读取一个项目，因此仍会打印 URL。`pitchfork proxy status` 会列出冲突。请为其中一个设置不同的 `proxy` 标签。如果有项目设置了 [`primary_label`](#choose-hostname-labels)，则所有项目都必须设置相同的值，否则 mise 为其中一些项目打印的 URL 将无法路由。
+The projects share one set of hostnames. If two daemons take the same daemon
+component, from their names or their `proxy` keys, pitchfork routes neither.
+mise reads one project at a time, so it still prints the URL; `pitchfork proxy
+status` lists the conflict. Set a different `proxy` label on one of them. If any
+project sets [`primary_label`](#choose-hostname-labels), set the same one in all
+of them, or the URLs mise prints for some of them do not route.
 
 从父级配置继承同一命名空间的项目共用一个标签，请在该 `namespace` 旁设置 `label`。
 

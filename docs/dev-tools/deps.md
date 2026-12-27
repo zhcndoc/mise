@@ -3,7 +3,7 @@ description: 当锁文件发生变化或输出文件缺失时，运行 npm insta
 socialDescription: 在锁文件变化或输出文件缺失时安装项目依赖。
 ---
 
-# 项目依赖 <Badge type="warning" text="experimental" />
+# 项目依赖 <Badge type="warning" text="experimental" /> {#project-dependencies}
 
 `mise deps` 会在所跟踪的文件发生变化或输出文件缺失时，运行包管理器的安装命令来安装项目依赖，例如 `node_modules` 或 Python 虚拟环境。使用 `[tools]` 安装包管理器本身，使用 `[deps]` 安装项目依赖。
 
@@ -11,7 +11,9 @@ socialDescription: 在锁文件变化或输出文件缺失时安装项目依赖�
 `mise deps` 目前仍是实验性功能。可像下方示例一样，在 `[settings]` 下设置 `experimental = true`，或设置环境变量 `MISE_EXPERIMENTAL=1` 来启用。
 :::
 
-## 快速开始
+如果不确定哪个安装步骤失败，请[追踪缺少的 Node 软件包](/learn/first-failure.html)，从首次报错一直查到测试通过。
+
+## 快速开始 {#quick-start}
 
 对于包含 `package.json` 和 `package-lock.json` 的 npm 项目，添加以下配置：
 
@@ -54,16 +56,16 @@ disable = ["npm"]
 
 此配置会阻止提供程序运行，但不会移除已安装的依赖。运行 `mise deps install --list` 可查看生效的提供程序及其启用状态。
 
-## 内置提供程序
+## 内置提供程序 {#built-in-providers}
 
 每个内置提供程序都预设了源文件、输出和安装命令：
 
 | 提供程序        | 源文件                                                 | 受跟踪的输出                     | 默认命令                                                       |
 | --------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------- |
-| `npm`           | `package.json`、`package-lock.json`                    | `node_modules/`                  | `npm install`                                                  |
-| `yarn`          | `package.json`、`yarn.lock`                            | `node_modules/`                  | `yarn install`                                                 |
+| `npm`           | `package.json`, `package-lock.json`                                                                               | `node_modules/`                  | `npm install`                                                    |
+| `yarn`          | `package.json`, `yarn.lock`                                                                                       | `node_modules/`                  | `yarn install`                                                   |
 | `pnpm` | `package.json`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、工作区成员的 `package.json` | `node_modules/` | `pnpm install` |
-| `bun`           | `package.json`、`bun.lock` 或 `bun.lockb`              | `node_modules/`                  | `bun install`                                                  |
+| `bun`           | `package.json`, `bun.lock` or `bun.lockb`                                                                         | `node_modules/`                  | `bun install`                                                    |
 | `deno`          | `deno.json`、`deno.jsonc`、`package.json`、`deno.lock` | 可选的 `node_modules/`           | `deno install`                                                 |
 | `aube` | `package.json`、`aube-lock.yaml`、`aube-workspace.yaml`、`pnpm-workspace.yaml`、工作区成员的 `package.json` | `node_modules/` | `aube install` |
 | `go`            | `go.mod`、`go.sum`                                     | 可选的 `vendor/`                 | 如果存在 `vendor/`，则为 `go mod vendor`，否则为 `go mod download` |
@@ -71,9 +73,9 @@ disable = ["npm"]
 | `poetry`        | `pyproject.toml`、`poetry.lock`                        | 可选的 `.venv/`                  | `poetry install`                                                |
 | `uv` | `pyproject.toml`、`uv.lock`、工作区成员的 `pyproject.toml` | 可选的 `.venv/` | `uv sync` |
 | `bundler`       | `Gemfile`、`Gemfile.lock`                              | 可选的 `vendor/bundle/`          | `bundle install`                                                |
-| `composer`      | `composer.json`、`composer.lock`                       | `vendor/`                        | `composer install`                                              |
-| `dart`          | `pubspec.yaml`、`pubspec.lock`                         | `.dart_tool/package_config.json` | `dart pub get`                                                  |
-| `flutter`       | `pubspec.yaml`、`pubspec.lock`                         | `.dart_tool/package_config.json` | `flutter pub get`                                               |
+| `composer`      | `composer.json`, `composer.lock`                                                                                  | `vendor/`                        | `composer install`                                               |
+| `dart`          | `pubspec.yaml`, `pubspec.lock`                                                                                    | `.dart_tool/package_config.json` | `dart pub get`                                                   |
+| `flutter`       | `pubspec.yaml`, `pubspec.lock`                                                                                    | `.dart_tool/package_config.json` | `flutter pub get`                                                |
 | `git-submodule` | `.gitmodules`                                          | 声明的子模块目录                 | `git submodule update --init --recursive`                       |
 
 只有项目中存在所需输入文件时，提供程序才会启用。大多数提供程序需要对应的锁文件；例外包括 `go`（`go.mod`）、`pip`（`requirements.txt`）、`dart` 和 `flutter`（`pubspec.yaml`），以及 `git-submodule`（非空的 `.gitmodules`）。pub 工作区中的成员会跟踪工作区的包配置文件。
@@ -91,7 +93,7 @@ run = "npm ci"
 
 命令是否运行仍由新鲜度检查决定。即使所跟踪内容没有变化，也可以传入 `--force` 强制运行。
 
-## 自定义提供程序
+## 自定义提供程序 {#custom-providers}
 
 你可以为任何将输入文件转换为输出的项目专属步骤定义提供程序。以下示例假设 `@graphql-codegen/cli` 和 `prisma` 已是项目依赖，并且相应脚本和配置均已存在：
 
@@ -108,7 +110,7 @@ outputs = ["node_modules/.prisma/"]
 run = "npx prisma generate"
 ```
 
-### 提供程序选项
+### 提供程序选项 {#provider-options}
 
 以下选项适用于自定义和内置提供程序：
 
@@ -135,9 +137,15 @@ sources = ["pnpm-lock.yaml", "packages/app/package.json"]
 outputs = ["packages/app/node_modules"]
 ```
 
-### 模板和环境变量
+### 模板和环境变量 {#templates-and-environment-variables}
 
-提供程序配置中的字符串值支持 [Tera 模板](/templates.html)，例如 <span v-pre>`{{ config_root }}`</span>、<span v-pre>`{{ env.NAME }}`</span> 和 <span v-pre>`{{ vars.name }}`</span>。模板处理完成后，还会展开 `$NAME` 和 `${NAME:-default}` 等 shell 风格变量，使用的规则与 `[env]` 值相同，由 [`env_shell_expand`](/configuration/settings.html#env_shell_expand) 设置控制。
+String values in provider configuration accept [Tera templates](/templates.html)
+such as <span v-pre>`{{ config_root }}`</span>,
+<span v-pre>`{{ env.NAME }}`</span>, and <span v-pre>`{{ vars.name }}`</span>.
+Shell-style variables such as `$NAME` and `${NAME:-default}` are expanded after
+the templates, following the same
+[`env_shell_expand`](/configuration/settings.html#env_shell_expand) setting as
+`[env]` values.
 
 ```toml
 [vars]
@@ -154,7 +162,7 @@ run = 'npm run codegen -- "$OUTPUT_PACKAGE"'
 
 在 `run` 中，配置加载时会渲染 Tera 表达式；`$VAR` 表达式则留给提供程序的 shell 在命令运行时展开，因此 `run` 可以使用提供程序 `env` 表中的值。需要作为单个参数传递的 shell 展开式应加引号。提供程序 ID 和环境变量名称不使用模板。Tera 模板无效时，会在任何提供程序命令启动前作为配置错误报告。
 
-## 执行顺序与并行
+## 执行顺序与并行 {#order-and-parallelism}
 
 没有 `depends` 的提供程序会并行运行，最多并行数由 [`jobs`](/configuration/settings.html#jobs) 设置决定。包含 `depends` 的提供程序会等待其依赖项成功完成后再运行。如果依赖项失败，依赖它的提供程序会被跳过。检测到循环依赖时会发出警告，并跳过循环中的提供程序。
 
@@ -194,7 +202,7 @@ MISE_DEPS_AUTO=false mise run build
 
 即使关闭此设置，`mise deps` 仍会运行提供程序。
 
-### 过期警告
+### 过期警告 {#staleness-warnings}
 
 在[已激活的 shell](/shell-setup.html)中，`auto = true` 的提供程序过期时，mise 会列出提供程序名称和过期原因并发出警告：
 
@@ -261,7 +269,7 @@ skip_if = "bundle check --dry-run"
 
 检查被中断（Ctrl-C 或退出状态为 130）时会报错并停止，不会执行 `run`。
 
-## Monorepo
+## Monorepos
 
 默认情况下，`mise deps` 只会运行当前项目配置文件中定义的提供程序，以及全局配置中的提供程序。要运行所有显式配置的 monorepo 根目录中的提供程序，请传入 `--monorepo`：
 
@@ -346,7 +354,7 @@ mise deps upgrade            # update all detected lockfiles
 
 Go 无法强制执行发布时间限制。如果适用的最短发布时间大于零，mise 会在刷新任何项目依赖之前停止。请选择其他提供程序，或用 `mise deps upgrade go --minimum-release-age 0s` 显式禁用此限制。
 
-### Ruby gem {#ruby-gems}
+### Ruby gems
 
 运行 `mise deps upgrade bundler` 可刷新 `Gemfile.lock`，无须安装 gem 或编辑 `Gemfile`。要更新指定的 gem 及其依赖，请使用 `mise deps upgrade bundler --package rake --package rack`。
 
@@ -370,6 +378,8 @@ mise 会检查工作区成员和根目录。如果 Cargo 中未带运算符的�
 
 要让新版本先经过一周观察期，请运行 `mise deps upgrade --minimum-release-age 7d`。同一选项也适用于 `mise upgrade --deps`，包括 PR 模式。若不指定此选项，各包管理器将沿用自己的默认值。
 
+对于 Cargo 和 npm，修复锁定版本中已知漏洞的发行版无需等待。mise 会在 [OSV.dev](https://osv.dev) 查询来自公共注册表的锁定软件包，仅放行每条公告指明的修复版本。如果修复版本有锁定版本所没有的安全公告，仍需要等待，除非之后的版本同时修复两项问题。如果查询失败，mise 会发出警告，并对每个版本采用等待策略。
+
 - uv 会收到一个绝对的 `--exclude-newer` 日期。内嵌的 aube 以分钟为单位严格执行最短发布时间限制，并向上取整。包管理器的排除项仍然适用。如果现有固定版本发布时间晚于截止时间，两种解析器都可能选择更早的版本。
 - 使用 Cargo 1.97 或更高版本时，mise 会将解析结果写入临时锁文件。它会对照 crates.io 检查新增的注册表条目（包括传递依赖），并在必要时要求 Cargo 用符合条件的版本重新解析。如果重新解析失败、新增外部源无法验证或缺少发布数据，mise 就会保留原有 Cargo.lock 并报告错误。已有的固定版本可以保持不变。
 
@@ -379,7 +389,7 @@ mise 会检查工作区成员和根目录。如果 Cargo 中未带运算符的�
 
 除非你指定了相应的包管理器，否则命令会跳过缺少配对文件的项。各条命令按顺序执行，首次失败即停止。此前的更改会留在工作树中。更新不会运行安装提供程序或记录安装状态。请等升级完成后再运行 `mise deps`，并确认提供程序目录和所有 uv 环境覆盖项指向同一项目。
 
-要同时更新项目工具和软件包，请使用 `mise upgrade --deps`。添加 `--bump` 还可更新 `mise.toml` 中的工具版本要求。要在项目测试任务通过后将更改放入[同一个 GitHub 拉取请求](/dev-tools/upgrade-prs.html#single-pull-request)：
+要同时更新项目工具和软件包，请使用 `mise upgrade --deps`。添加 `--bump` 还可更新 `mise.toml` 中的工具版本要求。要在项目测试任务通过后将更改放入[同一个 GitHub 拉取请求](/dev-tools/update-automation.html#single-pull-request)：
 
 ```sh
 mise upgrade --bump --deps --pr --pr-verify test
@@ -418,8 +428,9 @@ mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
 
 使用 `mise deps upgrade github-actions` 更新 GitHub Actions、可复用工作流和组合操作。此提供程序需要显式指定，它使用 [arbitre](https://github.com/jdx/arbitre) 验证现有固定版本、选择发行版并写入带版本注释的提交 SHA。它遵循项目 `.github/arbitre.yaml`（或 `.github/arbitre.yml`）中的 `update` 策略，如果没有 arbitre 文件，也会读取旧名称 `jactionlint.yaml`。策略文件不能是符号链接。如果在 mise 写入新的固定版本前策略文件发生变化，升级会停止。若仓库跟踪了 `.github/workflows/actions.lock`，mise 还会运行 GitHub 独立提供的 `gh-actions-lock`，在保留 SHA 固定方式的同时刷新并验证该文件。
 
+如果项目和 `PATH` 上都没有这两个工具，mise 会安装它们。`--dry-run` 也会安装，因为预览需要这些工具来判断改动。mise 使用项目指定的版本，否则使用最新发行版。这次安装不运行项目钩子，不使用 GitHub 令牌，并保留项目锁文件。可用 `mise use arbitre gh-actions-lock` 将它们添加到项目并选择版本。
+
 ```sh
-mise use arbitre gh-actions-lock
 mise deps upgrade github-actions --dry-run --json
 mise deps upgrade github-actions --bump --package actions/checkout --minimum-release-age 7d
 ```

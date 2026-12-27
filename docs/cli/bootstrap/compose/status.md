@@ -7,7 +7,7 @@ description: "显示 `[bootstrap.compose]` 中 Docker Compose 项目的状态"
 
 - **用法：** `mise bootstrap compose status [-J --json] [--missing]`
 - **Effect：** 只读
-- **Source code：** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
+- **Source code:** [`src/cli/bootstrap.rs`](https://github.com/jdx/mise/blob/main/src/cli/bootstrap.rs)
 
 Show the state of Docker Compose projects from `[bootstrap.compose]`
 
@@ -16,9 +16,23 @@ Show the state of Docker Compose projects from `[bootstrap.compose]`
 - **`--missing`** — Exit with status 1 if any Compose project differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured Docker Compose projects
+
+```
+mise bootstrap compose status
+```
+
+Exit with status 1 if any Compose project differs
+
+```
+mise bootstrap compose status --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Docker Compose projects](/bootstrap/compose.html).
 - [`mise bootstrap compose <SUBCOMMAND>`](/cli/bootstrap/compose.html).

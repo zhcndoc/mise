@@ -3,7 +3,7 @@ description: 管理来自工具、Git 仓库、npm 包和本地目录的代理�
 socialDescription: 管理并链接来自工具、Git 仓库、npm 包和本地目录的版本匹配的代理技能。
 ---
 
-# 代理技能
+# 代理技能 {#agent-skills}
 
 技能是一个包含 `SKILL.md` 及其辅助文件的目录。安装工具时，mise 会获取 [packslip 发行版](/dev-tools/packslip-resources.html)声明的技能。还可以在 `[skills]` 下声明来自 Git 仓库、npm 依赖和本地目录的技能。
 
@@ -14,7 +14,7 @@ mise skills ls
 mise skills ls --json
 ```
 
-列表中还包含 `mise`，即 [mise 自带的技能](/agents.html#mise-skill)。它内嵌在二进制文件中，不属于任何工具。mise 发行版[也声明了这个技能](/agents.html#mise-skill-packslip)，因此将 mise 作为工具安装时，列表中会改为显示发行版提供的副本。
+列表中还包含 `mise`，即 [mise 自带的技能](/agents.html#mise-skill)。它内嵌在二进制文件中，不属于任何工具。mise 发行版[也声明了这个技能](/agents/skill.html#mise-skill-packslip)，因此将 mise 作为工具安装时，列表中会改为显示发行版提供的副本。
 
 将启用的技能链接到代理读取技能的位置：
 
@@ -36,6 +36,8 @@ mise skills sync --dir .agents/skills
 如果未设置，mise 会先使用已有的 `.agents/skills`，其次使用已有的 `.claude/skills`。若两者都不存在，就会创建大多数代理读取的 `.agents/skills`，并将 `.claude/skills` 设为指向它的符号链接，供 Claude Code 使用。如偏好其中一个位置，可自行将另一目录链接到它，mise 会使用最先找到的目录。设置 `skills.dir` 可固定目录。
 
 改用 `mise skills sync --global` 时，则会使用主目录下的同一设置。绝对路径会按原样使用。
+
+未配置目录时，如果 `~/.agents/skills` 已存在（例如 `mise bootstrap` 已复制你的点文件），全局同步还会创建 `~/.claude/skills` 符号链接。如果 `~/.claude/skills` 已有文件、目录或符号链接，则会保持原样。要单独保存全局技能，请在第一次全局同步前设置 `skills.global_dirs = [".agents/skills"]`。更改此设置会保留已有链接。以后写入 `~/.claude/skills` 的项目会沿该链接，与读取 `~/.agents/skills` 的代理共享技能。全局同步可以用同名全局技能替换项目链接，`mise skills sync --global --prune` 也可能移除全局配置中没有的项目链接。如果用实际目录替换符号链接，请先再运行一次默认全局同步，再停用此行为，以便 Git 能发现你的文件。用 `git -C ~/.claude check-ignore -v skills` 检查是否有残留规则。
 
 ### 链接到多个目录 {#link-into-several-directories}
 
@@ -127,13 +129,17 @@ mise skills sync --dir .agents/skills --prune
 | [`skills.prune`](/configuration/settings.html#skills.prune) | `false` | 同步时移除 mise 管理的失效链接。 |
 | [`packslip.exec`](/configuration/settings.html#packslip.exec) | `false` | 安装期间运行新安装的工具来生成资源。 |
 
-工具技能可以来自制品、单独签名的资源或发行提交对应的源码仓库。获取技能不会运行工具。单独的资源必须与其签名摘要匹配，否则验证失败。源码仓库中的技能目录最多可包含 1024 个条目，文件和子目录合并计数，也包括 mise 会跳过的符号链接和子模块。超出限制的目录不会被获取。仅通过 `exec` 命令提供的技能，在开启 `packslip.exec` 后会于安装期间生成。该命令在[发布者命令的限制](/dev-tools/packslip-resources.html#resource-selection-and-command-execution)下运行新安装的可执行文件，并且必须输出 `SKILL.md` 内容。
+工具技能可以来自制品、独立签名制品，或发行版本对应提交中的源仓库。获取技能不会运行工具。独立制品必须与签名摘要匹配；如果 packslip 列出仓库技能的文件，各文件也必须匹配。任何不匹配都会导致验证失败，packslip 未列出的文件则会跳过。源仓库中的技能目录最多可含 1024 项，文件和子目录合计，也包括 mise 会跳过的符号链接和子模块；超过此限制的目录不会获取。如果技能只通过 `exec` 命令提供，且开启了 `packslip.exec`，则会在安装时生成。该命令受[发布者命令限制](/dev-tools/packslip-resources.html#resource-selection-and-command-execution)约束，会运行新安装的可执行文件，且必须输出 `SKILL.md` 的内容。
 
 关闭 `skills.fetch` 后，mise 将不再获取技能。它不会删除已获取的技能或已有链接。请在同步时传入 `--prune`，移除指向不再启用的技能的链接。
 
 ## 已声明的技能未安装时 {#when-a-declared-skill-is-not-installed}
 
-`mise skills ls` 和 `mise skills sync` 会列出发行版已声明但安装目录中缺少的每个技能及其原因，例如 `skills.fetch` 已关闭、技能由 `exec` 命令生成但 `packslip.exec` 已关闭，或者安装时下载失败。对于最后一种情况，重新安装工具即可获取该技能。
+`mise skills ls` 和 `mise skills sync` 会列出发行版已声明但安装中缺失的技能及原因：`skills.fetch` 已关闭；技能由 `exec` 命令生成而 `packslip.exec` 已关闭；或安装时下载失败。
+
+如果技能主机无法访问，或反复返回 503 等临时错误，导致技能无法下载，`mise install` 会保留工具、发出警告并成功退出。依赖它的工具也会安装。下一次运行 `mise install` 时会补下载技能，而无需重装工具。如果技能不存在，或内容与发行版的摘要不匹配，安装仍会失败。
+
+如果工具来自共享安装目录，下一次 `mise install` 可能会安装自己的副本。要补齐共享安装，由所有者运行 `mise install`。
 
 ## 来自仓库或目录的技能 {#declared-skills}
 
@@ -400,6 +406,8 @@ frontmatter = { disable-model-invocation = true }
 
 与补丁一样，`mise install` 修改的是所获取技能的副本，`mise.lock` 固定的是获取到的文件。如果 `SKILL.md` 没有 frontmatter，或其 frontmatter 不是有效的 YAML（例如包含 `:` 的值未加引号），命令就会失败。对此类技能，请改用补丁。
 
+[npm 软件包](#node-modules-changes)中的技能也支持调整前置元数据，由 `mise skills sync` 应用。
+
 你设置或移除的键在上游重写后仍会保持你的设置，因此你使用的值可能不再符合技能的实际内容。当 `mise skills upgrade`、`mise upgrade` 或 `mise lock` 更新此类技能时，mise 会比较上游新旧提交中的 `SKILL.md`，对这些键中每个发生变化的键发出警告：
 
 ```text
@@ -467,7 +475,7 @@ mise 解析和跟踪 `node_modules:` 技能的方式：
 
 - mise 先在[配置根目录](/configuration.html#config-root)的 `node_modules` 中查找包，再逐级向上查找，直到 Git 仓库根目录，因此工作区包能够找到提升到工作区根目录的依赖。只要工作区包在 `node_modules` 中有链接，就能使用。Yarn Plug'n'Play 没有 `node_modules`，因此找不到它的包。
 - 由你的包管理器安装包并固定版本。mise 不获取任何内容，不写入 `mise.lock`，也不会在执行 `mise outdated` 和 `mise skills upgrade` 时处理它。
-- `node_modules:` 条目不支持 `ref`、`version`、`exclude`、`patches` 和 `frontmatter`。
+- `node_modules:` 条目不支持 `ref`、`version`、`exclude` 和 `patches`，但支持 [`frontmatter`](#node-modules-changes)。
 
 可以在安装依赖之前运行 `mise install`，它会跳过该技能并继续。依赖安装到位后，再链接技能：
 
@@ -488,6 +496,24 @@ mise skills sync
 ```
 
 链接经过 `node_modules`，因此会自动跟随包升级。如果包添加、重命名或移除了技能，请再次运行 `mise skills sync`。当包尚未安装或无法读取时，即使使用 `--prune`，同步也会保留其已有链接，其他工具的技能不能占用它们的名称。这种保护只适用于条目仍要链接到的目录。`--prune` 会移除 `dirs` 不再指定的目录中的链接。
+
+#### 更改前置元数据 {#node-modules-changes}
+
+[`frontmatter` 和 `frontmatter_remove`](#skill-frontmatter)支持 `node_modules:` 条目，例如可以缩小代理使用该技能的范围：
+
+```toml
+[skills.foo]
+source = "node_modules:@acme/foo"
+frontmatter.description = "Use when running foo or changing its config."
+```
+
+mise 会保留 `node_modules`。`mise install` 和 `mise skills sync` 会将技能复制到 mise 的数据目录中，在副本上更改内容，然后在同步时链接该副本。不带这些键的条目会保留直接链接。
+
+- `mise skills ls` 不会创建副本。如果尚未通过同步创建副本，它会发出警告。
+- 副本不会随软件包自动更新。升级软件包后请运行 `mise skills sync`，也可在上文的 `prepare` 脚本中运行，以链接新版本的副本。
+- 副本只包含技能目录，不包含其中的 `node_modules`。如果技能中的脚本通过相对路径读取软件包的其他文件，就会找不到这些文件。技能中的符号链接会被替换为指向的文件或目录；如果目标既不在软件包内，也不在项目仓库内，就会跳过并发出警告。如果技能目录本身不在这两处，mise 会报告该技能并跳过链接。
+- 软件包新版本更改了被覆盖的键时，mise 不会提醒你，而 mise 自行升级其他技能时会进行提醒。
+- 技能的前置元数据缺失或不是有效的 YAML 时，会报告该技能且不创建链接。`mise install` 仍会成功。如果之前同步时已创建链接，代理会继续使用旧链接。`mise skills sync` 会发出警告，`mise skills sync --prune` 则会移除旧链接。
 
 ### 锁定已声明的技能 {#locking-declared-skills}
 
@@ -513,7 +539,7 @@ mise lock --bump     # move every tool and skill to the newest its config allows
 
 如果技能指定了 `version`，条目还会记录 `version` 及其选中的发行版 `tag`。
 
-`mise install` 也会将技能加入现有锁文件，并为设置了 [`lockfile = true`](/dev-tools/mise-lock.html#enabling-lockfiles) 的项目创建锁文件。有条目时，mise 会获取对应提交，如果文件与摘要不符，安装就会失败。只要配置的 `source`、`path`、`ref` 和 `version` 不变，条目就继续有效；发生变更后会重新锁定技能。启用 [`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode) 时，声明了技能却缺少条目会报错。[`locked_scopes`](/dev-tools/mise-lock.html#locking-selected-scopes) 按声明技能的配置确定适用范围，而设置 [`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root) 的目录需要为其每项技能准备一个条目。
+`mise install` 也会将技能加入现有锁文件，并为设置了 [`lockfile = true`](/dev-tools/mise-lock.html#enabling-lockfiles) 的项目创建锁文件。有条目时，mise 会获取对应提交，如果文件与摘要不符，安装就会失败。只要配置的 `source`、`path`、`ref` 和 `version` 不变，条目就继续有效；发生变更后会重新锁定技能。启用 [`locked`](/dev-tools/lock-ci.html#strict-lockfile-mode) 时，声明了技能却缺少条目会报错。[`locked_scopes`](/dev-tools/lock-ci.html#locking-selected-scopes) 按声明技能的配置确定适用范围，而设置 [`tool_config.locked`](/dev-tools/lock-ci.html#locking-one-configuration-root) 的目录需要为其每项技能准备一个条目。
 
 使用同一技能提交的各个项目会链接到 mise 数据目录中的同一副本，因此 mise 会将其文件设为只读（Linux 和 macOS）。如果文件仍被改动，mise 会停止将该副本视为有效技能：`mise skills ls` 会报告缺失，下次 `mise install` 将重新获取该提交。它会将改动过的文件移到新副本旁的 `.<name>.edited-<n>`，并打印相应路径。若需修改技能并继续接收上游更新，请使用 [`patches`](#patching-skills)；若需保留自己的版本，可将其作为普通目录复制到项目中并移除相应的 `[skills]` 条目。
 
@@ -538,12 +564,12 @@ mise outdated                      # tools and skills that would move
 - 升级会重新解析每个技能的 `ref` 或 `version`，获取其指向的提交并记录到 `mise.lock` 中。如果 `ref` 是完整的提交 SHA，则永远不会改变。
 - 如果运行 `mise upgrade` 时指定了工具，或使用了 `--interactive` 或 `--vulnerable`，则不会处理技能。
 - 启用 [`skills.auto_sync`](#keep-project-links-up-to-date) 后链接会随之更新，否则请运行 `mise skills sync`。对于全局配置的技能，请加上 `--global`。如果某个技能无法升级，命令会在其他技能更新后报错退出。
-- [`locked`](/dev-tools/mise-lock.html#strict-lockfile-mode) 使技能保持原版本。[`tool_config.locked`](/dev-tools/mise-lock.html#locking-one-configuration-root) 在安装时阻止版本变化，但允许升级时更新技能，前提是锁文件会记录该更改。
+- [`locked`](/dev-tools/lock-ci.html#strict-lockfile-mode) 使技能保持原版本。[`tool_config.locked`](/dev-tools/lock-ci.html#locking-one-configuration-root) 在安装时阻止版本变化，但允许升级时更新技能，前提是锁文件会记录该更改。
 - `mise lock --bump` 会更新 `mise.lock` 中的技能但不创建链接，Renovate 维护锁文件时就是这样升级技能的。Renovate 在[安全模式](/security.html#safe-mode)下运行 mise，该模式下 `mise lock` 仍会固定项目中来自 GitHub 的技能。由于 `[skills]` 是实验性功能，且安全模式会忽略项目中的 `[settings]`，请在 Renovate 环境中设置 `MISE_EXPERIMENTAL=1`（例如使用自托管 Renovate 的 `customEnvVariables`）。
 
 #### 发布时间与安全 {#release-age-and-security}
 
-[`minimum_release_age`](/security.html#minimum-release-age)（默认 24 小时）会根据发布日期延后采用 `version` 对应的新发行版，并根据提交者日期延后采用指定分支或默认分支上的新提交：
+[`minimum_release_age`](/security/release-age.html#minimum-release-age)（默认 24 小时）会根据发布日期延后采用 `version` 对应的新发行版，并根据提交者日期延后采用指定分支或默认分支上的新提交：
 
 - 指定完整名称的发行版不受发布时间限制。升级也不会因为当前发行版太新就回退到更旧的版本。
 - 对于分支，mise 会选用满足时间要求的最新提交，且不会回退到已有提交之前。它最多读取 1000 条提交记录，如果已有提交不在其中，就不再限制升级。

@@ -16,10 +16,24 @@ Show the state of the configured systemd user units
 - **`--missing`** — Exit with status 1 if any unit differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured systemd user units
+
+```
+mise bootstrap linux systemd-units status
+```
+
+Exit with status 1 if any unit differs from the config
+
+```
+mise bootstrap linux systemd-units status --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [systemd 用户单元](/bootstrap/systemd.html)。
-- [`mise bootstrap linux systemd-units <SUBCOMMAND>`](/cli/bootstrap/linux/systemd-units.html)。
+- [`mise bootstrap linux systemd-units <SUBCOMMAND>`](/cli/bootstrap/linux/systemd-units.html).
 - [全局标志和参数语法](/cli/#global-flags)。

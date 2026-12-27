@@ -3,7 +3,7 @@ description: "通过私有 Git 仓库在多台机器间共享跟踪的 dotfiles 
 socialDescription: "通过私有 Git 仓库在多台机器间共享跟踪的 dotfiles。"
 ---
 
-# 跨机器同步
+# 跨机器同步 {#sync-across-machines}
 
 连接一个私有 Git 仓库（称为 origin）后，mise 会在使用该仓库的所有机器之间共享受跟踪文件的历史记录。你在笔记本电脑上保存的编辑会同步到台式机，台式机上的编辑也会同步回来。
 
@@ -35,6 +35,8 @@ flowchart TB
     laptop <-->|Push / fetch| remote
     remote <-->|Push / fetch| desktop
 ```
+
+在连接自己的仓库前，可[用两个临时主目录演练冲突](/dotfiles/second-machine.html)。
 
 ## 连接前须知 {#before-you-connect}
 
@@ -139,7 +141,9 @@ mise dot pull
 
 `mise dot sync --fetch-only` 在任何模式下都只获取内容，不推送。`mise dot pull --dry-run` 仅显示预计写入的内容。如果脚本需要在 origin 无法访问时继续执行，可让 `mise dot sync --best-effort` 发出警告后继续。
 
-每次推送都会包含所有累积的提交，包括在 `manual` 模式下创建的中间保存。等待手动保存或监视器延迟保存的文件，会使用其最近一次保存的内容。
+Each push includes all accumulated commits, including intermediate saves made
+in manual mode. Files waiting for a manual save or a delayed watcher save
+contribute their last saved contents.
 
 `pull` 会将整批传入文件一次性应用，包括配置及其使用的源文件；不能只拉取其中一部分。它不会安装工具或服务，也不会渲染模板。相关声明或源文件更改后，请运行 `mise bootstrap` 部署；如果只有 `[dotfiles]` 更改，则运行 `mise dot apply`。还原共享受跟踪文件的内容无需单独运行 `apply`。
 
@@ -285,7 +289,12 @@ mise 创建提交时会用机器的主机名替换 `{hostname}`，因此在 `wor
 
 ## 从使用符号链接的 dotfiles 仓库迁移 {#move-from-a-symlinked-repository}
 
-通过 `mode = "symlink"` 将 dotfiles 链接到目标位置的 Git 仓库，与 `mise dot track` 保存历史记录的仓库是两个独立的 Git 仓库。`~/dev/dotfiles` 这样的检出目录保存文件本身；历史记录则保存在 mise 管理的裸仓库中，`mise dot status` 会在 Repository 下将其列为 Local history。因此，将 `mise dot origin set` 指向 dotfiles 检出目录的远程仓库，会连接两个无关历史记录，mise 会拒绝合并。
+A Git repository of dotfiles that `mise` links into place (`mode = "symlink"`)
+and the history `mise dot track` keeps are two separate Git repositories. Your
+checkout, such as `~/dev/dotfiles`, holds the files themselves. The history is a
+bare repository mise owns, which `mise dot status` lists as Local history under
+Repository. Pointing `mise dot origin set` at the checkout's remote therefore
+connects two unrelated histories, which mise refuses to combine.
 
 要将文件从符号链接改为跟踪状态：
 

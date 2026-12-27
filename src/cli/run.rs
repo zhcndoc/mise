@@ -42,10 +42,13 @@ use tokio::sync::Mutex;
 
 /// Run tasks and their dependencies
 ///
-/// Run one task with `mise run TASK [ARGS...]`, or several with `:::` between
-/// them. Put mise flags before the task name; everything after it goes to the
-/// task. With no task, mise runs the `default` task if there is one, or opens a
-/// task picker in an interactive terminal.
+/// Run `mise run test` to run the project's `test` task and its prerequisites.
+/// Use `mise tasks deps test` to see its declared dependencies first.
+/// To run several tasks, separate them with `:::` as in `mise run lint ::: test`.
+///
+/// Put mise flags before the task name. Everything after the name goes to the
+/// task. With no task, mise runs the `default` task if there is one, or opens
+/// a task picker in an interactive terminal.
 ///
 /// Tasks come from `[tasks]` in `mise.toml` and from task directories such as
 /// `mise-tasks/`. A task with `sources` and `outputs` is skipped while its
@@ -1465,7 +1468,7 @@ impl Run {
     }
 
     /// `--on` runs every task on the host or none: refuse what it cannot carry there.
-    fn check_on_flags(&self) -> Result<()> {
+    fn check_on_flags(&self, config: &Config) -> Result<()> {
         Settings::get().ensure_experimental("remote task execution")?;
         if cfg!(windows) {
             bail!("mise run --on is not supported from Windows yet");
@@ -1489,8 +1492,8 @@ impl Run {
             (self.outputs_archive.is_some(), "--outputs-archive"),
             (self.remote_worker, "--remote-worker"),
             (
-                self.flake.selected().is_some(),
-                "--flake: a flake shell's inputs stay on this machine",
+                self.flake.explicit(config),
+                "--flake or MISE_FLAKE: a flake shell's inputs stay on this machine",
             ),
         ];
         if let Some((_, what)) = unsupported.iter().find(|(given, _)| *given) {
@@ -1672,7 +1675,7 @@ impl Run {
         // of this run on the host or fails here.
         let on_host = match &self.on {
             Some(on) => {
-                self.check_on_flags()?;
+                self.check_on_flags(&config)?;
                 Some(crate::task::task_remote_exec::resolve_host(&config, on)?)
             }
             None => None,
@@ -1961,22 +1964,41 @@ impl Run {
         );
         // The sandbox does not grant the flake shell's inputs yet.
         eyre::ensure!(
-            self.flake.selected().is_none() || !self.sandbox_flags(),
-            "--flake cannot be combined with sandbox restrictions yet"
+            !(self.sandbox_flags() && self.flake.explicit(&config)),
+            "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
-        let _flake = if self.dry_run {
-            None
+        let may_prepare = crate::flake::may_prepare(Settings::get().task.run_auto_install);
+        // A host has its own tools, and none of this machine's store.
+        let local = !self.dry_run && on_host.is_none();
+        let _flake = if local && self.flake.explicit(&config) {
+            Box::pin(self.flake.prepare(&config, may_prepare)).await?
         } else {
-            self.flake.prepare(&config).await?
+            // The project's shell is below its tools. A monorepo task has the
+            // one of its own project, so tasks look theirs up.
+            if local && !self.flake.no_flake {
+                self.context_builder.project_shells =
+                    crate::flake::ProjectShells::new(may_prepare).map(Arc::new);
+            }
+            if on_host.is_some() && !self.flake.no_flake && !crate::flake::turned_off() {
+                self.context_builder.host_shells =
+                    Some(Arc::new(crate::flake::ProjectShells::on_host()));
+            }
+            None
         };
         if let Some(layer) = &_flake {
             // Tasks inherit the inputs' lock too, so the inputs stay in
             // place for any task that outlives mise.
             layer.share_with_children()?;
             crate::cli::flake_args::apply(layer, &mut ts);
-            self.context_builder.flake = Some(crate::cli::flake_args::env(layer));
-            #[cfg(nix_store)]
-            layer.share_with_children()?;
+            self.context_builder.flake = Some(crate::flake::layer_env(layer));
+        } else if let Some(shells) = &self.context_builder.project_shells
+            && let Some(engine) = &deps_engine
+            // Tasks prepare the shell they need: only a step that can run here
+            // needs it now.
+            && engine.list_providers().iter().any(|step| step.is_auto())
+            && let Some(selection) = crate::flake::selection(&config)
+        {
+            ts.flake = Box::pin(shells.get(&config, selection)).await?;
         }
 
         // Run auto-enabled deps steps (unless --no-deps)
@@ -2127,7 +2149,10 @@ impl Run {
                     host,
                     tasks.all(),
                     self.skip_deps,
-                    self.no_deps,
+                    (
+                        self.no_deps,
+                        self.flake.no_flake || crate::flake::turned_off(),
+                    ),
                     self.tmpdir.clone(),
                 )
                 .await?;
@@ -2923,11 +2948,12 @@ impl Run {
         &self,
         ctx: TaskRunContext<'_>,
     ) -> Result<crate::task::task_executor::TaskRunOutcome> {
-        self.executor
+        let executor = self
+            .executor
             .as_ref()
-            .expect("executor must be initialized before running tasks")
-            .run_task_sched(ctx)
-            .await
+            .expect("executor must be initialized before running tasks");
+        // Boxed because a debug build holds several copies of an inline future on the stack.
+        Box::pin(executor.run_task_sched(ctx)).await
     }
 
     /// Record a failed task, returning whether the run was already stopping

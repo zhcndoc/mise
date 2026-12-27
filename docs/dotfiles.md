@@ -40,12 +40,12 @@ to get started.
 | Keep editing a file where it is, and undo or share changes  | [`mode = "track"`](/dotfiles/history.html)                  |
 | Keep files in a repository and link them into place         | [`symlink` or `symlink-each`](/dotfiles/managed.html#modes) |
 | Give an application a regular file that it can also rewrite | [`copy`](/dotfiles/managed.html#modes)                      |
-| Generate a file that differs per machine                    | [`template`](/dotfiles/managed.html#templates)              |
+| Generate a file that differs per machine                    | [`template`](/dotfiles/content.html#templates)              |
 | Deploy a whole tree, and choose parts of it per machine     | [Groups](/dotfiles/groups.html)                             |
 | Own a few keys in a file that an application also writes    | [`merge = true`](/dotfiles/edits.html#merge)                |
 | Add a line or block to a file you do not otherwise manage   | [`line` or `block`](/dotfiles/edits.html)                   |
-| 部署机密文件但不将其提交到版本库 | [`mode = "fnox"`](/dotfiles/managed.html#fnox) |
-| Remove an old file from every machine                       | [`mode = "absent"`](/dotfiles/managed.html#absent)          |
+| 部署机密文件但不将其提交到版本库 | [`mode = "fnox"`](/dotfiles/content.html#fnox) |
+| Remove an old file from every machine                       | [`mode = "absent"`](/dotfiles/lifecycle.html#absent)          |
 
 ## 原地跟踪文件 {#tracking-files-in-place}
 

@@ -35,7 +35,14 @@ const tag = computed(
         （<span v-html="setting.typeHint"></span>）</template
       >
     </li>
-    <li>默认值：<span v-html="setting.default"></span></li>
+    <li>
+      <a href="/cli/settings/get.html">查看</a>，命令为
+      <code>mise settings get {{ setting.key }}</code> ·
+      <a href="/configuration/settings.html#change-a-setting"
+        >更改设置</a
+      >
+    </li>
+    <li>Default: <span v-html="setting.default"></span></li>
     <li v-if="setting.env">
       环境变量：<code>{{ setting.env }}</code
       ><template v-if="setting.parseEnv">

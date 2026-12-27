@@ -78,7 +78,9 @@ pub use nix_backend::{NixRoot, flake as nix_flake};
 pub(crate) mod npm;
 pub(crate) mod npm_provenance;
 pub(crate) mod npm_registry;
+pub use go::private_modules as go_private_modules;
 pub use npm_registry::project_versions as npm_package_versions;
+pub use npm_registry::public_names as public_npm_names;
 mod option_spec;
 pub(crate) mod options;
 pub mod packslip;
@@ -836,6 +838,18 @@ pub trait Backend: Debug + Send + Sync {
         tv: &ToolVersion,
     ) -> Vec<crate::audit::AdvisoryQuery> {
         crate::audit::queries_for(&self.get_type(), &self.tool_name(), &tv.version)
+    }
+    /// [`Self::advisory_queries`] for an installed version that no config asks
+    /// for. `options` are its [`Self::install_identity_options`] from when it was
+    /// installed. A backend that records which registry a version came from goes
+    /// by them, since the current config may name another.
+    async fn installed_advisory_queries(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        _options: &BTreeMap<String, String>,
+    ) -> Vec<crate::audit::AdvisoryQuery> {
+        self.advisory_queries(config, tv).await
     }
     fn get_plugin_type(&self) -> Option<PluginType> {
         None
@@ -3694,19 +3708,31 @@ pub trait Backend: Debug + Send + Sync {
         pr: &dyn SingleReport,
         dryrun: bool,
     ) -> eyre::Result<()> {
-        let state_version = tv.state_key();
-        let _identity_lock = if dryrun {
-            None
-        } else {
-            crate::install_layout::resolver::lock_install(&tv.install_path(), &|_| {})?
-        };
-        let _state_lock = if dryrun {
-            None
-        } else {
-            Some(install_state::lock_tool_version(tv.ba(), &state_version)?)
-        };
-        self.uninstall_version_unlocked(config, tv, pr, dryrun)
-            .await
+        if dryrun {
+            return self.uninstall_version_unlocked(config, tv, pr, true).await;
+        }
+        self.uninstall_version_if(config, tv, pr, &|| Ok(true))
+            .await?;
+        Ok(())
+    }
+    /// Removes `tv` if `wanted` still says so once its install locks are held, when no
+    /// install can change the answer any more. Returns whether it did.
+    async fn uninstall_version_if(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        pr: &dyn SingleReport,
+        wanted: &(dyn Fn() -> eyre::Result<bool> + Sync),
+    ) -> eyre::Result<bool> {
+        let _identity_lock =
+            crate::install_layout::resolver::lock_install(&tv.install_path(), &|_| {})?;
+        let _state_lock = install_state::lock_tool_version(tv.ba(), &tv.state_key())?;
+        if !wanted()? {
+            return Ok(false);
+        }
+        self.uninstall_version_unlocked(config, tv, pr, false)
+            .await?;
+        Ok(true)
     }
     async fn uninstall_version_unlocked(
         &self,
@@ -3817,7 +3843,7 @@ pub trait Backend: Debug + Send + Sync {
                 pr.set_message(format!("remove {}", would_remove.join(", ")));
             }
         } else {
-            self.cleanup_empty_installs_dir();
+            self.cleanup_empty_installs_dir(tv);
         }
         Ok(())
     }
@@ -3979,14 +4005,23 @@ pub trait Backend: Debug + Send + Sync {
             }
         }
     }
-    fn cleanup_empty_installs_dir(&self) {
+    /// Tidies the tool's directory after `tv`, whose install locks are held, was its last
+    /// installation.
+    fn cleanup_empty_installs_dir(&self, tv: &ToolVersion) {
         let installs_path = &self.ba().installs_path();
         if file::dir_subdirs(installs_path).is_ok_and(|entries| entries.is_empty()) {
             // `dir_subdirs` skips links whose target is gone, so the alias links of the
             // version just removed (`latest`, `5`, `global`) leave the directory looking
             // empty. Drop them here: once the backend metadata below is gone, nothing
             // would visit this directory again, and they would stay forever.
-            let _ = crate::runtime_symlinks::remove_missing_symlinks_in_dir(installs_path);
+            let none_kept = crate::runtime_symlinks::remove_missing_symlinks_in_dir_holding(
+                installs_path,
+                &[&tv.install_path(), &installs_path.join(tv.state_key())],
+            );
+            // What is left names a version that another mise is installing.
+            if !matches!(none_kept, Ok(true)) {
+                return;
+            }
             let _ = file::remove_file(installs_path.join(".mise.backend.toml"));
             if installs_path
                 .read_dir()

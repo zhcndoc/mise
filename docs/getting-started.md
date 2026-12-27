@@ -2,11 +2,13 @@
 description: "安装 mise，然后为项目指定 Node.js 版本、环境变量和任务。"
 ---
 
-# 开始使用
+# 开始使用 {#getting-started}
 
-安装 mise 后，即可为项目指定 Node.js 版本、环境变量和任务。第 1 至第 3 步不会更改 Shell 配置；第 4 步可选择启用 Shell 激活。
+在空目录中试用 Node.js，再把一条命令扩展成可共享的项目。你可以完成第 3 步就停下来，无需编辑 Shell 配置文件。
 
-如果要加入一个已有 `mise.toml` 的项目，请先安装 mise（第 1 步），阅读项目的 `mise.toml`（参见[信任配置](#trust)），然后在项目目录中运行 `mise install`，并用 `mise tasks ls` 查看任务列表。[在现有项目中使用 mise](/walkthrough.html)介绍如何将 mise 引入尚未使用它的项目。
+- 已有 `mise.toml`？[按项目自身的配置进行设置](/learn/join.html)。
+- 正在将 mise 加入仓库？[保留团队正在使用的版本](/walkthrough.html)。
+- 想按操作系统和语言查看示例？[生成设置方案](/learn/setup.html)。
 
 ## 1. 安装 mise {#installing-mise-cli}
 
@@ -24,9 +26,11 @@ curl -fsSL https://mise.run | sh
 
 ## 2. 运行工具 {#mise-exec-run}
 
-[`mise exec`](/cli/exec.html) 可使用指定的工具版本运行命令：
+从现有项目之外、由你管理的目录开始。创建一个临时目录，然后使用 [`mise exec`](/cli/exec.html) 运行 Node.js。
 
 ```sh
+mkdir my-project
+cd my-project
 mise exec node@24 -- node --version
 # v24.x.x
 ```
@@ -35,12 +39,10 @@ mise exec node@24 -- node --version
 
 ## 3. 设置项目 {#set-up-a-project}
 
-创建目录，并为其选择 Node.js 24：
+在 `my-project` 中保存该选择，之后就可以省略 `node@24`。
 
 ```sh
-mkdir my-project
-cd my-project
-mise use node@24
+mise use --path mise.toml node@24
 ```
 
 [`mise use`](/cli/use.html) 会在需要时安装 Node.js 24，并将版本请求写入新建的 `mise.toml`：
@@ -100,13 +102,15 @@ v24.x.x development
 
 ### 查看 mise 选择的配置 {#confirm-what-is-active}
 
-在项目目录中运行：
+在 `my-project` 中运行以下命令。确认能看到 `mise.toml`、一个 Node 24 版本和名为 `hello` 的任务。
 
 ```sh
 mise config ls     # config files in use
 mise ls --current  # selected tool versions
 mise tasks ls      # available tasks
 ```
+
+如果结果不同，请先查看 Node 旁列出的文件并[追踪当前配置](/diagnose.html)，再考虑更换版本。结束试用后，退出 `my-project`。如果该目录只包含本示例，可以删除它。已安装的 Node 仍可供 mise 使用。
 
 ### 信任项目配置 {#trust}
 
@@ -116,7 +120,7 @@ mise tasks ls      # available tasks
 
 将 `mise.toml` 提交到版本库。团队成员和 CI 在项目中运行 `mise install`，即可安装相同的工具。`"24"` 是版本前缀而非精确版本，因此不同机器可能解析到不同的 Node.js 24 版本；若要记录精确版本，请运行 `mise lock` 并添加[锁文件](/dev-tools/mise-lock.html)。
 
-## 4. 启用 mise <Badge text="可选" /> {#activate-mise}
+## 4. Activate mise <Badge text="optional" /> {#activate-mise}
 
 在交互式 Shell 中启用 mise 后，进入项目目录时，项目工具会加入 `PATH`，环境变量也会随之设置。激活会添加一个钩子，在每次显示提示符或切换目录时更新当前目录对应的环境。脚本和 CI 无需启用 Shell 激活，继续使用 `mise exec` 和 `mise run` 即可。
 

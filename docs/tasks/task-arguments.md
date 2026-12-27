@@ -240,7 +240,7 @@ echo "正在将应用部署到 {{ usage.environment }}（{{ usage.region }}）"
 
 `usage` 映射与[迁移指南](#tera-templates)中介绍的已弃用 `arg()`、`option()` 和 `flag()` 函数相互独立。请勿在同一个任务中混用两种方式。
 
-在 `depends`、`depends_post` 和 `wait_for` 中也可以使用 <span v-pre>`{{ usage.* }}`</span>，将任务参数传给依赖任务。详见[向依赖任务传递父任务参数](/tasks/task-configuration.html#passing-parent-task-arguments-to-dependencies)。
+在 `depends`、`depends_post` 和 `wait_for` 中也可以使用 <span v-pre>`{{ usage.* }}`</span>，将任务参数传给依赖任务。详见[向依赖任务传递父任务参数](/tasks/dependency-order.html#passing-parent-task-arguments-to-dependencies)。
 
 ### 继承的 `usage_*` 变量
 

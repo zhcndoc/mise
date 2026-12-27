@@ -10,6 +10,8 @@ signing key.
 
 ## Quick start
 
+`mise.toml` 中已经有 Zig？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current zig` 检查结果。添加或更改版本请求时才需要 `mise use`。
+
 Install Zig for the current project and check the selected compiler:
 
 ```sh
@@ -19,9 +21,27 @@ mise exec -- zig version
 
 Use `mise use -g zig@0.17` for a personal default.
 
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
+
+对于 `build.zig` 中有 `test` 步骤的 Zig 项目，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+zig = "0.17"
+
+[tasks.test]
+run = "zig build test"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which zig`。
+
+如果没有测试步骤，请查看 `mise exec -- zig build --help` 的输出。确认语言服务器支持该项目的编译器。
+
 ## Choosing a version
 
-| Request           | Selects                                         |
+这些示例显示重新查询的结果。项目可以继续使用[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)。
+
+| 请求 | 重新查询结果 |
 | ----------------- | ----------------------------------------------- |
 | `zig@0.17`        | The newest release in the 0.17 series           |
 | `zig@latest`      | The newest stable release                       |
@@ -49,15 +69,13 @@ curl --fail --show-error --silent --location https://machengine.org/zig/index.js
 
 ## Version files
 
-mise can read `.zig-version`. Enable it for Zig:
+要读取 `.zig-version`，请为 Zig 启用版本文件：
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools zig
 ```
 
-This changes your global config. Add `--local` to enable it in the project's
-`mise.toml` instead. See
-[idiomatic version files](/dev-tools/versions.html#idiomatic-version-files).
+此命令会修改全局配置。添加 `--local` 可改为在项目的 `mise.toml` 中启用。另请参阅[惯用版本文件](/dev-tools/versions.html#idiomatic-version-files)。
 
 ## Zig language server (ZLS) {#zig-language-server}
 
@@ -100,7 +118,7 @@ Zig has no Zig-specific options. Generic options such as `install_env`,
 through a proxy, set `https_proxy` in the environment that runs mise (see the
 [FAQ](/faq.html#how-do-i-use-mise-with-http-proxies)).
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

@@ -65,6 +65,26 @@ pub(super) fn download(url: &str) -> io::Result<Box<dyn Read>> {
     super::fetches::guarded_get(parsed)
 }
 
+/// Planning options for the local builds of a project: `fetched` is what its
+/// evaluation fetched, and `inputs` comes from [super::inputs::for_plan]. What
+/// jdix cannot download itself, such as uncached npm, pnpm, Yarn 2+ and
+/// Composer dependencies, comes from the builder of the derivation, as in Nix.
+/// That builder has network access, so it can send its inputs anywhere. Only a
+/// trusted project may start one, which [super::evaluate_with_trees] ensures
+/// before it evaluates any flake.
+pub(super) fn plan_options<'a>(
+    fetched: &'a super::fetches::Fetches<'a>,
+    inputs: Option<&'a jdix_nix_build::FetchedSources>,
+) -> jdix_nix_build::PlanOptions<'a> {
+    let options = jdix_nix_build::PlanOptions::new()
+        .with_fetches(fetched)
+        .with_fixed_builders();
+    match inputs {
+        Some(inputs) => options.with_inputs(inputs),
+        None => options,
+    }
+}
+
 /// Say what a local plan downloads and builds before anything runs, so a
 /// long build is no surprise.
 pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
@@ -84,7 +104,11 @@ pub(super) fn announce(plan: &jdix_nix_build::ClosurePlan) {
         info!("  download {drv}");
     }
     for drv in builds {
-        info!("  build {drv}");
+        if plan.network_builds().contains(drv) {
+            info!("  build {drv} with network access, to download by pinned hash");
+        } else {
+            info!("  build {drv}");
+        }
     }
 }
 

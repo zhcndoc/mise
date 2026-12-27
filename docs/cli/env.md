@@ -23,7 +23,7 @@ missing tools from the config are reported, not installed.
 ## Arguments
 - **`[TOOL@VERSION]…`** — Tools to include in addition to those in the config, such as `node@24`
 
-## 标志
+## 标志 {#flags}
 - **`-D --dotenv`** — 以 dotenv 格式输出
 
   输出值会在需要时加引号并转义，确保 mise 能以相同内容重新读取。Docker `--env-file` 等不会解析引号的工具会将引号作为值的一部分接收。
@@ -42,8 +42,11 @@ missing tools from the config are reported, not installed.
   stdenv setup runs once in a sandbox, and what it exports becomes the
   top layer of the environment: its variables win over every tool,
   [env] and task variable, and its PATH entries come first. The shell
-  hook does not run unless `mise x` is given --hook.
+  hook does not run unless `mise x` is given --hook. To use a shell in
+  a whole project, set `[flake] shell = "default"` in its mise.toml.
 - **`--no-flake`** — Run without a flake development shell
+
+  Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
 - **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
 
   Only `mise x` runs the hook. For tasks, use
@@ -56,7 +59,7 @@ missing tools from the config are reported, not installed.
   mise asks you to approve its exact text first.
 - **`-h --help`** — 打印帮助
 
-## 示例
+## 示例 {#examples}
 
 Load the environment once into the current bash session
 
@@ -102,8 +105,9 @@ mise env --dotenv > .env
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#env).
 - [环境变量](/environments/)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

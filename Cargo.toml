@@ -28,7 +28,7 @@ members = [
 
 [package]
 name = "mise"
-version = "2026.12.17"
+version = "2026.12.19"
 edition = "2024"
 description = "Dev tools, env vars, and tasks in one CLI"
 authors = ["Jeff Dickey (@jdx)"]
@@ -160,7 +160,7 @@ mise-daemons = { path = "crates/mise-daemons", version = "0.1" }
 mise-lsp = { path = "crates/mise-lsp", version = "0.1" }
 jdix-lib = "1"
 jdix-conda = "1"
-jdix-core = "1.4"
+jdix-core = "1.5"
 jdix-env = "1"
 mise-oci = { path = "crates/mise-oci", version = "0.1" }
 mise-system = { path = "crates/mise-system", version = "0.1" }
@@ -213,7 +213,7 @@ object = { version = "0.41", default-features = false, features = [
   "std",
 ] }
 once_cell = "1"
-packslip = { version = "1.12", default-features = false }
+packslip = { version = "1.13", default-features = false }
 path-absolutize = "4"
 petgraph = "0.8"
 phf = "0.14"
@@ -326,8 +326,8 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 jdix-index = { version = "1", optional = true }
-jdix-nix-build = { version = "1.4", optional = true }
-jdix-store = { version = "1.4", optional = true }
+jdix-nix-build = { version = "1.5", optional = true }
+jdix-store = { version = "1.5", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 tokio-util = { version = "0.7", features = ["io-util"] }
 

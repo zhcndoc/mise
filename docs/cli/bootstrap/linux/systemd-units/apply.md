@@ -17,10 +17,24 @@ Install and start the configured systemd user units
 - **`--force-restart`** — Skip `restart_when` checks: restart services that need it without waiting
 - **`-h --help`** — Print help
 
+## Examples
+
+Preview systemd user unit changes
+
+```
+mise bootstrap linux systemd-units apply --dry-run
+```
+
+Install and start units without prompting
+
+```
+mise bootstrap linux systemd-units apply --yes
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [systemd 用户单元](/bootstrap/systemd.html)。
-- [`mise bootstrap linux systemd-units <SUBCOMMAND>`](/cli/bootstrap/linux/systemd-units.html)。
+- [`mise bootstrap linux systemd-units <SUBCOMMAND>`](/cli/bootstrap/linux/systemd-units.html).
 - [全局标志和参数语法](/cli/#global-flags)。

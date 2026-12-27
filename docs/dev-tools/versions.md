@@ -2,11 +2,9 @@
 description: "编写 24、latest 或 prefix:1.20 等版本请求，并选择 mise 要读取的版本文件。"
 ---
 
-# 版本请求与版本文件
+# 版本请求与版本文件 {#version-requests-and-version-files}
 
-版本请求是你在 `mise.toml` 中为工具指定的值，例如 `node = "24"` 中的 `"24"`。mise
-运行时会将每个请求解析为一个具体版本；如果所有人都必须使用相同构建版本，请将解析结果
-记录在[锁文件](/dev-tools/mise-lock.html)中。
+[版本请求](/glossary.html#version-request)是你在 `mise.toml` 中为工具指定的值，例如 `node = "24"` 中的 `"24"`。mise 会在运行时将每个请求解析为具体版本；如果所有人都必须使用同一构建版本，请将解析出的版本记录在[锁文件](/dev-tools/mise-lock.html)中。
 
 ```toml [mise.toml]
 [tools]
@@ -21,7 +19,7 @@ ripgrep = "latest"   # 后端定义的最新版本
 | --------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | Exact version                     | `"24.11.1"`                        | That release.                                                                                             |
 | Prefix                            | `"24"`, `"3.14"`                   | A release that starts with the prefix. If a release is named exactly the prefix, that release is chosen.  |
-| `latest`                          | `"latest"`                         | The release the tool's backend considers newest.                                                          |
+| `latest` | `"latest"` | 已安装的匹配版本，或后端认为最新的版本。 |
 | Alias                             | `"lts"`, `"project-lts"`           | The request an alias stands for, such as Node.js `lts` (`26`) or a [tool alias](/dev-tools/aliases.html). |
 | `prefix:`                         | `"prefix:1.20"`                    | A release that starts with the prefix, even when a release has exactly that name.                         |
 | `ref:`, `tag:`, `branch:`, `rev:` | `"ref:main"`                       | A build from a version-control reference, on backends that build from source.                             |
@@ -78,7 +76,9 @@ node = { path = "/opt/homebrew/opt/node@24" }
 
 ## 请求的解析顺序 {#how-requests-resolve}
 
-mise 按以下顺序解析请求：
+假设 `mise.toml` 中的**请求**是 `node = "24"`。你已安装 24.10.0，而 24.11.0 已发布。没有锁文件时，`mise ls --current node` 可以显示 24.10.0 是**选中的版本**。`mise which node` 会显示 mise 将运行的**可执行文件**。可将其与 [Shell](/diagnose.html#activation) 或[编辑器](/ide-integration.html#diagnose-an-editor-mismatch)实际启动的可执行文件相比较。
+
+对于配置中的请求，mise 按下列顺序检查各个来源。
 
 1. 如果[锁文件](/dev-tools/mise-lock.html)中有该请求对应的条目，mise 就使用锁定版本。
 2. 展开别名，例如 Node.js 的 `lts` 会变为 `26`。
@@ -89,11 +89,9 @@ mise 按以下顺序解析请求：
 大多数后端会忽略预发行版本。不要假设 `latest` 一定是语义化版本号最高的版本，也不要假设
 工具遵循 semver：有些工具使用日期、`nightly` 这类渠道名称或 `lts-jod` 这类版本名。
 
-`mise install node@24` 会根据可用发行版解析参数，因此即使已安装较旧的 24.x，也会安装最新
-的 24.x。`mise use node@24` 和 `mise exec node@24` 等其他命令会复用已安装的匹配版本。在
-命令行中请求 `latest` 时，例如 `mise exec node@latest -- node --version`，总会检查最新发行版。
+在没有锁文件的情况下，`mise install node@24` 会检查已经发布的版本，安装符合条件的最新 24.x，即使你已经安装了较早的 24.x。`mise use node@24` 和 `mise exec node@24` 等其他命令会复用已安装的匹配版本。命令行上的 `latest` 请求（例如 `mise exec node@latest -- node --version`）则总是检查最新版本。
 
-要查看请求解析到的版本：
+比较已选版本与其他匹配版本，无需更改项目。
 
 ```sh
 mise ls --current node          # 当前目录使用的版本
@@ -145,14 +143,14 @@ mise exec -- python3.13 --version # 3.13.x
 `"24"` 这样的请求允许每台机器使用任意 24.x 版本。若要让所有机器使用相同发行版，可以
 固定版本或使用锁文件：
 
-- `mise use --pin node@24` 会将解析后的版本写入 `mise.toml`，例如
+- `mise use --pin node@24` writes the resolved version, such as
   `node = "24.21.0"`, to `mise.toml`. The [`pin`](/configuration/settings.html#pin)
   setting makes this the default; `--fuzzy` overrides it.
 - [锁文件](/dev-tools/mise-lock.html)会在 `mise.toml` 中保留 `node = "24"`，并在
   `mise.lock` 中记录解析后的版本、下载 URL 和校验和。`mise upgrade` 会在请求范围内升级
   锁文件记录的版本。
 
-## `.tool-versions` 文件 {#tool-versions}
+## `.tool-versions` {#tool-versions}
 
 mise 会像读取 `mise.toml` 一样，从当前目录及其父目录读取 asdf 的 `.tool-versions` 文件。
 如果团队成员仍在使用 asdf，可以使用该文件；否则建议使用 `mise.toml`，它还支持

@@ -927,6 +927,21 @@ fn listing_name(record: &IdentityRecord) -> String {
     identity.version.clone()
 }
 
+/// Where each version of any tool is, or would be, installed in the primary root, by the
+/// version's name. For a version whose link is gone, which does not say what it named.
+/// Reads every record, so a caller with several names to look up keeps the result.
+pub(crate) fn installations_by_name() -> HashMap<String, Vec<PathBuf>> {
+    let catalog = Catalog::new(dirs::INSTALLS.to_path_buf());
+    let mut installations: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for record in catalog.records() {
+        installations
+            .entry(listing_name(&record))
+            .or_default()
+            .push(catalog.install_dir(&record));
+    }
+    installations
+}
+
 /// The complete identity-layout installations of a tool: `(listing name, directory)`.
 pub fn installs_of(ba: &crate::args::BackendArg) -> Vec<(String, PathBuf)> {
     if !enabled() {
@@ -987,6 +1002,13 @@ fn belongs_to(ba: &crate::args::BackendArg, record: &IdentityRecord, dir: &Path)
     recorded.inputs.remove("aube");
     recorded.inputs.remove("uv");
     identity_of(&tv).is_none_or(|identity| same_request(&recorded, &identity))
+}
+
+/// The options `dir` was installed with, as `Backend::install_identity_options`
+/// gave them. `None` for an installation without a receipt, which the legacy
+/// layout does not write.
+pub(crate) fn recorded_options(dir: &Path) -> Option<BTreeMap<String, String>> {
+    read_receipt(dir).map(|receipt| receipt.record.identity.options)
 }
 
 /// The installation a listed version name stands for: the one its link names,
@@ -1615,6 +1637,7 @@ pub(crate) fn link(tv: &ToolVersion, dir: &Path) -> Result<()> {
     if file::resolve_symlink(&slot)?.is_some_and(|current| same_link_target(&slot, &current, dir)) {
         return Ok(());
     }
+    let _version_links = crate::runtime_symlinks::lock_version_links(&tool_dir)?;
     if let Err(err) = file::make_dir_link(&target, &slot) {
         if cfg!(windows) {
             warn!(
@@ -1763,7 +1786,7 @@ pub(crate) fn link_target_hidden(slot: &Path) -> bool {
 }
 
 /// The absolute path the link at `slot` points to.
-fn linked_path(slot: &Path) -> Option<PathBuf> {
+pub(crate) fn linked_path(slot: &Path) -> Option<PathBuf> {
     let target = file::resolve_symlink(slot).ok().flatten()?;
     let target = if target.is_absolute() {
         target

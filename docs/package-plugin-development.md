@@ -160,7 +160,7 @@ end
 
 ### PackageInstalled {#packageinstalled}
 
-| `ctx` 字段  | 值                                                                                 |
+| `ctx` 字段  | 值                                                         |
 | ----------- | ---------------------------------------------------------------------------------- |
 | `packages`  | 本次运行中的所有请求；`version` 是请求固定的版本，`"latest"` 时为 `nil`               |
 
@@ -169,7 +169,7 @@ end
 | 字段      | 值                                              |
 | --------- | ----------------------------------------------- |
 | `name`    | 请求中的 `name`                                  |
-| `state`   | `"installed"` 或 `"missing"`                    |
+| `state`   | `"installed"` or `"missing"`                    |
 | `version` | 若软件包已安装，则为其已安装版本                 |
 
 请求是合并后的 `[bootstrap.packages]` 声明，或者命令行中指定的子集。mise 会用字符串精确比较固定请求的 `version` 与已安装版本，并将不匹配的软件包视为待安装项目。缺少条目或 `state` 为其他值都会导致错误。
@@ -178,17 +178,17 @@ end
 
 ### PackageInstall {#packageinstall}
 
-| `ctx` 字段  | 值                                                                         |
-| ----------- | -------------------------------------------------------------------------- |
+| `ctx` 字段  | 值                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------ |
 | `packages`  | `PackageInstalled` 报告为缺失或版本不符的请求                              |
 | `dry_run`   | `--dry-run` 时为 `true`：打印计划执行的操作，不作任何更改                   |
-| `update`    | `--update` 时为 `true`：如有管理器元数据，先刷新元数据                     |
+| `update` | 使用 `--update` 或执行升级时为 `true`：先刷新管理器的元数据（如果有） |
 
 可不返回内容或返回一个表。逐个安装请求；如果设置了 `version`，则安装对应版本。
 
 ### PackageUpgrade {#packageupgrade}
 
-`PackageUpgrade` 接收与 `PackageInstall` 相同的 `ctx`。`ctx.packages` 中包含 `PackageInstalled` 报告为已安装的请求，也包括已是最新版本的项目，因此钩子可以跳过它们。缺失的软件包不会包含在内；`mise bootstrap packages upgrade` 会提示用户对这些软件包运行 `apply`。升级时只能处理 `ctx.packages` 中的软件包：例如 `code --update-extensions` 会升级所有扩展。未实现此钩子时，mise 会调用 `PackageInstall`。
+`PackageUpgrade` 接收和 `PackageInstall` 相同的 `ctx`，但 `ctx.update` 始终是 `true`：`mise bootstrap packages upgrade` 会在升级前刷新元数据，且没有 `--update` 标志。`ctx.packages` 包含 `PackageInstalled` 报告为已安装的软件包请求，包括已是最新的软件包，因此钩子可以跳过它们。缺少的软件包会被排除，`mise bootstrap packages upgrade` 会提示用户为这些包运行 `apply`。请只升级 `ctx.packages` 中的软件包；例如，`code --update-extensions` 会更新所有扩展。如果没有设置此钩子，mise 会用相同的 `ctx` 调用 `PackageInstall`。
 
 ### PackageUninstall {#packageuninstall}
 

@@ -2,17 +2,15 @@
 description: "从 GitHub Releases 安装预编译工具，并了解与 GitLab、Forgejo 后端共享的资源选项。"
 ---
 
-# GitHub 后端
+# GitHub 后端 {#github-backend}
 
 `github` 后端会从 GitHub 仓库发行版附带的文件中安装工具。mise 会根据你的操作系统和架构选择资源文件、验证并解压。[gitlab](/dev-tools/backends/gitlab.html) 和 [forgejo](/dev-tools/backends/forgejo.html) 后端共用此实现，也接受本页介绍的选项。
 
 如果工具在[注册表](/registry.html)中有 `ripgrep` 这样的简写，建议优先使用：注册表条目已经指定后端和工具所需的选项。对于没有简写的工具，或你希望自行选择此后端时，请使用 `github:owner/repo`。
 
-<a id="usage"></a>
+## Usage
 
-## 用法
-
-在当前项目中安装 ripgrep，然后运行：
+Install ripgrep in the current project, then run it:
 
 ```sh
 mise use github:BurntSushi/ripgrep
@@ -43,13 +41,26 @@ mise use 'github:oxc-project/oxc[matching=oxlint,rename_exe=oxlint]@apps_v1.69.0
 
 mise 会将选项写入 `mise.toml` 中该工具的条目。公开发行版无需令牌。有关私有仓库、GitHub Enterprise Server 或速率限制错误，请参阅 [GitHub 令牌](/dev-tools/github-tokens.html)。
 
+### 一个压缩包缺少所需功能时 {#when-one-archive-is-missing-a-feature}
+
+假设已在 Linux x64 上安装 Ollama，但还需要单独的 ROCm 文件，而基础包中没有这些文件。使用 [`additional_asset_patterns`](#additional-asset-patterns)，在该平台解包基础包的同时解包 `ollama-linux-amd64-rocm.tar.zst`。请保留基础包，以便获取可执行文件。
+
+添加[特定平台条目](#additional-asset-patterns)后，运行 `mise install`，在 `mise where github:ollama/ollama` 输出的目录中查找额外的库。对于已有的安装，请查看[更改选项会如何影响它](#changing-options)。
+
 ## mise 如何选择资源文件 {#asset-autodetection}
 
 每次安装时，mise 会下载一个发行版资源文件：
 
 1. 如果为该平台设置了 [`url`](#platform-specific-urls)，mise 会下载此 URL，不再选择资源文件。
 2. 如果设置了 [`asset_pattern`](#asset-pattern)，mise 会下载名称匹配该模式的资源文件。
-3. 否则，mise 会保留通过 [`matching`](#matching) 和（如果已设置）[`matching_regex`](#matching-regex) 筛选的资源文件，并为每个文件评分。与操作系统、CPU 架构和 C 库（Linux 上的 glibc 或 musl，Windows 上的 MSVC）相符、便于解压的归档格式，以及以仓库名称开头的文件名会获得较高分。调试版和测试版、校验和与签名文件，以及其他系统上的 macOS `.app` 包或启用 [`no_app`](#no-app) 时的 `.app` 包会被扣分。分数最高者胜出；若平分，则选择名称较短的文件。
+3. Otherwise mise keeps the assets that pass [`matching`](#matching) and
+   [`matching_regex`](#matching-regex), if set, and scores each one. The score
+   rewards a match for your OS, CPU architecture and C library (glibc or musl on
+   Linux, MSVC on Windows), archive formats it extracts well, and names
+   that start with the repository name. It penalizes debug and test builds,
+   checksum and signature files, and macOS `.app` bundles on other systems or
+   with [`no_app`](#no-app). The highest score wins, and a tie goes to the
+   shortest name.
 
 大多数工具无需任何选项即可安装：
 
@@ -89,6 +100,20 @@ mise install github:user/repo
 | [`attestations_since`](#attestations-since) | 从指定版本开始要求提供证明（仅 GitHub） |
 | [`slsa_signer_identity`, `slsa_signer_issuer`](#slsa-signer-identity-and-slsa-signer-issuer) | Verify SLSA provenance (GitHub only)                                 |
 | [`api_url`](#api-url)                                                                        | Use GitHub Enterprise Server or another forge host                   |
+
+### 更改已安装版本的选项 {#changing-options}
+
+mise 会记录决定安装文件的选项，包括影响下载选择的 `asset_pattern`、`matching`、`libc` 等，以及影响解包与命名的 `strip_components`、`bin`、`rename_exe` 和 `filter_bins` 等。添加、更改或移除其中一项后，`mise install` 会重新安装该版本：
+
+```sh
+mise use github:docker/compose@2.29.1
+# set bin = "dc" for the tool in mise.toml, then:
+mise install # replaces the docker-compose executable with dc
+```
+
+同一版本同时只保留一组选项，因此两个项目为相同版本设置不同选项时，会互相替换已安装的内容。[按身份划分的安装布局](/dev-tools/install-layout.html)会保留两份安装。在命令行中直接指定版本（例如 `mise x github:docker/compose@2.29.1`），且没有配置为该工具设置选项时，会直接使用现有安装，[工具存根](/dev-tools/tool-stubs.html)也是如此。
+
+用 mise 2026.12.18 或更早版本安装的版本没有这项记录。运行一次 `mise install --force`，即可对它应用更改后的选项。
 
 ### Selecting assets
 
@@ -145,7 +170,7 @@ no_app = true # use swiftformat.zip, not SwiftFormat.for.Xcode.app.zip
 
 支持 `glibc`（或 `gnu`）和 `musl`。设置后，mise 会拒绝名称指向另一种 libc 的资源，保留未注明 libc 的资源。此处的值会覆盖设置中的 [`libc = "glibc"`](/configuration/settings.html#libc)。在 musl 平台上无法选择 glibc，包括 Alpine 主机、设置了 `libc = "musl"` 的环境或锁文件中的 `linux-*-musl` 平台。设置了 `asset_pattern` 或 `url` 时，此选项不生效。
 
-该值会写入锁文件，更改后会重新解析工具。要切换已安装的版本，请运行 `mise install --force`。
+该值记录在锁文件中，因此更改它会触发重新解析工具。
 
 #### `additional_asset_patterns` {#additional-asset-patterns}
 
@@ -187,10 +212,14 @@ linux-x64 = {
 "github:owner/tool" = { version = "latest", prerelease = true, version_regex = '^(v\d+\.\d+\.\d+|nightly)$' }
 ```
 
-此设置会列出 `v1.2.3` 发布和 `nightly` 预发布，并排除其他标签。模式可以匹配标签中的任意位置；若要匹配整个标签，请使用 `^` 和 `$` 锚定。此项只负责筛选：mise 仍按未设置该项时的方式命名版本，因此 `v1.2.3` 标签仍显示为 `1.2.3`。
-同时设置 `version_prefix` 时，标签必须以此前缀开头并匹配该模式。安装时绝不会使用被模式排除的标签；例如，在仓库同时含有
-`1.2.3` 和 `v1.2.3` 两个标签时，`version_regex` 模式会选择 `1.2.3` 发行：
-并安装该版本。
+This lists the `v1.2.3` releases and the `nightly` prerelease and leaves out
+every other tag. The pattern can match anywhere in the tag, so anchor it with
+`^` and `$` to match the whole tag. It only filters: mise names each listed
+version as it would without it, so the tag `v1.2.3` is still listed as `1.2.3`.
+With `version_prefix` also set, a tag must start with the prefix and match the
+pattern. Installing never uses a tag the pattern leaves out, so in a repository
+with both `1.2.3` and `v1.2.3`, `version_regex = '^\d'` installs `1.2.3` from
+the `1.2.3` release.
 
 #### `prerelease`
 
@@ -325,7 +354,7 @@ bin_path = 'filc-{{ version }}-{{ os() }}-{{ arch(x64="x86_64", arm64="aarch64")
 
 设置 [`filter_bins`](#filter-bins) 后，只会将其 `.mise-bins` 目录加入 `PATH`。
 
-#### 命名可执行文件
+#### 命名可执行文件 {#naming-the-executable}
 
 | 下载内容                            | 选项                        | 示例                                                        |
 | ----------------------------------- | --------------------------- | ----------------------------------------------------------- |
@@ -377,7 +406,7 @@ rename_exe = { "ols-*" = "ols", "odinfmt-*" = "odinfmt" }
 
 在 Windows 上，文件名需包含扩展名（`filter_bins = "pandoc.exe"`）。当地的 `.mise-bins` 条目是文件副本，因此 `mise x` 和 shims 会启动实际安装的文件，使其能找到旁边的 DLL 和数据。shell 自行从 `PATH` 找到副本时（例如使用 `mise activate` 时）仍会运行副本。每个副本都会记录安装时的来源文件。如果 `mise x` 仍执行副本，请用 `mise install --force` 重新安装工具。
 
-### 验证
+### 验证 {#verification}
 
 GitHub 提供资源摘要，或发行版公布的校验和文件列出该资源时，mise 会用它验证下载。mise 可读取 `sha256sum`、`sha512sum` 和 `sha256sum --tag` 生成的列表，包括以路径标注文件的条目（`./tool.tar.gz`）。如果无法下载校验和文件，或文件列出资源却没有可读取的哈希，安装将失败，除非发行版的另一份校验和列表涵盖该资源，或通过 [`checksum`](#checksum) 选项固定了校验和。启用锁文件后，mise 会将校验和写入 [mise.lock](/dev-tools/mise-lock.html)，并用该值验证后续安装。只有当该发行版的列表均无更强的哈希时，mise 才会用 md5 或 sha1 验证下载，并在 `mise.lock` 中记录该文件的 sha256 或 blake3 摘要。在公共 GitHub 上，mise 还会检查 GitHub 构件证明。下面的选项可手动固定值、添加 SLSA 来源验证或停用证明检查。
 
@@ -448,21 +477,21 @@ slsa_signer_issuer = "https://token.actions.githubusercontent.com"
 
 同时设置两个选项时，如果资源文件没有可供 mise 验证的 SLSA 来源证明（因为发布未提供，或文件为空、不可读），安装和锁定都会失败，除非 GitHub 制品证明先通过验证。未同时设置两个选项时，mise 会跳过 SLSA 来源证明并使用其他检查。锁文件条目记录了校验和及 SLSA 来源证明时，安装不会重复验证，除非设置了 [`locked_verify_provenance`](/configuration/settings.html#locked_verify_provenance)；该设置还会在缺少签名者选项时报告错误。锁文件条目只记录校验和而不含来源证明时，即使同时设置两个选项，安装也只会依据校验和验证；启用 `locked_verify_provenance` 或[偏执模式](/paranoid.html)中的来源证明检查时除外。以上选项仅适用于 GitHub。
 
-### 模板
+### 模板 {#templates}
 
 `asset_pattern`、`additional_asset_patterns`、`url`、`bin_path` 和 `slsa_signer_identity` 都支持 [Tera 模板](/templates.html)。请用双花括号书写变量：
 
 ::: v-pre
 
 - `{{ version }}`：解析后的版本，不带标签前缀
-- `{{ os() }}`：`linux`、`macos` 或 `windows`
-- `{{ arch() }}`：`x64` 或 `arm64`
+- `{{ os() }}`: `linux`, `macos` or `windows`
+- `{{ arch() }}`: `x64` or `arm64`
 
 `os` 和 `arch` 是函数，因此必须包含括号。对于采用其他命名方式的项目，可以通过关键字参数重命名其值，例如 `{{ os(macos="darwin") }}` 或 `{{ arch(x64="x86_64", arm64="aarch64") }}`。如果模板中包含双引号，请使用单引号括起 TOML 字符串，如上面的 `bin_path` 示例。
 
 :::
 
-#### 单花括号占位符 <Badge type="danger" text="已弃用" />
+#### Single-brace placeholders <Badge type="danger" text="deprecated" />
 
 ::: v-pre
 `{version}` 和 `{x86_64_arch}` 等单花括号占位符已弃用。mise 会发出警告，并从 2027.3.0 起停止接受这种写法。请按下表替换：
@@ -503,7 +532,7 @@ rename_exe = "oxfmt"
 
 不要为同一个 `github:owner/repo` 创建带不同 `matching` 值的两个条目：mise 会将它们视为一个工具，只使用第一个条目的选项，而不会安装另一个二进制文件。
 
-## 从工作流制品安装 <Badge type="warning" text="实验性" /> {#workflow-artifacts}
+## Installing from workflow artifacts <Badge type="warning" text="experimental" /> {#workflow-artifacts}
 
 有些项目会将每次提交的构建产物上传为 GitHub Actions 制品，很少发布发行版。将 `workflow` 设为工作流文件名即可安装这些构建产物。此功能需要 [`experimental = true`](/configuration/settings.html#experimental) 和 [GitHub 令牌](/dev-tools/github-tokens.html)：
 
@@ -592,7 +621,7 @@ never listed, and prereleases only with [`prerelease`](#prerelease).
 
 mise 每次读取一页（100 个）发行版。只有尚未找到带有资源文件的稳定发行版时，它才会继续读取，最多读取三页。设置 `MISE_LIST_ALL_VERSIONS=1` 可读取所有页面。对于公开仓库，mise 会从 [mise-versions](https://mise-versions.jdx.dev) 读取发行版列表；只有 mise-versions 无法响应时，才会查询 GitHub API，但 [`use_versions_host`](/configuration/settings.html#use_versions_host) 关闭时除外。mise-versions 为每个仓库提供最新的 1,000 个发行版；若要列出更早的发行版，请关闭 `use_versions_host`。
 
-## 设置
+## 设置 {#settings}
 
 `github` 组中的其他设置用于选择和创建令牌；参阅 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。
 

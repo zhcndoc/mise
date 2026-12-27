@@ -3,9 +3,9 @@ description: "排查 Shell 激活、工具版本、下载、任务和 Windows �
 outline: [2, 3]
 ---
 
-# 故障排除
+# 故障排除 {#troubleshooting}
 
-本页按问题表现整理了 Shell 激活、工具版本、下载、任务和 Windows 环境中的常见故障。若要查询 mise 输出的消息，请参阅[错误消息](/errors.html)。
+你可以先进行[引导式诊断](/diagnose.html)，也可以按症状在本页查找 Shell 激活、工具版本、下载、任务和 Windows 设置等常见问题的解决方法。要查询 mise 打印的消息，请参阅[错误消息](/errors.html)。
 
 ## 收集诊断信息 {#mise-is-failing-or-not-working-right}
 
@@ -38,7 +38,10 @@ mise doctor path   # the PATH entries mise adds
 `mise activate` 运行时会应用环境，之后通过 hook 更新环境；该 hook 会在每次显示提示符前运行，并在大多数 Shell 中于每次 `cd` 后运行。若进程从不运行此 hook，就会一直使用启动时的环境：
 
 - 登录配置文件（`~/.profile`、`~/.bash_profile`、`~/.zprofile`）只会由登录 Shell 读取。未读取这些文件便启动的 Shell 和程序（例如子 Shell 或以非登录 Shell 打开的终端）会继承 `PATH`，但不会继承 hook，因此切换项目后工具版本不会随之改变。请将 `mise activate` 放入交互式启动文件（`~/.bashrc`、`~/.zshrc`、`~/.config/fish/config.fish`），并将 `mise activate --shims` 放入登录配置文件；详见[将 shims 添加到 PATH](/dev-tools/shims.html#how-to-add-mise-shims-to-path)。
-- 编辑器和其他 GUI 程序最多只会在启动时读取一次登录配置文件。按上文所述将 shims 添加到它们的 `PATH`，然后重启编辑器。详见[编辑器和 IDE](/ide-integration.html)。Shims [无法覆盖激活所实现的全部功能](/dev-tools/shims.html#shims-vs-path)。
+- 编辑器和其他图形界面程序最多在启动时读取一次登录配置。按上文所述将 Shim 加入它们的 `PATH`，然后重启编辑器。详情见[诊断编辑器环境不匹配](/ide-integration.html#diagnose-an-editor-mismatch)。
+
+在同一项目中再次运行 `node --version`，并与 `mise exec -- node --version` 对照。如果结果一致但版本比预期旧，请[检查版本请求和锁文件](/dev-tools/versions.html#how-requests-resolve)。[Shim 与激活提供的功能有区别](/dev-tools/shims.html#shims-vs-path)。
+
 - 脚本和 CI 作业不会显示提示符。请使用 `mise exec -- <command>` 或 `mise run <task>` 运行命令，它们会为该命令计算环境。将脚本放在项目目录中，以便 mise 找到配置。详见[持续集成](/continuous-integration.html)。
 - 在脚本中安装工具不会更改该脚本的 `PATH`。请通过 `mise exec` 运行后续命令：
 
@@ -74,7 +77,9 @@ mise doctor path             # the PATH entries mise adds
 
 如果 `mise ls` 显示缺少该版本，请运行 `mise install`。如果显示了错误的版本请求或配置文件，请检查当前目录、所选的[配置环境](/configuration/environments.html)，以及[配置文件的合并方式](/configuration.html#configuration-hierarchy)。mise 如何从已安装版本中进行选择，详见[请求的解析方式](/dev-tools/versions.html#how-requests-resolve)。
 
-如果 `mise exec` 运行的是预期版本，而直接运行 `node` 却不是，`type -a node` 会显示排在最前面的别名、函数或可执行文件。请移除其他版本管理器的激活配置，并将 `mise activate` 放在启动文件中所有修改 `PATH` 的内容之后，例如 Zinit 或 Oh My Zsh 插件。编辑完成后打开新的 Shell。 [`activate_aggressive`](/configuration/settings.html#activate_aggressive) 会让工具目录优先于激活后添加到 `PATH` 的条目（例如启动文件后续行中的条目）。若有提示符 hook 在 mise 的 hook 后运行，它仍可能在每次提示符出现时改变顺序；请将该 hook 移到 `mise activate` 之前，或使用 `mise exec -- <command>`。如果问题只在编辑器中出现，请参阅[编辑器和 IDE](/ide-integration.html)。
+如果 `mise exec` 使用的版本符合预期，但 `node` 的版本不符合，请用 `type -a node` 看先匹配到的是别名、函数还是可执行文件。移除其他版本管理器的激活配置，并在启动文件中将 `mise activate` 放在任何会修改 `PATH` 的操作之后，例如 Zinit 或 Oh My Zsh 插件。编辑后打开新 Shell。[`activate_aggressive`](/configuration/settings.html#activate_aggressive) 会让工具目录排在激活后新增的 `PATH` 条目前面，例如启动文件后面几行添加的条目。mise 之后运行的提示符钩子仍可在每次显示提示符时改变顺序；请将该钩子移到 `mise activate` 之前，或使用 `mise exec -- <command>`。如果问题只在编辑器里出现，请参阅[诊断编辑器环境不匹配](/ide-integration.html#diagnose-an-editor-mismatch)。
+
+在同一项目中再次运行 `node --version`，并与 `mise exec -- node --version` 对照。如果结果一致但版本比预期旧，请[检查版本请求和锁文件](/dev-tools/versions.html#how-requests-resolve)。
 
 ### Shell 提示符响应缓慢 {#slow-shell-prompts}
 
@@ -101,7 +106,7 @@ MISE_TIMINGS=2 mise hook-env --force -s bash >/dev/null  # with sub-steps
 
 以下三种情况可能导致你看不到最近一天内发布的版本：
 
-- [最低发布时长](/security.html#minimum-release-age)。对大多数后端，发布未满 24 小时前，mise 不会列出该版本，也不会在处理版本前缀或 `latest` 时选择它。此时 `mise ls-remote` 会显示警告 `1 newer node release hidden by minimum_release_age`。若要立即安装该版本，请指定准确版本，例如 `mise use node@24.11.1`。如果某个前缀匹配的版本全部被隐藏（例如 24.12.0 发布后的首日请求 `node@24.12`），命令会返回 [404](/errors.html#http-404)。
+- [最低发布时长](/security/release-age.html#minimum-release-age)。对大多数后端，发布未满 24 小时前，mise 不会列出该版本，也不会在处理版本前缀或 `latest` 时选择它。此时 `mise ls-remote` 会显示警告 `1 newer node release hidden by minimum_release_age`。若要立即安装该版本，请指定准确版本，例如 `mise use node@24.11.1`。如果某个前缀匹配的版本全部被隐藏（例如 24.12.0 发布后的首日请求 `node@24.12`），命令会返回 [404](/errors.html#http-404)。
 - mise 缓存的版本列表副本。哪些命令会使用缓存，请参阅[mise 何时刷新版本列表](/cache-behavior.html#version-list-refresh)。
 - [mise-versions](https://mise-versions.jdx.dev) 主机负责提供大多数工具的版本列表，并按计划检查上游更新。
 
@@ -118,7 +123,8 @@ mise ls-remote --no-versions-host --minimum-release-age 0s node
 
 ### 下载失败并返回 403 Forbidden {#_403-forbidden-when-installing-a-tool}
 
-GitHub 返回 403 通常是因为触发了速率限制，在 CI 中尤其常见。详见[`HTTP 状态客户端错误（403 Forbidden）`](/errors.html#http-403)。
+A 403 from GitHub is usually a rate limit, especially in CI. See
+[`HTTP status client error (403 Forbidden)`](/errors.html#http-403).
 
 ### 输入缺失的命令后没有自动安装工具 {#auto-install-on-command-not-found-does-not-trigger}
 
@@ -185,7 +191,11 @@ Get-WinEvent -FilterHashtable @{
 
 `No events were found that match the specified selection criteria` 表示 Windows 未记录任何拦截或审核事件。`Where-Object` 行只保留提到 `mise` 的事件；如果输出不包含刚刚重现的拦截，例如使用 `MISE_INSTALLS_DIR` 移动过 mise 目录，可删除该行以查看近期全部拦截。
 
-如果 PowerShell 以 `Method invocation is supported only on core types in this language mode` 拒绝查询，则表示应用控制策略也限制了 PowerShell。请打开事件查看器，前往**应用程序和服务日志 → Microsoft → Windows → CodeIntegrity → Operational**；各事件的**详细信息**选项卡会显示相同字段。
+If PowerShell refuses the query with `Method invocation is supported only on
+core types in this language mode`, the App Control policy also restricts
+PowerShell. Open Event Viewer instead and go to **Applications and Services
+Logs → Microsoft → Windows → CodeIntegrity → Operational**; the **Details** tab
+of each event shows the same fields.
 
 - `File` 是 Windows 阻止的程序。如果它是 mise 的 `installs` 目录下的工具，而非 `mise.exe`，重新安装 mise 无法解决。
 - `PolicyName` 和 `PolicyGUID` 显示策略来源：智能应用控制，或管理员或设备管理部署的策略，例如**设置 → 帐户 → 访问工作或学校**中的工作或学校帐户。在 Windows 11 22H2 及更高版本中，可在提升权限的终端运行 `CiTool.exe --list-policies`，按 ID 和名称列出有效的策略。
@@ -202,7 +212,7 @@ Get-CimInstance -Namespace root\Microsoft\Windows\DeviceGuard -ClassName Win32_D
 
 通过管理员或设备管理部署的策略只有部署方能更改，请联系他们放行对应文件。有关智能应用控制，见 Microsoft 的[智能应用控制常见问题](https://support.microsoft.com/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)。Microsoft 在[了解应用控制事件 ID](https://learn.microsoft.com/windows/security/application-security/application-control/app-control-for-business/operations/event-id-explanations)中解释了事件字段。
 
-### `PATH` 过长导致 `cmd.exe` 找不到程序 {#path-limits}
+### `cmd.exe` stops finding programs: PATH too long {#path-limits}
 
 mise 构建出的 `PATH` 超出 `cmd.exe` 可接受的长度时会显示警告：
 

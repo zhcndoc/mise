@@ -8,7 +8,7 @@ use crate::{dirs, file, lockfile, runtime_symlinks, shims};
 use eyre::{Context, Result};
 use indexmap::IndexSet;
 use itertools::Itertools;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,7 +34,22 @@ pub async fn rebuild_shims_and_runtime_symlinks(
         lockfile_update_mode,
     )
     .await?;
-    generate_lockfiles_after_changes(config, new_versions, lockfile_update_mode).await
+    let generated =
+        generate_lockfiles_after_changes(config, new_versions, lockfile_update_mode).await;
+    crate::toolset::remember_needs_of_loaded_configs(config).await;
+    generated
+}
+
+/// The projects of a monorepo whose own lockfiles an install updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LockedProjects {
+    /// The one that mise runs in.
+    #[default]
+    Current,
+    /// Also those that ask for one of these tools, which were named on the command line.
+    Using(BTreeSet<String>),
+    /// All of them.
+    All,
 }
 
 /// [`rebuild_shims_and_runtime_symlinks`] for a command pointed at a shared
@@ -46,6 +61,7 @@ pub async fn rebuild_shims_and_runtime_symlinks_targeting(
     new_versions: &[ToolVersion],
     targeted_dirs: &[PathBuf],
     lockfile_update_mode: lockfile::LockfileUpdateMode,
+    projects: LockedProjects,
 ) -> Result<()> {
     let changed_install_paths = new_versions
         .iter()
@@ -61,7 +77,9 @@ pub async fn rebuild_shims_and_runtime_symlinks_targeting(
         lockfile_update_mode,
     )
     .await?;
-    generate_lockfiles_after_changes(config, new_versions, lockfile_update_mode).await
+    let generated = generate_lockfiles(config, new_versions, lockfile_update_mode, projects).await;
+    crate::toolset::remember_needs_of_loaded_configs(config).await;
+    generated
 }
 
 /// Run complete lockfile generation once the shim farm reflects the change.
@@ -81,6 +99,21 @@ pub async fn generate_lockfiles_after_changes(
     new_versions: &[ToolVersion],
     lockfile_update_mode: lockfile::LockfileUpdateMode,
 ) -> Result<()> {
+    generate_lockfiles(
+        config,
+        new_versions,
+        lockfile_update_mode,
+        LockedProjects::Current,
+    )
+    .await
+}
+
+async fn generate_lockfiles(
+    config: &Arc<Config>,
+    new_versions: &[ToolVersion],
+    lockfile_update_mode: lockfile::LockfileUpdateMode,
+    projects: LockedProjects,
+) -> Result<()> {
     if Settings::get().generate_lockfiles()
         && Settings::get().lockfile_enabled()
         && (!Settings::get().locked
@@ -91,6 +124,7 @@ pub async fn generate_lockfiles_after_changes(
             config.clone(),
             new_versions,
             lockfile_update_mode,
+            projects,
         ))
         .await?;
     } else if Settings::get().generate_lockfiles()

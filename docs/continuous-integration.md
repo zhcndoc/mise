@@ -2,7 +2,7 @@
 description: "在 CI 和开发环境中使用相同的 mise.toml，以便两个环境选择相同的工具。"
 ---
 
-# 持续集成
+# 持续集成 {#continuous-integration}
 
 在 CI 和开发环境中使用相同的 `mise.toml`，确保两个环境选择相同的工具。使用 `mise exec` 或 [`mise run`](/tasks/) 运行命令，即可加载这些工具和项目的[环境变量](/environments/)。CI 无需启用 shell 集成。
 
@@ -12,7 +12,9 @@ description: "在 CI 和开发环境中使用相同的 mise.toml，以便两个�
 mise lock --platform linux-x64,linux-arm64,macos-arm64
 ```
 
-如果工具没有对应的锁文件条目，`--locked` 会直接失败，而不会查询其版本。对于会记录下载 URL 的后端，条目还必须包含当前平台对应的 URL；详见[严格锁文件模式](/dev-tools/mise-lock.html#strict-lockfile-mode)。如果流水线还需要控制 mise 自身的更新，请单独固定 mise 版本。
+工具没有对应的锁文件条目时，`--locked` 会报告失败，不会联网查找其版本。对于记录下载 URL 的后端，条目中还需要有当前平台的 URL，详情见[严格锁文件模式](/dev-tools/lock-ci.html#strict-lockfile-mode)。如果流水线还需要控制 mise 自身的更新，请单独固定 mise 版本。只有一个执行器失败时，请先[检查其工作目录和平台](/dev-tools/lock-ci.html)，再更改锁文件。
+
+如果需要部署示例，可以[从 Go 项目构建小型 Docker 镜像](/mise-cookbook/team.html#docker)。
 
 ## GitHub Actions {#github-actions}
 
@@ -53,7 +55,9 @@ mise generate github-action --write --task=ci
 
 ### 更新拉取请求 {#update-pull-requests}
 
-`mise generate github-action --upgrade-pr --write` 会写入一个定时工作流，运行 `mise upgrade --pr`，替代 Renovate 或 Dependabot，使项目工具、`mise.lock`、包锁文件、GitHub Actions 和 Docker 镜像保持最新。传入 `--token-secret` 可让 CI 在它创建的拉取请求上运行，传入 `--daily-group` 则可每天处理选定的分组。参见[自动更新拉取请求](/dev-tools/upgrade-prs.html)。
+[自动更新拉取请求](/dev-tools/upgrade-prs.html)允许定时运行的 GitHub 工作流更新工具、锁文件、项目依赖、Action 和 Docker 镜像。用 `MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run` 在本地预览分组（实验性）。已经在用 Renovate 或 Dependabot？请先[比较一个分组](/dev-tools/update-migration.html#pilot)，再更改工作流。
+
+首次运行时，请[选择能触发常规拉取请求检查的发布身份](/dev-tools/upgrade-prs.html#tokens-and-permissions)。内置的 `GITHUB_TOKEN` 无法触发这些检查。
 
 ### 缓存下载文件，而非安装结果 {#trusted-cache}
 
@@ -74,9 +78,9 @@ steps:
 
 上面的路径是 Linux 上 mise 的默认缓存目录。macOS 上可缓存 `~/Library/Caches/mise/downloads-cas`。Windows 上请使用运行器的临时目录上下文，让 GitHub Actions 先解析路径，再传给缓存 Action，即 <code v-pre>${{ runner.temp }}\mise\downloads-cas</code>。如果设置了 `MISE_CACHE_DIR`，请改为缓存该目录下的 `downloads-cas`。详见[目录](/directories.html)。
 
-安装时会运行 `mise install --locked`，只复用带有校验和可供比对的下载文件。每次运行都会重新解压工具，因此比恢复安装结果更慢；从源码编译的工具也仍需编译。下载存储最多占用 [`download_cache_max_size`](/configuration/settings.html#download_cache_max_size) 指定的空间（默认 2 GiB）。详见 [`download_cache`](/configuration/settings.html#download_cache) 和[恢复的缓存与已安装工具](/dev-tools/mise-lock.html#restored-caches)。
+安装时会运行 `mise install --locked`，只复用带有校验和可供比对的下载文件。每次运行都会重新解压工具，因此比恢复安装结果更慢；从源码编译的工具也仍需编译。下载存储最多占用 [`download_cache_max_size`](/configuration/settings.html#download_cache_max_size) 指定的空间（默认 2 GiB）。详见 [`download_cache`](/configuration/settings.html#download_cache) 和[恢复的缓存与已安装工具](/dev-tools/verify-tools.html#restored-caches)。
 
-如果仍要缓存安装内容，实验性的 [`verify_installs`](/dev-tools/mise-lock.html#verifying-installed-tools) 设置会对照 `mise.lock` 记录的摘要检查从缓存恢复的工具，并重新安装文件不一致的工具。目前支持 `github`、`gitlab`、`forgejo`、`aqua`、`http`、`s3` 和 `packslip` 后端。通过 `platforms.<target>.url` 回退地址安装的 `aqua` 平台尚不支持。设置了 `shared_extraction = true` 的 `http` 工具，以及 URL 文件名未指明归档格式且没有 `format` 选项的工具也不受支持。对于 `s3://` URL，mise 会下载制品来记录摘要。packslip 安装还会写入经过验证的声明，以及 packslip 从制品外部获取的资源。核心工具中，`node` 和 `go` 也会记录摘要，但从不检查 `node`，且仅当 `GOBIN` 位于安装目录之外时才检查 `go`，因为 `npm install --global` 和 `go install` 会将软件包写入该目录，重新安装会将它们删除。参见 [node 和 go](/dev-tools/mise-lock.html#verifying-node-and-go)。
+如果仍要缓存安装内容，实验性的 [`verify_installs`](/dev-tools/verify-tools.html#verifying-installed-tools) 设置会对照 `mise.lock` 记录的摘要检查从缓存恢复的工具，并重新安装文件不一致的工具。目前支持 `github`、`gitlab`、`forgejo`、`aqua`、`http`、`s3` 和 `packslip` 后端。通过 `platforms.<target>.url` 回退地址安装的 `aqua` 平台尚不支持。设置了 `shared_extraction = true` 的 `http` 工具，以及 URL 文件名未指明归档格式且没有 `format` 选项的工具也不受支持。对于 `s3://` URL，mise 会下载制品来记录摘要。packslip 安装还会写入经过验证的声明，以及 packslip 从制品外部获取的资源。核心工具中，`node` 和 `go` 也会记录摘要，但从不检查 `node`，且仅当 `GOBIN` 位于安装目录之外时才检查 `go`，因为 `npm install --global` 和 `go install` 会将软件包写入该目录，重新安装会将它们删除。参见 [node 和 go](/dev-tools/verify-tools.html#verifying-node-and-go)。
 
 ## GitLab CI {#gitlab-ci}
 

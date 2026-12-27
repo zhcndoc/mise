@@ -22,13 +22,13 @@ installed version in the current toolset against the `tree` digest mise.lock
 records for it, without reinstalling anything. A tool whose files differ is
 a problem; one whose files differ from a digest from mise-versions that no
 install has confirmed is only a warning. See
-<https://mise.jdx.dev/dev-tools/mise-lock.html#verifying-installed-tools>.
+<https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools>.
 
-## 标志
+## 标志 {#flags}
 - **`-J --json`** — 以 JSON 格式输出
 - **`-h --help`** — 打印帮助
 
-## 示例
+## 示例 {#examples}
 
 Check the setup and list problems
 
@@ -42,14 +42,14 @@ Print the report as JSON
 mise doctor --json
 ```
 
-## 子命令
+## 子命令 {#subcommands}
 
 - [`mise doctor path [-f --full]`](/cli/doctor/path.html)
 - [`mise doctor project [-J --json]`](/cli/doctor/project.html)
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [故障排除](/troubleshooting.html)。
 - [所有命令](/cli/)。

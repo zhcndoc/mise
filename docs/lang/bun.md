@@ -9,6 +9,8 @@ selects a version per project.
 
 ## Quick start
 
+`mise.toml` 中已经有 Bun？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current bun` 检查结果。添加或更改版本请求时才需要 `mise use`。
+
 为当前项目安装 Bun，并检查所选的可执行文件：
 
 ```sh
@@ -24,23 +26,33 @@ Update Bun with [`mise upgrade bun`](/cli/upgrade.html). `bun upgrade` replaces
 the binary inside mise's install directory without changing the version mise
 recorded.
 
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
+
+对于包含 `*.test.ts` 文件的 Bun 项目，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+bun = "1"
+
+[tasks.test]
+run = "bun test"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which bun`。
+
+确认编辑器使用 Bun 运行测试。npm 脚本仍可通过 shebang 启动 Node。
+
 ## Choosing a version
 
-`bun@1` selects the newest 1.x release, `bun@1.3.14` selects that release, and
-`bun@latest` selects the newest release. List the available versions with
-`mise ls-remote bun`. See [version requests](/dev-tools/versions.html) for the
-full syntax.
+在项目的日常使用中，[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)可以满足请求。重新查询时，`bun@1` 会选择最新的 1.x 发行版，`bun@1.3.14` 会选择指定版本，`bun@latest` 会选择最新发行版。用 `mise ls-remote bun` 列出可用版本。完整语法请参阅[版本请求](/dev-tools/versions.html)。
 
-<a id="version-files"></a>
+## 版本文件 {#version-files}
 
-## 版本文件
+要读取 `.bun-version` 和 `package.json` 中的版本声明，请为 Bun 启用版本文件。
 
-mise can read `.bun-version` and the version declarations in `package.json`.
-Enable them for Bun:
-
-~~~sh
+```sh
 mise settings add idiomatic_version_file_enable_tools bun
-~~~
+```
 
 This changes your global config. Add `--local` to enable it in the project's
 `mise.toml` instead, so teammates get the same behavior. See
@@ -48,13 +60,13 @@ This changes your global config. Add `--local` to enable it in the project's
 
 For example, this `package.json` selects Bun 1.3.14:
 
-~~~json [package.json]
+```json [package.json]
 {
   "devEngines": {
     "runtime": { "name": "bun", "version": "1.3.14" }
   }
 }
-~~~
+```
 
 mise reads `devEngines.runtime` first, then `devEngines.packageManager`, then
 the top-level `packageManager` field (for example,

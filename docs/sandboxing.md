@@ -3,26 +3,26 @@ description: "限制 mise exec 和 mise run 启动的命令可以访问的文件
 socialDescription: "限制 mise exec 和 mise run 启动的命令可访问的文件、网络和环境变量。"
 ---
 
-# 沙箱
+# 沙箱 {#sandboxing}
 
 [`mise exec`](/cli/exec.html) 和 [`mise run`](/cli/run.html) 可以限制启动命令能够读取和写入的文件、访问的网络地址，以及可见的环境变量。添加 `--deny-*` 或 `--allow-*` 标志，也可以在任务中设置对应属性。
 
 沙箱只约束该命令。mise 加载配置、安装工具和运行钩子时不受其限制。若要加载未经审查的配置，请改用[安全模式](/security.html#safe-mode)。
 
-## 平台支持
+## 平台支持 {#platform-support}
 
 | 限制                                                                              | Linux                                   | macOS                                   | Windows          |
 | --------------------------------------------------------------------------------- | ------------------------------------------ | --------------------------------------- | ---------------- |
 | 文件读写（`--deny-read`、`--deny-write`、`--allow-read`、`--allow-write`） | Landlock，Linux 5.13（写入限制需 6.2） | Seatbelt (`sandbox-exec`)               | 不强制执行     |
-| All network access (`--deny-net`)                                                 | seccomp, on x86_64 and arm64            | Seatbelt                                | Not enforced     |
+| All network access (`--deny-net`)                                                 | seccomp, on x86_64 and arm64               | Seatbelt                                | Not enforced     |
 | 按端口限制出站 TCP（`--allow-connect-port`） | Landlock 6.7+，x86_64 和 arm64 上的 seccomp | 报错 | 报错 |
-| Access to particular hosts (`--allow-net`)                                        | Not supported; mise exits with an error | Not supported; mise exits with an error | Not enforced     |
+| Access to particular hosts (`--allow-net`)                                        | Not supported; mise exits with an error    | Not supported; mise exits with an error | Not enforced     |
 | Unix 套接字连接（`--deny-unix`、`--allow-unix`） | Landlock，Linux 7.1。旧版内核会失败 | 不支持，mise 报错退出 | 不强制执行 |
-| Environment variables (`--deny-env`, `--allow-env`)                               | Filtered by mise                        | Filtered by mise                        | Filtered by mise |
+| Environment variables (`--deny-env`, `--allow-env`)                               | Filtered by mise                           | Filtered by mise                        | Filtered by mise |
 
 在 Windows 上，mise 会过滤环境变量，并警告文件、网络和进程限制不受支持，随后不应用这些限制直接运行命令。在容器中，Landlock 和 seccomp 由宿主机内核提供；如果 Landlock 不可用，命令会失败，而不会不受限制地运行。详见[平台详情](#platform-details)。
 
-## 快速开始
+## 快速开始 {#quick-start}
 
 <a id="run-untrusted-script-with-no-filesystem-writes"></a>
 
@@ -52,19 +52,19 @@ mise exec --allow-env='MYAPP_*' -- node app.js
 
 | 标志                   | 任务属性           | 说明                                                                                              |
 | ----------------------------- | ------------------ | ------------------------------------------------------------------------------------------------ |
-| `--deny-all`           | `deny_all`         | Turn on the read, write, network and environment restrictions                                    |
-| `--deny-read`          | `deny_read`        | Block reads, except the [implicit paths](#implicit-access)                                       |
-| `--deny-write`         | `deny_write`       | Block writes, except to `/tmp` and `/dev`                                                        |
+| `--deny-all`                  | `deny_all`         | Turn on the read, write, network and environment restrictions                                    |
+| `--deny-read`                 | `deny_read`        | Block reads, except the [implicit paths](#implicit-access)                                       |
+| `--deny-write`                | `deny_write`       | Block writes, except to `/tmp` and `/dev`                                                        |
 | `--deny-net`           | `deny_net`         | 禁止网络套接字和 io_uring；Unix 套接字仍可使用（见 `--deny-unix`） |
-| `--deny-env`           | `deny_env`         | Pass only the [essential variables](#environment-variables)                                      |
-| `--allow-read=<path>`  | `allow_read`       | Allow reads under a path, and block other reads                                                  |
-| `--allow-write=<path>` | `allow_write`      | Allow reads and writes under a path, and block other writes                                      |
+| `--deny-env`                  | `deny_env`         | Pass only the [essential variables](#environment-variables)                                      |
+| `--allow-read=<path>`         | `allow_read`       | Allow reads under a path, and block other reads                                                  |
+| `--allow-write=<path>`        | `allow_write`      | Allow reads and writes under a path, and block other writes                                      |
 | `--deny-unix` | `deny_unix` | 阻止连接未获允许的 Unix 套接字（Linux 7.1 或更新版本） |
 | `--allow-unix=<path>` | `allow_unix` | 允许连接指定套接字或目录下的所有套接字，并阻止连接其他套接字 |
-| `--allow-env=<var>`    | `allow_env`        | Pass a variable or a `*` pattern, and block other variables                                      |
-| `--allow-net=<host>`   | `allow_net`        | Does not work on any platform; see [access to particular hosts](#access-to-particular-hosts)     |
+| `--allow-env=<var>`           | `allow_env`        | Pass a variable or a `*` pattern, and block other variables                                      |
+| `--allow-net=<host>`          | `allow_net`        | Does not work on any platform; see [access to particular hosts](#access-to-particular-hosts)     |
 | `--allow-connect-port=<port>` | | 在 Linux 上通过 `mise exec` [按端口允许出站 TCP](#access-to-particular-tcp-ports-on-linux) |
-|                        | `pass_through_env` | Experimental. Pass a variable without adding it to the task cache key; does not filter by itself |
+|                               | `pass_through_env` | Experimental. Pass a variable without adding it to the task cache key; does not filter by itself |
 
 ## 对所有命令启用沙箱 {#default-restrictions}
 
@@ -77,7 +77,7 @@ sandbox.deny_net = true
 
 可用的设置包括 [`sandbox.deny_all`](/configuration/settings.html#sandbox.deny_all)、`sandbox.deny_read`、`sandbox.deny_write`、`sandbox.deny_net` 和 `sandbox.deny_env`，也可使用 `MISE_SANDBOX_DENY_NET` 等环境变量。将这些设置放在项目的 `mise.toml` 中，可应用于所有运行该项目任务的用户；也可以放在全局配置中。任务和标志仍可允许特定路径和环境变量，但无法允许特定主机。
 
-## 任务沙箱
+## 任务沙箱 {#task-sandboxing}
 
 Declare restrictions next to the command:
 
@@ -108,13 +108,12 @@ allow_env = ["NODE_*", "npm_*"]
 
 项目通常包含你要放入沙箱的代码，而检出目录也可能将 `dist` 设置为指向 `/` 的符号链接。因此，如果允许路径经过当前目录、项目根目录或任务目录中的符号链接，且链接指向其所在目录之外，mise 会报错退出，而不会放行链接目标。错误示例如 `sandbox: ./dist leads out of <directory> through the symlink ...`。若仍要允许目标路径，请直接指定该路径。其他位置的符号链接（包括直接位于主目录中的链接，例如指向另一磁盘的 `~/.npm`）仍会像以前一样跟随。
 
-<a id="implicit-access"></a>
+## Implicit access
 
-## 隐式访问权限
+When filesystem restrictions are on, these paths stay available so that programs
+can start.
 
-启用文件系统限制后，以下路径仍可访问，以便程序正常启动。
-
-### 始终可读
+### Always readable
 
 - Linux: `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`, `/etc`, `/dev`, `/proc`,
   `/sys`, `/tmp`, `/nix`, `/snap`, `/home/linuxbrew`, and the file
@@ -127,22 +126,18 @@ allow_env = ["NODE_*", "npm_*"]
 
 `--allow-read` 会在这些路径之外额外允许读取，不会替换它们。允许写入的路径也同时可读。
 
-<a id="always-writable"></a>
-
-### 始终可写
+### Always writable
 
 - `/tmp`, and `/private/tmp` on macOS
 - `/dev`, for `/dev/null`, `/dev/tty` and similar files
 
 命令仍可写入终端，但在 Linux 上无法向终端注入输入。当启用了文件、网络或进程限制时，可能使命令在退出后向 shell 键入命令的 `TIOCSTI` 和 `TIOCLINUX` ioctl 会以 `Operation not permitted` 失败。
 
-<a id="environment-variables"></a>
-
-### 环境变量
+### 环境变量 {#environment-variables}
 
 启用环境变量过滤后，命令只能获得 `PATH`、`HOME`、`USER`、`SHELL`、`TERM`、`COLORTERM` 和 `LANG`，以及你明确允许的变量。除非另行允许，`[env]` 中设置的变量也会被移除。`PATH` 仍会包含 mise 添加的工具路径。任务还会保留 `pass_through_env` 中指定的变量，以及缓存 `env` 中的变量。Windows 上还会保留几个额外变量，详见 [Windows](#windows)。
 
-环境过滤只决定传递给命令的变量，不会隐藏其他进程持有的变量。在 Linux 上，`mise run` 会阻止命令从 mise 自身的 `/proc/<pid>/environ` 读取完整环境：运行经过环境过滤的任务时，mise 会将自身标记为不可转储，也会阻止命令通过 ptrace 附加到 mise。`mise exec` 会由命令替换自身，因此不会留下持有这些变量的 mise 进程。这些措施都不涵盖启动 mise 的 Shell 或其他进程：同一用户运行的命令仍可读取这些进程导出的变量。以 root 身份运行的命令不受这些措施保护。对于不受信任的命令，也请通过 `--deny-write` 或 `--deny-all` 限制写入：在 Linux 上，受到读写限制的命令会运行在 Landlock 域中，无法读取该域之外进程的环境。
+过滤器决定命令收到的变量，但不会隐藏其他进程持有的变量。在 Linux 中，`mise run` 会阻止命令通过 mise 的 `/proc/<pid>/environ` 重新读取完整环境：运行受环境过滤限制的任务时，mise 会将自身标记为不可转储，这也能阻止该命令用 ptrace 附加到 mise。`mise exec` 会以该命令替换自身，因此不会留下持有这些变量的 mise 进程。两者都不涵盖启动 mise 的 Shell 或其他进程；在那里导出的变量仍可被同一用户运行的命令读取。这些限制对以 root 身份运行的命令不适用。如果不信任某个命令，还可以用 `--deny-write` 或 `--deny-all` 限制写入。在 Linux 上，受到读取或写入限制的命令会在 Landlock 域中运行，无法读取域外进程的环境。在 macOS 上，受到环境过滤或读写限制的命令无法读取沙箱外进程的环境，详情见 [macOS](#macos)。
 
 ## When the sandbox blocks something
 
@@ -150,7 +145,7 @@ allow_env = ["NODE_*", "npm_*"]
 
 mise 会在命令运行前报告影响沙箱的问题：Linux 上允许路径不存在时会发出警告；`--allow-net`、允许路径经过项目符号链接指向项目之外，以及 Landlock 不可用时都会报错。
 
-## 访问特定主机
+## 访问特定主机 {#access-to-particular-hosts}
 
 `--allow-net` 和任务属性 `allow_net` 无法将网络访问限制到特定主机：
 
@@ -165,7 +160,7 @@ mise 会在命令运行前报告影响沙箱的问题：Linux 上允许路径不
 
 允许的端口对**任何 IPv4 或 IPv6 地址**均可访问，包括远程主机。可用外部防火墙或网络隔离将目标地址限制为本地代理。沙箱会禁止显式绑定 TCP 端口、创建 UDP 等其他 IP 套接字，以及使用 io_uring。Unix 套接字由 `--deny-unix` 和 `--allow-unix` 单独控制。如果命令只应使用该策略下自己创建的连接，请在启动时确保它没有继承网络套接字。
 
-## 平台详情
+## 平台详情 {#platform-details}
 
 ### Linux
 
@@ -193,7 +188,11 @@ allow_write = [".", "~/.npm"] # node_modules does not exist yet
 
 使用 `--deny-unix` 时，命令无法连接具有路径的套接字（如 `/run/user/1000/ssh-agent.sock`），除非 `--allow-unix` 指定该套接字或其上级目录。它也无法连接在沙箱外创建的抽象套接字，但命令启动的进程仍可连接彼此创建的抽象套接字。抽象套接字不能逐个放行。
 
-允许访问目录就会允许访问其中的所有内容。
+The allowed socket must exist when the command starts, like any other allowed
+path. A socket the command creates itself is not reachable unless its directory
+is allowed, so allow that directory too. Programs that talk to a local daemon
+through a socket, such as `nscd`, `systemd-resolved` or `syslog` in `/dev/log`, stop working
+unless it is allowed. `--deny-all` does not turn on `--deny-unix`.
 
 ```mise-toml
 [tasks."agent:omp"]
@@ -210,6 +209,10 @@ mise 会将规则写入 Seatbelt 配置文件，并通过 `sandbox-exec` 运行�
 `$TMPDIR` 通常指向 `/var/folders` 下的目录，而该位置不在可写列表中。如果程序需要在那里写入临时文件，请使用 `--allow-write="$TMPDIR"` 允许访问。
 
 限制读取时，沙箱中的程序仍可列出 `/` 下一级目录的名称，并查找通往各允许路径的目录；许多运行时需要这些权限来定位自身。但程序不能列出这些目录的内容，也不能读取其中的其他内容。
+
+只要环境变量、读取或写入受到限制，命令就无法读取沙箱外进程的环境。进程 ID 和名称仍然可见，macOS 自带的部分程序仍会显示它们的参数，因此请勿通过参数传递密钥。命令仍可查询自己的进程。
+
+受限命令只有在两者使用相同规则时才能启动另一个受限命令，因为 macOS 会拒绝规则不同的第二层沙箱。请为两者设置相同的读取、写入、网络和进程限制。如果不限制读取或写入，两者必须同时限制环境变量，或均不限制环境变量。允许的变量可以不同。例如，设置了 `deny_env = true` 的任务无法运行仅设置了 `deny_net = true` 的任务；如果两个任务都只设置了 `deny_net = true`，但其中仅一个还设置了 `deny_env` 或 `allow_env`，内层任务也不会启动。
 
 ### Windows
 

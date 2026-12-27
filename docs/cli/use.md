@@ -12,7 +12,12 @@ description: "安装工具并将其添加到配置中"
 
 安装工具并将其添加到配置中
 
-Installs missing tool versions and records the requests in a config file.
+Run `mise use node@24` to select Node 24 for a project. mise installs a
+matching version if needed and records the request in a config file.
+Check `mise ls --current node` for the selected version and the file
+that supplied it. If the project already declares its tools, run
+`mise install` to install them without changing the requests.
+
 By default, mise selects the nearest directory with a supported config and
 writes to its lowest-precedence file, such as `mise.toml` rather than
 `mise.local.toml`. If no project config exists, it creates one in the current
@@ -81,7 +86,7 @@ activated shell at its next prompt, and immediately in `mise exec` commands.
 
   Values use inline tool-option types; unquoted text is a string. Put these flags before the tool they apply to.
 
-## 示例
+## 示例 {#examples}
 
 Choose tools from an interactive selector
 
@@ -133,8 +138,9 @@ mise use --env staging node@24
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#tools).
 - [安装和选择工具](/dev-tools/)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

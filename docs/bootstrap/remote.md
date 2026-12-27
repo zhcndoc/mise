@@ -3,30 +3,30 @@ description: "通过 SSH 根据主机清单或临时指定的主机，在其他�
 socialDescription: "通过 SSH 在其他机器上应用 bootstrap 配置。"
 ---
 
-# 远程主机
+# 远程主机 {#remote-hosts}
 
 `mise bootstrap remote` 通过 SSH 将 bootstrap 项目发送到其他机器，在每台机器上暂存 mise 并运行 `mise bootstrap`。目标主机来自配置中的清单，或通过命令行 `--host` 指定。
 
 | 主题 | 章节 |
-| ------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
-| 移交最初仅有 root 账户的新服务器（`--initial-user`） | [最初只有 root 的主机](#hosts-that-start-with-only-root) |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| 移交最初仅有 root 账户的新服务器（`--initial-user`） | [最初只有 root 的主机](/bootstrap/remote-provisioning.html#hosts-that-start-with-only-root) |
 | 声明主机、标签和各主机的模板值 | [清单](#inventory-configuration)和[各主机的值](#per-host-values) |
-| 在多台主机上并行运行或按带健康检查的批次运行 | [多台主机](#several-hosts)和[滚动应用](#rolling-apply) |
-| 在主机之间安全转发 sudo 密码 | [Sudo](#sudo) |
-| 在整个运行或单台主机的处理前后执行本地命令 | [在运行前后于本机执行命令](#controller-hooks) |
+| 在多台主机上并行运行或按带健康检查的批次运行 | [多台主机](/bootstrap/remote-fleet.html#several-hosts)和[滚动应用](/bootstrap/remote-fleet.html#rolling-apply) |
+| 在主机之间安全转发 sudo 密码 | [Sudo](/bootstrap/remote-fleet.html#sudo) |
+| 在整个运行或单台主机的处理前后执行本地命令 | [在运行前后于本机执行命令](/bootstrap/remote-fleet.html#controller-hooks) |
 | 在主机上安装配置或设置仓库（`--adopt`） | [在主机上接管配置仓库](#private-configuration-repositories) |
 | 检查主机连通性、mise 版本和配置偏差（`remote status`） | [检查主机](#remote-status) |
 | 在多台主机上执行临时命令（`remote exec`） | [在主机上执行命令](#remote-exec) |
 | 让主机定时拉取已签名的提交 | [改由主机主动拉取](#pull-mode) |
 | 在运行期间共享本地 GitHub 凭据 | [借用 GitHub 访问权限](#borrow-github-access) |
 
-## 要求
+## 要求 {#requirements}
 
 - 运行命令的机器（Linux、macOS 或 Windows）需要安装 OpenSSH 的 `ssh` 和 `tar`。
 - 每台主机都需要 POSIX shell 以及 `cksum`、`mktemp`、`tar` 和 `uname`。精简系统镜像可能需要先安装这些工具。
 - 暂不支持使用原生 SSH 和 PowerShell 的 Windows 主机。
 
-## 首次运行
+## 首次运行 {#first-run}
 
 请使用已检查过 bootstrap 配置的项目，并选择一台当前已能通过 SSH 访问的主机。将 `devbox` 替换为你的 SSH 主机名或别名：
 
@@ -51,65 +51,14 @@ mise devbox: running mise bootstrap
 添加 `-v`（或设置 `MISE_VERBOSE=1`）还可查看 mise 内部运行的每条 `ssh` 命令。某条命令失败时，错误会列出该命令及其输出。
 
 ::: warning 主机不会保留 mise
-默认情况下，mise 会在临时暂存目录中运行，之后再删除该目录。主机会保留安装在 `~/.local/share/mise` 下的工具，但不会保留 mise 本身。如果配置会写入 shell 激活设置、运行用户服务，或需要在主机上再次执行，请添加 `--install-mise`。参见[在主机上保留 mise](#leaving-mise-installed-on-the-host)。
+默认情况下，mise 会在临时暂存目录中运行，之后再删除该目录。主机会保留安装在 `~/.local/share/mise` 下的工具，但不会保留 mise 本身。如果配置会写入 shell 激活设置、运行用户服务，或需要在主机上再次执行，请添加 `--install-mise`。参见[在主机上保留 mise](/bootstrap/remote-provisioning.html#leaving-mise-installed-on-the-host)。
 :::
 
 如果仓库中包含本地密钥或生成的数据，请先检查项目实际发送的内容；参见[发送哪些内容](#what-gets-sent)。
 
-### 最初只有 root 的主机 {#hosts-that-start-with-only-root}
+## 预配远程主机 {#provision-a-remote-host}
 
-租用的服务器和云镜像通常只有 `root` 或 `ubuntu` 等单个账户，而你的配置会创建用于维护主机的账户，并禁止其他所有人通过 sshd 登录：
-
-```toml
-[bootstrap.remote.hosts.web1]
-host = "203.0.113.10"
-user = "ops"
-
-[bootstrap.groups.ops]
-
-[bootstrap.users.ops]
-group = "ops"
-shell = "/bin/bash"
-
-[bootstrap.ssh.authorized_keys.ops]
-key_files = ["keys/ops.pub"]
-
-[bootstrap.files."/etc/sudoers.d/90-ops"]
-content = "ops ALL=(ALL) NOPASSWD:ALL\n"
-mode = "0440"
-
-[bootstrap.files."/etc/ssh/sshd_config.d/010-mine.conf"]
-content = "PermitRootLogin no\nAllowUsers ops\n"
-notify = ["ssh"]
-
-[bootstrap.services.ssh]
-state = "running"
-on_change = "reload"
-```
-
-首次运行之前，`ops` 无法登录。如果首次以 `root` 身份运行，就会将各用户专属部分（工具、用户服务、`~` 下的文件）全部放到 root 的主目录中，然后在执行中途将 root 锁在外面。请改用 `--initial-user` 指定主机最初提供的账户：
-
-```sh
-mise bootstrap remote web1 --initial-user root --dry-run
-mise bootstrap remote web1 --initial-user root
-```
-
-mise 会分步移交主机，任一步骤失败都会立即停止：
-
-1. 它会以 `ops` 身份连接。如果 `ops` 能登录并免密使用 sudo，就无须移交，运行照常继续，因此可以放心地在脚本中保留该选项。若 sudo 权限来自之前运行遗留的授权（见下文），则会保留至本次运行结束，随后移除。
-2. 它以 `root` 身份连接，仅应用 [`[bootstrap.users]` 和 `[bootstrap.groups]`](/bootstrap/accounts.html) 以及 [`[bootstrap.ssh.authorized_keys]`](/bootstrap/ssh.html#authorized-keys)，跳过其中针对 `root` 自身的声明，以及 `root` 所属且被声明为不存在的组，因为更改执行此步骤的账户可能导致连接中断。其他内容均不会以 `root` 身份应用，包括文件、服务和防火墙。
-3. 它会建立新连接，检查 `ops` 能否登录并免密使用 sudo。如果 `ops` 还没有此权限，mise 会通过 `/etc/sudoers.d/mise-first-run` 为本次运行临时授权，写入前先用 `visudo` 校验，然后再次检查。如果该路径已经存在并非 mise 写入的文件，则保留原文件并停止运行。
-4. 它以 `ops` 身份执行完整的 `mise bootstrap`，随后移除 `/etc/sudoers.d/mise-first-run`。此时，配置声明的 sudo 规则（例如上面的 `/etc/sudoers.d/90-ops`）已就位。mise 随后会检查 `ops` 是否仍能免密使用 sudo，如果不能，就会发出警告，提示后续运行需要 `--ask-sudo-password`。
-
-如果第 2 步或第 3 步失败，可能导致 `root` 无法登录的操作都还没有执行，`root` 仍可登录。请修复配置后重新运行命令。
-
-此授权仅在本次运行中有效。写入授权后，无论因何停止，mise 都会将其移除，包括出现错误、第 4 步初始化失败或运行中断时。如果无法移除（例如连接断开），运行会失败并报告遗留文件。下次在主机上执行 `mise bootstrap` 时，会在结束时将其移除（需要时先使用），下次使用 `--initial-user` 运行时也会先保留再移除。`mise bootstrap status` 会一直报告该授权，直到移除为止。
-
-mise 根据确切的内容（一行标记注释和一条规则）识别授权。如果该路径下存在其他文件，它只会报告，不会移除。一次只能从一台机器发起主机移交。两个并发的 `--initial-user` 运行会共享授权，先完成的那个会将其移除。如果第 4 步在配置写入自身的 sudo 规则前失败，`ops` 就只能登录，无法使用 sudo，因此下次使用 `--initial-user` 运行时会重新移交。
-
-初始账户必须是 root 或拥有免密 sudo 权限，主机的清单条目（或 `--host user@host`）必须指定目标用户。第 1 步和第 3 步只使用密钥登录，不使用密码（交互式终端仍可能提示输入密钥口令）。试运行会显示第 2 步的计划并说明后续操作，只有账户存在后才能预览其余步骤。
-
-`--initial-user` 不能与 `--adopt`、`--ask-sudo-password` 或 `--sudo-askpass` 同用，使用 `--only` 或 `--skip` 时必须保留 `accounts` 和 `ssh`。mise 会自行选择各步骤的账户，因此 `ssh_options` 和 `--ssh-option` 不能设置 `User`。第 2 步始终自行上传 mise，忽略 `remote_mise`、`bootstrap_command` 和 `install_mise`，因为这些设置会为 `root` 安装 mise。
+以 root 身份连接新服务器，交接给普通账号，并选择如何在主机上安装 mise。请参阅[预配远程主机](/bootstrap/remote-provisioning.html)。
 
 ## 主机清单 {#inventory-configuration}
 
@@ -223,7 +172,7 @@ mise bootstrap remote --host ubuntu@cache.example.com \
   --source ./infra/mise-cache
 ```
 
-这些选项可以组合使用。首先按命令行顺序启动点名指定的主机，然后按清单顺序启动 `--all` 或 `--tag` 选中的其他主机，最后按命令行顺序启动 `--host` 指定的目标。参见[多台主机](#several-hosts)，了解并行运行、失败后停止及跨主机使用 sudo 的方式。
+这些选项可以组合使用。首先按命令行顺序启动点名指定的主机，然后按清单顺序启动 `--all` 或 `--tag` 选中的其他主机，最后按命令行顺序启动 `--host` 指定的目标。参见[多台主机](/bootstrap/remote-fleet.html#several-hosts)，了解并行运行、失败后停止及跨主机使用 sudo 的方式。
 
 命令行选项会应用于所有选中的主机。`--port` 和 `-i` 会替换主机清单中的对应值。`--ssh-option` 会追加到主机的 `ssh_options` 后面传入；OpenSSH 会使用每个选项收到的第一个值，因此无法覆盖清单中已经设置的选项。
 
@@ -238,188 +187,11 @@ mise 会先于上述选项传入自己的 `ConnectTimeout`，因此在 `--ssh-op
 
 mise 也会读取常规的 `~/.ssh/config`，并保留 OpenSSH 的主机密钥检查。
 
-## 多台主机 {#several-hosts}
+## 向多台主机部署 {#roll-out-to-several-hosts}
 
-默认情况下，mise 逐台初始化主机。一台主机失败后，会继续处理剩余主机，并在最后汇报所有失败。各主机彼此独立，一台主机失败不会影响下一台主机的变更安全，也不会因某台主机不可达而阻塞其余主机。要先在少数主机上试行变更，可给它们添加标签，再先运行 `--tag canary`，通过后运行 `--all`。
+从清单中选择主机、转发 sudo 凭据，并在分批部署时执行健康检查。请参阅[向多台主机部署](/bootstrap/remote-fleet.html)。
 
-| 选项                      | 作用                                                                         |
-| ---------------------- | --------------------------------------------------------------------- |
-| `--parallel <N>` | 同时运行最多 N 台主机，按上述顺序启动 |
-| `--max-failures <N>` | 达到 N 台失败后停止启动后续主机，已启动的主机继续运行至结束 |
-| `--fail-fast` | 等同于 `--max-failures 1` |
-| `--rolling` | 分批应用并执行健康检查（见[滚动应用](#rolling-apply)） |
-| `--ask-sudo-password` | 提前询问每台主机的 sudo 密码，各询问一次（见 [sudo](#sudo)） |
-| `--sudo-askpass <CMD>` | 从本地命令取得每台主机的 sudo 密码（见 [sudo](#sudo)） |
-
-```sh
-mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2
-```
-
-有多台主机时，每台主机输出的每一行都以主机名开头，并填充空格使各行对齐（`mac-mini-1 | ...`）。全部完成后，mise 会打印汇总表，列出每台主机的结果（`ok`、`failed`、因 `--max-failures` 限制而未启动时的 `skipped`，或[滚动应用](#rolling-apply)后的 `unhealthy`）、耗时和 `Changes`。
-
-`Changes` 根据主机上次应用的记录（与 `mise bootstrap status` 读取的记录相同）报告本次运行计划创建、更新或移除的资源数量。它只统计初始化计划中的资源，不包括点文件、工具或 `bootstrap` 任务。对失败的主机、试运行或 mise 不写入此类记录的主机，会显示 `-`。
-
-`--parallel` 大于 1 时，SSH 还会使用 `BatchMode=yes`，避免多个连接同时在终端中询问密钥口令或要求确认新主机密钥。请使用 `ssh-agent`，并提前连接每台主机一次（不带 `--parallel` 运行即可），以便识别其主机密钥。
-
-输出带前缀时，主机不会获得你的终端。多台主机以大于 1 的 `--parallel`、`--ask-sudo-password` 或 `--sudo-askpass` 运行时，或者终端无人值守时，都会这样。此时主机无法显示交互提示：sudo 会使用 mise 收集的密码，否则立即失败，且会拒绝 `--prompt-secrets`。若在终端中依次运行多台主机且未使用这些选项，每台主机会像单台主机一样依次获得终端，并输出不带前缀的内容。
-
-### sudo {#sudo}
-
-对于 sudo 需要密码的主机，以前有人值守的运行也会多次询问密码：运行某个钩子时会问，文件步骤会问，每条任务命令又会问。sudo 只在一个终端会话中记住密码，而 mise 会在独立的会话中运行各个钩子和任务命令，所以之前输入的密码无法沿用。
-
-`--ask-sudo-password` 会在更改主机之前询问该主机的密码，且只询问一次：
-
-1. 启动任何主机前，mise 依次连接每台主机并运行 `sudo -k -n -v`。sudo 无需密码的主机不会询问（该账户的每条规则都是 `NOPASSWD`，或根本没有 sudo）。若主机 sudoers 将 `verifypw` 设为 `any` 或 `never`，任一规则为 `NOPASSWD` 就会通过此项检查，而运行时需要密码的 sudo 命令会失败。
-2. 对于其余主机，mise 依次提示 `sudo password on <host>`，并通过 SSH 将输入交给主机上的 `sudo -k -S -v` 检查。如果 sudo 拒绝密码，最多会再次询问三次。即使设置了 `--parallel`，提示也不会交错。
-3. 然后开始处理各主机；如果请求并行，主机会并行运行。每台主机上的初始化会优先在 `PATH` 中找到一个小型 `sudo` 包装程序，它会添加 `-A` 并移除 sudo 自身的 `-n`（该选项会拒绝使用提供的密码）；传入 `-S` 的调用仍从自己的标准输入读取。`SUDO_ASKPASS` 指定辅助程序，它通过 SSH 转发到本机 mise 的套接字读取密码。运行期间的每次 sudo 调用，无论来自钩子、步骤还是任务命令，都会从那里取得密码。
-
-mise 安装到主机之后才开始提供密码，因此它涵盖了使用 `--adopt` 接管仓库及 `mise bootstrap` 运行的一切操作，但更早执行、用于将 mise 安装到主机的 [`bootstrap_command`](#provisioning-mise-itself) 除外。在主机没有终端的运行中，需要 sudo 的 `bootstrap_command` 必须获准免密执行（`NOPASSWD`）；单台主机有人值守时仍可用终端输入密码。
-
-如果无法检查一台主机，或它拒绝所有输入，就会在更改前报告该主机失败，并立即计入 `--max-failures`。达到检查失败上限后，mise 不会再询问其他主机。此前已检查的主机会优先运行，其中第一台失败后，mise 不再继续启动后续主机。`--dry-run` 不做任何变更，因此不会询问密码。各主机分别询问，mise 不会在另一台主机上试用某台主机的密码。
-
-对于定时任务等没有终端的运行，`--sudo-askpass <CMD>` 从本机命令获取密码。对于 sudo 需要密码的每台主机，mise 都会通过 `sh -c` 运行该命令一次，将 `MISE_REMOTE_HOST` 设为清单中的名称，并将 `MISE_REMOTE_DESTINATION` 设为 `[user@]host`，然后使用它输出的第一行：
-
-```sh
-mise bootstrap remote --tag ci --yes \
-  --sudo-askpass 'op read "op://ci/$MISE_REMOTE_HOST/sudo-password"'
-```
-
-即使没有这两个选项，没有终端的运行也不会卡在 sudo 上：SSH 使用 `BatchMode=yes`，主机没有终端，sudo 会立即失败并显示 `a terminal is required` 或 `a password is required`。mise 自己的步骤会更早在 `sudo -n true` 检查处停止，并显示应手动运行的命令。
-
-#### 密码的暴露范围 {#what-the-password-is-exposed-to}
-
-运行期间，密码保留在本机的 mise 内存中（mise 完成后会清零自己的副本），不会出现在主机上的命令行、环境、日志或文件中。密码以两种方式传入主机：验证时通过 `sudo -k -S -v` 的标准输入传入一次，然后在每次 sudo 询问时通过转发的套接字读取。套接字位于主机的私有暂存目录中，只有 mise 用于登录的账户和 root 能连接，运行结束后即关闭。
-
-这样做的代价是，在运行期间，主机上以该账户身份运行的任何进程都能从套接字读取密码，包括 sudo、任务命令和本次运行安装的工具。
-
-其他进程较难读取终端中的 sudo 提示，但在运行期间以该账户身份执行的代码已能借助相同的应答使用 sudo，还可以替换 `PATH` 上的 `sudo`，影响之后的交互式登录。因此额外暴露的是密码本身，尤其是在与其他主机或服务共用密码时。如果无法接受这一风险，请为该主机上的账户使用独立密码，或为初始化执行的命令设置 `NOPASSWD` 规则。
-
-`--sudo-askpass` 还涉及命令本身的暴露风险：其输出就是密码，因此请把密码保存在密码管理器或只有你能读取的文件里，避免直接回显。主机上的辅助程序是暂存的 mise（`mise ssh --sudo-askpass`），因此主机上需要此版本或更高版本的 mise 才能应答 sudo；除非将 `remote_mise` 或 `bootstrap_command` 指定为较旧的版本，否则这一条件通常已满足。
-
-### 滚动应用 {#rolling-apply}
-
-错误的变更若同时到达所有主机，可能导致整个集群宕机。滚动应用会分批变更主机（默认一次一台），并在每台主机应用后运行健康检查。当前批次全部主机应用成功且通过检查之后，才会启动下一批。若某台主机应用失败或检查不通过，发布会在当前批次结束后停止，并报告已完成、失败和未启动的主机：
-
-```toml
-[bootstrap.remote.rollout]
-batch_size = 1
-# on this machine: are the host's GitHub runners online again?
-health_check = { local = "./scripts/runners-online.sh \"$MISE_REMOTE_HOST\"", timeout = "10m", interval = "15s" }
-
-[bootstrap.remote.hosts.mac1]
-host = "mac1.example.com"
-tags = ["mac-ci"]
-
-[bootstrap.remote.hosts.mac2]
-host = "mac2.example.com"
-tags = ["mac-ci"]
-# on the host itself, over SSH; replaces the rollout's check for this host
-health_check = { host = "launchctl print system/dev.mise.ci.actions-runner | grep -q 'state = running'" }
-```
-
-```text
-rolling apply stopped after batch 1 of 2
-  done: none
-  failed: mac1 (health check `./scripts/runners-online.sh "$MISE_REMOTE_HOST"` did not pass within 10m00s (40 attempt(s)): exit status: 1)
-  not started: mac2
-```
-
-健康检查是一个 Shell 命令，退出状态为 0 表示健康。它可在以下两个位置之一运行：
-
-- `local`：在本机的当前目录中通过 `sh -c` 运行（Windows 上使用 `cmd /C`，变量以 `%MISE_REMOTE_HOST%` 等形式读取），适用于通过 GitHub API 等其他服务查询主机状态的检查。`MISE_REMOTE_HOST` 是主机的清单名称，`MISE_REMOTE_DESTINATION` 是其 `[user@]host`。
-- `host`：通过 SSH 在主机上运行，并设置 `MISE_REMOTE_HOST`。与应用时一样，仅在有人值守且同时只运行一台主机时，才可能询问密钥口令或主机密钥。其他情况下 SSH 使用 `BatchMode=yes`。
-
-检查失败时，mise 每隔 `interval`（默认 `10s`）重试，直到检查通过或超过 `timeout`（默认 `5m`，最长 7 天）。超时后会将主机记为 `unhealthy`，错误中会附上检查输出的末尾。最后一次等待会缩短，以便在截止时间再尝试一次。最后一次尝试和距截止不到一秒时启动的尝试仍有一秒钟（若 `timeout` 更短则按该值），在这段时间内通过仍然有效：主机最迟可以在 `timeout` 后一秒被判定为健康。
-
-检查超时时，mise 会停止该次尝试及 `local` 检查启动的所有进程。对于 `host` 检查，mise 会停止 SSH 客户端，但 SSH 无终端运行命令，因此主机上的命令可能继续运行直到自行退出。可能挂起的命令需要在主机上设定时限，例如 `timeout 30 ./check.sh`。
-
-主机自己的 `health_check` 会覆盖滚动应用中的检查；两者都未设置的主机只需应用配置。较接近项目的配置文件中，`[bootstrap.remote.rollout]` 下的每个键都会覆盖较远配置文件中的同名键。
-
-此配置表会为每次读取该文件的 `mise bootstrap remote` 启用滚动应用。以下选项只影响当次运行：
-
-| 选项                      | 作用                                                                         |
-| ------------------------------------ | -------------------------------------------------------------------------- |
-| `--rolling` | 即使没有 `[bootstrap.remote.rollout]`，也进行滚动应用 |
-| `--batch-size <N>` | 每批同时对 N 台主机应用配置（隐含 `--rolling`） |
-| `--health-check-local <CMD>` | 在本机对每台主机运行此项检查，覆盖配置的检查 |
-| `--health-check-host <CMD>` | 在每台主机上运行此检查，覆盖配置的检查 |
-| `--health-check-timeout <DURATION>` | 每台主机的检查可重试的时长 |
-| `--health-check-interval <DURATION>` | 各次尝试之间的等待时间 |
-| `--no-rolling` | 关闭滚动应用；`--parallel` 和 `--max-failures` 恢复生效 |
-
-```sh
-# try one host first, then the rest two at a time
-mise bootstrap remote mac1 --ask-sudo-password
-mise bootstrap remote --tag mac-ci --batch-size 2 --ask-sudo-password
-```
-
-`--parallel`、`--max-failures` 和 `--fail-fast` 对滚动应用无效，它始终在首个出现失败的批次结束后停止。`--dry-run` 会打印应用顺序和每台主机的检查方式，并预览所有批次；由于未应用变更，不会执行检查。使用 `--ask-sudo-password` 或 `--sudo-askpass` 时，第一批开始前会检查每台主机的 sudo，只要一台主机未通过便会在任何变更前停止。
-
-使用 [`[bootstrap.remote.hooks]`](#controller-hooks) 时，主机的 `post-host` 钩子会在应用之后、健康检查之前运行。对 `post-run` 而言，健康检查不通过的主机也计为失败（`MISE_BOOTSTRAP_REMOTE_OUTCOME` 为 `failure`）。
-
-## 在本机上于运行前后执行命令 {#controller-hooks}
-
-`[bootstrap.remote.hooks]` 在执行 `mise bootstrap remote` 的机器上运行命令：整个运行前后各一次，每台主机的处理前后也各一次。可用它们在变更期间让主机退出服务，并在之后恢复。例如，在初始化自托管的 Mac mini 时让托管运行器处理 CI 作业：
-
-```toml
-[bootstrap.remote.hooks]
-pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
-
-[bootstrap.remote.hooks.post-run]
-description = "Send macOS jobs back to the self-hosted runners"
-run = '''
-if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then
-  gh variable set MACOS_SELF_HOSTED --body true
-else
-  echo "left MACOS_SELF_HOSTED off: $MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS failed" >&2
-fi
-'''
-```
-
-[`[bootstrap.hooks]`](/bootstrap.html#hooks) 是另一类钩子，会作为 `mise bootstrap` 的一部分在每台主机上运行。
-
-| 阶段 | 何时运行 | 失败时的行为 |
-| ----------- | ---------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `pre-run` | 第一台主机开始前运行一次 | 不会启动任何主机；`post-run` 仍会运行 |
-| `pre-host` | 在每台主机应用前 | 不应用配置，该主机计为失败 |
-| `post-host` | 在每台主机应用后，即使应用或 `pre-host` 失败也会运行 | 该主机计为失败；已经失败的主机仍为失败 |
-| `post-run` | 全部主机处理完成后运行一次，主机失败或按下 Ctrl-C 时也会运行 | 命令在报告主机错误后以失败退出 |
-
-阶段可接受命令字符串、命令数组，或包含 `run` 及可选 `description` 的配置表。设置描述时，mise 会显示描述而不是命令。数组中的命令依次运行，首条失败的命令会使钩子停止。多个配置文件设置同一阶段时，先运行全局配置中的命令。
-
-每条命令都会在当前目录中使用 [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args) 指定的 Shell 运行，并收到以下变量：
-
-| 变量 | 阶段 | 值 |
-| ------------------------------------- | ----------------------- | ------------------------------------------------- |
-| `MISE_BOOTSTRAP_REMOTE_PHASE` | 全部 | `pre-run`、`post-run`、`pre-host` 或 `post-host` |
-| `MISE_BOOTSTRAP_REMOTE_HOSTS` | 全部 | 所选主机的名称，以空格分隔 |
-| `MISE_BOOTSTRAP_REMOTE_HOST` | `pre-host`、`post-host` | 主机在清单中的名称 |
-| `MISE_BOOTSTRAP_REMOTE_DESTINATION`   | `pre-host`, `post-host` | `[user@]host`                                     |
-| `MISE_BOOTSTRAP_REMOTE_TAGS` | `pre-host`、`post-host` | 主机的标签，以空格分隔 |
-| `MISE_BOOTSTRAP_REMOTE_OUTCOME` | `post-host`、`post-run` | `success` 或 `failure` |
-| `MISE_BOOTSTRAP_REMOTE_ERROR` | `post-host` | 主机失败时的错误 |
-| `MISE_BOOTSTRAP_REMOTE_FAILED_HOSTS` | `post-run` | 失败的主机，以空格分隔 |
-| `MISE_BOOTSTRAP_REMOTE_SKIPPED_HOSTS` | `post-run` | 未启动的主机 |
-
-任一主机失败、`pre-run` 失败或运行中断时，`post-run` 会报告 `failure`；如果是中断，两份主机列表都为空。在即将启动主机时才会运行钩子：配置错误或所有主机都未通过 [sudo 检查](#sudo)时，会在 `pre-run` 之前结束。主机未通过 sudo 检查，或因达到 `--max-failures` 而未启动时，均不会执行其 `pre-host` 或 `post-host` 钩子。
-
-各主机钩子随其主机运行，所以 `--parallel` 会并行运行多台主机的钩子，输出会加主机前缀。输出带前缀时，钩子没有终端输入。`--dry-run` 会打印每个钩子的命令，无须执行。
-
-### 信号与中断 {#signals-and-interrupts}
-
-Ctrl-C、SIGTERM 或 SIGHUP 会中止运行，不再启动其他主机的操作或 `pre-*` 钩子。正在运行的钩子会收到信号，并与其启动的命令一起获得最多 10 秒的退出时间。超时后 mise 会强制终止它们，避免与清理钩子同时执行。
-
-信号的传播方式取决于钩子是否占用终端：
-
-- 输出带前缀的钩子与任务一样在独立进程组中运行，因此 mise 会向其中的每个命令发送信号并等待它们结束。如果 mise 本身在某个 mise 任务内运行，钩子会留在该任务的进程组内，停止任务也会停止钩子。
-- 占用终端的钩子会留在终端的进程组中以便读取输入。Ctrl-C 会传给它的所有命令，而仅发送给 mise 的 SIGTERM 或 SIGHUP 只会转发给钩子的 Shell。
-- 每按一次 Ctrl-C，各钩子只接收一次 SIGINT，以免清理用的 trap 被第二个信号提前中断。
-
-正在运行的钩子退出后，已启动的主机对应的 `post-host` 钩子和 `post-run` 仍会运行。再次按 Ctrl-C 也可以停止这些钩子。若钩子因上述信号之一被终止，或以 129、130、143 退出，也会以相同方式中止运行。
-
-这些命令来自你的配置并在本机运行，因此遵循与任务相同的信任规则：mise 仅从[受信任](/cli/trust.html)的配置文件读取 `[bootstrap]`。[安全模式](/security.html#safe-mode)和 `MISE_NO_HOOKS=1` 会像处理 `[bootstrap.hooks]` 一样跳过这些命令，并发出警告。
-
-## 发送哪些内容
+## 发送哪些内容 {#what-gets-sent}
 
 mise 会将源目录打包后发送给每台主机，并排除 `.git`、`target` 和 `node_modules`。对于本地密钥和生成文件，请添加 `exclude` 条目或 `--exclude` 选项。`--keep-staging` 会在主机上保留暂存目录用于调试，并打印该目录路径。
 
@@ -430,81 +202,6 @@ mise 会将源目录打包后发送给每台主机，并排除 `.git`、`target`
 符号链接默认以链接形式发送。要发送链接目标，请在 `copy_link` 中填写相对于源目录的链接路径，或传入 `--copy-link <PATH>`。目录链接会被复制为真实目录，但其中的链接仍保持为链接，因此可以共享指定模块或 playbook，而不更改其他链接。主机级 `copy_link` 条目会追加到顶层列表中，命令行条目则会同时追加到两处。
 
 `copy_links = true` 或 `--copy-links` 会像 `rsync --copy-links` 一样将所有链接替换为目标内容。这可能会连带复制大型 vendor 目录、生成目录或依赖目录，以及源目录之外的文件。使用此选项后，mise 也会忽略 `copy_link`。
-
-## 在主机上准备 mise {#provisioning-mise-itself}
-
-默认情况下，mise 会为每台主机提供与本机相同版本的 mise，这样主机就会像本机一样读取配置。如果当前 mise 可执行文件能在主机上运行，mise 会直接上传它；否则会下载适用于主机平台的该版本官方发行版（Linux x64、arm64 或 armv7，使用 glibc 或 musl；macOS x64 或 arm64），验证其签名和校验和，然后上传。同一平台的主机会共用一次下载。开始 bootstrap 前，mise 会在主机上运行 `mise version`，确认可执行文件能正常工作。
-
-只有当前版本本身是官方发行版时，mise 才会替换为官方发行版。调试构建、带有本地更改的源码构建，或由 Linux 发行版打包的 mise 都不能替换；不在上述列表中的平台，或 mise 无法识别 libc 的 Linux 主机也不能替换。遇到这些情况时，请选择以下一种方式：
-
-| 配置键或选项                               | 作用                                                                                              |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| `mise_bin`、`--mise-bin`                   | 上传自行构建的 mise，例如适用于没有官方发行版架构的构建                                          |
-| `remote_mise`、`--remote-mise`             | 使用主机上已经安装的 mise                                                                         |
-| `bootstrap_command`、`--bootstrap-command` | 在主机上运行安装 mise 的 shell 命令，例如通过包管理器或站点安装程序安装                           |
-
-```toml
-[bootstrap.remote.hosts.arm-lab]
-host = "arm-lab.example.com"
-mise_bin = "./artifacts/mise-linux-armv5"
-
-[bootstrap.remote.hosts.nix-builder]
-host = "builder.example.com"
-bootstrap_command = "nix profile install nixpkgs#mise"
-```
-
-每台主机只能设置其中一种；如果命令行指定了选项，则会替换主机清单中的设置。
-
-`remote_mise` 是可执行文件名称或路径，不是 shell 表达式。单独的名称会通过主机的登录 `PATH` 查找；以 `~/` 开头的路径使用主机的主目录；绝对路径按原样使用。`./bin/mise` 等相对路径会在暂存的项目目录内解析，不能指向项目之外。
-
-`bootstrap_command` 会在登录 shell 中运行。之后 mise 会启动新的登录 shell 来查找 `mise`，并优先选择该命令运行前不存在或已发生变化的可执行文件，避免 `PATH` 中较早出现的旧版本遮蔽新版本。如果无法判断哪个可执行文件是新安装的，mise 会停止并要求设置 `remote_mise`。试运行不会执行此命令：它会使用主机上已有的 mise，否则停止并要求设置 `remote_mise` 或 `mise_bin`。
-
-::: details mise 如何判断当前可执行文件能否在主机上运行
-mise 会检测主机的操作系统、架构，以及 Linux 上的 libc 系列。在 Linux 上，它还会读取可执行文件的 ELF 解释器。静态链接的可执行文件无需检查 libc。动态链接的可执行文件要求主机上具有相同的解释器路径和 libc 系列。对于 glibc，主机的加载器必须提供可执行文件所需的最高 `GLIBC_*` 符号版本；对于 musl，主机上的加载器版本不能低于本机。最终以主机上运行 `mise version` 的结果为准。
-
-在为其他平台下载发行版之前，mise 会检查当前可执行文件是否与其官方发行版的某个签名校验和匹配。它会使用 minisign 签名和 mise 内置的发行密钥验证发行版的 `SHASUMS256.txt`，然后验证下载文件的 SHA-256 校验和。
-:::
-
-### 在主机上保留 mise {#leaving-mise-installed-on-the-host}
-
-设置 `install_mise`，以便 mise 在运行结束后仍保留在主机上：
-
-```toml
-[bootstrap.remote]
-install_mise = true
-
-[bootstrap.remote.hosts.cache]
-host = "cache.example.com"
-install_mise = "/usr/local/bin/mise"
-```
-
-设为 `true` 时会安装到 `~/.local/bin/mise`，与 [mise.run](https://mise.run) 的安装位置相同。字符串值用于指定其他可执行文件路径。该路径必须是绝对路径或以 `~/` 开头，且不能是已存在的目录。命令行也支持相同的选项：
-
-```sh
-mise bootstrap remote cache --install-mise
-mise bootstrap remote cache --install-mise=/usr/local/bin/mise
-mise bootstrap remote cache --no-install-mise
-```
-
-指定路径时必须使用 `=`，因此单独的 `--install-mise` 不会误将主机名当作路径。`--install-mise` 会替换清单中设置的 `remote_mise` 或 `bootstrap_command`。在配置中，`install_mise` 可以与 `mise_bin` 配合使用，但不能与 `remote_mise` 或 `bootstrap_command` 同时使用，因为后两者已经会在主机上提供 mise。如果希望主机通过自己的包管理器管理安装，请使用 `bootstrap_command`。
-
-mise 会安装原本只在暂存目录使用的可执行文件，再用它运行初始化，使目标主机最终使用与你运行的版本相同的版本。可以安全替换正在运行的 mise，相同的可执行文件不会再次上传。试运行会报告 mise 是否已安装在指定路径；如果本应安装，试运行会使用临时副本。
-
-::: warning 保护安装目录
-mise 不会使用 sudo 安装自身，因此 SSH 用户必须对安装路径具有写入权限；例如，要安装到 `/usr/local/bin/mise`，该用户必须拥有对应目录。其他拥有目录写入权限的人也可以替换该用户使用的 `mise`，因此应确保只有该用户可以写入目录。仅当主机上有 `sha256sum` 或 `shasum` 时，mise 才会检查已安装文件的摘要，而且检查无法覆盖之后发生的更改。若不设置 `install_mise`，mise 会改为暂存到私有的 `mktemp -d` 目录中。
-:::
-
-安装 mise 不会将其目录加入主机的 `PATH`。初始化会用完整路径调用已安装的可执行文件，因此无需这一步，但在新终端中按名称运行 `mise`、通过 `ssh host mise` 调用，或使用 [`[bootstrap.mise_shell_activate]`](/bootstrap/shell.html) 配置时需要设置 `PATH`。许多 Linux 发行版默认将 `~/.local/bin` 加入 `PATH`，macOS 默认没有。
-
-mise 不会为此修改主机的 shell 启动文件。初始化结束后，它会从 SSH 用户的登录 shell 读取 `PATH`。如果本次运行安装或替换了 mise，而该 `PATH` 缺少安装目录，mise 会发出警告，并为 shell 首先读取的启动文件提供一个 [`[dotfiles]` 单行条目](/dotfiles/edits.html#lines)。在默认使用 zsh 的 Mac 上：
-
-```text
-WARN  /Users/admin/.local/bin/mise is not on mac-mini's login PATH, so `mise` by name does not find it there; add /Users/admin/.local/bin to PATH in the login shell's startup file, for example with this entry in the bootstrap config:
-[dotfiles]
-"~/.zshenv/mise-path" = { line = 'export PATH="$HOME/.local/bin:$PATH"' }
-```
-
-将该条目加入远程主机使用的配置。下一次运行会在检查前应用它，警告随之消失。如果发现同一个可执行文件已安装，mise 只在调试输出中报告缺少的目录，因此每次安装只会发出一次警告。对于 bash，条目使用登录 shell 实际读取的 `~/.bash_profile`、`~/.bash_login` 或 `~/.profile`。对于 fish，使用 `~/.config/fish/config.fish`。当这些文件的位置受 `ZDOTDIR` 或 `XDG_CONFIG_HOME` 影响，或路径包含条目无法引用的字符时，警告只会指出要添加的目录。手写同样的条目可参考[先将 mise 加入 PATH](/bootstrap/shell.html#put-mise-on-path-first)。
 
 ## 选项与密钥 {#bootstrap-controls-and-secrets}
 
@@ -555,7 +252,9 @@ mise bootstrap remote --host devbox --install-mise --adopt you/mise-config
 ```
 
 `OWNER/REPO` expands to `https://github.com/OWNER/REPO.git`. HTTPS and SSH URLs,
-本机上的本地路径也可使用。相对路径请写成 `./OWNER/REPO`：如果当前目录中也存在同名的 `OWNER/REPO`，mise 会拒绝不带 `./` 的写法。
+and local paths on this machine, work too. Write a relative path as
+`./OWNER/REPO`: mise refuses a bare `OWNER/REPO` that also exists in the current
+directory.
 
 Other transports and custom Git helpers are rejected, and clones do not follow
 HTTP redirects, so use the repository's canonical URL. `--adopt` cannot be
@@ -621,11 +320,12 @@ ssh -t devbox sudo /usr/local/libexec/mise bootstrap pull install \
   --allowed-signers /etc/mise/allowed_signers
 ```
 
-<a id="borrow-github-access"></a>
+## Borrow GitHub access
 
-## 使用本机的 GitHub 访问权限
-
-`mise bootstrap remote` 接受与 [`mise ssh`](/cli/ssh.html) 相同的 `--github-relay-*` 选项，使主机上的 Git 和 mise 可以在本次运行期间使用本机凭据读取私有 GitHub 仓库。参见 [GitHub 中继](/bootstrap/github-relay.html)。
+`mise bootstrap remote` accepts the same `--github-relay-*` flags as
+[`mise ssh`](/cli/ssh.html), which let Git and mise on the host read private
+GitHub repositories with this machine's credentials for the length of the run.
+See [GitHub relay](/bootstrap/github-relay.html).
 
 ## 在主机上运行命令 {#remote-exec}
 
@@ -673,14 +373,14 @@ mac2 | 15.1
 1. 使用常规 SSH 配置和主机密钥策略建立 OpenSSH 连接。
 2. 使用 `mktemp` 创建私有的 `/tmp/mise-bootstrap.*` 暂存目录。
 3. 在本机打包源目录并解压到暂存目录；如果使用 `--adopt`，则发送仓库 bundle。
-4. 按上述说明暂存或安装 mise。
+4. 提供 mise，可以[临时放置或安装](/bootstrap/remote-provisioning.html#provisioning-mise-itself)。
 5. 将所有[转发的机密输入](/bootstrap/secrets.html#forward-to-remote-hosts)发送到暂存目录中的私有文件，在 mise 启动前读取并移除该文件（试运行时跳过）。
 6. 从暂存项目或已接管的配置运行 `mise bootstrap`。从暂存项目运行时，配置搜索到暂存目录为止，因此不会加载其他用户留在目标主机 `/tmp` 中的 `mise.toml`。钩子和任务从只有 SSH 用户可读取的暂存项目启动，见[以其他账户运行命令](#run-commands-as-another-account)。使用 `--adopt` 实际运行时，改从主机的全局配置目录启动。
 7. 除非传入 `--keep-staging`，否则移除暂存目录，即使初始化失败也会移除。
 
 远程 `mise bootstrap` 还会收到源的 Git 提交和你的 `user@host`，并将其写入[最近应用记录](/bootstrap.html#last-applied)。对于本地源，它还会收到检出是否存在未提交的改动；使用 `--adopt` 时会收到接管的修订版，不含未提交改动的标记。不会发送本机的其他信息。
 
-在 Unix 上，对同一台主机执行的所有命令共用一个 OpenSSH 控制连接。终端无人值守时，mise 会设置 `BatchMode=yes`，使密码提示直接失败，无须等待。终端有人值守时，单台主机的初始化，或未使用 sudo 选项的顺序运行中的各台主机，都会获得 TTY，因此 SSH、sudo、确认及 `--prompt-secrets` 提示均可使用；其他情况见[多台主机](#several-hosts)。mise 不会放宽 OpenSSH 的主机密钥检查。
+在 Unix 上，对同一台主机执行的所有命令共用一个 OpenSSH 控制连接。终端无人值守时，mise 会设置 `BatchMode=yes`，使密码提示直接失败，无须等待。终端有人值守时，单台主机的初始化，或未使用 sudo 选项的顺序运行中的各台主机，都会获得 TTY，因此 SSH、sudo、确认及 `--prompt-secrets` 提示均可使用；其他情况见[多台主机](/bootstrap/remote-fleet.html#several-hosts)。mise 不会放宽 OpenSSH 的主机密钥检查。
 
 ### 以其他账户运行命令 {#run-commands-as-another-account}
 

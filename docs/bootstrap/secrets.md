@@ -2,7 +2,7 @@
 description: "声明 bootstrap 模板所需的密钥值，而无需将密钥存入 mise 配置。"
 ---
 
-# 密钥输入
+# 密钥输入 {#secret-inputs}
 
 `[bootstrap.secrets]` names the secret values your bootstrap needs, such as
 tokens and passwords, without storing them in mise configuration. mise reads
@@ -72,11 +72,10 @@ source = "dotfiles/credentials.tmpl"
 mode = "template"
 ```
 
-mise resolves only the inputs that the templates selected for a run use, so an
-unused declaration does not block anything. Before a full `mise bootstrap`
-changes anything, mise resolves those inputs and renders every template, so a
-missing value stops the run before it writes a partial file or runs earlier
-steps. 例外是 `merge = "missing"` 模板：只有目标缺少相应键时才需要密钥，这要等 apply 执行到该条目时才能确定。因此，密钥不可用时流程会在该条目处停止，之前的更改会保留。
+mise 只解析本次要渲染的模板所用的输入，因此未使用的声明不会阻塞流程。完整的 `mise bootstrap` 在进行任何更改前会解析这些输入并渲染全部模板；如果缺少某个值，流程会在写入不完整的文件或运行前置步骤之前停止。两类模板例外，密钥不可用会让流程在更晚阶段停止，并保留此前的改动：
+
+- `merge = "missing"` 模板只在目标缺少某个配置键时才需要该键的密钥，应用过程处理到该条目时才能确定这一点。
+- 设置了 [`requires_tools = true`](/dotfiles/lifecycle.html#requires-tools) 的模板会在安装 `[tools]` 后渲染。
 
 试运行不会产生更改，因此 `mise bootstrap --dry-run` 和 `mise bootstrap files apply --dry-run` 遇到无法获取密钥的 `[bootstrap.files]` 模板时不会停止，而是将其标记为未检查，继续预览其余内容。
 
@@ -103,7 +102,7 @@ template = "tera"
 
 环境变量仍然优先，因此使用 CI 密钥或自行导出的值时会跳过 fnox。如果环境变量没有值，mise 只会向 fnox 请求模板实际使用的密钥。它会从声明密钥的配置根目录（对于 `/project/.mise/config.toml`，根目录是 `/project`）运行 `fnox get`，以便 fnox 找到项目的 `fnox.toml`。对于设置了 `merge = "missing"` 的点文件，只有目标缺少需要该密钥的键时，mise 才会请求密钥。如果所有键都已存在，fnox 就不会运行。其他钩子和安装器不会继承该值，`mise bootstrap secrets status` 会将输入列为 `fnox`，无须访问 fnox。
 
-mise 解析密钥时，`PATH` 中必须能找到 fnox。完整的 `mise bootstrap` 会在进行任何更改之前渲染大多数模板，因此请提前安装 fnox。例外是 `merge = "missing"` 模板，其密钥在应用该条目时才解析，因此可以在更早的初始化阶段安装 fnox。
+mise 解析密钥时，fnox 必须已通过 [`[tools]`](/dev-tools/) 安装，或已经位于 `PATH` 上。在[安全模式](/security.html#safe-mode)中，mise 只会使用 `PATH` 上的 fnox，不会考虑 `mise activate` 和 Shim 加入的目录。完整的 `mise bootstrap` 会在产生改动前渲染大多数模板，因此请提前安装 fnox。`merge = "missing"` 模板例外，mise 在应用该条目时才解析其密钥，所以可以在更早的初始化阶段安装 fnox。设置 [`requires_tools = true`](/dotfiles/lifecycle.html#requires-tools) 的点文件在安装 `[tools]` 前不会渲染，因此可以使用本次运行安装的 fnox 来获取密钥。
 
 如果两个[配置根目录](/bootstrap.html)声明相同的 fnox 输入，即使设置完全相同也会发生冲突，因为两者各自读取自己的 `fnox.toml`。
 

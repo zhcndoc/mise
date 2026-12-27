@@ -3,7 +3,7 @@ description: "通过扩展命名任务模板，在多个任务间共享命令、
 socialDescription: "通过任务模板在多个任务间共享命令、工具和依赖。"
 ---
 
-# 任务模板
+# 任务模板 {#task-templates}
 
 多个任务需要共享命令、工具、环境变量或依赖项时，可以定义任务模板。每个任务通过 `extends` 指定模板，只设置与模板不同的部分。模板本身不是任务：声明模板不会创建可运行的任务。
 
@@ -11,7 +11,9 @@ socialDescription: "通过任务模板在多个任务间共享命令、工具和
 
 下方 Python 示例假定 uv 项目的开发依赖中包含 `pytest` 和 `pytest-cov`。
 
-## 定义模板
+例如，可以[从子目录运行 Terraform 和 OpenTofu](/mise-cookbook/terraform.html)，让每个任务使用同一工作目录。
+
+## 定义模板 {#defining-templates}
 
 在 `mise.toml` 的 `[task_templates.<name>]` 下添加命名模板。模板支持与任务相同的属性，但[合并规则](#merge-semantics)中列出的属性除外：
 
@@ -31,7 +33,7 @@ depends = ["build"]
 
 模板名称可以自由命名。可以像任务名称一样使用 `:` 分组，例如 `python:build` 或 `rust:cargo:build`。
 
-## 扩展模板
+## 扩展模板 {#extending-templates}
 
 将 `extends` 设置为模板名称。任务未设置的属性会从模板继承；双方都设置的属性则遵循[合并规则](#merge-semantics)：
 
@@ -54,13 +56,13 @@ uv build
 
 运行[`mise tasks info <task>`](/cli/tasks/info.html)可查看合并后生成的任务。
 
-## 模板作用范围
+## 模板作用范围 {#template-scope}
 
 mise 会从所加载的所有配置文件（包括全局配置和父级配置）中收集模板，并将它们放入同一名称集合。如果多个配置文件定义了同名模板，则优先级最高、也就是最接近当前目录的配置文件生效。所有指定该模板的任务都会使用这个定义，包括父级配置和全局配置中的任务。
 
 团队成员和 CI 需要使用的模板应保存在仓库中。全局配置中的模板适用于个人任务，但其他机器必须有相同定义才能解析 `extends`。
 
-## 使用变量参数化模板
+## 使用变量参数化模板 {#parameterizing-a-template-with-vars}
 
 可将共用命令写在模板的 `run` 中，并通过 `vars` 指定不同任务的变量值。mise 会先将模板合并到各任务中，再渲染任务，因此继承的命令可以读取该任务的变量。
 
@@ -84,7 +86,7 @@ extends = "e2e"
 
 依赖任务局部变量的表达式应放在任务或其模板中。顶层 `[vars]` 条目会在加载配置时解析，任务局部覆盖不会重新计算已保存的值。详见[变量的解析时机](/configuration/vars.html#when-vars-are-resolved)。
 
-## 合并规则
+## 合并规则 {#merge-semantics}
 
 任务会继承其未设置的所有属性。模板和任务都设置同一属性时，遵循以下规则：
 
@@ -107,7 +109,7 @@ extends = "e2e"
 
 对于 `run`、`run_windows`、`depends`、`depends_post`、`wait_for` 和 `sources`，任务中的空列表会继承模板的值，因此 `depends = []` 不会清除模板的依赖。请为无须依赖的任务使用独立模板。同理，`matrix = {}` 会保留模板的矩阵。`outputs = []` 则确实表示任务不写入任何文件，`cache = { enabled = false }` 会关闭继承的缓存。
 
-### 示例：深度合并工具
+### 示例：深度合并工具 {#example-deep-merge-for-tools}
 
 ```toml
 [task_templates."fullstack:build"]
@@ -119,7 +121,7 @@ tools = { node = "24" } # overrides node, keeps python
 # Result: tools = { python = "3.14", node = "24" }
 ```
 
-### 示例：深度合并环境变量
+### 示例：深度合并环境变量 {#example-deep-merge-for-env}
 
 ```toml
 [task_templates."python:build"]
@@ -131,7 +133,7 @@ env = { DEBUG = "1" } # overrides DEBUG, keeps PYTHONPATH
 # Result: env = { PYTHONPATH = "src", DEBUG = "1" }
 ```
 
-### 示例：共享参数
+### 示例：共享参数 {#example-shared-arguments}
 
 模板的 `usage` 规范包含多个任务共用的标志和参数。扩展该模板的任务只需添加自己的参数，无需重复共享部分：
 
@@ -150,7 +152,7 @@ run = 'echo "env=$usage_env replicas=$usage_replicas"'
 
 `mise run deploy-api --help` 会按顺序列出 `--env`、`--dry-run` 和 `--replicas`。每个标志只应声明一次：如果在模板和任务中都写了同一个标志，这会被视为两次声明，因此 `--help` 中也会出现两次。
 
-### 示例：完整替换 depends
+### 示例：完整替换 depends {#example-complete-override-for-depends}
 
 ```toml
 [task_templates."python:test"]
@@ -162,8 +164,10 @@ depends = ["build"] # replaces the template's depends
 # Result: depends = ["build"]; lint and typecheck do not run
 ```
 
-## Tera 模板表达式
+## Tera 模板表达式 {#tera-templating}
 
+Tera expressions in a template render in the context of the task that extends
+it, even when the template is defined in a parent or global config.
 即使模板定义在父级或全局配置中，其中的 Tera 表达式也会在扩展该模板的任务上下文中渲染。<code v-pre>{{ config_root }}</code> 表示该任务的配置根目录，而不是定义模板的文件所在目录：
 
 ```mise-toml
@@ -181,7 +185,7 @@ env = { PROJECT = "{{ config_root | basename }}" }
 
 任务模板提供完整属性，无法将参数化片段插入任务 `run` 字符串的中间。如果要在单个脚本中重复使用或嵌套片段，请使用 [Tera 组件](/templates.html#parameterized-snippets-with-components)。
 
-## 单体仓库中的用法
+## 单体仓库中的用法 {#monorepo-usage}
 
 在单体仓库根目录定义共享模板，然后在各个项目中扩展模板。此例中，API 项目为测试命令添加覆盖率统计，而 worker 项目使用继承的命令：
 

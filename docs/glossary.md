@@ -252,19 +252,19 @@ mise 会将已安装工具、缓存元数据、全局配置和信任记录等状
 
 ### 校验和 {#checksum}
 
-下载文件的摘要，例如 SHA-256 哈希，mise 将其与预期值比较。校验通过表示字节一致，发布者身份则需另行验证。[锁文件](#lockfile)记录校验和，确保后续安装获取同样的内容。详见[下载验证](/security.html#download-verification)。
+下载文件的摘要，例如 SHA-256 哈希，mise 将其与预期值比较。校验通过表示字节一致，发布者身份则需另行验证。[锁文件](#lockfile)记录校验和，确保后续安装获取同样的内容。详见[下载验证](/security/verification.html#download-verification)。
 
 ### 来源证明 {#provenance}
 
-将发行构件与签名者或构建过程关联起来的签名证据，包括 SLSA 来源证明、Cosign 和 Minisign 签名，以及 GitHub 构件证明。mise 验证哪些证据取决于后端和项目提供的内容。锁文件记录 mise 已验证的来源证明，后续安装可复用结果。详见[下载验证](/security.html#download-verification)。
+将发行构件与签名者或构建过程关联起来的签名证据，包括 SLSA 来源证明、Cosign 和 Minisign 签名，以及 GitHub 构件证明。mise 验证哪些证据取决于后端和项目提供的内容。锁文件记录 mise 已验证的来源证明，后续安装可复用结果。详见[下载验证](/security/verification.html#download-verification)。
 
 ### 构件证明 {#attestation}
 
-GitHub 构件证明是[来源证明](#provenance)的一种。`aqua:` 和 `github:` 后端以及预编译的 Ruby 和 Python 会在发行版提供证明时验证它，并要求证明指定构件的仓库。详见[下载验证](/security.html#download-verification)。
+GitHub 构件证明是[来源证明](#provenance)的一种。`aqua:` 和 `github:` 后端以及预编译的 Ruby 和 Python 会在发行版提供证明时验证它，并要求证明指定构件的仓库。详见[下载验证](/security/verification.html#download-verification)。
 
 ### 最低发布时长 {#minimum-release-age}
 
-mise 为 `node@24` 或 `latest` 等请求选中新版本前需等待的时长，默认为 24 小时。这给发现受损发行版留出了时间。确切版本或 `mise.lock` 已记录的版本不受限制。可通过 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 更改。详见[最低发布时长](/security.html#minimum-release-age)。
+mise 为 `node@24` 或 `latest` 等请求选中新版本前需等待的时长，默认为 24 小时。这给发现受损发行版留出了时间。确切版本或 `mise.lock` 已记录的版本不受限制。可通过 [`minimum_release_age`](/configuration/settings.html#minimum_release_age) 更改。详见[最低发布时长](/security/release-age.html#minimum-release-age)。
 
 ## 机器初始化 {#machine-setup}
 

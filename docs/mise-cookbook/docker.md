@@ -67,7 +67,7 @@ docker run --rm my-app mise exec -- node --version
 
 `mise trust` 会将复制进来的配置标记为受信任。包含 `[env]`、钩子、设置或工具选项的配置需获得信任后才会加载。仅包含工具版本和任务的配置可直接加载。详见[配置文件信任](/security.html#configuration-trust)。
 
-使用锁文件时，构建会安装其中记录的版本，而不会获取各工具的可用版本列表；Docker 层没有缓存列表，因此不使用锁文件时，每次重建都会查询所有工具。请为镜像所用的平台创建锁定条目，例如运行 `mise lock --platform linux-x64,linux-arm64`；详见 [CI 和 Docker 中的锁文件](/dev-tools/mise-lock.html#ci-cd)。如果项目使用了 npm 或 PyPI 工具，且其[依赖关系图](/dev-tools/mise-lock.html#dependency-graphs)锁定在 `.mise/locks/` 中，也请在安装前添加 `COPY .mise/locks .mise/locks`。不使用锁文件时，请从 `COPY` 中移除 `mise.lock`，并从安装命令中移除 `--locked`。
+使用锁文件时，构建会安装其中记录的版本，而不会获取各工具的可用版本列表；Docker 层没有缓存列表，因此不使用锁文件时，每次重建都会查询所有工具。请为镜像所用的平台创建锁定条目，例如运行 `mise lock --platform linux-x64,linux-arm64`；详见 [CI 和 Docker 中的锁文件](/dev-tools/lock-ci.html#ci-cd)。如果项目使用了 npm 或 PyPI 工具，且其[依赖关系图](/dev-tools/mise-lock.html#dependency-graphs)锁定在 `.mise/locks/` 中，也请在安装前添加 `COPY .mise/locks .mise/locks`。不使用锁文件时，请从 `COPY` 中移除 `mise.lock`，并从安装命令中移除 `--locked`。
 
 使用 `apt-get` 添加工具所需的系统软件包。GitLab CI 的示例请参阅 [CI 镜像示例](/continuous-integration.html#use-the-official-image)。
 

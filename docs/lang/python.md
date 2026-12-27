@@ -8,7 +8,9 @@ mise 使用预编译的
 [python-build-standalone](https://github.com/astral-sh/python-build-standalone) 构建，或通过 python-build
 安装 Python，并为每个项目选择版本。它还可以创建并激活项目虚拟环境，无论项目是否使用 uv。
 
-## 快速开始
+## 快速开始 {#quick-start}
+
+`mise.toml` 中已经有 Python？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current python` 检查结果。添加或更改版本请求时才需要 `mise use`。
 
 为当前项目选择 Python 并检查解释器：
 
@@ -22,9 +24,37 @@ mise exec -- python --version
 
 项目配置示例（包括 uv 项目）请参阅 [Python 实用指南](/mise-cookbook/python.html)。
 
-## 选择版本
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
 
-| 请求                | 选择结果                                      |
+如果 `tests/` 中有使用标准库的测试，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+python = "3.14"
+
+[tasks.test]
+run = "python -m unittest discover -s tests"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which python`。
+
+将 `mise exec -- python -c "import sys; print(sys.executable)"` 的结果与你的编辑器解释器对照。如果使用 virtualenv，请在编辑器中选择虚拟环境中的 Python 可执行文件。
+
+### 选择软件包工作流 {#choose-a-package-workflow}
+
+| 项目文件 | 运行测试 | 编辑器使用的解释器 |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `requirements.txt` | [创建项目的虚拟环境](/mise-cookbook/python.html#a-python-project-with-virtualenv)，然后运行 `mise run test` | 虚拟环境中的 Python |
+| `uv.lock` | [同步 uv 项目](/mise-cookbook/python.html#mise-uv)，然后运行 `mise exec -- uv run python -m unittest discover -s tests` | 如果设置了 `UV_PROJECT_ENVIRONMENT`，则为其中的 Python，否则使用 `.venv` 中的 Python |
+| `poetry.lock` | 安装 Poetry 后，运行 `mise exec -- poetry install` 和 `mise exec -- poetry run python -m unittest discover -s tests` | `mise exec -- poetry env info --executable` 输出的路径 |
+
+每个项目使用一个环境管理器。要隔离安装独立的 Python CLI，请参阅 [PyPI 后端](/dev-tools/backends/pypi.html)。
+
+## 选择版本 {#choosing-a-version}
+
+这些示例显示重新查询的结果。项目可以继续使用[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)。
+
+| 请求 | 重新查询结果 |
 | ------------------- | -------------------------------------------------- |
 | `python@3.14`       | 最新的 3.14.x 版本                            |
 | `python@3.14.8`     | 指定版本                                      |
@@ -44,9 +74,9 @@ mise exec -- python --version     # the first configured version, 3.13.x
 mise exec -- python3.14 --version # the versioned executable, 3.14.x
 ```
 
-## 版本文件
+## 版本文件 {#version-files}
 
-mise 可以读取 `.python-version` 和 `.python-versions`。启用 Python 的版本文件支持：
+要读取 `.python-version` 和 `.python-versions`，请为 Python 启用版本文件：
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools python
@@ -121,7 +151,7 @@ _.python.venv = {
 }
 ```
 
-### uv 项目（`python.uv_venv_auto`）{#uv-projects}
+### uv 项目（`python.uv_venv_auto`） {#uv-projects}
 
 对于由 uv 管理的项目，请设置 [`python.uv_venv_auto`](/lang/python.html#python.uv_venv_auto)，并由 uv 管理环境：
 
@@ -164,7 +194,7 @@ UV_PYTHON = { value = "{{ tools.python.path }}", tools = true }
 
 完整项目配置请参阅 [Python 实用指南中的 uv 示例](/mise-cookbook/python.html#mise-uv)。
 
-### 已弃用的形式
+### 已弃用的形式 {#deprecated-forms}
 
 `virtualenv` 工具选项自 mise 2026.7.0 起会触发警告，例如 `python = { version = "3.14", virtualenv = ".venv" }`，并将在 2027.7.0 移除。请改用 `_.python.venv`。与上述 uv 项目一样，相对路径基于项目目录解析，只在该目录受信任时激活。安全模式会忽略项目的 `virtualenv` 选项，绝对路径只在全局配置中设置时生效。
 
@@ -210,7 +240,7 @@ mise 会从 `https://mise-versions.jdx.dev/data/python-precompiled-<arch>-<os>.g
 官方 mise 版本在 x86-64 Linux 上会下载基准版 `x86_64` 构建。若需针对较新 CPU 优化的构建，例如带
 AVX2 的 CPU 使用 `x86_64_v3`，请设置 [`python.precompiled_arch`](/lang/python.html#python.precompiled_arch)。
 
-### 自由线程版 Python
+### 自由线程版 Python {#free-threaded-python}
 
 若要安装 python-build-standalone 提供的自由线程版构建，请选择其 flavor：
 
@@ -245,7 +275,7 @@ mise 会调整上游[已知差异](https://github.com/astral-sh/python-build-sta
 安装目录中的 `Scripts` 会加入 `PATH`，因此 `pip install` 安装的控制台脚本（如 `black`）可以直接运行。
 如果使用 shims 而不是 `mise activate`，请在 `pip install` 后运行 `mise reshim`，为新可执行文件创建 shim。
 
-## 从 pyenv 或 uv 迁移
+## 从 pyenv 或 uv 迁移 {#migrating-from-pyenv-or-uv}
 
 [`mise sync python`](/cli/sync/python.html) 可让 mise 使用其他工具已安装的 Python，无需重新安装：
 
@@ -257,7 +287,7 @@ mise sync python --uv     # share installs both ways with uv
 这两个命令都不会为项目选择版本。若要继续使用项目现有的版本文件，请按[版本文件](#version-files)中的
 说明启用 `.python-version`。
 
-## 故障排除
+## 故障排除 {#troubleshooting}
 
 已安装的 `python` 插件优先于内置安装器。如果 mise 的行为与本文说明不同，请检查
 [`mise plugins ls`](/cli/plugins/ls.html)，并参阅[选择其他实现](/core-tools.html#selecting-another-implementation)。
@@ -275,12 +305,12 @@ MISE_PYTHON_COMPILE=true mise install python@3.14
 将标志仅放在此命令上，可避免影响无关构建。如果构建仍然失败，请查看 python-build 构建日志和
 [构建环境指南](https://github.com/pyenv/pyenv/wiki#suggested-build-environment)。预编译构建不受此问题影响。
 
-### 工具无法兼容预编译构建
+### 工具无法兼容预编译构建 {#a-tool-misbehaves-with-the-precompiled-build}
 
 某些工具会受到预编译构建的[已知差异](https://github.com/astral-sh/python-build-standalone/blob/main/docs/quirks.rst)影响。
 请设置 `python.compile = true`，改用 python-build 编译的 Python。
 
-## 工具选项
+## 工具选项 {#tool-options}
 
 ### `patch_sysconfig`
 
@@ -294,7 +324,7 @@ python = { version = "3.14", patch_sysconfig = false }
 
 关闭修补后，已安装 Python 的 `sysconfig` 数据中会保留过时的构建路径，因此仅应将此设置用作临时解决办法。
 
-### 通用选项
+### 通用选项 {#generic-options}
 
 `install_env` 会传给 python-build、`python --version` 检查、默认软件包安装和 `postinstall` 命令。例如，
 当 mise 从源码构建 Python 时（`python.compile = true`，或该版本没有预编译构建），可通过以下配置启用
@@ -307,7 +337,7 @@ python = { version = "3.14", install_env = { PYTHON_CONFIGURE_OPTS = "--enable-o
 
 其他通用选项请参阅[工具选项](/dev-tools/tool-options.html)。
 
-## 默认软件包文件 <Badge type="danger" text="已弃用" /> {#default-python-packages}
+## 默认软件包文件 <Badge type="danger" text="deprecated" /> {#default-python-packages}
 
 mise 会将 `~/.default-python-packages` 中列出的软件包（每行一个）通过 `pip install` 安装到每个新
 Python 版本中；可通过 [`python.default_packages_file`](/lang/python.html#python.default_packages_file) 设置该文件。
@@ -315,7 +345,7 @@ mise 自 2026.11.0 起会对此文件发出警告，并将在 2027.11.0 起停�
 [PyPI 后端](/dev-tools/backends/pypi.html)安装 Python CLI，例如设置 `"pypi:black" = "latest"`；
 也可以使用 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令安装每个 Python 版本都需要的软件包。
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

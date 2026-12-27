@@ -13,6 +13,8 @@ import { fileURLToPath } from "node:url";
 import type MarkdownIt from "markdown-it";
 import { defineConfig } from "vitepress";
 import { sidebar } from "./sidebar";
+import { navigation } from "./navigation";
+import { localizeNavigationLabel } from "./navigation-zh";
 import { pageRedirects, redirectStub, stubFile } from "./redirects.mjs";
 import { releaseNotesPlugin } from "@jdxcode/docs-releases/vitepress";
 import {
@@ -41,7 +43,7 @@ const esbuildTarget = "es2022";
 // public/site.webmanifest so browser chrome matches the installed-app chrome.
 const brandColor = "#8B2252";
 const siteDescription =
-  "mise 从一台 mise.toml 安装项目工具、设置其环境变量并运行其任务，并且可以使用包和点文件设置整台机器。";
+  "mise 通过一个 mise.toml 安装项目工具、设置环境变量并运行任务，也可通过软件包和点文件设置整台机器。";
 
 // `foo/index.md` publishes as `foo/`, everything else as `foo/bar.html`. Anchor
 // the index match on the leading slash so `guide/myindex.md` keeps its name.
@@ -184,13 +186,15 @@ function miseTomlEditorFence(md: MarkdownIt) {
     }
     const code = md.utils.escapeHtml(tokens[idx].content);
     const readonly = explicit && !flags.includes("readonly") ? "" : " readonly";
-    const share = flags.includes("share") ? " share" : "";
+    const share = flags.includes("share");
+    if (share)
+      return `<div class="playground"><MiseTomlEditor code="${code}"${readonly} share /></div>\n`;
     const compact = explicit ? "" : " compact";
     const label = title ? ` title="${md.utils.escapeHtml(title)}"` : "";
     // VitePress's code groups show and hide their blocks by this wrapper's `language-*` and
     // `active` classes, so a config inside a group keeps them.
     const active = flags.includes("active") ? " active" : "";
-    return `<div class="language-toml${active}"><MiseTomlEditor code="${code}"${readonly}${share}${compact}${label} /></div>\n`;
+    return `<div class="language-toml${active}"><MiseTomlEditor code="${code}"${readonly}${compact}${label} /></div>\n`;
   };
 }
 
@@ -214,51 +218,10 @@ export default withMermaid(
       logo: { light: "/logo-light.svg", dark: "/logo-dark.svg" },
       outline: { level: "deep", label: "本页目录" },
       nav: [
-        {
-          text: "开发工具",
-          link: "/dev-tools/",
-          activeMatch: "^/(dev-tools|lang|core-tools|registry)",
-        },
-        {
-          text: "环境",
-          link: "/environments/",
-          activeMatch: "^/(environments|shell-aliases|hooks|direnv)",
-        },
-        { text: "任务", link: "/tasks/", activeMatch: "^/(tasks|daemons)" },
-        {
-          text: "引导程序",
-          link: "/bootstrap",
-          activeMatch: "^/(bootstrap|dotfiles)",
-        },
-        {
-          text: "参考",
-          items: [
-            {
-              items: [
-                { text: "CLI命令", link: "/cli/" },
-                { text: "mise.toml", link: "/configuration" },
-                { text: "设置", link: "/configuration/settings" },
-                {
-                  text: "MISE_ *变量",
-                  link: "/configuration/environment-variables",
-                },
-                {
-                  text: "任务配置",
-                  link: "/tasks/task-configuration",
-                },
-                { text: "工具注册表", link: "/registry" },
-              ],
-            },
-            {
-              items: [
-                { text: "故障排除", link: "/troubleshooting" },
-                { text: "错误信息", link: "/errors" },
-                { text: "词汇表", link: "/glossary" },
-              ],
-            },
-          ],
-        },
-        { text: "mise-版本", link: "https://mise-versions.jdx.dev/" },
+        ...navigation(sidebar).map((item) => ({
+          ...item,
+          text: localizeNavigationLabel(item.text),
+        })),
         {
           text: `v${latestVersion}`,
           // The releases page opens the release named in the hash.

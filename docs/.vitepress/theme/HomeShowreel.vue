@@ -6,6 +6,7 @@
 // leave the section out, and the page is what it was before the reel. Only
 // showreel.data.ts is imported here: it draws nothing, so it is safe to
 // server-render.
+import { guides, chapterUrl } from "./tour";
 import { withBase } from "vitepress";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { data as showreel } from "../showreel.data";
@@ -14,8 +15,8 @@ import { data as showreel } from "../showreel.data";
 function spoken(seconds: number) {
   const s = Math.round(seconds);
   const [m, r] = [Math.floor(s / 60), s % 60];
-  const unit = (n: number, word: string) => `${n}${word}`;
-  return [m && unit(m, "分钟"), r && unit(r, "秒")]
+  const unit = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  return [m && unit(m, "minute"), r && unit(r, "second")]
     .filter(Boolean)
     .join(" ");
 }
@@ -37,7 +38,12 @@ const runtime = computed(() =>
   chosen.value ? clock(chosen.value.seconds) : "",
 );
 const chapters = computed(() =>
-  (chosen.value?.chapters ?? []).map((c) => ({ ...c, at: clock(c.start) })),
+  (chosen.value?.chapters ?? []).map((c) => ({
+    ...c,
+    at: clock(c.start),
+    guide: guides[c.id],
+    text: c.text || guides[c.id]?.description,
+  })),
 );
 
 // The page is served with the 60 fps file, which plays everywhere. Once it is
@@ -54,6 +60,19 @@ const src = computed(() =>
     : (chosen.value?.src ?? ""),
 );
 let pendingSeek: number | undefined;
+const position = ref(0);
+const current = computed(() =>
+  chapters.value.findLast((c) => c.start <= position.value),
+);
+function updatePosition() {
+  if (player.value && pendingSeek === undefined && started.value)
+    position.value = player.value.currentTime;
+}
+function guideUrl(page: string) {
+  return withBase(
+    "/" + page.replace(/index\.md$/, "").replace(/\.md$/, ".html"),
+  );
+}
 
 // The native controls keep a fixed height while the video shrinks, so on a
 // phone they cover the poster's caption band. Until someone starts the reel,
@@ -68,6 +87,7 @@ function selectEdition(value: "tour" | "overview") {
   if (value === edition.value) return;
   player.value?.pause();
   pendingSeek = undefined;
+  position.value = 0;
   started.value = false;
   edition.value = value;
 }
@@ -75,8 +95,8 @@ function selectEdition(value: "tour" | "overview") {
 function seek(seconds: number) {
   const video = player.value;
   if (!video) return;
-  if (video.readyState > 0) video.currentTime = seconds;
-  else pendingSeek = seconds;
+  position.value = seconds;
+  pendingSeek = seconds;
   play();
 }
 /** Apply the chapter seek queued before this source loaded its metadata. */
@@ -90,16 +110,42 @@ function play() {
   started.value = true;
   const video = player.value;
   if (!video) return;
+  if (video.readyState > 0) loaded();
   // A failed start leaves the controls up to show it.
   video.play().catch(() => {});
   // The button is gone; keep keyboard focus on the player.
   void nextTick(() => video.focus({ preventScroll: true }));
 }
 
-// "Watch the demo" links here (/#showreel). The router scrolls; focus moves
+function linkChapter(id: string, start: number) {
+  window.history.replaceState(
+    window.history.state,
+    "",
+    withBase(chapterUrl(id, edition.value === "overview")),
+  );
+  if (started.value) seek(start);
+  else {
+    position.value = start;
+    pendingSeek = start;
+  }
+  player.value?.scrollIntoView({ block: "center" });
+}
+
+// "Watch video tour" links here (/#showreel). The router scrolls; focus moves
 // to the play button, so Enter or Space starts the reel.
 function focusOnArrival() {
   if (location.hash !== "#showreel" || started.value) return;
+  const params = new URLSearchParams(location.search);
+  const id = params.get("chapter");
+  if (id) {
+    if (params.get("edition") === "overview" && showreel?.overview)
+      selectEdition("overview");
+    const chapter = chapters.value.find((c) => c.id === id);
+    if (chapter) {
+      position.value = chapter.start;
+      pendingSeek = chapter.start;
+    }
+  }
   void nextTick(() => button.value?.focus({ preventScroll: true }));
 }
 
@@ -141,11 +187,11 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
     class="home-showreel"
     aria-labelledby="showreel-title"
   >
-    <h2 id="showreel-title" class="sr-only">视频展示</h2>
+    <h2 id="showreel-title" class="sr-only">视频演示</h2>
     <nav
       v-if="showreel.overview"
       class="home-showreel-editions"
-      aria-label="演示时长"
+      aria-label="视频时长"
     >
       <button
         type="button"
@@ -174,9 +220,10 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           :controls="!hydrated || started"
           playsinline
           preload="none"
-          :aria-label="`mise ${edition === 'overview' ? '概览' : '演示'}，时长 ${length}。终端输出来自真实运行记录。章节列于下方。`"
+          :aria-label="`mise ${edition === 'overview' ? '概览' : '演示'}，${length}。终端输出来自实际运行。章节列在下方。`"
           @play="started = true"
           @loadedmetadata="loaded"
+          @timeupdate="updatePosition"
         >
           <!-- Generated from the reel's acts; see showreel/timeline.ts. -->
           <track
@@ -193,7 +240,7 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           ref="button"
           type="button"
           class="home-showreel-play"
-          :aria-label="`播放 mise 视频展示（${length}）`"
+          :aria-label="`播放 mise 演示（${length}），从${current?.label}开始`"
           @click="play"
         >
           <svg viewBox="0 0 64 64" aria-hidden="true">
@@ -205,7 +252,9 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           v-if="!started"
           class="home-showreel-runtime"
           aria-hidden="true"
-          >{{ runtime }}</span
+          >{{
+            current?.start ? `播放${current.label} · ${current.at}` : runtime
+          }}</span
         >
       </div>
       <nav class="home-showreel-chapters" aria-label="跳转到章节">
@@ -213,17 +262,52 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
           v-for="c in chapters"
           :key="c.id"
           type="button"
+          :aria-current="current?.id === c.id ? 'time' : undefined"
           @click="seek(c.start)"
-          :aria-label="`播放 ${c.label}，位于 ${spoken(c.start) || '开头'}`"
+          :aria-label="`播放${c.label}，从${spoken(c.start) || '开头'}开始`"
         >
           <span>{{ c.at }}</span> {{ c.label }}
         </button>
       </nav>
-      <ol class="sr-only" aria-label="视频展示章节">
-        <li v-for="c in chapters" :key="c.id">
-          {{ c.label }}，位于 {{ c.at }}{{ c.text ? `：${c.text}` : "。" }}
-        </li>
-      </ol>
+      <div class="now" v-if="current">
+        <strong>{{ current.at }} · {{ current.label }}</strong>
+        <a v-if="current.guide" :href="guideUrl(current.guide.page)"
+          >{{ current.guide.title }} →</a
+        >
+        <p v-if="started && current.text">{{ current.text }}</p>
+      </div>
+      <details class="transcript">
+        <summary>
+          阅读{{ edition === "overview" ? "概览" : "完整演示" }}的文字记录
+        </summary>
+        <ol aria-label="演示章节">
+          <li
+            v-for="c in chapters"
+            :key="c.id"
+            :aria-current="current?.id === c.id ? 'time' : undefined"
+          >
+            <button
+              type="button"
+              @click="
+                seek(c.start);
+                player?.scrollIntoView({ block: 'center' });
+              "
+            >
+              ▶ {{ c.at }} · {{ c.label }}
+            </button>
+            <p>{{ c.text }}</p>
+            <a v-if="c.guide" :href="guideUrl(c.guide.page)"
+              >{{ c.guide.title }} →</a
+            >
+            <a
+              :href="withBase(chapterUrl(c.id, edition === 'overview'))"
+              :aria-label="'链接到' + c.label"
+              @click.prevent="linkChapter(c.id, c.start)"
+              >章节链接</a
+            >
+          </li>
+        </ol>
+      </details>
     </figure>
   </section>
 </template>
@@ -305,9 +389,9 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
   color: var(--vp-c-brand-1);
 }
 
-/* Under the hero's footnote strip, as wide as the landing page below it
-   (.landing-page and .hero-footnote: 1160 px, with 24 px gutters on narrower
-   screens). "What mise manages" brings its own top margin. */
+/* Under the hero's guide links, as wide as the landing page below it
+   (.landing-page and .hero-guides: 1160 px, with 24 px gutters on narrower
+   screens). */
 .home-showreel {
   max-width: 1208px;
   margin: 0 auto;
@@ -316,8 +400,7 @@ onUnmounted(() => window.removeEventListener("hashchange", focusOnArrival));
 figure {
   margin: 0;
 }
-/* Framed like the hero's workbench card: its border, radius and offset
-   block. The reel is one dark stage in both site themes, so the element's
+/* The reel is one dark stage in both site themes, so the element's
    own background is the stage's colour (bible.ts PALETTE.bg): no white or
    page-coloured box shows before the poster paints. */
 video {
@@ -424,5 +507,59 @@ video:focus-visible,
   .home-showreel-play {
     border-radius: 8px;
   }
+}
+
+.now {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 16px;
+  padding: 14px 18px;
+  border-radius: 10px;
+  background: var(--vp-c-bg-soft);
+  font-size: 15px;
+}
+.now p {
+  flex-basis: 100%;
+  line-height: 1.6;
+}
+.now a,
+.transcript a,
+.transcript button {
+  color: var(--vp-c-brand-1);
+  font-weight: 600;
+}
+.now a:hover,
+.transcript a:hover,
+.transcript button:hover {
+  text-decoration: underline;
+}
+.transcript {
+  font-size: 15px;
+  line-height: 1.65;
+  margin-top: 16px;
+}
+.transcript summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.transcript li {
+  padding: 14px 18px;
+  border-left: 3px solid var(--vp-c-divider);
+  margin-top: 12px;
+}
+.transcript p {
+  margin: 6px 0;
+}
+.transcript a {
+  margin-right: 18px;
+  font-size: 14px;
+}
+.transcript li[aria-current],
+.home-showreel-chapters button[aria-current] {
+  background: var(--vp-c-brand-soft);
+  border-color: var(--vp-c-brand-1);
 }
 </style>

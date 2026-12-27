@@ -12,10 +12,13 @@ description: "升级过时的工具"
 
 升级过时的工具
 
-By default, keeps the range in mise.toml: with `node = "20"`, it installs the
-newest 20.x release. Use `--bump` to upgrade to the newest release overall
-and update the version in mise.toml. Also updates mise.lock when lockfiles
-are enabled; see <https://mise.jdx.dev/dev-tools/mise-lock.html>
+Run `mise upgrade --dry-run` to preview updates. With `node = "24"` in
+mise.toml, `mise upgrade node` installs the newest eligible 24.x release
+and keeps the request. Check the result with `mise ls --current node`.
+
+Use `--bump` to upgrade to the newest release overall and update the
+request in mise.toml. mise also updates mise.lock when lockfiles are
+enabled. See <https://mise.jdx.dev/dev-tools/mise-lock.html>
 
 A run that names no tools also moves the skills `[skills]` declares to what
 their `ref` or `version` names now, unless it is `--interactive` or
@@ -87,7 +90,7 @@ because later commands never prompt for a password; pass `--prune` or run
 
   Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-  On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions (with arbitre) and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for Go modules, a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
+  On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for Go modules, a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
 
   With tool names, `--bump`, `--deps` or another flag that says what to upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
@@ -111,7 +114,7 @@ because later commands never prompt for a password; pass `--prune` or run
   Defaults to `Upgrade node to 22.3.0` for one tool, or `Upgrade 3 tools (node, python, go)` for several.
 - **`-h --help`** — Print help
 
-## 示例
+## 示例 {#examples}
 
 Upgrade every configured tool within its range
 
@@ -183,8 +186,9 @@ The `--local` flag is deprecated in favor of `--no-global`. mise warns about it 
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#settings).
 - [Upgrading tools](/dev-tools/#upgrade-tools).
 - [All commands](/cli/).
 - [Global flags and argument syntax](/cli/#global-flags).

@@ -16,9 +16,23 @@ Show the state of services from `[bootstrap.services]`
 - **`--missing`** — Exit with status 1 if any service differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of every declared service
+
+```
+mise bootstrap services status
+```
+
+Exit with status 1 if any service differs from the config
+
+```
+mise bootstrap services status --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Services](/bootstrap/services.html).
 - [`mise bootstrap services <SUBCOMMAND>`](/cli/bootstrap/services.html).

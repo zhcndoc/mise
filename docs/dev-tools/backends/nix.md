@@ -2,14 +2,15 @@
 description: "借助 jdix，无须安装 Nix，即可通过 mise 安装 nixpkgs 工具，以及构建、运行或开发本地 Nix flake。"
 ---
 
-# nix 后端 <Badge type="warning" text="实验性" />
+# nix backend <Badge type="warning" text="experimental" />
 
 借助 [jdix](https://github.com/jdx/jdix)，mise 原生支持 Nix，可从 [nixpkgs](https://search.nixos.org/packages) 安装工具并使用本地 Nix flake，无须安装 Nix、创建 `/nix`、运行守护进程或使用 root 权限。
 
-支持两种工作流：
+选择方式之前，请检查[平台支持](#requirements)并启用下文所述的实验性功能。
 
-- 在 `[tools]` 中通过 `nix:<attr>` 从 nixpkgs 安装命令行工具。mise 从 `cache.nixos.org` 下载预构建的软件包，验证签名和 NAR 哈希值，并将它们重定位到私有用户存储中。
-- 使用本地项目的 [Nix flake](#flakes)。可以通过 `--flake` 将它叠加到 `mise exec`、`mise run` 和 `mise env` 的环境上，也可以直接通过 `mise nix` 使用。
+- **我需要一个软件包。**在 Linux x64 或 Apple Silicon macOS 上从 nixpkgs [安装 jq](#install-tools)，无需 Flake。
+- **仓库已有 Flake。**先[试用其开发 Shell](#try-flake) 运行一条命令，再将其纳入项目环境。
+- **二进制文件引用 `/nix/store`。**了解 [jdix 如何迁移软件包](#private-store)，以及哪些场景适合用[系统存储](#system-store)。
 
 如果要管理已有 Nix 安装的用户配置中的软件包或导出 NixOS 模块，请改用 `mise bootstrap` 的 [`nix` 包管理器](/bootstrap/packages/nix.html)。
 
@@ -104,18 +105,48 @@ nix.prefer = true
 
 <span id="tools-that-do-not-work"></span>
 
-- 使用非自由许可证的包，或在 nixpkgs 中标记为损坏或不安全的包。mise 会忽略 `NIXPKGS_ALLOW_UNFREE` 和 Nix 自身的配置文件。
+- 使用非自由许可证、或在 nixpkgs 中标记为损坏或不安全的软件包。请参阅[非自由软件包](#unfree-packages)。
 - `cache.nixos.org` 中没有的包。`nix:` 工具只能从缓存安装，本地构建仅适用于 [flake](#flakes)。
 - 超出 mise 求值限制的超大表达式。软件包达到此限制时，错误信息会明确指出。
 
 对于这些工具，请使用其他[后端](/dev-tools/backends/)。
 
+#### 非自由软件包 {#unfree-packages}
+
+除非配置明确允许，nixpkgs 会拒绝非自由、损坏和不安全的软件包，mise 对 `nix:` 工具沿用这一默认行为。提供允许设置也很少有效，因为 `nix:` 工具仅从 `cache.nixos.org` 下载，而该缓存并不提供这类软件包中的大多数。
+
+mise 也会忽略 `NIXPKGS_ALLOW_UNFREE` 和 Nix 自己的配置文件，因此你的本地环境不会改变项目获取的软件包。
+
+要使用 nixpkgs 的非自由软件包，请在项目的 [Flake](#flakes) 中按名称允许。如果缓存中没有，mise 会在本地构建：
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  outputs = { nixpkgs, ... }: let
+    systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+  in {
+    devShells = nixpkgs.lib.genAttrs systems (system: let
+      pkgs = import nixpkgs {
+        inherit system;
+        config.allowUnfreePredicate = pkg:
+          builtins.elem (nixpkgs.lib.getName pkg) [ "terraform" ];
+      };
+    in {
+      default = pkgs.mkShell { packages = [ pkgs.terraform ]; };
+    });
+  };
+}
+```
+
+nixpkgs 从 26.11 起不再支持 Intel Mac。在 Intel Mac 上，可以用 `nixpkgs-26.05-darwin` 分支替代 `nixos-unstable`，并将 `"x86_64-darwin"` 添加到 `systems`。
+
 ## 使用本地 flake {#flakes}
 
 mise 可以对本地目录中的 `flake.nix` 求值，并据此构建、运行和打开开发 Shell。如果 flake 位于 GitHub 或其他远程主机，请先克隆仓库。
 
-可以通过两种方式使用 flake：
+有三种方式使用 Flake：
 
+- 在 `mise.toml` 中设置 [`[flake]`](#project-flake)，使 Flake 的开发 Shell 成为项目 mise 环境的一部分。
 - 向 `mise exec`、`mise run` 或 `mise env` 传入 `--flake`，将 flake 的开发 Shell 叠加到项目的 `mise.toml` 工具、环境和任务之上。
 - 运行 [`mise nix`](/cli/nix.html) 子命令（`build`、`run`、`dev`、`eval`、`lock`、`update`），独立处理 flake，与 `mise.toml` 隔离。
 
@@ -133,6 +164,17 @@ mise 可以对本地目录中的 `flake.nix` 求值，并据此构建、运行�
    ```
 
    即使仓库没有 `mise.toml`，信任目录也有效。如果 `config` 类别启用了[严格模式](/paranoid.html#config)，只信任目录还不够，需要在项目中添加 `mise.toml` 并信任该文件。完整规则参见 [Nix flake 信任机制](/security.html#flakes)。
+
+### 试用一次项目 Shell {#try-flake}
+
+在审阅过的检出副本中，确认项目已提交 `flake.lock`，且默认开发 Shell 中包含 Node，然后进入 `flake.nix` 所在目录。
+
+```sh
+mise nix lock --check
+mise exec --flake -- node -p process.execPath
+```
+
+第一条命令会检查输入而不重写锁文件。如果失败，请先[审阅输入变更](#flake-lock)再继续。第二条命令会打印合并环境中的 Node 可执行文件。此 Flake 仅对当次调用有效。要使用命名 Shell，请用 [`--flake=.#ci`](#flake-layer)。要每次加载，请配置 [`[flake]`](#project-flake)。
 
 ### 锁定和更新 flake 输入 {#flake-lock}
 
@@ -163,7 +205,59 @@ mise nix lock --check
 - 请求通过 HTTPS 发送，不携带凭据，且除非配置了代理，否则只能访问公开主机（无法锁定私有仓库）。
 - 锁定支持的输入类型多于 mise 能求值的类型（例如 GitLab 输入可以锁定，而 `mise nix build` 可对 GitHub 输入和 NixOS 发行版归档文件求值）。
 
-### 将 flake 开发 Shell 与 mise 配合使用 {#flake-layer}
+### 在项目中使用 Flake 开发 Shell {#project-flake}
+
+在项目的 `mise.toml` 中指定 Flake 开发 Shell：
+
+```toml
+[settings]
+experimental = true
+
+[flake]
+shell = "default"
+```
+
+然后信任项目，并准备一次 Shell：
+
+```sh
+mise trust
+mise install
+```
+
+此后，[`mise activate`](/cli/activate.html) 会在进入项目时加载 Shell，离开时卸载。`mise exec`、`mise run` 和 `mise env` 无需额外的标志即可使用它。只有 `flake.nix`、没有 `[flake]` 时，不会改变环境。
+
+| `shell` | 开发 Shell |
+| ------------ | ----------------------------------------------------- |
+| `"default"` | `mise.toml` 同目录下 Flake 的默认 Shell |
+| `"ci"` | 该 Flake 中名为 `ci` 的 Shell |
+| `"./nix"` | `./nix` 中 Flake 的默认 Shell |
+| `"./nix#ci"` | `./nix` 中 Flake 名为 `ci` 的 Shell |
+| `false` | 禁用 Shell，即使父目录配置指定了 Shell |
+
+**优先级。**项目的 `[tools]`、每个 `[env]` 以及任务自身的变量均优先于 Shell。Shell 又优先于项目之外的工具（例如全局配置中指定的工具）和终端原有的环境。所以项目可以主要使用 Flake 提供的工具，再在 `mise.toml` 中覆盖其中一个。
+
+**只有 `mise install`、`mise exec`、`mise run`、`mise env` 和 `mise shell` 会求值、下载或构建。**终端提示符只应用上次准备的 Shell。如果还没有准备，或 Flake 此后已改变，mise 会提示一次并让你运行 `mise install`。在此之前，你将继续使用上次可用的 Shell，或留在未加载它的环境。因此，Flake 无法求值或网络不可用时，终端仍保持原来的状态。因 [`auto_install`](/configuration/settings.html#auto_install) 关闭或通过 Shim 运行而不能安装缺失工具的命令，与提示符处的行为相同。
+
+**进入目录时不会运行代码。**在你信任项目之前，mise 不会处理 Flake。Flake 的 `shellHook` 不会运行；`BASH_ENV`、`PAGER` 和 `LD_PRELOAD` 等会让程序加载代码的变量和函数也会被排除，并列在警告里。要运行钩子，可以通过 [`mise exec --flake --hook`](#flake-layer) 显式请求，只对一条命令生效。
+
+`MISE_FLAKE` 可以为整个终端选择一个 Shell，不受当前项目影响。它接收与 `--flake` 相同的引用，也一样叠加在 mise 环境[之上](#flake-layer)。`MISE_FLAKE=false` 可关闭 `[flake]`。[`mise shell`](/cli/shell.html) 可帮你设置它：
+
+```sh
+mise shell --flake          # the nearest flake's default shell
+mise shell --flake=./nix#ci
+mise shell --no-flake
+mise shell --unset --flake  # back to what the project selects
+```
+
+命令上的 `--flake` 和 `--no-flake` 优先于 `MISE_FLAKE`，而后者优先于 `[flake]`。
+
+- 应在项目配置中声明 `[flake]`。mise 会忽略全局和系统配置中的此项。
+- 准备好的 Shell 会将输入保留在磁盘上，直到其 Flake 不再存在或连续 30 天无人使用。如果准备的 Shell 超过 mise 能保存的数量，可能需要为较早准备的 Shell 再运行一次 `mise install`。
+- 某些 Flake 会读取或列出整个目录，例如 `src = ./.`，或读取自身的 Git 修订版本。命令每次运行都会重新检查，终端提示符则可能遗漏其中的改动，也不会察觉加入或移出 Git 索引的文件。
+- 设置了 `sources` 的任务不会仅因 Shell 发生变化而重跑，和 `mise.lock` 更新工具的情况一样。如果输出依赖 Shell，请把 `flake.nix` 和 `flake.lock` 加入其 `sources`。
+- 带[沙箱](/sandboxing.html)限制的命令和任务会在不加载该 Shell 的情况下运行，同时发出警告。
+
+### 为单条命令添加 Flake 开发 Shell {#flake-layer}
 
 <span id="add-the-development-shell-to-your-commands"></span>
 
@@ -183,7 +277,7 @@ mise exec --flake=.#ci -- node --version
 
 必须使用 `=`。为了避免与要运行的命令混淆，`--flake` 后使用空格分隔的 flake 引用会被拒绝。传入 `--no-flake` 即可明确指定运行时不使用 flake 开发 Shell。
 
-如果 flake 和 `mise.toml` 都提供了同一变量或可执行文件，则以 flake 为准。被动 Shell 激活（`mise activate`）从不加载 flake。
+如果 Flake 和 `mise.toml` 都提供某个变量或可执行文件，以这种方式选定的 Flake 优先。由 [`[flake]`](#project-flake) 选定的 Flake 则排在项目自己的工具和变量之后。
 
 默认情况下，mise 在沙箱中运行 `stdenv` 初始化，跳过 flake 的 `shellHook`（并丢弃 `BASH_ENV` 等 Shell 代码变量及 `MISE_PARANOID` 等 mise 信任变量）。要在执行命令前于主机上运行 `shellHook`，请向 `mise exec` 传入 `--hook`：
 
@@ -237,6 +331,12 @@ mise nix eval '.#ci' --dev-shell --json
 ### 本地构建、授权与离线重现 {#local-builds}
 
 与 Nix 一样，`mise nix build`、`mise nix run`、`mise nix dev` 和 `--flake` 会从 `cache.nixos.org` 下载所有可用对象，通过 HTTPS 获取未缓存的固定输出（如源码 tar 包）并校验其固定哈希值，然后在无法访问网络、凭据和主目录的沙箱中（Linux 使用 Bubblewrap，macOS 使用 Seatbelt）本地构建其余派生项。开始前，mise 会列出计划下载和构建的内容。
+
+无网络环境存在一个例外：对于 mise 无法自行下载的依赖（例如 npm 软件包），由各自的构建器下载，并对照固定的哈希验证。使用这些构建器时：
+
+- Linux 需要设备 `/dev/net/tun` 和 iproute2 的 `ip` 命令。容器常常缺少这两项：启动 Docker 或 Podman 时传入 `--device /dev/net/tun`，并安装 `iproute2` 软件包（Fedora 上是 `iproute`）。
+- 构建器只使用类似 `https_proxy` 的环境变量指定的代理，不使用 macOS 系统设置中的代理。由于无法访问本机代理（`localhost`），mise 会拒绝以这种配置启动构建器。
+- 如果 Go 设置（例如 `GOPRIVATE`）中指定了私有模块，mise 会拒绝启动可能运行 Go 的构建器，因为构建器可能将这些名称发往公共服务器。
 
 要禁止本地构建并仅使用签名缓存中的替代品（相当于 Nix 的 `--max-jobs 0`），请传入 `--no-build`，或将 [`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) 设为 `false`：
 
@@ -358,7 +458,7 @@ import Settings from '/components/settings.vue';
 | flake 找不到新创建的文件 | 在 Git 仓库中，flake 只能看到受跟踪的文件。请对 `flake.nix`、`flake.lock` 和导入的文件运行 `git add`。 |
 | flake 因不受信任而被拒绝 | 审查 flake 后运行 `mise trust .`（在严格模式的 `config` 类别下，请改为添加并信任 `mise.toml`）。 |
 | 无法启动 Linux 开发 Shell 或本地构建 | 通过发行版的包管理器安装 [Bubblewrap](https://github.com/containers/bubblewrap)（`bwrap`）。 |
-| `nix:` 包非自由、已损坏或未缓存 | `nix:` 工具只使用缓存，且排除非自由或已损坏的包。请改用其他[后端](/dev-tools/backends/)安装工具。 |
+| 非自由、损坏或未缓存的 `nix:` 软件包 | 使用其他[后端](/dev-tools/backends/)，或在 Flake 中允许对应的[非自由软件包](#unfree-packages)。`nix:` 工具只使用缓存。 |
 | 路径过长 / `prefix cannot fit` | 将 `MISE_NIX_ROOT` 设为你拥有的路径较短的私有目录，位于 `/nix` 和 mise 各目录之外（例如 `/mise`）。 |
 | 求值达到内存或递归限制 | 审查 flake 后，向 `mise nix` 命令传入 `--large-eval`（可能占用超过 2 GiB 内存）。 |
 | 存储对象损坏 | 停止其他 mise 命令，运行 `mise nix store repair <PATH>`，再使用 `mise install --force <tool>@<version>` 重新安装列出的工具。 |

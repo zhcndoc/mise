@@ -16,9 +16,23 @@ Show the state of Git repositories from `[bootstrap.repos]`
 - **`--missing`** — Exit with status 1 if any repository differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured Git repositories
+
+```
+mise bootstrap repos status
+```
+
+Exit with status 1 if any repository differs
+
+```
+mise bootstrap repos status --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Git repositories](/bootstrap/repos.html).
 - [`mise bootstrap repos <SUBCOMMAND>`](/cli/bootstrap/repos.html).

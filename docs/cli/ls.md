@@ -21,7 +21,7 @@ that requests it, and the request as written.
 ## Arguments
 - **`[INSTALLED_TOOL]…`** — Only show these tools
 
-## 标志
+## 标志 {#flags}
 - **`--truncate`** — 截断过长的终端输出以适应可用宽度
 
   **Default:** `true`
@@ -120,8 +120,9 @@ them from 2027.1.0 and removes them in 2027.7.0.
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#tools).
 - [开发工具](/dev-tools/)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

@@ -1,10 +1,13 @@
 ---
+aside: false
+sidebar: false
+pageClass: playground-page
 description: "在浏览器中编写 mise.toml：悬停查看键的说明，获取键和值的自动补全，并即时发现错误。"
 ---
 
-# mise.toml 在线编辑器
+# mise.toml 在线编辑器 {#misetoml-playground}
 
-在浏览器中编辑这份 `mise.toml`，可以先试用配置键，再将它们添加到项目中。
+编辑配置，观察工具、环境变量和任务依赖随输入更新。这里不会执行任何命令。
 
 ```toml editor share
 min_version = "2026.10.0"
@@ -21,7 +24,10 @@ _.path = ["./node_modules/.bin"]
 [tasks.build]
 description = "Build the app"
 run = "npm run build"
-depends = ["install"]
+depends = ["install", "syntax"]
+
+[tasks.syntax]
+run = "node --check main.js"
 
 [tasks.install]
 run = "npm install"
@@ -32,7 +38,12 @@ outputs = ["node_modules/.package-lock.json"]
 experimental = true
 ```
 
-悬停在任意键或值上，即可查看其作用、类型和可用值。按 <kbd>Ctrl</kbd>+<kbd>Space</kbd> 可触发自动补全；输入时会标记错误。[mise.toml 参考](/configuration/reference.html)列出了所有键。编辑在浏览器中进行。**复制链接**会将配置写入页面地址，方便分享；这也意味着打开链接的任何人，以及提供页面的文档服务器，都会收到该配置。请勿在其中填写密钥。
+## 动手试试 {#try-it}
 
-若要查看磁盘上某个文件中各键的作用，请运行
-[`mise config explain`](/cli/config/explain.html).
+- **查看配置键。**点击配置键，或按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd>（Mac 上是 ⌘ + Enter）固定其参考说明。按 <kbd>Ctrl</kbd> + <kbd>Space</kbd> 显示补全。
+- **更改任务关系图。**在**构建流水线**示例中，从 `build` 的依赖中移除 `"syntax"`。切换到**循环依赖**，移除一项 `depends` 配置来打破循环。用 [`mise tasks deps`](/cli/tasks/deps.html) 核对实际计划。
+- **保留你的改动。**离开前下载 `mise.toml`。切换示例时会保留改动，直到刷新页面。**复制链接**会将当前配置放入 URL。打开链接的人以及接收链接的服务器都能读取它的内容。共享链接时请排除密钥。
+
+预览会读取字面量工具请求、简单变量和按名称指定的本地依赖。它不会解析版本、读取文件、运行命令或求值模板。同一列中的任务可以同时运行。每个任务只等待自己的依赖。
+
+要查找所有配置键，请参阅 [mise.toml 参考](/configuration/reference.html)，也可以对磁盘上的文件运行 [`mise config explain`](/cli/config/explain.html)。

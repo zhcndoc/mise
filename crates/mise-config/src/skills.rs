@@ -1,7 +1,7 @@
 //! `[skills]`: agent skills mise fetches from a repository, optionally with
 //! files left out, local patches or frontmatter changes, or links from a local
-//! directory or an installed npm package, keyed by the name each one is linked
-//! under.
+//! directory or an installed npm package, the latter optionally with frontmatter
+//! changes too, keyed by the name each one is linked under.
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
@@ -15,26 +15,65 @@ use serde::{Deserialize, Deserializer};
 /// A skill directory, in a GitHub, GitHub Enterprise or other git repository, in an npm package the project has installed, or elsewhere on this machine.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+// Each branch says it is open: tombi's strict mode reads a branch as a table of its own and
+// reports every key the branch does not name.
 #[schemars(extend(
     "not" = {"required": ["ref", "version"]},
-    "if" = {"properties": {"source": {"type": "string", "pattern": "^(path|node_modules):"}}, "required": ["source"]},
-    "then" = {"properties": {
-        "ref": false,
-        "version": false,
-        "exclude": {"type": "array", "maxItems": 0},
-        "patches": {"type": "array", "maxItems": 0},
-        "frontmatter": {"type": "object", "maxProperties": 0},
-        "frontmatter_remove": {"type": "array", "maxItems": 0}
-    }},
+    "if" = {
+        "properties": {"source": {"type": "string", "pattern": "^(path|node_modules):"}},
+        "required": ["source"],
+        "additionalProperties": true
+    },
+    "then" = {
+        "properties": {
+            "ref": false,
+            "version": false,
+            "exclude": {"type": "array", "maxItems": 0},
+            "patches": {"type": "array", "maxItems": 0}
+        },
+        "additionalProperties": true
+    },
     "dependentSchemas" = {
         // a `path:` source is the skill's directory itself
-        "path": {"properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}}},
+        "path": {
+            "properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}},
+            "additionalProperties": true
+        },
+        "frontmatter": {"anyOf": [
+            {
+                "properties": {"frontmatter": {"type": "object", "maxProperties": 0}},
+                "additionalProperties": true
+            },
+            {
+                "properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}},
+                "additionalProperties": true
+            }
+        ]},
+        "frontmatter_remove": {"anyOf": [
+            {
+                "properties": {"frontmatter_remove": {"type": "array", "maxItems": 0}},
+                "additionalProperties": true
+            },
+            {
+                "properties": {"source": {"not": {"type": "string", "pattern": "^path:"}}},
+                "additionalProperties": true
+            }
+        ]},
         "patches": {"anyOf": [
-            {"properties": {"patches": {"type": "array", "maxItems": 0}}},
-            {"properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}}}
+            {
+                "properties": {"patches": {"type": "array", "maxItems": 0}},
+                "additionalProperties": true
+            },
+            {
+                "properties": {"path": {"type": "string", "pattern": r"^(?!(.*/)?\*$)"}},
+                "additionalProperties": true
+            }
         ]},
         // releases are GitHub's, so a `git::` source takes no `version`
-        "version": {"properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}}}
+        "version": {
+            "properties": {"source": {"not": {"type": "string", "pattern": "^git::"}}},
+            "additionalProperties": true
+        }
     }
 ))]
 pub struct SkillDecl {
@@ -70,11 +109,11 @@ pub struct SkillDecl {
     #[serde(default, deserialize_with = "deserialize_patches")]
     #[schemars(inner(regex(pattern = r"^[^\x00-\x1f\x7f-\x9f]+$")))]
     pub patches: Vec<String>,
-    /// keys to set in the YAML frontmatter of the fetched skill's SKILL.md, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's
+    /// keys to set in the YAML frontmatter of the SKILL.md mise links, after `patches`; a table merges into the table of the same name, and any other value replaces upstream's
     #[serde(default)]
     #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
     pub frontmatter: toml::Table,
-    /// keys to remove from the YAML frontmatter of the fetched skill's SKILL.md
+    /// keys to remove from the YAML frontmatter of the SKILL.md mise links
     #[serde(default, deserialize_with = "deserialize_frontmatter_remove")]
     #[schemars(inner(length(min = 1)))]
     pub frontmatter_remove: Vec<String>,
@@ -95,8 +134,8 @@ impl SkillDecl {
         self.source.strip_prefix(NODE_MODULES_PREFIX)
     }
 
-    /// Whether the skill is linked where it is on this machine, so that there
-    /// is nothing to fetch, change or pin.
+    /// Whether the skill is already on this machine, so that there is nothing to
+    /// fetch or pin.
     pub fn is_local(&self) -> bool {
         self.local_dir().is_some() || self.node_package().is_some()
     }
@@ -125,7 +164,7 @@ impl SkillDecl {
         Ok(decl)
     }
 
-    /// Whether the entry links a changed copy of what it fetches.
+    /// Whether the entry links a changed copy of the skill.
     pub fn changes_files(&self) -> bool {
         !self.exclude.is_empty() || !self.patches.is_empty() || self.changes_frontmatter()
     }
@@ -525,10 +564,13 @@ pub fn deserialize_skills<'de, D: Deserializer<'de>>(
     }
     if let Some((name, _)) = skills.iter().find(|(_, s)| {
         s.node_package().is_some()
-            && (s.git_ref.is_some() || s.version.is_some() || s.changes_files())
+            && (s.git_ref.is_some()
+                || s.version.is_some()
+                || !s.exclude.is_empty()
+                || !s.patches.is_empty())
     }) {
         return Err(D::Error::custom(format!(
-            "invalid skill {name:?}: a `node_modules:` source is linked as the package manager installed it, so it takes no `ref`, `version`, `exclude`, `patches` or `frontmatter`"
+            "invalid skill {name:?}: a `node_modules:` source is what the package manager installed, so it takes no `ref`, `version`, `exclude` or `patches`"
         )));
     }
     if let Some((name, _)) = skills.iter().find(|(_, decl)| {
@@ -683,13 +725,25 @@ mod tests {
             ("version", serde_json::json!("2")),
             ("exclude", serde_json::json!(["a"])),
             ("patches", serde_json::json!(["a.patch"])),
-            ("frontmatter", serde_json::json!({"model": "m"})),
-            ("frontmatter_remove", serde_json::json!(["model"])),
         ] {
             let entry = serde_json::json!({"source": "node_modules:foo", key: value});
             assert!(!validator.is_valid(&entry), "{key}");
             let skills = serde_json::json!({"skills": {"web": entry}});
             assert!(serde_json::from_value::<Config>(skills).is_err(), "{key}");
+        }
+        // its frontmatter can change, unlike that of a `path:` skill, which can
+        // be edited
+        for (key, value) in [
+            ("frontmatter", serde_json::json!({"model": "m"})),
+            ("frontmatter_remove", serde_json::json!(["model"])),
+        ] {
+            for (source, valid) in [("node_modules:foo", true), ("path:foo", false)] {
+                let entry = serde_json::json!({"source": source, key: value});
+                assert_eq!(validator.is_valid(&entry), valid, "{source} {key}");
+                let skills = serde_json::json!({"skills": {"web": entry}});
+                let parsed = serde_json::from_value::<Config>(skills);
+                assert_eq!(parsed.is_ok(), valid, "{source} {key}");
+            }
         }
     }
 

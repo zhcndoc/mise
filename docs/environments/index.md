@@ -2,7 +2,7 @@
 description: "在 mise.toml 中设置项目环境变量，从文件和脚本载入，并向 PATH 添加目录。"
 ---
 
-# 环境变量
+# 环境变量 {#environment-variables}
 
 在 `mise.toml` 的 `[env]` 下设置项目环境变量。mise 会将这些变量应用于通过 `mise exec`
 运行的命令、任务、shim，以及已激活 mise 的 Shell。
@@ -10,6 +10,8 @@ description: "在 mise.toml 中设置项目环境变量，从文件和脚本载�
 若要为不同部署使用独立配置文件，例如 `mise.production.toml`，请参阅
 [配置环境](/configuration/environments.html)。只供模板使用的值应放在 [`[vars]`](/configuration/vars.html)。
 若要避免机密以明文形式写入配置，请参阅[机密](/environments/secrets/)。
+
+[追踪任务进入子进程后的行为](/concepts/task-values.html)，了解哪些值被导出，以及覆盖在何时生效。
 
 ## 设置和取消设置变量 {#set-and-unset}
 
@@ -130,8 +132,9 @@ Help: 请将 DATABASE_URL 设置为 PostgreSQL 连接字符串
 
 `required` 不能与 `value` 或 `default` 同时使用。
 
-若要在任务输出中隐藏变量值（包括调用方为必需变量提供的值），请设置 `redact = true`；参见
-[隐藏值与 CI 脱敏](/environments/secrets/#redaction)。
+To mask a value in task output, including one a caller supplies for a
+`required` variable, mark it with `redact = true`; see
+[Redaction and CI masking](/environments/secrets/#redaction).
 
 ## 引用其他值 {#reference-other-values}
 
@@ -148,8 +151,9 @@ LD_LIBRARY_PATH = "{{env.PROJECT_LIB}}:${LD_LIBRARY_PATH:-}"
 
 ### 模板 {#templates}
 
-<span v-pre>`{{config_root}}`</span> 表示项目目录，<span v-pre>`{{env.NAME}}`</span>
-用于读取变量。完整的上下文和过滤器列表请参阅 [Tera 模板](/templates.html)。
+<span v-pre>`{{config_root}}`</span> is the project directory and
+<span v-pre>`{{env.NAME}}`</span> reads a variable. See
+[Tera templates](/templates.html) for the full context and filters.
 
 ### Shell 风格的变量展开 {#shell-style-variable-expansion}
 
@@ -162,9 +166,10 @@ LD_LIBRARY_PATH = "{{env.PROJECT_LIB}}:${LD_LIBRARY_PATH:-}"
 | `${VAR:-}`        | `VAR` 未设置时展开为空字符串，且不发出警告                       |
 | `$$` | 字面量 `$` |
 
-模板渲染后才会展开变量，因此一个值中可以同时使用两种形式。变量未定义且没有默认值时，会保留
-原样并由 mise 发出警告。若要关闭展开，请将 [`env_shell_expand`](/configuration/settings.html#env_shell_expand)
-设为 `false`。
+Expansion runs after template rendering, so a value can mix both. A variable
+that is not defined and has no default stays as written, and mise prints a
+warning. Turn expansion off with
+[`env_shell_expand = false`](/configuration/settings.html#env_shell_expand).
 
 ## 使用工具提供的值 {#lazy-eval}
 
@@ -390,7 +395,9 @@ _.source = "scripts/urls.sh" # reads $APP_URL
 
 `mise set` 和 `mise unset` 也按此顺序编辑使用 `[[env]]` 的文件。`mise set KEY=value` 会重写最后一个设置了 `KEY` 的组，如果没有组设置它，则将 `KEY` 添加到最后一组。`mise unset KEY` 会从各组移除 `KEY`。
 
-如果前一组为 `KEY` 设置了 [`tools = true`](#lazy-eval)，而后一组设置 `KEY` 时没有这一选项，`mise set` 会重写后一组。前一条仍会生效，因为 mise 在加载工具后才解析它。
+When an earlier group sets `KEY` with [`tools = true`](#lazy-eval) and a later
+group sets it without, `mise set` rewrites the later one and the earlier entry
+still wins, because mise resolves it after tools load.
 
 ## 用于配置 mise 的变量 {#mise-variables}
 

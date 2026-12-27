@@ -2,17 +2,16 @@
 description: "从 URL 安装二进制文件、脚本或归档，支持 URL 模板、版本列表和校验和。"
 ---
 
-# http 后端
+# http 后端 {#http-backend}
 
 `http` 后端可从下载 URL 安装二进制文件、脚本或归档。工具没有专用发行版后端，或
 制品由你自行托管时，可以使用它。[s3 后端](/dev-tools/backends/s3.html)也支持相同的
 下载、验证和解压选项。
 
-<a id="usage"></a>
+## Usage
 
-## 用法
-
-将示例 URL 替换为适用于你平台的制品，然后在当前项目中安装：
+Replace the example URL with an artifact for your platform, then install it in
+the current project:
 
 ```sh
 mise use 'http:my-tool[url=https://example.com/releases/my-tool-v1.0.0.tar.gz]@1.0.0'
@@ -114,6 +113,8 @@ linux-x64 = { url = "https://example.com/releases/my-tool-v1.0.0-linux-x64.tar.g
 `aarch64` 等别名，因此 `darwin-aarch64` 表示 `macos-arm64`。如果当前平台未配置 URL，
 安装会失败，并列出已配置 URL 的平台。
 
+除非 [`os`](/configuration/settings.html#os) 或 [`arch`](/configuration/settings.html#arch) 设置指定了其他平台，否则使用本机平台。在 arm64 Mac 上设置 `MISE_ARCH=x64` 时，mise 使用 `macos-x64` 的选项，URL 中的 `arch()` 会解析为 `x64`。
+
 其他下载选项也可用相同方式按平台设置，包括 `checksum`、`checksum_url`、`size`、`headers`、`headers_forward`、`format`、`strip_components`、`bin_path`、`bin`、`rename_exe`、`filter_bins` 和 `windows_script_interpreter`。平台值会覆盖顶层值：
 
 ```toml
@@ -125,7 +126,7 @@ macos-arm64 = {
 }
 ```
 
-## 发现版本
+## 发现版本 {#version-discovery}
 
 设置 `version_list_url` 后，`mise ls-remote`、`latest` 和版本前缀才能发现可用版本。
 mise 会保留列表中的顺序，并将最后一项视为最新版本。除非工具设置
@@ -283,7 +284,7 @@ version_json_path = ".[].version"
 
 另见[版本排序](/dev-tools/versions.html#version-ordering)。
 
-## 验证
+## 验证 {#verification}
 
 启用[锁文件](/dev-tools/mise-lock.html)后，mise 会在首次安装时记录校验和与大小，并在后续安装中检查它们。`checksum` 和 `size` 可在没有锁文件的情况下固定这些值。`checksum_url` 指向已发布的校验和。当 `checksum` 和锁文件条目都未固定构件时，安装会使用它验证下载，`mise lock` 会为每个平台记录该值。
 
@@ -371,7 +372,7 @@ url = "https://example.com/releases/my-tool-v1.0.0.tar.gz"
 size = "12345678"
 ```
 
-## 身份验证
+## 身份验证 {#authentication}
 
 若要使用 HTTP Basic 身份验证，请将主机添加到 netrc 文件；参见
 [`netrc`](/configuration/settings.html#netrc) 设置。令牌或 API 密钥则通过 `headers` 配置。
@@ -432,11 +433,12 @@ headers_forward = { X-Api-Key = ["cdn.example.com", "*.assets.example.com"] }
 - 每个值可以是单个主机，也可以是主机列表：可以填写完整主机名，也可以使用 `*.` 和
   子域名后缀（`*.example.com` 会匹配 `a.example.com`，但不匹配 `example.com`）。不接受
   单独的 `*`，也不接受端口。
-- 转发时不会从 HTTPS 降级到普通 HTTP。如果 URL 本身就是 `http://`，整条重定向链可以继续使用 HTTP。
+- Forwarding never steps down to plain HTTP. A chain that is already plain HTTP,
+  because `url` is an `http://` URL, may stay that way.
 - 标头在某一跳被移除后，后续跳转不会恢复它，即使目标主机已列入允许列表也一样。
 - 每个名称都必须同时出现在 `headers` 中；拼写错误会报错，而不会被静默忽略。
 
-## 解压并命名可执行文件
+## 解压并命名可执行文件 {#extracting-and-naming-executables}
 
 ### `format`
 
@@ -527,8 +529,9 @@ strip_components = 1
 bin_path = "bin"
 ```
 
-未设置 `bin_path` 时，如果安装目录中存在 `bin/`，mise 会将它加入 `PATH`；否则会加入
-每个直属子目录中存在的 `bin/`；如果这些目录都不存在，则将安装目录本身加入 `PATH`。
+When `bin_path` is not set, mise puts `bin/` in the install directory on `PATH`
+if it exists, otherwise the `bin/` directory of every immediate subdirectory
+that has one, and otherwise the install directory.
 
 ### `filter_bins` {#filter-bins}
 
@@ -608,14 +611,20 @@ url = "https://example.com/releases/my-tool-v1.0.0.tar.gz"
 shared_extraction = true
 ```
 
-多个工具或版本使用同一制品时，共用解压文件可以节省磁盘空间和解压时间；mise 仍会下载制品，
-以确定其内容。对共享文件所做的修改（包括 `postinstall` 钩子的修改）会影响所有使用该副本的
-安装。通过 `mise install --system`、`mise install --shared` 和 `mise install-into` 指定的
-目标位置始终会获得独立副本。
+Sharing saves disk space and extraction time when several tools or versions use
+the same artifact; mise still downloads the artifact to identify its content.
+On Windows, a raw file (not an archive) with `bin_path` set is hard linked to the
+shared copy when both are on the same volume and the filesystem supports hard
+links. Otherwise it is copied, so the file is stored twice and sharing saves no
+space for it. Without `bin_path`, the whole install directory links to the shared
+store and still depends on it.
+Changes to shared files, including changes made by a `postinstall` hook, affect
+every install that uses them. `mise install --system`, `mise install --shared`
+and `mise install-into` destinations always get their own copy.
 
 ::: warning 共享存储中的文件会被直接信任
 mise 不会根据锁文件中的校验和重新检查 `http-tarballs` 中已有的文件。不要允许不可信的任务
-或用户写入共享存储或恢复的存储。另见[恢复缓存与已安装工具](/dev-tools/mise-lock.html#restored-caches)。
+或用户写入共享存储或恢复的存储。另见[恢复缓存与已安装工具](/dev-tools/verify-tools.html#restored-caches)。
 :::
 
 安装可能仍链接到 `http-tarballs`，因此 `mise prune`、`mise cache prune` 和 `mise cache clear` 都不会移除它。若要让某项安装使用独立副本，请移除 `shared_extraction` 并运行 `mise install --force <tool>@<version>`。仅更改选项不会调整已安装的版本。

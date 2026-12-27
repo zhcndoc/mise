@@ -10,7 +10,7 @@
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
     "docs:dev": "vitepress dev docs",
-    "docs:build": "node --test docs/.vitepress/social-images.test.mjs docs/.vitepress/redirects.test.mjs docs/.vitepress/search.test.mjs docs/.vitepress/mise-toml/scan.test.ts docs/.vitepress/mise-toml/analyze.test.ts docs/components/config-reference-examples.test.ts docs/components/config-reference-sections.test.ts && vitepress build docs && node docs/.vitepress/check-social-images.mjs docs/.vitepress/dist && node docs/.vitepress/check-links.mjs docs/.vitepress/dist && cargo run --quiet --locked -p mise-agent-docs -- docs/.vitepress/dist",
+    "docs:build": "node --test docs/.vitepress/workflows.test.ts docs/.vitepress/social-images.test.mjs docs/.vitepress/redirects.test.mjs docs/.vitepress/search.test.mjs docs/.vitepress/mise-toml/scan.test.ts docs/.vitepress/mise-toml/analyze.test.ts docs/components/config-reference-examples.test.ts docs/components/config-reference-sections.test.ts && vitepress build docs && node docs/.vitepress/check-social-images.mjs docs/.vitepress/dist && node docs/.vitepress/check-links.mjs docs/.vitepress/dist && cargo run --quiet --locked -p mise-agent-docs -- docs/.vitepress/dist",
     "docs:preview": "vitepress preview docs",
     "showreel:video": "node docs/.vitepress/showreel-video.mjs",
     "showreel:frames": "node docs/.vitepress/showreel-frames.mjs",
@@ -35,6 +35,7 @@
     "@types/markdown-it": "^14.2.0",
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
+    "fflate": "0.8",
     "js-toml": "^2.0.2",
     "markdown-it": "^15.1.0",
     "playwright-core": "^1.66.0",

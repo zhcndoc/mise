@@ -3,11 +3,13 @@ description: "根据 Cargo、uv、Go、Gradle 和 Node.js 工作区推断单体�
 socialDescription: "根据 Cargo、uv、Go、Gradle 和 Node.js 工作区推断单体仓库项目，并运行受影响的任务。"
 ---
 
-# 工作区项目关系图
+# 工作区项目关系图 {#workspace-project-graph}
 
 mise 可以读取 Cargo、uv、Go、Gradle 和 Node.js 工作区清单，从而识别[单体仓库](/tasks/monorepo.html)包含哪些项目及其依赖关系。你可以使用该图只运行受更改影响的项目中的任务、先运行上游项目的任务，并将 Node.js 软件包脚本导入为任务。
 
 项目关系图与配置根目录相互独立。配置根目录用于告诉 mise 任务配置的位置；项目关系图则由各生态系统的清单推断而来。项目无需自带 `mise.toml` 也可以出现在图中。
+
+在小型 Node 工作区中[改动一个软件包并预测受影响的测试](/tasks/workspace-example.html)。无需安装 npm 依赖即可完成练习。
 
 ## 设置项目关系图 {#set-up-the-graph}
 
@@ -90,7 +92,7 @@ root = "app"
 root = "lib"
 ```
 
-### Node.js 工作区 {#node-js-workspaces}
+### Node.js workspaces
 
 mise 会通过以下文件发现 npm、pnpm、Yarn 和 Bun 工作区软件包：
 
@@ -132,7 +134,8 @@ mise run --affected --affected-json build
 mise run --affected --affected-base origin/main --affected-head HEAD test
 ```
 
-单独指定任务名称（例如 `build`）时，对应的是 `//...:build`，即每个项目中名为 `build` 的任务。mise 会合并以下三种更改来源：
+A bare task name such as `build` means `//...:build`, the task of that name in
+every project. mise combines three sources of change:
 
 - 已提交的变更，即 `<base>...<head>` 中 head 一侧从合并基线起的变更。
 - 未提交的变更，即受跟踪文件相对于 `HEAD` 的已暂存和未暂存改动。
@@ -190,7 +193,7 @@ mise 不会仅为读取脚本头而获取远程任务。对匹配的远程任务
 
 既没有清单也没有 [`[monorepo.projects]`](#project-overrides) 条目的配置根目录不算项目。其中的任务会按上述规则选中，也会在某项更改选中所有项目时被选中。如果配置根目录位于 monorepo 根目录之下，其内部文件发生变化时也会选中这些任务。
 
-然后，mise 会在这些项目中运行匹配的任务。任务依赖项仍按常规执行，因此已选任务仍可能在未更改的项目中运行前置任务。
+在 monorepo 根目录之外，`--affected` 无法按项目筛选，因此会根据 `sources` 选择任务。请参阅[运行受改动影响的任务](/tasks/ci.html#affected-tasks)。
 
 `--affected-explain` 会打印每个选中的项目及原因（`changed path`、`workspace-global path`、`lockfile change`、`workspace manifest`、`included config` 或 `depends on affected project`），然后列出匹配的任务及其所属项目：
 
@@ -389,7 +392,7 @@ sources = ["src/**", "tests/**", "pyproject.toml", "../../uv.lock", "^src/**"]
 
 你可以选择上游项目中的哪些文件计入检查，因此其测试或 README 不一定会使依赖它的任务过期。对于布局不同的上游项目，需要另加条目，例如 `^lib/**` 或 `^pyproject.toml`。如果条目在某个项目中没有匹配项，就不会为该项目添加任何内容。
 
-`!^` 从每个上游项目中排除文件。与其他[排除项](/tasks/task-configuration.html#excluding-sources)一样，它作用于排在它之前的条目：
+`!^` 从每个上游项目中排除文件。与其他[排除项](/tasks/incremental-builds.html#excluding-sources)一样，它作用于排在它之前的条目：
 
 ```toml
 sources = ["src/**", "^src/**", "!^src/**/*_test.go"]

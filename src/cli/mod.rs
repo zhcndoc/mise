@@ -91,7 +91,7 @@ mod ls;
 mod ls_remote;
 mod lsp;
 mod mcp;
-mod nix;
+pub(crate) mod nix;
 mod oci;
 mod outdated;
 mod packages;
@@ -1156,10 +1156,10 @@ fn finish_hook_env_fast_exit() {
 /// Hand core the pieces of CLI behavior it calls into (see [`crate::frontend`]).
 pub(crate) fn register_frontend() {
     crate::frontend::register(crate::frontend::Frontend {
-        lockfiles_after_install: |config, installed, mode| {
-            Box::pin(
-                async move { lock::Lock::generate_after_install(config, &installed, mode).await },
-            )
+        lockfiles_after_install: |config, installed, mode, projects| {
+            Box::pin(async move {
+                lock::Lock::generate_after_install(config, &installed, mode, projects).await
+            })
         },
         subcommand_names,
     });

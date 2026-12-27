@@ -9,6 +9,8 @@ swift.org for macOS and Linux. Windows is not supported.
 
 ## Quick start
 
+`mise.toml` 中已经有 Swift？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current swift` 检查结果。添加或更改版本请求时才需要 `mise use`。
+
 安装当前项目的 Swift 并检查所选工具链：
 
 ```sh
@@ -19,24 +21,35 @@ mise exec -- swift --version
 Use `mise use -g swift@6` for a personal default. In an existing Swift package
 with a `Package.swift`, run `mise exec -- swift build` to build it.
 
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
+
+对于有测试目标的 Swift 软件包，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+swift = "6"
+
+[tasks.test]
+run = "swift test"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which swift`。
+
+将 `mise exec -- swift --version` 的输出与 [Xcode](/ide-integration.html#xcode) 中选定的工具链对照。
+
 ## Choosing a version
 
-`swift@6` selects the newest 6.x release, `swift@6.4.0` selects that release,
-and `swift@latest` selects the newest release. List the available versions with
-`mise ls-remote swift`. See [version requests](/dev-tools/versions.html) for
-the full syntax.
+在项目的日常使用中，[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)可以满足请求。重新查询时，`swift@6` 会选择最新的 6.x 发行版，`swift@6.4.0` 会选择指定版本，`swift@latest` 会选择最新发行版。用 `mise ls-remote swift` 列出可用版本。完整语法请参阅[版本请求](/dev-tools/versions.html)。
 
 ## Version files
 
-mise can read `.swift-version`. Enable it for Swift:
+要读取 `.swift-version`，请为 Swift 启用版本文件：
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools swift
 ```
 
-This changes your global config. Add `--local` to enable it in the project's
-`mise.toml` instead. See
-[idiomatic version files](/dev-tools/versions.html#idiomatic-version-files).
+此命令会修改全局配置。添加 `--local` 可改为在项目的 `mise.toml` 中启用。另请参阅[惯用版本文件](/dev-tools/versions.html#idiomatic-version-files)。
 
 ## Linux distributions
 
@@ -79,12 +92,12 @@ this swift build needs shared libraries missing from this host: libform.so.6, li
 When the names differ but the libraries are compatible, create a directory of
 aliases:
 
-~~~sh
+```sh
 mkdir -p ~/.local/lib/curses-compat
 ln -sf /usr/lib/libncursesw.so.6 ~/.local/lib/curses-compat/libncurses.so.6
 ln -sf /usr/lib/libformw.so.6 ~/.local/lib/curses-compat/libform.so.6
 ln -sf /usr/lib/libpanelw.so.6 ~/.local/lib/curses-compat/libpanel.so.6
-~~~
+```
 
 Point the install at it with [`install_env`](/lang/swift.html#install-env), and point the
 installed toolchain at it with `[env]`:
@@ -115,7 +128,7 @@ generic options are described in [tool options](/dev-tools/tool-options.html).
 - [A mise guide for Swift developers](https://tuist.dev/blog/2025/02/04/mise),
   from Tuist
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

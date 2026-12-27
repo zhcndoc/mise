@@ -6,7 +6,9 @@ description: "通过 mise 安装 Temurin、Zulu、Corretto 等发行商提供的
 
 mise 会安装多个供应商发布的 JDK，并将 `JAVA_HOME` 设置为项目所选的版本。
 
-## 快速开始
+## 快速开始 {#quick-start}
+
+`mise.toml` 中已经有 Java？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current java` 检查结果。添加或更改版本请求时才需要 `mise use`。
 
 为当前项目选择 JDK 供应商和版本：
 
@@ -19,9 +21,27 @@ mise exec -- javac -version
 使用 `mise use -g java@temurin-25` 设置个人默认版本。在项目中指定供应商，可以明确记录所用的
 发行版。
 
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
+
+在 macOS 或 Linux 上，对于带可执行 Wrapper 的 Gradle 项目，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+java = "temurin-25"
+
+[tasks.test]
+run = "./gradlew test"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which java`。
+
+将 `mise exec -- ./gradlew --version` 中显示的 JVM 与 IDE 的 Gradle JVM 对照。Gradle 工具链也可以另选编译器。
+
 ## 选择供应商和版本 {#choosing-a-version}
 
-| 版本请求                 | 选择的版本                                                                                |
+这些示例显示重新查询的结果。项目可以继续使用[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)。
+
+| 请求 | 重新查询结果 |
 | ------------------------ | ----------------------------------------------------------------------------------------- |
 | `java@temurin-25`        | 最新的 Temurin 25 构建                                                                    |
 | `java@temurin`           | 任意主版本中的最新 Temurin 构建                                                            |
@@ -48,9 +68,9 @@ Temurin 没有为某些发行版（例如 Java 12）发布构建。请在请求�
 mise ls-remote java temurin-25
 ```
 
-## 版本文件
+## 版本文件 {#version-files}
 
-mise 可以读取 `.java-version` 和 `.sdkmanrc`。为 Java 启用这些版本文件：
+要读取 `.java-version` 和 `.sdkmanrc`，请为 Java 启用版本文件：
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools java
@@ -133,9 +153,7 @@ JDK 主目录列表。Gradle 不会递归搜索这些目录，因此请填写实
 最终使用哪个候选项仍由构建中声明的工具链要求决定。修改工具链配置后，请先运行
 `mise exec -- ./gradlew --stop` 停止正在运行的守护进程，再重新检查。
 
-<a id="how-mise-installs-java"></a>
-
-## mise 如何安装 Java
+## How mise installs Java
 
 mise 会从 `mise-java.jdx.dev` 读取供应商构建目录，下载所选供应商的压缩包，并在目录提供校验和
 时进行校验，随后运行 `java -version`。在 macOS 上，mise 会保留软件包的 `Contents` 目录，并
@@ -144,7 +162,7 @@ mise 会从 `mise-java.jdx.dev` 读取供应商构建目录，下载所选供应
 如果已安装名为 `java` 的插件，它的优先级高于内置安装器。如果 mise 的行为与本文不符，请检查
 [`mise plugins ls`](/cli/plugins/ls.html)，并参见[选择其他实现](/core-tools.html#selecting-another-implementation)。
 
-## 工具选项
+## 工具选项 {#tool-options}
 
 ### `release_type`
 
@@ -159,7 +177,7 @@ java = { version = "openjdk-28", release_type = "ea" }
 `install_env` 会传递给 `java -version` 检查和 `postinstall` 命令，但不会用于下载过程。若要
 通过代理下载，请在运行 mise 的环境中设置 `https_proxy`（参见[常见问题](/faq.html#how-do-i-use-mise-with-http-proxies)）。
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

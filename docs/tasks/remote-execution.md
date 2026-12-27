@@ -3,7 +3,7 @@ description: "使用 mise run --on 通过 SSH 在另一台机器上运行任务�
 socialDescription: "通过 SSH 在另一台机器上运行任务并取回输出。"
 ---
 
-# 远程任务执行 <Badge type="warning" text="实验性" />
+# Remote task execution <Badge type="warning" text="experimental" />
 
 `mise run --on <host>` 通过 SSH 在另一台机器上运行任务命令。mise 会发送任务声明为 `sources` 的文件，在远程机器上使用项目工具运行任务，将命令输出打印到你的终端，并将任务声明的 `outputs` 取回本地工作树。你可以在性能更强的机器上构建或运行测试套件，无须手动提交或复制任何内容。
 
@@ -48,11 +48,13 @@ mise devbox: using mise 2026.12.8 linux-x64 (2026-12-10)
 
 - 发起运行的机器需要 Linux 或 macOS，以及 OpenSSH 的 `ssh`。
 - 目标主机需要 POSIX Shell 和 `cksum`、`mktemp`、`tar`、`uname`。不支持 Windows 主机。
-- 本次运行中的每个任务（包括会运行的依赖任务）都必须声明 [`sources`](/tasks/task-configuration.html#sources)。mise 不会发送任务未声明的任何文件，因此在建立连接之前就会拒绝没有 `sources` 的任务：
+- 本次运行中的每个任务（包括会运行的依赖任务）都必须声明 [`sources`](/tasks/incremental-builds.html#sources)。mise 不会发送任务未声明的任何文件，因此在建立连接之前就会拒绝没有 `sources` 的任务：
 
   ```text
   task test cannot run with --on: it declares no `sources`, so mise cannot tell which files to send; declare the files it reads
   ```
+
+如果项目通过 `[flake]` 选择了 [Flake 开发 Shell](/dev-tools/backends/nix.html#project-flake)，远程主机也会使用收到的文件准备该 Shell。将 `flake.nix`、`flake.lock` 和它们读取的文件纳入需要该 Shell 的任务的 `sources`。传入 `--no-flake` 可在不使用此 Shell 的情况下运行。这样的运行不会在本机准备 Shell：`skip_if`、`confirm` 和 `cache.command_inputs` 会在不使用其工具的情况下运行，并且不会采用本机保存在[制品缓存](#freshness-and-the-artifact-cache)中的结果。
 
 mise 还会在连接前拒绝以下情况：
 
@@ -60,10 +62,10 @@ mise 还会在连接前拒绝以下情况：
 - 接收 [`secrets`](/tasks/task-configuration.html#secrets) 的任务，以及 `--secrets` 选项
 - 含有启动其他任务或并行脚本的 `run` 条目的任务（`{ task = ... }`、`{ tasks = [...] }`、`{ parallel = [...] }`），请改为将这些任务设为[依赖](#dependencies)
 - 设置了 [`matrix`](/tasks/task-configuration.html#matrix) 的任务，因为本机每运行一个组合，主机就会运行所有组合
-- 需要 [`daemons`](/tasks/task-configuration.html#daemons) 的任务，因为 mise 会在本机而非目标主机上启动它们
+- 需要 [`daemons`](/tasks/dependency-order.html#daemons) 的任务，因为 mise 会在本机而非目标主机上启动它们
 - 全局任务、目录或源文件位于项目之外的任务（包括通过项目中的链接目录指向外部的情况），以及在一次运行中来自两个无关项目的任务
 - 由依赖方传入环境变量的依赖任务（`depends = ["MODE=release build"]`），因为主机会按名称加载 `build`，看不到这些变量
-- 沙箱选项 `--allow-*` 和 `--deny-*`，以及 `--shell` 和 `--tool`。
+- `--allow-*` 和 `--deny-*` 沙箱标志、`--shell`、`--tool`，以及通过 `--flake` 或 `MISE_FLAKE` 选择的 Flake Shell。
 
 `--dry-run` 会像不带 `--on` 时一样打印任务，不会建立任何连接。
 
@@ -85,13 +87,13 @@ mise run --on build-box test
 
 清单中的主机会使用其 `user`、`port`、`identity_file` 和 `ssh_options`。mise 也会读取你的 `~/.ssh/config`，并保留 OpenSSH 的主机密钥检查。
 
-mise 进入主机的方式与 [`mise bootstrap remote`](/bootstrap/remote.html#provisioning-mise-itself) 相同。默认会将你正在运行的 mise 上传到本次运行的临时目录。如果主机平台不同，则下载同版本的官方发行版。清单中的主机也可改为设置 `mise_bin`、`remote_mise`、`bootstrap_command` 或 `install_mise`。设置 `install_mise = true` 后，mise 会保留在主机上，只要版本匹配就不会重复上传。`remote_mise` 不能是 `./bin/mise` 之类的项目内路径，因为 mise 会在项目文件到达主机前就在主机上查找。
+mise 进入主机的方式与 [`mise bootstrap remote`](/bootstrap/remote-provisioning.html#provisioning-mise-itself) 相同。默认会将你正在运行的 mise 上传到本次运行的临时目录。如果主机平台不同，则下载同版本的官方发行版。清单中的主机也可改为设置 `mise_bin`、`remote_mise`、`bootstrap_command` 或 `install_mise`。设置 `install_mise = true` 后，mise 会保留在主机上，只要版本匹配就不会重复上传。`remote_mise` 不能是 `./bin/mise` 之类的项目内路径，因为 mise 会在项目文件到达主机前就在主机上查找。
 
 ## 发送和取回的内容 {#what-is-sent-and-what-comes-back}
 
 对于每个实际运行的任务，mise 会发送：
 
-- 任务的 `sources` 选中的文件，以及[文件任务](/tasks/file-tasks.html)的脚本。指向文件的符号链接会按链接发送，并附上它指向的项目内文件。指向项目内部的绝对链接会改为相对链接，确保在主机上仍指向同一文件。指向项目外文件的链接只发送链接本身。与检查[是否为最新](/tasks/task-configuration.html#sources)时一样，这里的 `sources` 选择的是文件。指向目录的链接或悬空链接即使被列出也不会发送。请改为选择任务在链接目录下读取的文件
+- 任务的 `sources` 选中的文件，以及[文件任务](/tasks/file-tasks.html)的脚本。指向文件的符号链接会按链接发送，并附上它指向的项目内文件。指向项目内部的绝对链接会改为相对链接，确保在主机上仍指向同一文件。指向项目外文件的链接只发送链接本身。与检查[是否为最新](/tasks/incremental-builds.html#sources)时一样，这里的 `sources` 选择的是文件。指向目录的链接或悬空链接即使被列出也不会发送。请改为选择任务在链接目录下读取的文件
 - mise 加载的项目配置文件、各文件旁的 [`mise.lock`](/dev-tools/mise-lock.html)，以及它为 npm 和 pipx 工具固定的依赖图（`.mise/locks/`）。如果依赖图中有包含凭据的 URL（旧版 mise 可能这样保存），运行会在发送前停止。使用 `mise lock` 可重新保存并去掉凭据
 - 任务直接依赖的其他任务所声明的 `outputs`，以本地工作树中的内容为准，不含这些任务通过 `!` 模式排除的内容。
 

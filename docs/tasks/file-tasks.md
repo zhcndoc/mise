@@ -2,7 +2,7 @@
 description: "将任务编写为任务目录中的可执行脚本，并通过 #MISE 注释进行配置。"
 ---
 
-# 文件任务
+# 文件任务 {#file-tasks}
 
 文件任务是任务目录中的可执行脚本。脚本路径就是任务名称，文件开头的 `#MISE` 注释用于配置任务。脚本较长、需要借助编辑器的语法高亮和 lint 检查时，适合使用文件任务。
 
@@ -56,9 +56,7 @@ test:units                 ./mise-tasks/test/units
 
 `mise run 'test:*'` 会运行 `test:integration` 和 `test:units`；详见[通配符](/tasks/running-tasks.html#wildcards)。
 
-<a id="configure-with-mise-comments"></a>
-
-## 使用 `#MISE` 注释配置
+## Configure with `#MISE` comments
 
 在脚本开头附近添加 `#MISE` 注释来设置[任务属性](/tasks/task-configuration.html)：
 
@@ -81,7 +79,7 @@ cargo build
 每条 `#MISE` 行都包含 TOML。文件头支持与 `[tasks.<name>]` 表相同的[任务属性](/tasks/task-configuration.html)，但不包括 `run`、`run_windows`、`file` 和 `usage`：前几项由脚本本身提供，参数则通过 `#USAGE` 行定义。若要配置无法编辑的脚本，请在 `mise.toml` 中为其添加 `[tasks.<name>]` 配置块，详见
 [从 TOML 配置文件任务](/tasks/task-discovery.html#configuring-file-tasks-from-toml)。
 
-### 多行值
+### 多行值 {#multi-line-values}
 
 数组或内联表格可以跨多行编写，只要每一行都保留 `#MISE` 前缀即可。这种写法能让较长的 `depends` 和 `sources` 列表更易阅读：
 
@@ -106,7 +104,7 @@ cargo build
 #MISE tools.python="3.13"
 ```
 
-### 扩展任务模板
+### 扩展任务模板 {#extend-a-task-template}
 
 `extends` 用于指定[任务模板](/tasks/templates.html)，这样多个文件任务就能共享同一组工具、环境变量和参数：
 
@@ -173,13 +171,13 @@ cargo build
 
 请为要共享的脚本添加 `#!/usr/bin/env bash`。它不会影响其他平台。
 
-### 没有 `.ps1` 扩展名的 PowerShell 脚本
+### 没有 `.ps1` 扩展名的 PowerShell 脚本 {#powershell-scripts-without-ps1}
 
 Windows PowerShell 只会运行以 `.ps1` 结尾的文件，因此 mise 会将 `#!/usr/bin/env pwsh` 任务复制到临时 `.ps1` 文件中执行，并在任务结束后删除副本。`$PSScriptRoot` 和 `$PSCommandPath` 指向该副本；工作目录、`$args` 和环境保持不变。
 
 如需查找任务旁边的文件，请读取 `$env:MISE_TASK_DIR`；它在所有平台上都表示任务文件所在目录（参见[任务环境](/tasks/running-tasks.html#task-environment)）。也可以给任务添加 `.ps1` 扩展名，以便直接运行原文件。
 
-### 一个任务对应两个脚本
+### 一个任务对应两个脚本 {#one-task-two-scripts}
 
 文件任务没有对应于 TOML 任务 [`run_windows`](/tasks/task-configuration.html#run-windows) 的设置。可以将文件名主体相同的 POSIX 脚本和 Windows 脚本放在同一目录中：
 
@@ -203,7 +201,9 @@ run_windows = "pwsh -File ./scripts/windows-build.ps1"
 
 Windows 命令会显式调用 `pwsh`，因为 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args) 默认为 `cmd /c`，而 cmd 不会自行启动 `.ps1` 文件。
 
-## 创建或编辑文件任务
+## 创建或编辑文件任务 {#create-or-edit-a-file-task}
+
+[编写全局脚手架任务](/mise-cookbook/presets.html)，为新的 Python 项目提供初始配置和测试命令。
 
 `mise tasks edit build` 会通过 `$EDITOR` 打开 `build`。如果任务不存在，mise 会在第一个已存在的任务目录中创建带 Bash shebang 的可执行脚本；如果没有任务目录，则在 `mise-tasks/` 中创建。[`mise tasks add --file`](/cli/tasks/add.html) 可以根据命令创建文件任务：
 
@@ -244,7 +244,7 @@ mise 自身的选项应放在任务名称之前，例如 `mise run --dry-run bui
 
 如果补全或 `--help` 没有反映你的规范，请运行 `mise tasks validate` 或直接运行任务。规范无效时会出现类似 `invalid usage spec in task file mise-tasks/build` 的警告，后面会显示解析失败的行。
 
-### 带参数的 Node.js 任务
+### 带参数的 Node.js 任务 {#a-nodejs-task-with-arguments}
 
 JavaScript 中使用 `//USAGE` 注释声明参数；mise 对其解析方式与 `#USAGE` 行相同：
 
@@ -288,7 +288,7 @@ mise ERROR Invalid choice for arg output_file: invalid.txt, expected one of gree
 
 启用补全后，输入 `mise run greet <Tab>` 会显示 `greeting.txt` 和 `file.txt`。
 
-### 带参数的 Lua 任务
+### 带参数的 Lua 任务 {#a-lua-task-with-arguments}
 
 Lua 注释以 `--` 开头，因此 `--MISE` 和 `--USAGE` 行的用法相同：
 
@@ -300,7 +300,7 @@ Lua 注释以 `--` 开头，因此 `--MISE` 和 `--USAGE` 行的用法相同：
 print("Hello, " .. os.getenv("usage_name") .. "!")
 ```
 
-## 工作目录
+## 工作目录 {#working-directory}
 
 文件任务会从[配置根目录](/configuration.html#config-root)（即项目目录）运行。例如，`~/proj/mise.toml` 和 `~/proj/.config/mise.toml` 的项目目录都是 `~/proj`。如需从调用 mise 时所在目录运行，请添加 <span v-pre>`#MISE dir="{{cwd}}"`</span>：
 
@@ -316,7 +316,7 @@ print("Hello, " .. os.getenv("usage_name") .. "!")
 cd "$MISE_ORIGINAL_CWD"
 ```
 
-## 按路径运行脚本
+## 按路径运行脚本 {#run-a-script-by-path}
 
 即使不在任务目录中，运行 `mise run ./scripts/build.sh` 也会将任意可执行脚本作为任务执行，并读取其中的 `#MISE` 和 `#USAGE` 文件头：
 

@@ -2,7 +2,7 @@
 description: "将编辑器、语言服务器、调试器和开发容器接入 mise 管理的工具。"
 ---
 
-# 编辑器和 IDE
+# 编辑器和 IDE {#editors-and-ides}
 
 编辑器的集成终端、语言服务器、调试器和扩展可能分别运行在不同环境中。先确认哪个进程需要工具或环境变量，再选择相应的集成方式：
 
@@ -76,7 +76,13 @@ Shims 只会为它启动的工具进程设置 `[env]` 变量。编辑器本身�
 
 ## VS Code {#vscode}
 
-[`mise-vscode` 扩展](https://hverlin.github.io/mise-vscode/)可以配置[受支持的语言扩展](https://hverlin.github.io/mise-vscode/reference/supported-extensions/)以使用 mise 工具。该功能默认关闭；启用 [`mise.configureExtensionsAutomatically`](https://hverlin.github.io/mise-vscode/reference/settings/#miseconfigureextensionsautomatically) 即可开启。环境和任务设置请参阅扩展文档。
+The [mise-vscode extension](https://hverlin.github.io/mise-vscode/) can
+configure
+[supported language extensions](https://hverlin.github.io/mise-vscode/reference/supported-extensions/)
+to use mise tools. That is off by default; enable
+[`mise.configureExtensionsAutomatically`](https://hverlin.github.io/mise-vscode/reference/settings/#miseconfigureextensionsautomatically)
+to turn it on. See the extension's documentation for its environment and task
+settings.
 
 ![VS Code 中的 mise-vscode](./mise-vscode.png)
 
@@ -133,17 +139,17 @@ VS Code 会在自动化终端中运行任务和调试会话。若要让它启动
 }
 ```
 
-## JetBrains IDE {#jetbrains-editors-intellij-rustrover-pycharm-webstorm-rubymine-goland-etc}
+## JetBrains IDEs {#jetbrains-editors-intellij-rustrover-pycharm-webstorm-rubymine-goland-etc}
 
 以下说明适用于 IntelliJ IDEA、PyCharm、WebStorm、GoLand、RubyMine、RustRover 等 JetBrains IDE。[intellij-mise 插件](https://github.com/134130/intellij-mise)可以自动根据 mise 配置 SDK。
 
-### 直接选择 SDK
+### 直接选择 SDK {#direct-sdk-selection}
 
 IntelliJ IDEA 的 Java SDK 选择器可以检测 mise 安装的 JDK：
 
 ![SDK 设置](./intellij-sdk-selection.png)
 
-### 使用 asdf 目录布局选择 SDK
+### 使用 asdf 目录布局选择 SDK {#sdk-selection-using-asdf-layout}
 
 有些语言插件无法找到 mise 安装的 SDK，但可以识别 asdf 的目录结构。若可以直接选择 SDK，请优先使用该方式。如果插件需要 asdf 目录且 `~/.asdf` 不存在，可以通过符号链接公开 mise 的目录布局。不要替换现有的 asdf 安装，也不要使用 asdf 修改由 mise 管理的安装：
 
@@ -196,7 +202,11 @@ let $PATH = $HOME . '/.local/share/mise/shims:' . $PATH
 
 ## Zed {#zed}
 
-[`mise-zed` 扩展](https://github.com/hverlin/mise-zed)会为 mise 配置文件运行 [`mise lsp`](/lsp.html)，根据任务脚本的语言进行高亮，并为任务和工具添加运行按钮。Zed 会为项目加载 Shell 环境，因此 `mise activate` 加入 `PATH` 的工具无需 shims 即可找到。
+The [mise-zed extension](https://github.com/hverlin/mise-zed) runs
+[`mise lsp`](/lsp.html) for mise config files, highlights the scripts of
+tasks in their language, and adds run buttons for tasks and tools. Zed loads
+your shell's environment for the project, so the tools that `mise activate`
+puts on `PATH` are found without shims.
 
 ::: tip
 `mise lsp` 需要 mise 2026.10.18 或更高版本。语义标记需要 mise 2026.10.19 或更高版本。
@@ -240,13 +250,12 @@ mise generate devcontainer --write
 
 在终端中运行命令的助手与其他进程一样，通过激活、shims 或 `mise exec` 获取 mise 工具。如需让助手读取项目工具、任务和环境并运行任务，请将它连接到 [mise MCP 服务器](/mcp.html)。通过 packslip 安装的工具也可以提供 agent skill；详见[手册页、补全和技能](/dev-tools/packslip-resources.html)。
 
-## 诊断编辑器不匹配问题
+## 诊断编辑器不匹配问题 {#diagnose-an-editor-mismatch}
 
-在项目目录中运行以下命令，将 mise 选中的可执行文件与编辑器实际使用的文件进行比较：
+**我的编辑器使用了其他运行时。**在项目根目录查询 mise 选择的可执行文件。对于 Node，运行 `mise which node`；对于 Python，请用 `mise which python`。将结果与调试器或语言服务器日志对照。集成终端可能使用不同的环境。
 
-```sh
-mise which node
-mise exec -- node --version
-```
+- **编辑器启动的是 Shim。**[Shim](/dev-tools/shims.html) 在不同目录可选择不同的版本。进入调试器的工作目录运行 `mise ls --current`，并检查源文件。即使版本正确，Shim 的路径也可能与 `mise which` 输出的可执行文件不同。
+- **编辑器直接启动了另一个可执行文件。**检查选定的 SDK 和编辑器的 [PATH](#adding-shims-to-path-default-shell)。固定的 SDK 路径可能会覆盖项目的选择。
+- **可执行文件一致。**比较工作目录和环境变量。对于 [rustup](/lang/rust.html#version-files) 等工具链管理器，请检查进程选择的工具链。
 
-请在语言服务器或调试器日志中查看其可执行文件路径和工作目录。如果以上命令正常，但编辑器选择了其他版本，请修正该进程的 SDK 设置、`PATH` 或工作目录。集成终端运行正常，并不能证明语言扩展使用了相同的环境。
+重新运行同一个调试配置，将它使用的运行时版本与项目的版本对照。对于 Node，比较 `process.version` 和 `mise exec -- node --version`；对于 Python，比较 `sys.executable` 和 `mise exec -- python -c "import sys; print(sys.executable)"`。

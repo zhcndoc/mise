@@ -2,7 +2,7 @@
 description: "声明具有可操作失败信息的项目检查，并使用 mise doctor project 运行这些检查"
 ---
 
-# 项目诊断
+# 项目诊断 {#project-diagnostics}
 
 `mise doctor project` runs the checks a project declares in `[doctor.checks]`
 and reports every result. Use it for requirements that tool versions alone do
@@ -49,6 +49,8 @@ Checks never run on their own: not when you `cd` into the project and not
 before tasks. Plain [`mise doctor`](/cli/doctor.html) checks mise's own
 installation and does not run them.
 
+[试运行一项故意失败的检查](/learn/first-failure.html#check-the-next-missing-piece)，看看提示如何帮助队友找到缺少的文件并修复构建。要在真实项目中检查编译器，可使用 [C++ 和 CMake 示例](/mise-cookbook/cpp.html)。
+
 ## Check fields
 
 Each `[doctor.checks.<name>]` table accepts:
@@ -78,7 +80,7 @@ its hint and `dir`.
 Checks run in parallel, up to [`jobs`](/configuration/settings.html#jobs) at a
 time. Set `jobs = 1` to run them one at a time.
 
-## 依赖其他检查
+## 依赖其他检查 {#depend-on-another-check}
 
 如果某项检查只有在其他检查通过后才有意义，请使用 `depends`。依赖项会等待其指定的检查完成，这样同一个根本原因只会报告一次，而不会显示为多个错误：
 

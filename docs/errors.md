@@ -3,9 +3,9 @@ description: "查找 mise 错误或警告信息，了解原因和解决方法。
 outline: [2, 3]
 ---
 
-# 错误信息
+# 错误信息 {#error-messages}
 
-查找 mise 输出的信息，了解错误原因和解决方法。对于没有明确报错信息的问题，例如运行了错误的工具版本，请参阅[故障排查](/troubleshooting.html)。
+找到输出中最具体的一行，在本页搜索对应文字。应用修复后，在同一目录重新运行原命令。如果结果与预期不同，但没有报错，请先进行[引导式诊断](/diagnose.html)。
 
 ## mise 如何报告错误 {#reading-errors}
 
@@ -98,7 +98,11 @@ experimental = true
 
 <!-- errors: unchecked `Failed to install <tool>@<version>: <tool> not found in mise tool registry`: two messages, joined when the install fails -->
 
-注册表中没有此名称对应的条目。`mise install` 和 `mise use` 会报告 `Failed to install <tool>@<version>: <tool> not found in mise tool registry`；如果存在相似名称，还会附上 `Did you mean?` 列表。请检查该列表，或搜索注册表：
+There is no [registry](/registry.html) entry with that name. `mise install` and
+`mise use` report it as
+`Failed to install <tool>@<version>: <tool> not found in mise tool registry`,
+followed by a `Did you mean?` list when similar names exist. Check that list,
+or search the registry:
 
 ```sh
 mise search ripgrep
@@ -129,7 +133,7 @@ mise install node@24 --raw
 错误信息中的 URL 不存在。常见原因如下：
 
 - 版本不存在。版本请求没有匹配到任何已列出的版本时，mise 会尝试按原样下载；例如 `node = "99"` 会因找不到 `node-v99.tar.gz` 而返回 404。运行 `mise ls-remote <tool>` 检查可用版本。
-- 与前缀匹配的所有发行版都比[最低发行时限](/security.html#minimum-release-age)新。例如 Node.js 26.11.0 发布后的当天，`node = "26.11"` 会因找不到 `node-v26.11.tar.gz` 而返回 404，`mise ls-remote node` 也会提示有较新的发行版被隐藏。若要立即安装，请指定确切版本，例如 `node@26.11.0`；否则请等待该版本达到时限。
+- 与前缀匹配的所有发行版都比[最低发行时限](/security/release-age.html#minimum-release-age)新。例如 Node.js 26.11.0 发布后的当天，`node = "26.11"` 会因找不到 `node-v26.11.tar.gz` 而返回 404，`mise ls-remote node` 也会提示有较新的发行版被隐藏。若要立即安装，请指定确切版本，例如 `node@26.11.0`；否则请等待该版本达到时限。
 - 后端标识符中的仓库名或软件包名有误，例如 `github:owner/repo`。
 - 仓库是私有的。请求没有携带可访问令牌时，GitHub 会返回 404 而不是 403。详见 [GitHub、GitLab 和 Forgejo 令牌](/dev-tools/github-tokens.html)。
 
@@ -142,7 +146,7 @@ mise 无法解析指定配置文件中的版本请求，例如 `[~/src/app/mise.
 
 ### `no versions found for <tool>` {#no-versions-found}
 
-后端没有列出符合 `latest` 或 `prefix:` 请求的版本。如果 `node = "26"` 这类普通前缀没有匹配版本，mise 会尝试按原样下载，通常会返回 [404](#http-404)。若消息提到 `matching minimum_release_age`，则表示所有匹配的发行版都比[最低发行时限](/security.html#minimum-release-age)新，该设置默认为 24 小时。消息会指出最新的隐藏版本；可按提示明确安装，例如运行 `mise use node@24.11.1`，或调低 `minimum_release_age`。
+后端没有列出符合 `latest` 或 `prefix:` 请求的版本。如果 `node = "26"` 这类普通前缀没有匹配版本，mise 会尝试按原样下载，通常会返回 [404](#http-404)。若消息提到 `matching minimum_release_age`，则表示所有匹配的发行版都比[最低发行时限](/security/release-age.html#minimum-release-age)新，该设置默认为 24 小时。消息会指出最新的隐藏版本；可按提示明确安装，例如运行 `mise use node@24.11.1`，或调低 `minimum_release_age`。
 
 `unable to fetch versions for <tool>: <cause>` 表示 mise 完全无法获取版本列表；原因会在后面注明。
 
@@ -186,12 +190,12 @@ mise 会从 [mise-versions](https://mise-versions.jdx.dev) 主机获取公开发
 
 ### `<tool>@<version> is not in the lockfile` / `No lockfile URL found` {#not-in-lockfile}
 
-[严格锁文件模式](/dev-tools/mise-lock.html#strict-lockfile-mode)已通过 `--locked`、`MISE_LOCKED=1` 或 `locked` 设置启用，但 `mise.lock` 中没有本次安装所需的信息：
+[严格锁文件模式](/dev-tools/lock-ci.html#strict-lockfile-mode)已通过 `--locked`、`MISE_LOCKED=1` 或 `locked` 设置启用，但 `mise.lock` 中没有本次安装所需的信息：
 
 - `is not in the lockfile` 表示锁文件中没有记录该工具的版本。
 - `No lockfile URL found for <tool> on platform <platform>` 表示该工具条目没有当前平台的下载 URL。
 
-按照消息下方 `hint:` 行的提示运行 `mise lock`，并提交更新后的 `mise.lock`。若要为其他平台（例如 CI runner）添加条目，请参阅[准备平台条目](/dev-tools/mise-lock.html#preparing-platform-entries)。
+按照消息下方 `hint:` 行的提示运行 `mise lock`，并提交更新后的 `mise.lock`。若要为其他平台（例如 CI runner）添加条目，请参阅[准备平台条目](/dev-tools/lock-ci.html#preparing-platform-entries)。
 
 ### `Paranoid mode is enabled, refusing to install community-developed plugin` {#paranoid-plugin}
 
@@ -239,7 +243,7 @@ mise plugins install example https://github.com/example/asdf-example
 
 ### `task <name> has sources defined but no matching files found` {#sources-no-match}
 
-这是一条警告。任务列出了 [`sources`](/tasks/task-configuration.html#sources)，但其模式没有匹配任何文件。通常是模式有拼写错误，或解析的起始目录与预期不同。相对模式从任务的 [`dir`](/tasks/task-configuration.html#dir) 解析，未设置时从项目根目录解析。请修正模式，如果任务应该每次运行，则可移除 `sources`。
+这是一条警告。任务列出了 [`sources`](/tasks/incremental-builds.html#sources)，但其模式没有匹配任何文件。通常是模式有拼写错误，或解析的起始目录与预期不同。相对模式从任务的 [`dir`](/tasks/task-configuration.html#dir) 解析，未设置时从项目根目录解析。请修正模式，如果任务应该每次运行，则可移除 `sources`。
 
 定义任务的文件始终算作来源，因此[新鲜度检查](/tasks/caching.html#skip-up-to-date-tasks)和[构件缓存](/tasks/caching.html#enable-artifact-caching)仍可工作，但只会检测该文件的变化。如果 mise 找不到定义任务的文件，警告为 `task <name> has sources defined but no matching files found; artifact caching disabled`，任务会在不使用构件缓存的情况下运行。
 

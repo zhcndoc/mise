@@ -16,10 +16,24 @@ Show the state of the configured macOS preferences
 - **`--missing`** — Exit with status 1 if any preference differs from the config (all are still listed)
 - **`-h --help`** — Print help
 
+## Examples
+
+Show the state of configured macOS preferences
+
+```
+mise bootstrap macos defaults status
+```
+
+Exit with status 1 if any preference differs
+
+```
+mise bootstrap macos defaults status --missing
+```
+
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
-- [macOS defaults](/bootstrap/macos-defaults.html)。
-- [`mise bootstrap macos defaults <SUBCOMMAND>`](/cli/bootstrap/macos/defaults.html)。
+- [macOS defaults](/bootstrap/macos-defaults.html).
+- [`mise bootstrap macos defaults <SUBCOMMAND>`](/cli/bootstrap/macos/defaults.html).
 - [全局选项和参数语法](/cli/#global-flags)。

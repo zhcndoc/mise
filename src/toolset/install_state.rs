@@ -189,6 +189,12 @@ static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 /// before whatever made the reset necessary, so it must not repopulate the memo.
 static RESET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Changes with every reset, which a finished install does too: something remembered about the
+/// installed tools under another value may be out of date.
+pub(crate) fn generation() -> u64 {
+    RESET_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn shared_install_dirs_for_scan() -> Vec<PathBuf> {
     if crate::config::settings::is_loaded() {
         env::shared_install_dirs()
@@ -1668,6 +1674,24 @@ fn tool_version_lock(ba: &BackendArg, v: &str) -> LockFile {
 
 fn tool_version_lock_identity(ba: &BackendArg, v: &str) -> PathBuf {
     ba.cache_path().join(v).join("incomplete")
+}
+
+/// Takes the lock that installs and removals of `install_path` hold, for an
+/// installation whose tool may not be listed any more. Does not wait: `None` when it is
+/// held, possibly by the install whose hook started this process.
+pub(crate) fn try_lock_install_path(install_path: &Path) -> Result<Option<fslock::LockFile>> {
+    if crate::install_layout::resolver::is_primary_install(install_path) {
+        return crate::install_layout::resolver::try_lock_install(install_path);
+    }
+    let (Some(tool_dir), Some(version)) = (
+        install_path.parent().and_then(Path::file_name),
+        install_path.file_name(),
+    ) else {
+        return Ok(None);
+    };
+    // As in `tool_version_lock`: a tool's cache and installs directories share a name.
+    let identity = dirs::CACHE.join(tool_dir).join(version).join("incomplete");
+    LockFile::new(&identity).with_pid().try_lock()
 }
 
 /// Acquires the transaction lock for one logical tool version.

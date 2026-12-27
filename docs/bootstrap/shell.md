@@ -187,7 +187,7 @@ mise needs passwordless sudo, and it never elevates when
 在 Linux 和 macOS 上，即使 sudo 不需要密码，以你的身份运行 `chsh -s /opt/homebrew/bin/fish` 仍会询问账户密码。没有终端可供询问时，命令会失败。root 执行 `chsh` 则无须回答任何问题。因此，允许使用 sudo 时，mise 会先尝试以 root 身份执行 `chsh`：
 
 - mise 会运行 `sudo -n chsh -s /opt/homebrew/bin/fish <user>`。使用 `-n` 后，sudo 不会询问密码，只会执行 `chsh` 或拒绝执行。如果存在适用于 `chsh` 的 `NOPASSWD` 规则，或 sudo 还记得你在本次运行中先前输入的密码，就能执行该命令。
-- 如果没有终端但有 `SUDO_ASKPASS` 辅助程序（包括使用 [`--ask-sudo-password`](/bootstrap/remote.html#sudo) 的情况），mise 会改用 `sudo -A chsh -s /opt/homebrew/bin/fish <user>`，由辅助程序提供密码。
+- 如果没有终端但有 `SUDO_ASKPASS` 辅助程序（包括使用 [`--ask-sudo-password`](/bootstrap/remote-fleet.html#sudo) 的情况），mise 会改用 `sudo -A chsh -s /opt/homebrew/bin/fish <user>`，由辅助程序提供密码。
 - 如果 sudo 拒绝执行，mise 会告知你，并以你的身份运行 `chsh -s /opt/homebrew/bin/fish`。该命令会在终端中要求输入密码，没有终端就会失败。sudo 会在日志中记录被拒绝的命令。
 - 如果没有安装 sudo，或已通过 `system_packages.sudo = false` 禁用它，mise 会直接以你的身份运行 `chsh`，不会尝试 sudo。此步骤不使用 `doas` 或 `run0`。
 

@@ -75,6 +75,7 @@ impl ProjectLock {
         let mut cache = BTreeMap::new();
         execute(&cmd)?;
         let mut seen = BTreeSet::new();
+        let mut unlock = Vec::<String>::new();
         loop {
             if !candidate.symlink_metadata()?.is_file() {
                 bail!("invalid Cargo.lock candidate");
@@ -83,7 +84,10 @@ impl ProjectLock {
             let current = packages(&contents)?;
             let mut blocked = None;
             let mut advanced = false;
-            if !seen.insert(current.difference(&old).cloned().collect::<Vec<_>>()) {
+            let mut stalled = Vec::new();
+            if unlock.is_empty()
+                && !seen.insert(current.difference(&old).cloned().collect::<Vec<_>>())
+            {
                 bail!("could not satisfy release cutoff, Cargo repeated a previous resolution");
             }
             'packages: for pkg in current.difference(&old) {
@@ -101,7 +105,7 @@ impl ProjectLock {
                 {
                     bail!("invalid crate name {:?}", pkg.name);
                 }
-                if self.age_exclude.contains(&pkg.name) {
+                if self.age_exclude.contains(&pkg.name) || self.is_fix(&pkg.name, &pkg.version) {
                     continue;
                 }
                 let releases = match cache.entry(pkg.name.clone()) {
@@ -118,27 +122,38 @@ impl ProjectLock {
                     .iter()
                     .filter(|p| p.name == pkg.name && p.source == pkg.source)
                     .map(|p| p.version.as_str());
-                let versions = match replacements(releases, &pkg.version, cutoff, locked)
+                let versions =
+                    match replacements(releases, &pkg.version, cutoff, locked, |version| {
+                        self.is_fix(&pkg.name, version)
+                    })
                     .wrap_err_with(|| format!("checking {} {}", pkg.name, pkg.version))
-                {
-                    Ok(None) => continue,
-                    Ok(Some(versions)) => versions,
-                    Err(err) => {
-                        blocked = Some(err);
-                        continue;
-                    }
-                };
+                    {
+                        Ok(None) => continue,
+                        Ok(Some(versions)) => versions,
+                        Err(err) => {
+                            blocked = Some(err);
+                            continue;
+                        }
+                    };
                 // A young child can be pinned by another newly selected
                 // crate. Try the other candidates before giving up on it.
+                let spec = format!("{}@{}", pkg.name, pkg.version);
                 for version in versions {
                     let mut precise = cmd.clone();
                     precise.args = vec![
                         "update".into(),
                         "-p".into(),
-                        format!("{}@{}", pkg.name, pkg.version),
+                        spec.clone(),
                         "--precise".into(),
                         version,
                     ];
+                    // Cargo applies --precise to the first -p. Additional
+                    // packages can move with it in the same resolution.
+                    for other in &unlock {
+                        if other != &spec {
+                            precise.args.extend(["-p".into(), other.clone()]);
+                        }
+                    }
                     precise.description = format!("cargo {}", precise.args.join(" "));
                     if let Err(err) = execute(&precise) {
                         self.check_files()?;
@@ -153,8 +168,16 @@ impl ProjectLock {
                     advanced = true;
                     break 'packages;
                 }
+                stalled.push(spec);
             }
-            if !advanced {
+            if advanced {
+                unlock.clear();
+            } else if unlock.is_empty() && stalled.len() > 1 {
+                // Two parents can pin the same child exactly (web-sys and
+                // wasm-bindgen-futures both pin js-sys). If no single crate
+                // can move, retry this candidate once with those pins free.
+                unlock = stalled;
+            } else {
                 if let Some(err) = blocked {
                     return Err(err);
                 }
@@ -216,6 +239,7 @@ fn replacements<'a>(
     selected: &str,
     cutoff: Timestamp,
     locked: impl IntoIterator<Item = &'a str>,
+    is_fix: impl Fn(&str) -> bool,
 ) -> Result<Option<Vec<String>>> {
     let published = |r: &VersionInfo| r.created_at.as_ref()?.parse::<Timestamp>().ok();
     let date = releases
@@ -247,7 +271,7 @@ fn replacements<'a>(
     };
     let available = releases
         .iter()
-        .filter(|r| published(r).is_some_and(|date| date <= cutoff))
+        .filter(|r| published(r).is_some_and(|date| date <= cutoff) || is_fix(&r.version))
         .filter_map(|r| compatible_version(&r.version))
         .max();
     let choices: BTreeSet<_> = locked
@@ -273,6 +297,7 @@ mod tests {
             lockfile: dir.join("Cargo.lock"),
             provider: "cargo",
             age_exclude: BTreeSet::new(),
+            fixes: Default::default(),
             cutoff: None,
             command: DepsCommand {
                 inline: false,
@@ -331,6 +356,64 @@ mod tests {
             std::fs::read_to_string(&lock.lockfile).unwrap(),
             entry("1.0.0")
         );
+    }
+
+    #[tokio::test]
+    async fn retries_stalled_crates_together_and_rechecks_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = test_lock(dir.path());
+        let entry = |name: &str, version: &str| {
+            format!(
+                "[[package]]\nname='{name}'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        let original = "version=4\npackage=[]\n";
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, original).unwrap();
+        let pair = |version| entry("child", version) + &entry("parent", version);
+        let expected = pair("1.0.0") + &entry("new", "1.0.0");
+        let execute = |cmd: &DepsCommand| {
+            assert_eq!(std::fs::read_to_string(&lock.lockfile)?, original);
+            let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+            let data = match args.as_slice() {
+                ["update"] => pair("1.1.0"),
+                [
+                    "update",
+                    "-p",
+                    "child@1.1.0" | "parent@1.1.0",
+                    "--precise",
+                    "1.0.0",
+                ] => {
+                    bail!("locked to the other crate");
+                }
+                [
+                    "update",
+                    "-p",
+                    "child@1.1.0",
+                    "--precise",
+                    "1.0.0",
+                    "-p",
+                    "parent@1.1.0",
+                ] => pair("1.0.0") + &entry("new", "1.1.0"),
+                ["update", "-p", "new@1.1.0", "--precise", "1.0.0"] => expected.clone(),
+                _ => panic!("unexpected command: {args:?}"),
+            };
+            std::fs::write(&cmd.env["CARGO_RESOLVER_LOCKFILE_PATH"], data)?;
+            Ok(())
+        };
+        let cutoff = "2026-01-01T00:00:00Z".parse().unwrap();
+        lock.resolve_cargo(&lock.command, cutoff, None, execute, async |_| {
+            Ok([("1.0.0", "2025"), ("1.1.0", "2027")]
+                .map(|(version, year)| VersionInfo {
+                    version: version.into(),
+                    created_at: Some(format!("{year}-01-01T00:00:00Z")),
+                    ..Default::default()
+                })
+                .to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), expected);
     }
 
     #[tokio::test]
@@ -447,36 +530,46 @@ mod tests {
             created_at: Some(format!("2026-01-{day:02}T00:00:00Z")),
             ..Default::default()
         });
-        assert_eq!(replacements(&versions, "0.2.0", cutoff, []).unwrap(), None);
         assert_eq!(
-            replacements(&versions, "0.2.1", cutoff, [])
+            replacements(&versions, "0.2.0", cutoff, [], |_| false).unwrap(),
+            None
+        );
+        assert_eq!(
+            replacements(&versions, "0.2.1", cutoff, [], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.0"]
         );
         assert_eq!(
-            replacements(&versions, "0.2.2", cutoff, ["0.2.1"])
+            replacements(&versions, "0.2.2", cutoff, ["0.2.1"], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.1", "0.2.0"]
+        );
+        // A young release that fixes an advisory is one to go back to.
+        assert_eq!(
+            replacements(&versions, "0.2.2", cutoff, [], |v| v == "0.2.1")
+                .unwrap()
+                .unwrap(),
+            ["0.2.1"]
         );
         let filtered: Vec<_> = versions
             .into_iter()
             .filter(|r| r.version != "0.2.1")
             .collect();
         assert_eq!(
-            replacements(&filtered, "0.2.2", cutoff, ["0.2.1"])
+            replacements(&filtered, "0.2.2", cutoff, ["0.2.1"], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.1", "0.2.0"]
         );
         assert_eq!(
-            replacements(&filtered, "0.2.2", cutoff, [])
+            replacements(&filtered, "0.2.2", cutoff, [], |_| false)
                 .unwrap()
                 .unwrap(),
             ["0.2.0"]
         );
-        assert!(replacements(&filtered, "0.3.0", cutoff, []).is_err());
-        assert!(replacements(&filtered, "1.0.0", cutoff, []).is_err());
+        assert!(replacements(&filtered, "0.3.0", cutoff, [], |_| false).is_err());
+        assert!(replacements(&filtered, "1.0.0", cutoff, [], |_| false).is_err());
     }
 }

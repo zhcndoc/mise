@@ -3,7 +3,7 @@ description: "查找 [dotfiles] 和 [history] 的所有键、各模式接受的�
 socialDescription: "Look up every [dotfiles] and [history] key, pattern rule, status state, and state file."
 ---
 
-# Dotfiles 配置参考
+# Dotfiles 配置参考 {#dotfiles-reference}
 
 本页可查阅 `[dotfiles]` 的条目键、各模式接受的键、变体选择器、通配模式语法、状态，以及 mise 为 dotfiles 及其历史保留的状态。后半部分是历史记录参考，介绍检查点保存和略过的内容、恢复、监视程序，以及 [`[history]` 表和历史设置](#configuration-reference)。`[dotfile_groups]` 的键见[组](/dotfiles/groups.html#group-keys)。日常保存、比较及恢复版本，请从 [Dotfiles 历史](/dotfiles/history.html)开始。
 
@@ -15,17 +15,18 @@ socialDescription: "Look up every [dotfiles] and [history] key, pattern rule, st
 | ------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `source`            | path            | The file or directory to deploy. Relative paths start at the declaring config file's directory. Defaults to the target's path under [`dotfiles.root`](/configuration/settings.html#dotfiles.root).                                |
 | `mode` | string | `symlink`、`symlink-each`、`copy`、`template`、`absent`、`fnox`、`track` 或 `track-local`。默认为 [`dotfiles.default_mode`](/configuration/settings.html#dotfiles.default_mode)。详见[模式](/dotfiles/managed.html#modes)。 |
-| `content`           | string          | The whole file, written inline. See [Inline content](/dotfiles/managed.html#inline-content).                                                                                                                                      |
-| `permissions`       | octal string    | Permissions for the target, such as `"0600"`. On its own, manages an existing path's permissions only. See [Permissions](/dotfiles/managed.html#permissions).                                                                     |
+| `content` | 字符串 | 内联写入的完整文件。请参阅[内联内容](/dotfiles/content.html#inline-content)。 |
+| `permissions` | 八进制字符串 | 目标的权限，如 `"0600"`。单独使用时，只管理现有路径的权限。请参阅[权限](/dotfiles/lifecycle.html#permissions)。 |
 | `exclude`           | list of globs   | Paths to skip in a walked source directory or a tracked directory. See [Pattern syntax](#patterns).                                                                                                                               |
-| `manifest`          | `"git"`         | Deploy only files in the source repository's Git index. See [Deploy only files committed to Git](/dotfiles/managed.html#git-tracked-directories).                                                                                 |
-| `dot_prefix`        | boolean         | Deploy source names `dot-<name>` as `.<name>`. See [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                                                                     |
+| `manifest` | `"git"` | 只部署源仓库 Git 索引中的文件。请参阅[仅部署已提交到 Git 的文件](/dotfiles/targets.html#git-tracked-directories)。 |
+| `dot_prefix` | 布尔值 | 将名为 `dot-<name>` 的文件部署为 `.<name>`。请参阅[可见的源文件名](/dotfiles/targets.html#dot-prefix)。 |
 | `relative`          | boolean         | `symlink` and `symlink-each`: link by a relative path. Overrides [`dotfiles.relative_symlinks`](/configuration/settings.html#dotfiles.relative_symlinks).                                                                         |
-| `main_checkout` | boolean | 对于 `symlink` 和 `symlink-each`，将链接 Git worktree 中的来源改为指向主检出目录中的同一相对路径。详见[从 Git worktree 创建链接](/dotfiles/managed.html#main-checkout)。 |
-| `remove_empty`      | boolean         | Remove the target when the template renders empty. See [Remove the target when a template renders empty](/dotfiles/managed.html#remove-empty).                                                                                    |
+| `main_checkout` | boolean | 对于 `symlink` 和 `symlink-each`，将链接 Git worktree 中的来源改为指向主检出目录中的同一相对路径。详见[从 Git worktree 创建链接](/dotfiles/targets.html#main-checkout)。 |
+| `remove_empty` | 布尔值 | 模板渲染结果为空时移除目标。请参阅[模板渲染为空时移除目标](/dotfiles/content.html#remove-empty)。 |
 | `create_if_missing` | boolean         | 仅当目标不存在时才写入；已有文件保持不变。详见[仅在文件不存在时创建](/dotfiles/managed.html#create-if-missing)。 |
 | `variants`          | list of tables  | Per-machine selection: a target per machine for deployed entries, separate contents for tracked ones. See [Variant selectors](#variant-selectors).                                                                                |
-| `depends`           | list of strings | 按名称指定组，按目标路径指定整文件条目；mise 会在渲染或读取此条目前先写入这些依赖。详见[等待其他条目](/dotfiles/managed.html#depends)。编辑项和 track 模式不支持此项。 |
+| `depends`           | list of strings | 按名称指定组，按目标路径指定整文件条目；mise 会在渲染或读取此条目前先写入这些依赖。详见[等待其他条目](/dotfiles/lifecycle.html#depends)。编辑项和 track 模式不支持此项。 |
+| `requires_tools` | 布尔值 | `mise bootstrap` 在安装 `[tools]` 后才应用此条目。编辑也适用，跟踪模式不适用。请参阅[初始化时等待工具安装](/dotfiles/lifecycle.html#requires-tools)。 |
 | `enabled`           | boolean         | `false` turns off an entry inherited from another config file.                                                                                                                                                                    |
 | `include`           | list of globs   | Track only: the files a tracked directory saves. See [Select files in a directory](/dotfiles/history.html#choose-which-files-a-directory-saves).                                                                                  |
 | `autosave`          | boolean         | Track only: `false` saves the path only on `mise dot save <path>`. See [Save some files only on request](/dotfiles/history.html#save-on-request).                                                                                 |
@@ -52,13 +53,14 @@ An edit entry is keyed by the target path followed by `/<id>`, such as
 | `position`    | `"append"` or `"prepend"`                           | Where a missing `line` goes. Defaults to `"append"`.                                                                                                                                                                                |
 | `merge`       | `true` 或 `"missing"`                                | 将 `source` 中的键设置到 `.json`、`.jsonc`、`.toml`、`.yaml`、`.yml` 或 `.ini` 目标文件中。`"missing"` 只设置目标中没有值的键；详见[应用可能更改的默认值](/dotfiles/edits.html#merge-missing)。 |
 | `format`      | `"json"`、`"jsonc"`、`"toml"`、`"yaml"` 或 `"ini"` | 配合 `merge` 使用；当目标文件扩展名无法表明格式时指定格式，例如为 VS Code 的 `settings.json` 指定 `"jsonc"`。 |
+| `prune` | 布尔值 | 仅适用于 `merge = true`。从源中删除某个键后，如果目标中的值仍与 mise 上次写入的值相同，就从目标中移除该键。请参阅[移除已从源中删除的键](/dotfiles/edits.html#merge-prune)。 |
 | `permissions` | 八进制字符串 | 仅用于 `merge`：apply 创建目标文件时设置的权限；已有文件会保留原权限。详见[由 mise 创建文件时设置权限](/dotfiles/edits.html#merge-permissions)。 |
 
-`block` 和 `source` 互斥，也都不能与 `line` 同用。`position` 仅适用于 `line`，`format` 和 `permissions` 仅适用于 `merge`。没有 `source` 的 `merge` 条目会读取 [`dotfiles.root`](/configuration/settings.html#dotfiles.root) 下与目标对应的路径，也不接受 `block`、`line`、`position` 或 `comment`。编辑条目不能加密。
+`block` 和 `source` 互斥，且都不能与 `line` 结合使用。`position` 只适用于 `line`，`format` 和 `permissions` 只适用于 `merge`，`prune` 只适用于 `merge = true`。没有 `source` 的 `merge` 条目从 [`dotfiles.root`](/configuration/settings.html#dotfiles.root) 下读取目标路径，并且不接受 `block`、`line`、`position` 或 `comment`。编辑条目始终不加密。
 
 ## Modes and keys {#modes-and-keys}
 
-下表说明各类条目接受哪些整文件键。带 `content` 的是行内内容条目，只有 `permissions`（没有 `source`、`content` 或 `mode`）的是仅管理权限的条目。所有整文件条目都接受 `enabled`。如果代码块、单行或合并编辑设置了它，mise 会发出警告并忽略该条目。除 `track` 和 `track-local` 外，所有类型都接受 `depends`。
+下表列出了各类条目接受的整文件配置键。带 `content` 的条目是内联内容条目，只含 `permissions`（没有 `source`、`content` 或 `mode`）的是仅设置权限的条目。每个整文件条目也都接受 `enabled`，内容块、行和合并编辑则不接受。编辑条目如果设置了它，mise 会发出警告并忽略该条目。除 `track` 和 `track-local` 外，各类条目均接受 `depends` 或 `requires_tools`。
 
 | Entry            | Accepts                                                                                                                                                             | Accepted, no effect              |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
@@ -114,13 +116,13 @@ variants match, mise scores each one and the highest score wins:
 
 因此，在 Mac 上，`os = "macos"` 的得分高于 `os = "unix"`；只指定 profile 的变体与同时指定系统和架构的变体得分相同。最高分并列时，条目会被视为无效，直到你修正配置。没有任何变体匹配时，mise 会使用 `default` 变体；若未指定，则在该机器上跳过此条目。跳过的跟踪路径既不会在该机器上保存，也不会应用；检查点仍会保留其他机器保存的版本。
 
-部署条目的变体可添加 `target` 来选择路径；详见[不同机器使用不同目标路径](/dotfiles/managed.html#platform-specific-destinations)。跟踪条目的每个变体则会在同一路径下保存独立的内容流；详见[不同机器保存不同内容](/dotfiles/history.html#variants)。
+部署条目的变体可添加 `target` 来选择路径；详见[不同机器使用不同目标路径](/dotfiles/targets.html#platform-specific-destinations)。跟踪条目的每个变体则会在同一路径下保存独立的内容流；详见[不同机器保存不同内容](/dotfiles/history.html#variants)。
 
 ## 匹配模式语法 {#patterns}
 
 整文件条目的 `exclude`、分组的 `exclude`，以及跟踪条目的 `exclude` 和 `include` 中的模式，都相对于条目目录：部署条目和分组以源目录为基准，跟踪条目则以被跟踪目录为基准。
 
-| 模式                | 匹配对象                                                                            |
+| 模式                   | 匹配对象                                                                |
 | ------------------- | ----------------------------------------------------------------------------------- |
 | `mise.toml`、`*.md` | 不含 `/` 的名称会在任意深度匹配单个路径组件                                        |
 | `nvim/spell`        | 含 `/` 的模式以条目目录为基准：只匹配该路径                                        |
@@ -166,7 +168,7 @@ variants match, mise scores each one and the highest score wins:
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `applied`                                          | 目标与条目相符。                                                                               | 无需处理。                                                              |
 | `applied (target absent; permissions not applied)` | 仅权限目标不存在。                                                                             | 无需处理，或创建该路径。                                                |
-| `applied (a regular file, not a symlink)` | 在 Windows 上，`symlink` 条目的目标是普通文件，例如作为回退的副本。 | 无需操作，详见 [Windows](/dotfiles/managed.html#windows)。 |
+| `applied (a regular file, not a symlink)` | 在 Windows 上，`symlink` 条目的目标是普通文件，例如作为回退的副本。 | 无需操作，详见 [Windows](/dotfiles/targets.html#windows)。 |
 | `missing`                                          | 目标或编辑项尚不存在。                                                                         | `mise dot apply`                                                      |
 | `differs (<reason>)`                               | 目标存在，但内容、链接或权限不符，或者无法检查。                                                 | 运行 `mise dot diff`，再运行 `mise dot apply`；冲突时添加 `--force`。     |
 | `source missing`                                   | 条目源不存在。                                                                                 | 创建源文件，或修正 `source`。                                           |
@@ -274,7 +276,9 @@ mise 会在 [`MISE_STATE_DIR`](/directories.html) 下保存记录（默认是 `~
 | `$MISE_STATE_DIR/dotfiles/`                    | 每个 `symlink-each` 条目创建的链接                                                                                                        |
 | `$MISE_STATE_DIR/dotfiles/targets/`            | 每个目标上次由 mise 写入内容的摘要，以及 mise 创建的父目录                                                                               |
 | `$MISE_STATE_DIR/dotfiles/created_dirs.toml` | mise 为各目录类 `symlink-each` 或 `copy` 条目在目标下创建的目录 |
+| `$MISE_STATE_DIR/dotfiles/copied_links.toml` | 每个 `copy` 目录条目重建的符号链接 |
 | `$MISE_STATE_DIR/dotfiles/groups/`             | 各[分组](/dotfiles/groups.html)部署的文件；分组不再部署后，mise 仍可据此找到这些文件                                                       |
+| `$MISE_STATE_DIR/dotfiles/merges/` | 每个设置了 `prune = true` 的合并条目最后写入的键，以及各值的摘要 |
 | `$MISE_STATE_DIR/history/repo.git`             | 历史记录：保存检查点的裸 Git 仓库                                                                                                         |
 | `$MISE_STATE_DIR/history/` | 可从 Git 重建的检查点索引、操作日志和恢复副本，以及 `health.json`、`watch-schedule.json` 和用于 [`machine` 变体](/dotfiles/history.html#machine-variants)的生成名称 `machine` |
 | `$MISE_STATE_DIR/history-local/` | [仅本机历史记录](/dotfiles/history.html#local-only)的独立存储 |
@@ -391,7 +395,10 @@ mise dot recover <operation> --keep-current
 
 ## 监视器 {#watcher-reference}
 
-[`监视器`](/dotfiles/history.html#automatic-saves) 会递归监视跟踪目录。对于单个跟踪文件，它会监视父目录；对于缺失路径，则监视最近的现存父目录。它不会监视 `autosave = false` 的文件。每个历史存储只运行一个监视器。
+The [watcher](/dotfiles/history.html#automatic-saves) watches tracked
+directories recursively. For a tracked file it watches the parent directory,
+and for a missing path the nearest existing parent. It never watches files
+with `autosave = false`. Only one watcher runs per history store.
 
 ### 自适应调度 {#adaptive-scheduling}
 
@@ -412,7 +419,12 @@ mise 为每个受跟踪文件独立安排保存时间：
 
 ### 扫描与失败 {#reconciliation-and-failures}
 
-监视器还会扫描所有跟踪文件，以捕获文件系统通知遗漏的更改：扫描会在启动、关闭、配置变更时进行，并按 [`history.watch.reconcile`](/configuration/settings.html#history.watch.reconcile) 指定的间隔定期进行。将该设置设为 `0` 可关闭定期扫描。编辑全局配置（包括 `conf.d/` 中的文件）会重新加载跟踪路径并更新监视目标；将 `history.enabled = false` 设为 `false` 会停止监视器。
+The watcher also scans every tracked file to catch changes that filesystem
+notifications missed: at startup, at shutdown, when configuration changes, and
+every [`history.watch.reconcile`](/configuration/settings.html#history.watch.reconcile).
+Set that setting to `0` to turn off the periodic scan. Edits to your global
+config, including `conf.d/`, reload the tracked paths and update the watches,
+and setting `history.enabled = false` stops the watcher.
 
 尚不存在的跟踪路径会在出现后保存。即使错过通知且已关闭定期扫描，每分钟一次的检查也会发现该路径。
 

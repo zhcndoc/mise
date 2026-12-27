@@ -11,12 +11,24 @@ description: "显示赞助 mise 和 jdx.dev 开源工具的公司"
 
 显示赞助 mise 和 jdx.dev 开源工具的公司
 
-## 标志
+Prints the list of corporate sponsors supporting mise and links to
+<https://jdx.dev/sponsors.html>. For individual Patron-tier supporters, see
+`mise patrons`.
+
+## 标志 {#flags}
 - **`-h --help`** — 打印帮助
+
+## Examples
+
+List mise's corporate sponsors
+
+```
+mise sponsors
+```
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
 - [Supporting mise](/about.html#supporting-mise).
 - [All commands](/cli/).

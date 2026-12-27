@@ -7,7 +7,9 @@ description: "通过 mise 安装 Go、从 go.mod 和 go.work 读取工具链版�
 mise 会安装官方发布的 [Go](https://go.dev/) 发行版，并为所选版本设置
 `GOROOT` 和 `GOBIN`。
 
-## 快速开始
+## 快速开始 {#quick-start}
+
+`mise.toml` 中已经有 Go？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current go` 检查结果。添加或更改版本请求时才需要 `mise use`。
 
 为当前项目选择一个 Go 发布系列：
 
@@ -19,9 +21,27 @@ mise exec -- go version
 使用 `mise use -g go@1.27` 设置个人默认版本。[`mise upgrade go`](/cli/upgrade.html)
 会在已配置的版本范围内升级。
 
-## 选择版本
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
 
-| 版本请求         | 选择的版本                             |
+对于包含测试的 Go 模块，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+go = "1.27"
+
+[tasks.test]
+run = "go test ./..."
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which go`。
+
+将 `mise exec -- go env GOROOT GOTOOLCHAIN` 的输出与模块要求对照。[Go 可以选择另一套工具链](#go-toolchain-selection)。
+
+## 选择版本 {#choosing-a-version}
+
+这些示例显示重新查询的结果。项目可以继续使用[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)。
+
+| 请求 | 重新查询结果 |
 | ---------------- | -------------------------------------- |
 | `go@1.27`        | 最新的 1.27.x 发行版                    |
 | `go@1.27.1`      | 指定发行版                              |
@@ -41,8 +61,7 @@ mise use go@prefix:1.20
 
 ## 版本文件 {#go-version-file-support}
 
-mise 可以从 `.go-version`、`go.mod` 或 `go.work` 中选择 Go 版本。为 Go 启用这些
-版本文件：
+要根据 `.go-version`、`go.mod` 或 `go.work` 选择 Go 版本，请为 Go 启用版本文件：
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools go
@@ -84,7 +103,7 @@ use (
 
 没有补丁版本号的 `go X.Y` 指令不对应任何 Go 发行版，只声明模块支持的最低 Go 版本。mise 会忽略 `go.work` 和 `go.mod` 中的此类指令；请改为添加 `toolchain` 行。详见[mise 读取哪些字段](/dev-tools/versions.html#which-fields-mise-reads)。
 
-### 工作区和 `GOWORK`
+### 工作区和 `GOWORK` {#workspaces-and-gowork}
 
 启用工作区时，mise 会使用该工作区的 `go.work`，不再读取其下的 `go.mod` 文件；即使你
 在某个模块的子目录中运行 mise 也是如此。如果 `go.work` 中既没有
@@ -117,7 +136,7 @@ mise 选择的版本不同，可以对比 `mise exec -- go version` 和
 GOTOOLCHAIN = "local"
 ```
 
-## 使用 `go install` 安装的可执行文件
+## 使用 `go install` 安装的可执行文件 {#binaries-from-go-install}
 
 除非 shell 中已设置 `GOBIN`，mise 会将它设为所选 Go 版本的 `bin` 目录，该目录也会加入
 `PATH`。因此，用 `go install` 安装的命令属于该 Go 版本；切换或升级 Go 后，这些命令也会
@@ -128,7 +147,7 @@ GOTOOLCHAIN = "local"
 （`$GOPATH/bin`，即 `~/go/bin`），请将
 [`go.set_gobin`](/lang/go.html#go.set_gobin) 设为 `false`，并自行将该目录加入 `PATH`。
 
-## 环境变量
+## 环境变量 {#environment-variables}
 
 | 变量     | 值                                                                                                      |
 | -------- | ------------------------------------------------------------------------------------------------------- |
@@ -137,7 +156,7 @@ GOTOOLCHAIN = "local"
 
 只有开启已弃用的 [`go.set_gopath`](/lang/go.html#go.set_gopath) 时，mise 才会设置 `GOPATH`。若需要特定值，请在 `[env]` 中设置。
 
-## mise 如何安装 Go
+## mise 如何安装 Go {#how-mise-installs-go}
 
 mise 会从[版本列表主机](/configuration/settings.html#use_versions_host)获取 Go 版本；关闭
 `use_versions_host` 后，则从 [`go.repo`](/lang/go.html#go.repo) 的发布标签获取。mise 会从
@@ -148,7 +167,7 @@ mise 会从[版本列表主机](/configuration/settings.html#use_versions_host)�
 如果已安装名为 `go` 的插件，它的优先级高于内置安装器。如果 mise 的行为与本文不符，请
 检查 [`mise plugins ls`](/cli/plugins/ls.html)，并参见[选择其他实现](/core-tools.html#selecting-another-implementation)。
 
-## 工具选项
+## 工具选项 {#tool-options}
 
 Go 没有专属工具选项。`install_env` 会传递给 `go version` 检查、默认软件包的
 `go install` 命令以及 `postinstall` 命令。例如，`postinstall` 若要安装私有模块，就需要
@@ -174,7 +193,7 @@ mise 会将 `~/.default-go-packages` 中列出的软件包（
 `"go:github.com/jesseduffield/lazygit" = "latest"`；若某些软件包需要安装到每个 Go 版本中，
 则可使用 [`postinstall`](/dev-tools/tool-options.html#tool-postinstall-commands) 命令。
 
-## 设置
+## 设置 {#settings}
 
 <script setup>
 import Settings from '/components/settings.vue';

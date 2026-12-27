@@ -2,9 +2,11 @@
 description: "选择工具后端、编写后端标识，并控制工具简称使用哪个后端。"
 ---
 
-# 后端
+# 后端 {#backends}
 
-后端是 mise 安装工具时使用的来源。它会列出工具版本、下载或构建你指定的版本，并告知 mise 可执行文件的位置。注册表中的简称（如 `ripgrep`）会替你选择后端；也可以写出 `github:BurntSushi/ripgrep` 这样的标识符来指定后端。
+如果工具有[注册表](/registry.html)名称，请优先使用它。例如，`mise use ripgrep@15` 会记录请求，并让注册表选择后端和选项。用 `mise exec -- rg --version` 检查结果。
+
+[后端](/glossary.html#backend)负责列出版本、下载或构建发行版，以及查找其可执行文件。如果工具[未收录在注册表中](/errors.html#not-in-registry)、你需要特定来源，或想[选择发行制品](/dev-tools/backends/github.html#asset-autodetection)，就显式指定后端。例如，要强制使用 GitHub 发行版，可用以下形式代替短名称。
 
 ## 后端标识符 {#identifiers}
 
@@ -59,7 +61,7 @@ mise exec -- rg --version
 | [go](/dev-tools/backends/go.html)                                                                                                 | Go 模块                                       | `go:github.com/DarthSim/hivemind`  | Go                                               |
 | [npm](/dev-tools/backends/npm.html)                                                                                               | npm 包                                        | `npm:prettier`                     | 运行大多数包需要 Node.js                            |
 | [pypi](/dev-tools/backends/pypi.html)（也支持 `pipx:`）                                                                           | Python 包                                     | `pypi:black`                       | uv 或 pipx，以及 Python                            |
-| [gem](/dev-tools/backends/gem.html)                                                                                               | Ruby gem                                      | `gem:rubocop`                      | Ruby                                             |
+| [gem](/dev-tools/backends/gem.html)                                                                                               | Ruby gems                                     | `gem:rubocop`                      | Ruby                                             |
 | [dotnet](/dev-tools/backends/dotnet.html)                                                                                         | NuGet 上的 .NET 工具                          | `dotnet:GitVersion.Tool`           | .NET SDK 和工具的运行时                            |
 | [spm](/dev-tools/backends/spm.html)                                                                                               | Swift 包中的可执行文件                         | `spm:nicklockwood/SwiftFormat`     | Swift                                            |
 | [conda](/dev-tools/backends/conda.html)                                                                                           | Conda 包及其依赖                              | `conda:ffmpeg`                     | 无其他依赖                                        |

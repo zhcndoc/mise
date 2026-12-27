@@ -5,7 +5,13 @@ socialDescription: "在 mise.toml 中配置工具、环境变量和任务，并�
 
 # mise.toml {#mise-toml-reference}
 
-项目的 `mise.toml` 用于声明项目所需的工具、环境变量和任务。mise 会将其与全局配置及父目录中的配置文件合并。
+项目行为与预期不符时，可按以下步骤追踪一个值。
+
+1. **加载了哪些文件？**在执行命令的目录运行 `mise config`。如需了解父目录和本地文件，请核对[查找顺序](#configuration-hierarchy)。
+2. **哪个值优先？**查看[该配置节如何合并](#merge-behavior-by-section)。对于工具，`mise ls --current` 会显示请求及其来源。
+3. **改动会写到哪里？**先用 `mise use --dry-run node@24` 预览，确认[写入目标](#target-file-for-write-operations)后再编辑。
+
+以下是一份包含一个工具、一个变量和一个任务的完整项目配置。
 
 ```mise-toml [mise.toml]
 [tools]
@@ -175,10 +181,11 @@ mise 在该目录中只读取 `mise.toml`、`mise.local.toml`、`mise.<env>.toml
 
 ## 全局与系统配置 {#global-config}
 
-全局配置在每个目录中都会生效，通常位于 `~/.config/mise/config.toml`
-（[`MISE_CONFIG_DIR`](/directories.html#config-mise)）。该目录也可以包含
-`mise.toml`、`conf.d/` 配置片段、用于记录机器专属值的 `config.local.toml`，以及
-`config.work.toml` 这类环境配置文件。`mise use --global` 和 `mise settings` 会写入此目录。
+Global config applies in every directory. It lives in `~/.config/mise`
+([`MISE_CONFIG_DIR`](/directories.html#config-mise)), normally in `config.toml`.
+The directory can also hold `mise.toml`, `conf.d/` fragments, `config.local.toml`
+for machine-specific values, and environment files such as `config.work.toml`.
+`mise use --global` and `mise settings` write to it.
 
 ```toml [~/.config/mise/config.toml]
 [tools]
@@ -199,7 +206,17 @@ show_tools = false
 - 它的[配置根目录](#config-root)是主目录，也可以通过
   [`global_config_root`](/configuration/settings.html#global_config_root).
 - 此处会忽略 `[secrets.*]` 和 `[daemons_settings]`，而 `[daemon_providers]` 仅允许在此处使用。
-- [`global_config_file`](/configuration/settings.html#global_config_file)（`MISE_GLOBAL_CONFIG_FILE`）用一个文件替代上述所有文件。同目录下的 `MISE_ENV` 变体（如 `mise.ci.toml`）或 `.local` 文件不会作为全局配置加载。要使用变体，请直接指定该文件。如果项目向上查找配置时经过该目录，这些文件仍可作为项目配置加载。此设置也会停用[覆盖文件](#override-file)。主目录下的项目仍会将 `~/.config/mise/config.toml` 作为项目配置加载。可将该路径加入 [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths) 来跳过它。
+- [`global_config_file`](/configuration/settings.html#global_config_file)
+  (`MISE_GLOBAL_CONFIG_FILE`) replaces all of these files with one file. mise
+  loads no `MISE_ENV` variants (such as `mise.ci.toml`) or `.local` files beside
+  it as global config, so point it at the variant file itself to use one. Those
+  files can still load as project config when the file sits in a directory a
+  project walks up through. The setting also turns off the
+  [override files](#override-file). It does not hide
+  `~/.config/mise/config.toml` from projects under your home directory, which
+  still load it as a project config; add `~/.config/mise/config.toml` to
+  [`ignored_config_paths`](/configuration/settings.html#ignored_config_paths)
+  to skip it.
 
 系统配置适用于机器上的所有用户，优先级最低。它位于 `/etc/mise`
 （[`MISE_SYSTEM_CONFIG_DIR`](/directories.html#system-config)），支持与全局配置目录相同的文件名，
@@ -229,7 +246,7 @@ run = "my-lint --strict"
 
 覆盖层适用于全局配置接受的所有节，包括 `[env]`、`[vars]`、`[tools]`、`[tasks]`、`[settings]`、钩子等。各节按[各节的合并方式](#merge-behavior-by-section)所述规则合并，覆盖文件的优先级最高。它属于全局配置，因此按路径[受信任](/cli/trust.html)，并受其他全局配置的同等限制。
 
-### 生效文件
+### 生效文件 {#which-files-count}
 
 mise 会从 `~/.config/mise`（[`MISE_CONFIG_DIR`](/directories.html#config-mise)）读取以下文件，表格按优先级从低到高排列：
 
@@ -244,7 +261,7 @@ mise 会从 `~/.config/mise`（[`MISE_CONFIG_DIR`](/directories.html#config-mise
 
 [`MISE_GLOBAL_CONFIG_FILE`](/configuration/settings.html#global_config_file) 表示“这是唯一的全局配置文件”，因此设置后 mise 不会加载任何 override 文件。
 
-### 查看和编辑 override 层级
+### 查看和编辑 override 层级 {#seeing-and-editing-the-override-tier}
 
 [`mise config ls`](/cli/config/ls.html) 会在 `Tier` 列中用 `override` 标记 override 文件；`mise config ls --json` 则会添加 `"override": true`，以便查看哪些配置的优先级高于项目配置。[`mise doctor`](/cli/doctor.html) 也会在 `config_files` 列表中标记这些文件。
 
@@ -259,7 +276,7 @@ mise set --override --env work TOKEN=x     # config.work.override.toml
 
 `mise use`、`mise unuse`、`mise set`、`mise unset`、`mise settings set|add|unset` 和 `mise config get|set` 均支持 `--override`。
 
-### 锁文件
+### 锁文件 {#lockfiles}
 
 override 文件中声明的工具会覆盖项目中同名工具，并单独解析：mise 不会从项目的 `mise.lock` 中查找它，而 [`--locked`](/cli/install.html) 也不会要求项目锁文件固定其版本。它的锁定条目保存在全局配置旁的全局 `mise.lock` 中。锁定模式下，其他工具仍会依据其锁文件进行检查。
 
@@ -278,9 +295,13 @@ mise use --env local node@25    # writes mise.local.toml
 mise use --env staging node@24  # writes mise.staging.toml
 ```
 
-如果目录中只有 `mise.local.toml`，就写入该文件。在不含配置的子目录中运行时，会写入父目录的配置文件。
-如果所有目录都没有配置文件，mise 会在当前目录创建 `mise.toml`；若当前目录是主目录，则改为写入全局配置。
-使用 `--global` 写入全局配置，或通过 `--path` 指定文件。
+例如，假设 `mise.toml` 请求 Node 20，而 `mise.local.toml` 请求 Node 22。执行 `mise use node@24` 后，共享文件请求 24。你的本地文件仍请求 22，因此 `mise ls --current node` 可能仍显示 22。将来源列与 `git diff -- mise.toml` 的结果对照。没有本地覆盖的队友会使用共享请求。
+
+When the directory has only `mise.local.toml`, writes go to `mise.local.toml`.
+From a subdirectory without config, writes go to the parent directory's file.
+When no directory has a config file, mise creates `mise.toml` in the current
+directory; in your home directory, it writes the global config instead. Use
+`--global` to write the global config, or `--path` to choose a file.
 
 其他命令的写入规则不同：
 
@@ -306,7 +327,12 @@ dotfiles = "~/.config/mise/conf.d/30-dotfiles.toml"
 
 之后，`mise use --global`、`mise bootstrap packages use --global`、`mise bootstrap packages import --global`、`mise dotfiles add`（默认写入全局配置）和 `mise dotfiles track` 的新声明都会写入这些文件。目标必须是 mise 会从全局配置目录加载的文件，即 `config.toml`、`mise.toml` 或 `conf.d` 配置片段。`~/.config/mise/tools.toml` 之类的路径不会加载，因此 mise 会拒绝。
 
-对于全局配置文件，`config_root` 是你的主目录。若要避免依赖配置目录的位置，可使用[模板](/templates.html)。<code v-pre>{{ config_source | dirname }}</code> 表示设置目标的文件所在目录：
+A target can be absolute, start with `~/`, or be relative to the
+[`config_root`](/configuration.html#config-root) of the config file that sets
+it, as with other path settings. For a global file that is your home directory,
+so use a [template](/templates.html) to stay independent of where the config
+directory lives. <code v-pre>{{ config_source | dirname }}</code> is the
+directory of the file that sets the target:
 
 ```toml [~/.config/mise/conf.d/settings.toml]
 [settings.write_targets]
@@ -351,9 +377,11 @@ env = ["development"]
    若当前路径不在主目录下，则在文件系统根目录结束。查找也会在 `MISE_CEILING_PATHS` 环境变量所列目录之前停止，且不会搜索该目录。
    在主目录和根目录中，只读取 `.miserc.local.toml` 与 `.miserc.toml`。
 2. 无论当前目录为何，依次读取 `~/.config/mise/miserc.local.toml` 和 `~/.config/mise/miserc.toml`。
-3. `/etc/mise/miserc.toml`。
+3. `/etc/mise/miserc.toml`.
 
-使用 `-C`、`--cd` 或 `MISE_CD` 时，指定的目录会被视为此处的当前目录，因此 `mise -C app run build` 读取的文件与在 `app` 中运行 `mise run build` 相同。
+With `-C`/`--cd` or `MISE_CD`, the directory they name counts as the current
+directory here, so `mise -C app run build` reads the same files as `mise run
+build` inside `app`.
 
 A file overrides only the keys it sets; the others keep their inherited values.
 `env` 会替换继承的列表，`env = []` 会清空该列表，但有一个例外：从当前目录查找的文件无法移除 `~/.config/mise/miserc.local.toml`、`~/.config/mise/miserc.toml` 或 `/etc/mise/miserc.toml` 选择的环境。这些名称会按各自原有顺序保留在列表中，并排在项目环境之前，因此项目无法关闭从全局环境加载的基线设置，例如 `paranoid = true`。项目的 `env_conf_d` 同样只对项目目录生效：`~/.config/mise/conf.d` 和 `/etc/mise/conf.d` 中的片段仍遵循全局和系统配置。`-E` 标志以及 `MISE_ENV`、`MISE_ENV_CONF_D` 等环境变量会覆盖所有 `.miserc.toml` 文件。
@@ -364,7 +392,7 @@ A file overrides only the keys it sets; the others keep their inherited values.
 
 从当前目录找到的文件中，`env` 和 `env_sets` 的环境名只允许包含字母、数字、`_`、`-` 和 `.`，并且必须以字母或数字开头。这些名称会以 `mise_env` 传入每个配置的模板，因此 mise 会忽略其他名称并发出警告。可用 `-E`、`MISE_ENV` 或 `~/.config/mise/miserc.toml` 来选择这类环境。
 
-### 个人与整台机器的环境选择
+### 个人与整台机器的环境选择 {#personal-and-machine-wide-choices}
 
 使用 `.miserc.local.toml` 保存只适用于当前检出目录、而非整个项目的环境选择：
 
@@ -383,19 +411,24 @@ env = ["work"]
 
 项目的 `.miserc.toml` 和 `.miserc.local.toml` 文件可以添加环境，但不能移除 `work`。请使用 `-E` 或 `MISE_ENV` 为单条命令替换它。
 
-### 在 .miserc.toml 中使用模板
+### 在 .miserc.toml 中使用模板 {#templates-in-miserctoml}
 
-`.miserc.toml` 中的值可以使用带有限定上下文的 [Tera 模板](/templates.html)，例如
-<code v-pre>ceiling_paths = ["{{ env.HOME }}"]</code>。可用内容见
-[.miserc.toml 中的模板](/templates.html#miserc-template-support)。如果模板渲染失败，mise 会使用文件原始内容，且不输出警告。
+Values in `.miserc.toml` can use [Tera templates](/templates.html) with a
+limited context, such as <code v-pre>ceiling_paths = ["{{ env.HOME }}"]</code>.
+See [templates in .miserc.toml](/templates.html#miserc-template-support) for
+what is available. If a template fails to render, mise uses the file's raw
+content without printing a warning.
 
 ## config_root {#config-root}
 
-`config_root` 是配置文件中相对路径的解析基准，也是模板中
-<code v-pre>{{ config_root }}</code> 的值。对于项目配置，即使文件位于
-`.config/mise.toml`、`.config/mise/config.toml`、`.mise/config.toml`、`mise/config.toml` 或 `conf.d/*.toml` 配置片段中，
-即使从子目录运行 mise，配置根目录仍是项目目录。文件中定义的任务默认在此目录运行。
-例外是 `.config/mise/mise.toml` 和 `.config/mise/mise.local.toml`，其根目录是 `.config/mise/` 本身。
+`config_root` is the directory a config file's relative paths resolve against,
+and the value of <code v-pre>{{ config_root }}</code> in its templates. For
+project config it is the project directory, even when the file is
+`.config/mise.toml`, `.config/mise/config.toml`, `.mise/config.toml`,
+`mise/config.toml`, or a `conf.d/*.toml` fragment, and even when you run mise
+from a subdirectory. Tasks defined in the file run there by default. The
+exceptions are `.config/mise/mise.toml` and `.config/mise/mise.local.toml`,
+whose root is `.config/mise/` itself.
 
 | 配置文件                                     | `config_root`                |
 | -------------------------------------------- | ---------------------------- |
@@ -486,7 +519,7 @@ node = "24"
 ```
 
 目前唯一的策略是 `locked`。它要求从锁文件解析并安装此配置根目录中的工具；详见
-[strict lockfile mode](/dev-tools/mise-lock.html#strict-lockfile-mode).
+[strict lockfile mode](/dev-tools/lock-ci.html#strict-lockfile-mode).
 
 ### `[plugins]` {#plugins}
 
@@ -555,9 +588,14 @@ node = "24" # 当前文件中的条目会覆盖被包含文件中的条目
 （mise 在解析 include 前读取它们）、`[tasks]`、`task_config` 和 `task_templates`（请通过
 [`task_config.includes`](/tasks/task-discovery.html) 共享任务），以及 `[dotfiles]`、`[daemons]` 等机器级配置段。
 
-include 使用包含文件的信任状态。进入未受信任的项目时，项目不能让 mise 获取 URL；项目配置处于[安全模式](/security.html#safe-mode)时，
-也不会获取 include。信任该文件后，被包含内容便会在相同信任状态下执行；这与 `git pull` 后发生变化的 `mise.toml` 一样。
-在[偏执模式](/paranoid.html#remote-includes)下，include 必须固定到提交 SHA 或 OCI 摘要；本地 include 会报错，因为其内容不在该文件的信任哈希范围内。
+An include uses the including file's trust. An untrusted project cannot make
+mise fetch a URL when you `cd` into it, and
+[safe mode](/security.html#safe-mode) never fetches includes for project config.
+Once you trust the file, the included content runs with that trust, as a
+`mise.toml` that changes on `git pull` does. In
+[paranoid mode](/paranoid.html#remote-includes), an include must be pinned to a
+commit SHA or an OCI digest, and a local include is an error because its content
+is not covered by the file's trust hash.
 
 每次加载时都会读取本地包含文件，无需缓存。mise 将各远程包含文件缓存到 `MISE_CACHE_DIR`，提交 SHA 和 OCI 摘要固定的内容只获取一次。对于分支、标签或 OCI 标签，缓存副本的存放时间超过 [`fetch_remote_versions_cache`](/configuration/settings.html#fetch_remote_versions_cache) 后，`mise install`、`mise use` 和 `mise upgrade` 等命令会刷新它。shell 激活、`mise exec`、`mise env`、`mise ls`、shims 及[离线模式](/configuration/settings.html#offline)始终使用缓存副本。刷新失败或返回的文件无法由当前 mise 加载时，mise 会发出警告并保留缓存副本。没有缓存时会报错。离线时，尚未获取过的包含文件也会报错。`mise cache clear` 可以强制重新获取。
 

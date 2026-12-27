@@ -9,6 +9,8 @@ per project.
 
 ## Quick start
 
+`mise.toml` 中已经有 Deno？请先[审阅检出副本](/learn/join.html)，再运行 `mise install` 并用 `mise ls --current deno` 检查结果。添加或更改版本请求时才需要 `mise use`。
+
 Install Deno for the current project and check the selected executable:
 
 ```sh
@@ -23,23 +25,33 @@ Update Deno with [`mise upgrade deno`](/cli/upgrade.html). `deno upgrade`
 replaces the binary inside mise's install directory without changing the
 version mise recorded.
 
+## 在编辑器和 CI 中运行项目检查 {#project-checks}
+
+对于包含 `*_test.ts` 模块的 Deno 项目，请将以下 `mise.toml` 放在项目根目录。
+
+```toml
+[tools]
+deno = "2"
+
+[tasks.test]
+run = "deno test"
+```
+
+运行 `mise run test` 并确认执行的是预期的测试套件。在 [CI](/continuous-integration.html) 中，运行该任务前要安装相同的工具和项目依赖。要核对[编辑器设置](/ide-integration.html#diagnose-an-editor-mismatch)，请在项目根目录运行 `mise which deno`。
+
+如果测试需要权限，请在测试命令中只授权所需的路径或主机。
+
 ## Choosing a version
 
-`deno@2` selects the newest 2.x release, `deno@2.9.7` selects that release, and
-`deno@latest` selects the newest release. List the available versions with
-`mise ls-remote deno`. See [version requests](/dev-tools/versions.html) for the
-full syntax.
+在项目的日常使用中，[锁定或已安装的匹配项](/dev-tools/versions.html#how-requests-resolve)可以满足请求。重新查询时，`deno@2` 会选择最新的 2.x 发行版，`deno@2.9.7` 会选择指定版本，`deno@latest` 会选择最新发行版。用 `mise ls-remote deno` 列出可用版本。完整语法请参阅[版本请求](/dev-tools/versions.html)。
 
-<a id="version-files"></a>
+## 版本文件 {#version-files}
 
-## 版本文件
+要读取 `.deno-version` 和 `package.json` 的 `devEngines.runtime` 字段，请为 Deno 启用版本文件：
 
-mise can read `.deno-version` and the `devEngines.runtime` field of
-`package.json`. Enable them for Deno:
-
-~~~sh
+```sh
 mise settings add idiomatic_version_file_enable_tools deno
-~~~
+```
 
 This changes your global config. Add `--local` to enable it in the project's
 `mise.toml` instead, so teammates get the same behavior. See
@@ -47,13 +59,13 @@ This changes your global config. Add `--local` to enable it in the project's
 
 For example, this `package.json` selects Deno 2.9.7:
 
-~~~json [package.json]
+```json [package.json]
 {
   "devEngines": {
     "runtime": { "name": "deno", "version": "2.9.7" }
   }
 }
-~~~
+```
 
 mise reads `devEngines.runtime` when its `name` is `deno`. The field can be an
 object or an array; mise reads the first entry of an array. The `engines`

@@ -29,7 +29,7 @@ node = { version = "24", postinstall = "corepack enable" }
 | `postuninstall` | 同上，在版本移除后运行。 |
 | `lazy`、`lazy_bins`   | 首次运行工具命令时才安装；参阅[延迟安装工具](/dev-tools/shims.html#lazy-tools)。                                                                                                                                                                                                                  |
 | `auto_update` | 仅限全局配置，在工具运行前更新，详见[自动更新工具](/dev-tools/#automatic-tool-updates)。 |
-| `minimum_release_age` | 仅选择已发布至少指定时长（例如 `3d`）或在指定日期之前发布的版本。没有发布日期的版本仍可安装，mise 安装时会发出警告。详见[最低发布时长](/security.html#minimum-release-age)。 |
+| `minimum_release_age` | 仅选择已发布至少指定时长（例如 `3d`）或在指定日期之前发布的版本。没有发布日期的版本仍可安装，mise 安装时会发出警告。详见[最低发布时长](/security/release-age.html#minimum-release-age)。 |
 | `bump` | 设为 `false` 可让 `mise upgrade --bump` 和 `mise outdated --bump` 跳过该工具的版本要求更新。它仍会在请求范围内升级，mise.toml 不会被重写。关于配置范围以外新版本的提示也会省略该工具。显式指定工具（`mise upgrade node --bump`）时仍会提高版本要求。不能用于 `.tool-versions`。 |
 | `skills` | 设为 `false` 可从 `mise skills sync` 和 `mise skills ls` 中排除工具附带的代理技能，参见[排除单个工具的技能](/dev-tools/skills.html#leave-out-a-tools-skills)。 |
 | `prerelease`          | 在 `mise ls-remote` 和解析 `latest` 或版本前缀时包含预发行版。除核心 `java` 插件外，所有后端都支持；参阅 [`prereleases`](/configuration/settings.html#prereleases)。                                                                                                                               |
@@ -132,7 +132,17 @@ go = "1.27"
 "go:github.com/mikefarah/yq/v4" = { version = "latest", install_env = { GOPROXY = "{{ vars.goproxy }}" } }
 ```
 
-模板替换得到的值会作为文本处理。只有读取 `version` 的表达式、http 或 s3 的 `url` 中的 `os()` 等平台函数，以及 <span v-pre>`{% raw %}`</span> 块的正文，会留给后端在安装时渲染。如果环境变量、目录名或 `exec()` 的输出含有 <span v-pre>`{{`</span>、<span v-pre>`{%`</span> 或 <span v-pre>`{#`</span>，mise 会先转义这些字符。后端再次渲染 http 的 `url`、`checksum_url`、请求头或 github 的 `asset_pattern` 等选项时，会得到原字符。转义仅用于内部处理。`version_list_url`、`rename_exe` 或 `bin` 等无需再次渲染的选项会直接得到替换后的文本。
+A value a template substitutes is text, never template code. Only the
+expressions that read `version`, the platform functions such as `os()` in an
+http or s3 `url`, and the body of a <span v-pre>`{% raw %}`</span> block are
+left for the backend to render at install time. If an environment variable, a
+directory name, or the output of `exec()` contains <span v-pre>`{{`</span>,
+<span v-pre>`{%`</span> or <span v-pre>`{#`</span>, it is escaped. An option
+the backend renders again, such as an http `url`, `checksum_url` or header, or
+a github `asset_pattern`, gets those characters as they are once it renders.
+The escaping is internal: an option mise uses as written, such as
+`version_list_url`, `rename_exe` or `bin`, gets the substituted text itself,
+without rendering it again.
 
 ## 特定操作系统的工具 {#os-specific-tools}
 
@@ -182,8 +192,7 @@ node = { version = "24", postinstall = "corepack enable" }
 node = { version = "24", postinstall = { run = "corepack enable", when = "always" } }
 ```
 
-命令运行时，`PATH` 包含工具的 `bin` 目录及其[依赖](#tool-dependencies)，环境还包含工具的 `install_env` 和项目的 `[env]` 值。只有工具存在由后端提供的安装依赖（如 `npm:` 工具依赖 `node`），或通过 `depends` 声明了依赖，才会根据这些依赖解析并包含带有 `tools = true` 的 `[env]` 值。如果 `[env]` 或其中某个值无法解析，仍会继续运行命令，跳过无法解析的内容。
-<code v-pre>{{ tools.ripgrep.path }}</code> 等模板会先渲染。命令还会收到：
+命令运行时，`PATH` 中包含工具的 `bin` 目录及其[依赖](#tool-dependencies)，并会获得工具的 `install_env` 和项目的 `[env]` 值。只有工具通过后端或 `depends` 声明了安装依赖（例如 `npm:` 工具依赖 `node`），才会传入标记了 `tools = true` 的 `[env]` 值，其解析也会使用这些依赖。如果 `[env]` 或其中某个值无法解析，命令会在不传入相应配置的情况下运行。像 <code v-pre>{{ tools.ripgrep.path }}</code> 这样的模板会先渲染。其中的 <code v-pre>{{ os() }}</code> 和 <code v-pre>{{ arch() }}</code> 表示 mise 下载工具所针对的平台，可由 [`os`](/configuration/settings.html#os) 和 [`arch`](/configuration/settings.html#arch) 设置更改。命令始终在本机运行。要查询本机，请使用 `uname`；也可以在 Windows 默认的 `cmd` Shell 中使用 `%PROCESSOR_ARCHITECTURE%`。命令还会收到：
 
 - `MISE_TOOL_NAME`：工具的简写名称，例如 `node`。
 - `MISE_TOOL_VERSION`：已安装的版本，例如 `24.11.1`。

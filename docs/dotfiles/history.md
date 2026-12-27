@@ -511,7 +511,7 @@ mise dot include '~/.codex/sessions/**'
 你的副本从未在本机保存，因此 `--take-remote` 替换它后，`mise dot undo` 无法恢复。若之后可能需要，请先将文件复制到其他位置。
 :::
 
-[变体选择器](/dotfiles/reference.html#variant-selectors)参考说明了评分规则和跳过路径的影响。跟踪变体不能设置 `target`。如果要在各机器上将文件部署到不同路径，请参阅[在不同机器上使用不同目标](/dotfiles/managed.html#platform-specific-destinations)。
+[变体选择器](/dotfiles/reference.html#variant-selectors)参考说明了评分规则和跳过路径的影响。跟踪变体不能设置 `target`。如果要在各机器上将文件部署到不同路径，请参阅[在不同机器上使用不同目标](/dotfiles/targets.html#platform-specific-destinations)。
 
 ### 每台机器保留自己的版本 {#machine-variants}
 

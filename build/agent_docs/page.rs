@@ -704,6 +704,26 @@ fn component(ctx: &Context, name: &str, attrs: &str, scripts: &str) -> Result<St
                 intro: attr("intro").map(|v| v != "false"),
             })
         }
+        // The examples and reference entries are already in the Markdown.
+        "RecipeFilter" | "StarterDownload" | "SettingsFinder" => Ok(String::new()),
+        "SetupPlanner" => Ok(
+            "Follow [installation](/installing-mise.html) and [shell setup](/shell-setup.html). \
+             In an empty directory, create `mise.toml` and run `mise install` followed by `mise run versions`.\n\n\
+             ```toml\n[tools]\nnode = \"24\"\n\n[tasks.versions]\nrun = \"node --version\"\n```"
+                .to_string(),
+        ),
+        "ProjectExplorer" => Ok(
+            "In the sample, the global file selects Node 22 and GUEST=world, \
+            the project selects Node 24 and GUEST=team, and mise.local.toml selects Node 22. \
+            The result is Node 22 and GUEST=team. Disable the local file to select Node 24."
+                .to_string(),
+        ),
+        "Diagnosis" => Ok(
+            "Run `mise doctor` in the affected directory. For a wrong Node version, \
+            compare `mise ls --current` with `mise exec -- node --version` and `node --version`. \
+            A difference only in the last command points to shell setup."
+                .to_string(),
+        ),
         "Registry" => Ok(
             "The site builds this table in the browser from mise's registry: see \
              <https://mise.jdx.dev/registry.html>. `mise registry` lists every tool \

@@ -38,7 +38,8 @@ pub struct Skill {
     pub version: String,
     pub path: PathBuf,
     /// Declared with a `path:` or `node_modules:` source, so `path` is wherever
-    /// that leads and not under one of [`link_roots`].
+    /// that leads and not under one of [`link_roots`], unless it is a copy with
+    /// other frontmatter.
     #[serde(skip)]
     pub local: bool,
     /// The directories `[skills]` limits the skill to, under the same root as
@@ -93,6 +94,9 @@ pub struct DeclaredSkills {
     /// The skills `[skills]` declares of which it cannot be told whether they
     /// are there.
     pub unknown: Vec<UnknownSkills>,
+    /// The skills of npm packages that are there but cannot be linked, such as
+    /// one whose frontmatter cannot be changed.
+    pub unusable: Vec<UnknownSkills>,
     /// Every directory a tool whose skills could not be read is installed in. A
     /// link into one may still be wanted.
     pub unread: Vec<PathBuf>,
@@ -105,6 +109,9 @@ pub struct DeclaredSkills {
 pub struct UnknownSkills {
     /// The directory of a skill, or one that holds several.
     pub path: PathBuf,
+    /// Whether this is where the store has copies, which it keeps in
+    /// `<digest>/<name>` where the skill itself would be.
+    pub copied: bool,
     /// The name of the one skill at `path`, or `None` where that holds several,
     /// each in the directory of its name.
     pub name: Option<String>,
@@ -117,7 +124,14 @@ pub struct UnknownSkills {
 impl UnknownSkills {
     /// Whether the link called `name`, made to `target`, may be to one of these.
     fn may_hold(&self, name: &str, target: &str) -> bool {
-        let target = Path::new(target);
+        let mut target = Path::new(target);
+        if self.copied {
+            let copies = target.parent().and_then(Path::parent);
+            let Some(copies) = copies.filter(|_| target.ends_with(name)) else {
+                return false;
+            };
+            target = copies;
+        }
         let would_link = match &self.name {
             Some(own) => own == name && target == self.path,
             None => target == self.path.join(name),
@@ -147,6 +161,7 @@ impl DeclaredSkills {
         self.missing.append(&mut other.missing);
         self.unread.append(&mut other.unread);
         self.unknown.append(&mut other.unknown);
+        self.unusable.append(&mut other.unusable);
     }
 
     /// Add mise's own skills, each unless something already has its name:
@@ -172,8 +187,12 @@ impl DeclaredSkills {
 pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
 
 /// The file in a directory that a sync of it holds on Windows.
-#[cfg(windows)]
 const SYNC_LOCK: &str = ".mise-skills.lock";
+
+/// Whether a sync keeps a file of this name beside the links it makes.
+fn is_sync_file(name: &std::ffi::OsStr) -> bool {
+    name == SYNC_STATE || name == SYNC_LOCK
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SyncState {
@@ -183,7 +202,7 @@ struct SyncState {
     #[serde(default)]
     links: BTreeMap<String, String>,
     /// The names in `links` made for a [local](Skill::local) skill, whose
-    /// targets are outside [`link_roots`].
+    /// targets may be outside [`link_roots`].
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     local: BTreeSet<String>,
     /// When the last sync that wanted each of `links`, or had a reason to keep it,
@@ -232,11 +251,23 @@ fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
     file::write_atomic(&path, serde_json::to_string_pretty(state)?)
 }
 
+/// What listing the declared skills does about a changed copy of an npm
+/// package's skill that is not in the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copies {
+    /// Make it, to link it.
+    Make,
+    /// Say that it is missing, as listing the skills to show them writes none.
+    Find,
+    /// Take it to be where it will be, to see whether there is a skill to link.
+    Expect,
+}
+
 /// The skills of every tool active in the current directory, and mise's own.
-pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
+pub async fn active_skills(config: &Arc<Config>, copies: Copies) -> Result<DeclaredSkills> {
     // Declared skills come first: where a tool ships one of the same name,
     // the config is what keeps it.
-    let mut skills = declared::skills(config, SkillsScope::Active)?;
+    let mut skills = declared::skills(config, SkillsScope::Active, copies)?;
     let ts = config.get_toolset().await?;
     skills.append(skills_of_toolset(config, ts, |_| true)?);
     skills.append_builtin(builtin::skills());
@@ -248,8 +279,8 @@ pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// directory does not list them a second time. A tool a project file also
 /// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
 /// selects.
-pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Project)?;
+pub async fn project_skills(config: &Arc<Config>, copies: Copies) -> Result<DeclaredSkills> {
+    let mut skills = declared::skills(config, SkillsScope::Project, copies)?;
     let local = ToolsetBuilder::new()
         .with_scope(ConfigScope::LocalOnly)
         .without_runtime_env()
@@ -267,7 +298,7 @@ pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
 /// and mise's own, which no project selects. It is what belongs in the home
 /// directory's skills.
 pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let mut skills = declared::skills(config, SkillsScope::Global)?;
+    let mut skills = declared::skills(config, SkillsScope::Global, Copies::Make)?;
     let ts = ToolsetBuilder::new()
         .with_scope(ConfigScope::GlobalOnly)
         .without_runtime_env()
@@ -286,7 +317,16 @@ pub struct SkillsTarget {
     /// The `.claude/skills` beside a default `.agents/skills`: where mise
     /// makes its link, and whether it may make one now.
     alias: Option<PathBuf>,
-    create_alias: bool,
+    create_alias: AliasCreation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasCreation {
+    Never,
+    // Existing global skills can be shared before routing individual skills.
+    BeforeSync,
+    // Neither directory exists. Wait until sync has created one.
+    AfterSync,
 }
 
 impl SkillsTarget {
@@ -295,7 +335,7 @@ impl SkillsTarget {
         Self {
             dir,
             alias: None,
-            create_alias: false,
+            create_alias: AliasCreation::Never,
         }
     }
 
@@ -310,7 +350,7 @@ impl SkillsTarget {
     /// on disk says the two are one.
     fn writes(&self, dir: &Path) -> bool {
         same_dir(&self.dir, dir)
-            || self.create_alias
+            || self.create_alias == AliasCreation::AfterSync
                 && self.alias.as_deref().is_some_and(|alias| {
                     alias.symlink_metadata().is_err()
                         && !alias.parent().is_some_and(file::is_symlink_or_junction)
@@ -323,10 +363,27 @@ impl SkillsTarget {
         self.writes(&other.dir) || other.writes(&self.dir)
     }
 
-    /// Make `.claude/skills` a symlink to the directory, for a target mise
-    /// chose because neither default existed. A path that is already there,
+    /// Only route skills through an existing home directory's alias once it
+    /// is actually in place. A failed attempt can be retried on the next sync.
+    pub fn prepare_alias(&self) {
+        if self.create_alias == AliasCreation::BeforeSync
+            && let Err(err) = self.update_alias()
+        {
+            warn_once!("could not link .claude/skills: {err}");
+        }
+    }
+
+    /// Make `.claude/skills` a symlink to the directory, for default global
+    /// sync or a project where neither path existed. An existing path,
     /// even a dangling link, is somebody's and is left alone.
     pub fn link_alias(&self) -> Result<()> {
+        if self.create_alias == AliasCreation::BeforeSync {
+            return Ok(());
+        }
+        self.update_alias()
+    }
+
+    fn update_alias(&self) -> Result<()> {
         let Some(alias) = &self.alias else {
             return Ok(());
         };
@@ -336,7 +393,7 @@ impl SkillsTarget {
         // A `.claude` that is itself a link may be shared with other
         // projects: nothing here is ours to make, change or un-hide in it.
         if file::is_symlink_or_junction(parent) {
-            if self.create_alias && self.dir.is_dir() {
+            if self.create_alias != AliasCreation::Never && self.dir.is_dir() {
                 warn!(
                     "{} is a link, so mise did not make {}; link it to {} to have Claude Code read these skills",
                     file::display_path(parent),
@@ -347,14 +404,18 @@ impl SkillsTarget {
             return Ok(());
         }
         if alias.symlink_metadata().is_ok() {
-            // Somebody replaced the link with a real directory of their own
-            // (or it never was ours): stop hiding it from git.
-            if !file::is_symlink_or_junction(alias) {
-                exclude::exclude_links(parent, [], SYNC_STATE)?;
-            }
+            return exclude::reconcile_alias(parent, alias);
+        }
+        if self.create_alias == AliasCreation::Never {
             return Ok(());
         }
-        if !self.create_alias || !self.dir.is_dir() {
+        if !self.dir.is_dir() {
+            if self.create_alias == AliasCreation::BeforeSync {
+                eyre::bail!(
+                    "{} disappeared during sync; retry global sync",
+                    file::display_path(&self.dir)
+                );
+            }
             return Ok(());
         }
         file::create_dir_all(parent)?;
@@ -365,8 +426,12 @@ impl SkillsTarget {
         } else {
             PathBuf::from("../.agents/skills")
         };
-        file::make_symlink(&target, alias)?;
-        exclude::exclude_links(parent, ["skills"], SYNC_STATE)
+        exclude::create_alias(
+            parent,
+            alias,
+            &target,
+            self.create_alias == AliasCreation::AfterSync,
+        )
     }
 }
 
@@ -377,7 +442,12 @@ impl SkillsTarget {
 /// and `.claude/skills` is linked to it.
 pub fn project_targets(root: &Path) -> Vec<SkillsTarget> {
     let skills = &Settings::get().skills;
-    targets_in(root, skills.dirs.as_deref(), skills.dir.as_deref())
+    targets_in(
+        root,
+        skills.dirs.as_deref(),
+        skills.dir.as_deref(),
+        SkillsScope::Project,
+    )
 }
 
 /// [`project_targets`] for the home directory, where `skills.global_dirs`
@@ -385,7 +455,12 @@ pub fn project_targets(root: &Path) -> Vec<SkillsTarget> {
 pub fn global_targets() -> Vec<SkillsTarget> {
     let skills = &Settings::get().skills;
     let dirs = non_empty(skills.global_dirs.as_deref()).or(skills.dirs.as_deref());
-    targets_in(&crate::dirs::HOME, dirs, skills.dir.as_deref())
+    targets_in(
+        &crate::dirs::HOME,
+        dirs,
+        skills.dir.as_deref(),
+        SkillsScope::Global,
+    )
 }
 
 /// An empty list is no choice of directories.
@@ -393,7 +468,12 @@ fn non_empty(dirs: Option<&[PathBuf]>) -> Option<&[PathBuf]> {
     dirs.filter(|dirs| !dirs.is_empty())
 }
 
-fn targets_in(root: &Path, dirs: Option<&[PathBuf]>, dir: Option<&Path>) -> Vec<SkillsTarget> {
+fn targets_in(
+    root: &Path,
+    dirs: Option<&[PathBuf]>,
+    dir: Option<&Path>,
+    scope: SkillsScope,
+) -> Vec<SkillsTarget> {
     let at = |dir: &Path| SkillsTarget::at(root.join(file::replace_path(dir)));
     if let Some(dirs) = non_empty(dirs) {
         return dirs.iter().map(|dir| at(dir)).collect();
@@ -401,17 +481,21 @@ fn targets_in(root: &Path, dirs: Option<&[PathBuf]>, dir: Option<&Path>) -> Vec<
     if let Some(dir) = dir {
         return vec![at(dir)];
     }
-    vec![default_target(root)]
+    vec![default_target(root, scope)]
 }
 
-fn default_target(root: &Path) -> SkillsTarget {
+fn default_target(root: &Path, scope: SkillsScope) -> SkillsTarget {
     let agents = root.join(".agents/skills");
     let claude = root.join(".claude/skills");
     if agents.is_dir() {
         return SkillsTarget {
             dir: agents,
+            create_alias: if scope == SkillsScope::Global && claude.symlink_metadata().is_err() {
+                AliasCreation::BeforeSync
+            } else {
+                AliasCreation::Never
+            },
             alias: Some(claude),
-            create_alias: false,
         };
     }
     if claude.is_dir() {
@@ -420,7 +504,7 @@ fn default_target(root: &Path) -> SkillsTarget {
     SkillsTarget {
         dir: agents,
         alias: Some(claude),
-        create_alias: true,
+        create_alias: AliasCreation::AfterSync,
     }
 }
 
@@ -499,11 +583,11 @@ pub fn global_syncs(config: &Config) -> Vec<PlannedSync> {
         .collect()
 }
 
-/// The skills `scope` links.
+/// The skills `scope` links, to link them.
 pub async fn scoped_skills(config: &Arc<Config>, scope: SkillsScope) -> Result<DeclaredSkills> {
     match scope {
-        SkillsScope::Active => active_skills(config).await,
-        SkillsScope::Project => project_skills(config).await,
+        SkillsScope::Active => active_skills(config, Copies::Make).await,
+        SkillsScope::Project => project_skills(config, Copies::Make).await,
         SkillsScope::Global => global_skills(config).await,
     }
 }
@@ -777,15 +861,30 @@ struct Plan {
 /// several projects of a monorepo share, such as an absolute `skills.dir`, is
 /// written once with the skills of all of them: a pass for each would prune the
 /// links of the one before. It is pruned only if each of them has
-/// `skills.prune` on, and `may_prune` accepts it: it may also belong to a
+/// `skills.prune` on, and `may_modify` accepts it: it may also belong to a
 /// project whose skills are not among these.
 async fn sync_plans(
     plans: Vec<Plan>,
     only: Option<&[PathBuf]>,
-    may_prune: impl Fn(&SkillsTarget) -> bool,
+    may_modify: impl Fn(&SkillsTarget) -> bool,
 ) {
     // whatever is synced below, a link made earlier shows this mise's skill
     builtin::refresh();
+    // An explicit destination in another project must stay independent.
+    // Prepare the global alias before grouping plans, even when a project
+    // rooted at home will do the actual sync.
+    if let Some(target) = plans
+        .iter()
+        .map(|plan| &plan.sync.target)
+        .find(|target| target.create_alias == AliasCreation::BeforeSync)
+        && let Some(alias) = &target.alias
+        && may_modify(&SkillsTarget::at(alias.clone()))
+        && !plans
+            .iter()
+            .any(|plan| same_dir(&plan.sync.target.dir, alias))
+    {
+        target.prepare_alias();
+    }
     let mut done: Vec<PathBuf> = vec![];
     for plan in &plans {
         let target = &plan.sync.target;
@@ -794,7 +893,7 @@ async fn sync_plans(
         if done.iter().any(|dir| same_dir(dir, &target.dir)) {
             continue;
         }
-        if auto_sync_into(target, &sharing(&plans, plan), may_prune(target), only).await {
+        if auto_sync_into(target, &sharing(&plans, plan), may_modify(target), only).await {
             done.push(target.dir.clone());
         }
     }
@@ -920,7 +1019,10 @@ async fn auto_sync_into(
             // among these, no later one takes its place.
             let mut first = BTreeMap::new();
             found.retain(|skill| {
-                let settled = skill.local && dirs.contains(&skill.path);
+                let settled = skill.local
+                    && dirs
+                        .iter()
+                        .any(|dir| declared::is_same_skill(dir, &skill.path));
                 *first.entry(skill.name.clone()).or_insert(settled) && settled
             });
         }
@@ -928,7 +1030,24 @@ async fn auto_sync_into(
         if found.is_empty() && !prune && !keeps {
             return Ok(SyncReport::default());
         }
-        sync_skills(dir, &found, &unknown, &unread, &link_roots(), prune, start)
+        // Each project can contribute a different pending alias to this
+        // shared directory. Recheck them after acquiring the sync lock.
+        let takes = |skill: &Skill| {
+            skill.dirs.is_empty()
+                || sharing.iter().any(|plan| {
+                    let other = &plan.sync.target;
+                    other.takes(&skill.dirs) && target.meets(other)
+                })
+        };
+        sync_into(
+            (dir, takes),
+            &found,
+            &unknown,
+            &unread,
+            &link_roots(),
+            prune,
+            start,
+        )
     }
     .await;
     match result {
@@ -985,7 +1104,7 @@ async fn planned_skills(plan: &Plan, again: bool) -> Result<DeclaredSkills> {
         // Declared skills depend on no tool, and neither does mise's own, so
         // they are linked even when the tools' cannot be listed.
         Err(err) => {
-            let mut known = declared::skills(config, *scope)?;
+            let mut known = declared::skills(config, *scope, Copies::Make)?;
             if *scope != SkillsScope::Project {
                 known.append_builtin(builtin::skills());
             }
@@ -1016,8 +1135,8 @@ async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
         return;
     }
     let skills = match scope {
-        SkillsScope::Active => active_skills(config).await,
-        _ => project_skills(config).await,
+        SkillsScope::Active => active_skills(config, Copies::Expect).await,
+        _ => project_skills(config, Copies::Expect).await,
     };
     let Ok(skills) = skills else {
         return;
@@ -1279,7 +1398,28 @@ fn lock_dir(dir: &Path) -> std::io::Result<std::fs::File> {
 /// knew more, so a link it wanted is neither replaced nor removed, and with
 /// pruning on, one it did not want is not made.
 pub fn sync_skills(
-    dir: &Path,
+    target: &SkillsTarget,
+    skills: &[Skill],
+    unknown: &[UnknownSkills],
+    unread: &[PathBuf],
+    roots: &[PathBuf],
+    prune: bool,
+    start: u64,
+) -> Result<SyncReport> {
+    let takes = |skill: &Skill| target.alias.is_none() || target.takes(&skill.dirs);
+    sync_into(
+        (&target.dir, takes),
+        skills,
+        unknown,
+        unread,
+        roots,
+        prune,
+        start,
+    )
+}
+
+fn sync_into(
+    (dir, takes): (&Path, impl Fn(&Skill) -> bool),
     skills: &[Skill],
     unknown: &[UnknownSkills],
     unread: &[PathBuf],
@@ -1369,6 +1509,15 @@ pub fn sync_skills(
         current.pruned_at = Some(start);
     }
     for (name, skill) in &wanted {
+        // The Claude link may have changed while we waited for the sync
+        // lock. Keep the name wanted so pruning cannot delete it either.
+        if !takes(skill) {
+            report.skipped.push((
+                name.to_string(),
+                "skill destination changed during sync; retry sync".into(),
+            ));
+            continue;
+        }
         let link = dir.join(name);
         // A `path:` source that already is what is at its name here, such as
         // one kept in `.agents/skills` and linked into other directories, has
@@ -1546,6 +1695,47 @@ fn obstacle_after(path: &Path, links: u8) -> Option<Obstacle> {
     None
 }
 
+/// The links in `dir` that an earlier sync made for skills of `unusable`, which
+/// cannot be linked now. A sync leaves them, so agents go on using the skills as
+/// they were, until one prunes: those a prune would keep, as they are of `found`,
+/// `unknown` or `unread`, are not among these.
+pub fn left_links(
+    dir: &Path,
+    unusable: &[UnknownSkills],
+    found: &[Skill],
+    unknown: &[UnknownSkills],
+    unread: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Ok(state) = read_sync_state(dir) else {
+        return vec![];
+    };
+    let is_unusable = |name: &str, target: &str| {
+        unusable.iter().any(|at| match &at.name {
+            // whatever the entry named before
+            Some(own) => own == name,
+            None => at.may_hold(name, target),
+        })
+    };
+    state
+        .links
+        .iter()
+        .filter(|(name, target)| {
+            is_unusable(name, target)
+                && !found.iter().any(|skill| skill.name == **name)
+                && !unknown.iter().any(|at| at.may_hold(name, target))
+        })
+        .map(|(name, target)| (dir.join(name), target))
+        .filter(|(link, target)| {
+            // one that leads nowhere is of no use to an agent
+            link.exists()
+                && file::is_symlink_or_junction(link)
+                && points_at(link, target)
+                && (unread.is_empty() || !leads_into(link, unread))
+        })
+        .map(|(link, _)| link)
+        .collect()
+}
+
 /// Whether the state beside `link` records it as one mise made. A state that
 /// cannot be read records nothing here; syncing that directory reports it.
 fn is_recorded(link: &Path) -> bool {
@@ -1580,7 +1770,92 @@ mod tests {
         roots: &[PathBuf],
         prune: bool,
     ) -> Result<SyncReport> {
-        super::sync_skills(dir, skills, unknown, &[], roots, prune, sync_start())
+        super::sync_skills(
+            &SkillsTarget::at(dir.to_owned()),
+            skills,
+            unknown,
+            &[],
+            roots,
+            prune,
+            sync_start(),
+        )
+    }
+
+    #[test]
+    fn a_claude_only_skill_requires_the_alias_at_write_time() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join(".agents/skills");
+        let claude = home.path().join(".claude/skills");
+        std::fs::create_dir_all(&agents).unwrap();
+        let target = default_target(home.path(), SkillsScope::Global);
+        target.prepare_alias();
+        let skill = Skill {
+            name: "review".into(),
+            tool: "path:review".into(),
+            version: "local".into(),
+            path: home.path().join("review"),
+            local: true,
+            dirs: vec![claude.clone()],
+            excluded: vec![],
+        };
+        let selected = skills_for(&target, vec![skill]);
+        assert_eq!(selected.len(), 1);
+        file::remove_symlink_or_junction(&claude).unwrap();
+        std::fs::create_dir(&claude).unwrap();
+        let report =
+            super::sync_skills(&target, &selected, &[], &[], &[], true, sync_start()).unwrap();
+        assert_eq!(report.skipped.len(), 1);
+        assert!(agents.join("review").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn a_left_link_is_one_that_a_prune_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join("node_modules/kit/skills");
+        let target = dir.path().join("target");
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            tool: "node_modules:kit".into(),
+            version: "1".into(),
+            path: skills.join(name),
+            local: true,
+            dirs: vec![],
+            excluded: vec![],
+        };
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(skills.join(name)).unwrap();
+        }
+        sync_skills(&target, &[skill("a"), skill("b")], &[], false).unwrap();
+        let entry = |path: PathBuf, name: Option<&str>| UnknownSkills {
+            path,
+            copied: false,
+            name: name.map(String::from),
+            dirs: vec![],
+            outranked: Default::default(),
+        };
+        let one = [entry(skills.join("a"), Some("a"))];
+        let group = [entry(skills.clone(), None)];
+        let both = [target.join("a"), target.join("b")];
+
+        assert_eq!(left_links(&target, &one, &[], &[], &[]), both[..1]);
+        // each skill of a group has a link of its own name
+        assert_eq!(left_links(&target, &group, &[], &[], &[]), both);
+        // another entry or a tool has the name now
+        assert_eq!(
+            left_links(&target, &group, &[skill("a")], &[], &[]),
+            both[1..]
+        );
+        // a prune keeps what may still be there
+        let none: [PathBuf; 0] = [];
+        assert_eq!(left_links(&target, &group, &[], &group, &[]), none);
+        let unread = [dir.path().join("node_modules")];
+        assert_eq!(left_links(&target, &group, &[], &[], &unread), none);
+        assert_eq!(left_links(&target, &[], &[], &[], &[]), none);
+
+        // a link that somebody changed is not mise's
+        file::remove_all(target.join("a")).unwrap();
+        file::make_symlink(&skills.join("b"), &target.join("a")).unwrap();
+        assert_eq!(left_links(&target, &one, &[], &[], &[]), none);
     }
 
     /// The names mise has a link of in `dir`.
@@ -1615,6 +1890,7 @@ mod tests {
         let tools = [skill("web", &shipped, false)];
         let held = |outranked: &[&str]| UnknownSkills {
             path: unknown.clone(),
+            copied: false,
             name: None,
             dirs: vec![],
             outranked: outranked.iter().map(|name| name.to_string()).collect(),
@@ -1671,8 +1947,16 @@ mod tests {
         let declared = skill("b", dir.path().join("own/b"), true);
         let skills = [other.clone(), declared];
         let unread = [installs.join("broken")];
-        let report =
-            super::sync_skills(&target, &skills, &[], &unread, &roots, true, sync_start()).unwrap();
+        let report = super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &skills,
+            &[],
+            &unread,
+            &roots,
+            true,
+            sync_start(),
+        )
+        .unwrap();
         assert_eq!(report.linked, ["b"]);
         assert_eq!(report.pruned, ["gone"]);
         assert_eq!(report.skipped.len(), 1);
@@ -1690,6 +1974,7 @@ mod tests {
     fn only_what_an_unavailable_entry_would_link_may_be_there() {
         let at = |name: Option<&str>| UnknownSkills {
             path: PathBuf::from("/p/node_modules/kit"),
+            copied: false,
             name: name.map(str::to_string),
             dirs: vec![],
             outranked: BTreeSet::new(),
@@ -1702,6 +1987,17 @@ mod tests {
         assert!(one.may_hold("web", "/p/node_modules/kit"));
         assert!(!one.may_hold("other", "/p/node_modules/kit"));
         assert!(!one.may_hold("web", "/p/node_modules/kit/web"));
+        // a copy is in a directory of its own there
+        let copied = |at: UnknownSkills| UnknownSkills { copied: true, ..at };
+        let several = copied(several);
+        assert!(several.may_hold("web", "/p/node_modules/kit/web/1f/web"));
+        assert!(!several.may_hold("web", "/p/node_modules/kit/web"));
+        assert!(!several.may_hold("web", "/p/node_modules/kit/1f/web"));
+        assert!(!several.may_hold("other", "/p/node_modules/kit/web/1f/web"));
+        let one = copied(one);
+        assert!(one.may_hold("web", "/p/node_modules/kit/1f/web"));
+        assert!(!one.may_hold("web", "/p/node_modules/kit"));
+        assert!(!one.may_hold("web", "/p/node_modules/kit/1f/other"));
     }
 
     #[test]
@@ -1727,12 +2023,14 @@ mod tests {
             }],
             unread: vec![],
             unknown: vec![],
+            unusable: vec![],
         };
         skills.append(DeclaredSkills {
             found: vec![skill("web"), skill("other")],
             missing: vec![],
             unread: vec![],
             unknown: vec![],
+            unusable: vec![],
         });
         assert_eq!(skills.found, vec![skill("other")]);
     }
@@ -1757,7 +2055,16 @@ mod tests {
             }
         };
         let sync = |skills: &[Skill], start: u64| {
-            super::sync_skills(&target, skills, &[], &[], roots, true, start).unwrap()
+            super::sync_skills(
+                &SkillsTarget::at(target.clone()),
+                skills,
+                &[],
+                &[],
+                roots,
+                true,
+                start,
+            )
+            .unwrap()
         };
         let older = [skill("a", "1"), skill("old", "1"), skill("both", "1")];
         let newer = [skill("a", "2"), skill("new", "2"), skill("both", "1")];
@@ -1865,20 +2172,48 @@ mod tests {
             skill("gone", "2"),
         ];
         let now = sync_start();
-        super::sync_skills(&target, &linked, &[], &[], roots, true, now - 30).unwrap();
+        super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &linked,
+            &[],
+            &[],
+            roots,
+            true,
+            now - 30,
+        )
+        .unwrap();
         // It cannot tell what install 1 ships, nor what is at `gone`.
         let unknown = [UnknownSkills {
             path: linked[2].path.clone(),
+            copied: false,
             name: Some("gone".into()),
             dirs: vec![],
             outranked: Default::default(),
         }];
         let wanted = [skill("unread", "3")];
         let unread = [installs.join("1")];
-        super::sync_skills(&target, &wanted, &unknown, &unread, roots, true, now - 10).unwrap();
+        super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &wanted,
+            &unknown,
+            &unread,
+            roots,
+            true,
+            now - 10,
+        )
+        .unwrap();
         // One that started before it neither replaces nor prunes what it kept.
         let older = [skill("unread", "0")];
-        let report = super::sync_skills(&target, &older, &[], &[], roots, true, now - 20).unwrap();
+        let report = super::sync_skills(
+            &SkillsTarget::at(target.clone()),
+            &older,
+            &[],
+            &[],
+            roots,
+            true,
+            now - 20,
+        )
+        .unwrap();
         assert_eq!((report.linked, report.pruned), (vec![], vec![]));
         for skill in &linked {
             assert!(file::is_symlink_to(&target.join(&skill.name), &skill.path));

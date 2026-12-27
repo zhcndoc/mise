@@ -3,11 +3,11 @@ description: 使用 packslip 发行版提供的 man 手册、Shell 补全和代�
 socialDescription: packslip 发行版中与工具版本匹配的 man 手册、补全和代理技能。
 ---
 
-# man 手册、Shell 补全和技能
+# man 手册、Shell 补全和技能 {#man-pages-completions-and-skills}
 
 通过 [packslip 后端](/dev-tools/backends/packslip.html)安装的工具可以提供 man 手册、Shell 补全和代理技能，并随各项目当前启用的工具版本切换。发布者在发行清单中声明这些资源。你也可以为来自其他后端的工具[声明补全](#declared-completions)，并按照[代理技能](/dev-tools/skills.html)页面的说明，管理来自工具、Git 仓库、npm 包或本地目录的代理技能。
 
-## Man 手册
+## Man 手册 {#man-pages}
 
 已安装工具的清单声明静态 `man` 资源时，该工具版本处于启用状态期间，mise 会将其 man 手册加入
 `MANPATH`。这既适用于已激活的 Shell，也适用于 `mise exec`、`mise run` 和 `mise env` 创建的环境。
@@ -19,14 +19,13 @@ Man 手册可以来自发行压缩包、单独签名的发行制品，或发行�
 放到 `man1` 目录中，也支持 `tool.5.gz` 这类压缩手册。mise 不会安装需要通过生成器命令（`exec`）
 生成的手册，也不会安装仅以 `cli-spec` 形式存在的手册。
 
-<a id="completions"></a>
+## Completions
 
-## 补全
+Completions work in zsh, bash, fish, and PowerShell, and they follow the tool
+version active in each project, so you never reinstall them after switching
+versions.
 
-Shell 补全支持 zsh、bash、fish 和 PowerShell，并会跟随各项目当前启用的工具版本，因此切换版本后
-无需重新安装补全。
-
-### 使用补全
+### Use completions
 
 在[激活 mise](/shell-setup.html)后，只要工具在项目中处于启用状态，就可以使用该工具的补全：
 
@@ -41,9 +40,7 @@ mise exec -- hk --version
 
 在 zsh 中，注册补全需要 `compdef`。如果尚未定义，激活时会自行运行 `compinit -i`。如果插件管理器会延迟运行 `compinit`（例如 zinit），可以将 [`packslip.compinit`](/configuration/settings.html#packslip.compinit) 设为 `false`，mise 会等到 `compdef` 可用时再注册。
 
-<a id="manual-setup-without-shell-activation"></a>
-
-### 手动设置，无需激活 Shell
+### Manual setup without shell activation
 
 即使没有激活 Shell，mise 也可以为清单中声明了补全的工具安装补全文件。请将 `TOOL` 替换为可执行
 文件名称：
@@ -71,7 +68,7 @@ mise completion zsh --tool TOOL
 
 <span id="static-files-usage-specs-and-generated-scripts"></span>
 
-### 生成式补全
+### 生成式补全 {#generated-completions}
 
 发布者可以提供补全文件、静态 usage CLI 规范，或用于生成其中任一种资源的命令。mise 会优先使用
 补全文件，其次是静态规范，最后才是生成命令。根据 usage 规范生成的补全使用 mise 内置引擎，因此
@@ -84,7 +81,7 @@ mise completion zsh --tool TOOL
 
 ### 为其他后端的工具提供补全 {#declared-completions}
 
-通过 `aqua:` 或 `github:` 等其他后端安装的工具没有声明补全的清单。可改用 `[completions]`，为每条命令声明用于输出补全脚本的命令行。这是实验性功能，请先开启 [`experimental`](/configuration/settings.html#experimental)。
+通过其他后端（如 `aqua:` 或 `github:`）安装的工具，没有可声明补全的清单。在 `[completions]` 中为每个命令指定脚本文件，或指定打印脚本的命令行。此功能属于实验性功能，请先启用 [`experimental`](/configuration/settings.html#experimental)。
 
 ```toml
 [settings]
@@ -110,6 +107,27 @@ experimental = true
 [completions]
 scw = { run = "scw autocomplete script shell={shell}", shells = ["bash", "zsh", "fish"] }
 ```
+
+将 `file` 或 `files` 提交到共享的 mise.toml 之前，请升级读取该文件的所有客户端。只支持 `run` 的旧版本即使关闭实验性补全，也会拒绝整个配置。如果客户端版本混用，请将这些条目保留在你自己的全局配置中，或使用注册表的默认配置。回退到旧客户端之前，请从它读取的所有配置中移除文件声明，或改为支持的命令。
+
+对于在压缩包中提供补全脚本的工具，请使用 `file`。mise 会将路径中的 `{shell}` 替换为 Shell 的名称。
+
+```toml
+[completions]
+hyperfine = { file = "autocomplete/hyperfine.{shell}", shells = ["bash", "fish"] }
+```
+
+如果脚本名称因 Shell 而异，请使用 `files`。只有列出的 Shell 会使用该条目。
+
+```toml
+[completions.hyperfine.files]
+bash = "autocomplete/hyperfine.bash"
+fish = "autocomplete/hyperfine.fish"
+powershell = "autocomplete/_hyperfine.ps1"
+zsh = "autocomplete/_hyperfine"
+```
+
+路径相对于解析符号链接后实际启用的可执行文件所在目录。可执行文件和脚本解析后，都必须位于工具的安装目录内。按 Tab 时，mise 会读取该版本的脚本，无需运行工具。如果文件不存在，Shell 会保留原来的补全。Shell 会执行脚本，请使用受信任的文件。
 
 有些工具通过设置环境变量来输出补全脚本，无须传入参数。例如，基于 Python Click 构建的 CLI 会在运行 `_TOOL_COMPLETE={shell}_source tool` 时输出脚本。请在 `env` 中设置此类变量。mise 只为输出脚本的命令设置这些变量。与 `run` 一样，变量值中的 `{shell}` 代表所用的 Shell：
 

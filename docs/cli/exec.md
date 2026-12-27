@@ -11,9 +11,10 @@ description: "使用 mise 的工具和环境运行命令"
 
 Run a command with mise's tools and environment
 
-Loads the tools and [env] from your config into one child process without
-changing the current shell. Use it in scripts and CI, or to run a tool that is
-not in the config.
+Run `mise exec -- node --version` in a project that declares Node to
+print its selected version. The command gets the project's tools and
+`[env]` values even if you haven't activated mise. Your shell keeps
+its current environment.
 
 TOOL@VERSION arguments add tools or override the configured version of that
 tool only: with `node = "24"` in mise.toml, `mise exec python@3.13 -- python -V`
@@ -55,7 +56,7 @@ such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
   Repeat to allow multiple ports. Conflicts with --deny-net and --deny-all.
 - **`--allow-read <PATH>`** — Allow reads from PATH (implies --deny-read for everything else)
 - **`--allow-write <PATH>`** — Allow writes to PATH (implies --deny-write for everything else)
-- **`--allow-unix <PATH>`** — 允许连接 PATH 指定的 Unix socket；PATH 为目录时，允许连接其下所有 socket（其他 socket 会由隐含的 `--deny-unix` 禁止）
+- **`--allow-unix <PATH>`** — Allow connections to the Unix socket at PATH, or to every socket under it if PATH is a directory (implies --deny-unix for every other socket)
 
   沙箱内创建的抽象 socket 仍可访问。仅支持 Linux 7.1 或更高版本。
 - **`--deny-all`** — Block reads, writes, network, and env vars
@@ -79,8 +80,11 @@ such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
   stdenv setup runs once in a sandbox, and what it exports becomes the
   top layer of the environment: its variables win over every tool,
   [env] and task variable, and its PATH entries come first. The shell
-  hook does not run unless `mise x` is given --hook.
+  hook does not run unless `mise x` is given --hook. To use a shell in
+  a whole project, set `[flake] shell = "default"` in its mise.toml.
 - **`--no-flake`** — Run without a flake development shell
+
+  Also without the one that `[flake]` in mise.toml or MISE_FLAKE selects.
 - **`--hook`** — [experimental] Run the flake shell's hook on the host before the command
 
   Only `mise x` runs the hook. For tasks, use
@@ -93,7 +97,7 @@ such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
   mise asks you to approve its exact text first.
 - **`-h --help`** — Print help
 
-## 示例
+## 示例 {#examples}
 
 Run app.js with node 24
 
@@ -127,8 +131,9 @@ mise x --secrets GH_TOKEN -- gh release list
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#tools).
 - [运行工具](/dev-tools/)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

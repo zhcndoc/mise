@@ -4,13 +4,13 @@ socialDescription: "快速了解 mise 命令、版本请求、Shell 激活和配
 outline: [2, 3]
 ---
 
-# 常见问题
+# 常见问题 {#faq}
 
-如果命令运行失败，请参阅[故障排查](/troubleshooting.html)，或在[错误信息](/errors.html)中查找对应提示。
+在这里对照命令和设置。遇到问题时，可以[按症状排查](/diagnose.html)或[查找具体消息](/errors.html)。
 
-## 日常命令
+## 日常命令 {#daily-commands}
 
-### `mise install` 和 `mise use` 有什么区别？
+### `mise install` 和 `mise use` 有什么区别？ {#what-is-the-difference-between-mise-install-and-mise-use}
 
 `mise install` 负责安装工具。`mise use` 除了安装工具，还会将版本请求写入配置文件：
 
@@ -22,9 +22,13 @@ mise install node@24  # install Node 24 without changing config
 
 这两个命令都不会更改运行它们的 shell 环境。启用 shell 激活后，下次显示提示符时会应用变更；否则，请通过 `mise exec` 或 `mise run` 运行工具。未指定版本时，`mise install node` 会安装项目请求的版本；如果项目没有请求版本，则安装 `latest`。不带参数运行 `mise install` 会跳过标记为 `lazy = true` 的工具；添加 `--include-lazy` 也可安装这些工具。
 
-### `mise use` 会写入哪里？
+### `mise use` 会写入哪里？ {#where-does-mise-use-write-to}
 
-`mise use` 会写入适用于当前目录的最近配置文件。该文件可能位于父目录中，也可能是 `.tool-versions`。如果目录中同时有 `mise.toml` 和 `mise.local.toml`，mise 会写入 `mise.toml`。详见[mise 会写入哪个文件](/configuration.html#target-file-for-write-operations)。
+`mise use` writes to the nearest config file that applies to the current
+directory. That can be a `mise.toml` in a parent directory, or a
+`.tool-versions` file. When a directory has both `mise.toml` and
+`mise.local.toml`, mise writes to `mise.toml`. See
+[Which file mise writes to](/configuration.html#target-file-for-write-operations).
 
 若要自行指定文件：
 
@@ -38,23 +42,15 @@ mise use --env local node@24       # mise.local.toml, for personal versions
 
 ### `node@20` 会使用最新的 Node 20 发行版吗？ {#does-node20-mean-the-newest-available-version-of-node}
 
-不会自动更新。项目请求 `node = "20"` 时，mise 会使用你已安装的最新 Node 20 版本。只有在未安装任何 20.x 版本，或运行 `mise install node@20`、`mise upgrade node` 时，mise 才会从可用发行版中选择：
-
-```sh
-mise latest --installed node@20  # the installed 20.x that mise uses
-mise latest node@20              # the newest 20.x available
-mise upgrade node                # install that release and use it
-```
-
-如果项目有[锁文件](/dev-tools/mise-lock.html)，mise 会使用其中记录的版本。详见[请求的解析方式](/dev-tools/versions.html#how-requests-resolve)。
+即使发布了新版本，已安装的 Node 20 仍能满足 `node = "20"`。匹配的锁文件条目优先。比较 `mise ls --current node` 与 `mise latest node@20`，分别查看选中的版本和符合条件的最新版本。[升级](/dev-tools/#upgrade-tools)前，请阅读[如何解析版本请求](/dev-tools/versions.html#how-requests-resolve)。
 
 ### `latest` 表示最新发行版吗？ {#does-latest-mean-the-newest-remote-version}
 
-在配置文件中并非如此。`node = "latest"` 会使用你已安装的最新版本，因此上游发布新版本后，只有运行 `mise upgrade node` 才会更新环境。在命令行中，`mise install node@latest`、`mise exec node@latest -- node -v` 和 `mise latest node` 会向后端查询最新发行版。
+在配置中，`node = "latest"` 可以复用已锁定或已安装的版本。运行 `mise upgrade node` 可更新版本。在命令行中，`mise install node@latest`、`mise exec node@latest -- node -v` 和 `mise latest node` 都会向后端查询最新发行版。
 
 `latest` 的含义由各后端决定。它不一定对应版本号最大的发行版，而且多数后端不会包含预发行版。详见[版本请求和版本文件](/dev-tools/versions.html)及[升级工具](/dev-tools/#upgrade-tools)。
 
-### `mise exec` 如何工作？
+### `mise exec` 如何工作？ {#how-does-mise-exec-work}
 
 [`mise exec`](/cli/exec.html) 会读取当前目录的配置、安装缺少的工具，并使用项目工具和环境变量运行 `--` 后的命令：
 
@@ -65,15 +61,15 @@ mise exec node@24 -- node --version  # Node 24 for this one command
 
 该命令及其子进程会获得此环境；你的 shell 本身不会改变。
 
-## Shell 和编辑器
+## Shell 和编辑器 {#shells-and-editors}
 
-### `mise activate` 会做什么？
+### `mise activate` 会做什么？ {#what-does-mise-activate-do}
 
 `mise activate` 会为你的 shell 输出一段脚本。启动文件运行该脚本后，mise 会为当前目录设置 `PATH` 和 `[env]` 变量，并添加一个在每次显示提示符前运行的 hook；在大多数 shell 中，执行每次 `cd` 后也会运行。该 hook 会更新当前目录的环境，并移除上一个项目的变量。激活过程还会定义 `mise` shell 函数，让 `mise shell` 和 `mise deactivate` 能修改当前会话。
 
 请参照[配置 Shell](/shell-setup.html)完成设置。脚本和 CI 作业不会显示提示符，因此请在其中使用 `mise exec` 或 `mise run`。
 
-### `mise activate`、shims、`mise exec` 和 `mise env` 有什么关系？
+### `mise activate`、shims、`mise exec` 和 `mise env` 有什么关系？ {#how-do-mise-activate-shims-mise-exec-and-mise-env-relate}
 
 它们会在不同场景中提供 mise 工具：`mise activate` 更新交互式 shell；shims 为通过 `PATH` 查找工具的编辑器和其他程序提供入口；`mise exec` 和 `mise run` 为单条命令或任务准备环境；`mise env` 则输出供其他程序载入的变量。对比请参阅[选择 mise 工具的使用方式](/dev-tools/shims.html#overview)。
 
@@ -96,7 +92,7 @@ CLICOLOR_FORCE=1 mise ls | less -R
 
 `NO_COLOR=1` 和 `MISE_COLOR=0` 的优先级高于 `CLICOLOR_FORCE=1`。这些变量只控制 mise 自身的输出；mise 运行的工具有各自的颜色选项。
 
-## 配置和网络
+## 配置和网络 {#configuration-and-networking}
 
 ### 如何不将个人配置放入 Git？ {#i-don-t-want-to-put-a-mise-toml-tool-versions-file-into-my-project-since-git-shows-it-as-an-untracked-file}
 
@@ -104,11 +100,13 @@ CLICOLOR_FORCE=1 mise ls | less -R
 
 同样的方法也可用于将 `mise.toml` 保持为私有文件，或者团队可以将其列入项目的 `.gitignore`。忽略规则只对未跟踪文件生效，不会隐藏已纳入 Git 的文件变更。
 
-<a id="what-is-the-difference-between-nodejs-and-node-or-golang-and-go"></a>
+### What is the difference between "nodejs" and "node" (or "golang" and "go")?
 
-### “nodejs”和“node”（或“golang”和“go”）有什么区别？
-
-它们指的是同一种工具。mise 在命令行、`mise.toml` 和 `.tool-versions` 中都接受 `nodejs` 和 `golang` 作为 `node` 和 `go` 的别名。若 `mise use` 修改了 `mise.toml` 中以 `nodejs` 写入的条目，它会将名称改为 `node` 并保留注释。在 `.tool-versions` 中，mise 会写入 asdf 使用的名称 `nodejs` 和 `golang`。
+They are the same tool. mise accepts `nodejs` and `golang` as aliases for
+`node` and `go` on the command line, in `mise.toml`, and in `.tool-versions`.
+When `mise use` changes a `mise.toml` entry written as `nodejs`, it renames the
+entry to `node` and keeps its comments. In `.tool-versions`, mise writes
+`nodejs` and `golang`, the names asdf reads.
 
 ### 为什么 mise 要求我信任配置文件？ {#my-config-file-is-being-ignored-mise-trust-issues}
 
@@ -142,9 +140,7 @@ mise settings unset idiomatic_version_file_enable_tools     # stop reading them 
 
 `mise registry ripgrep` 会列出该工具可用的后端，`mise tool ripgrep` 会显示 mise 选中的后端。详见 [mise 如何选择后端](/dev-tools/backends/#how-backend-selection-works)。
 
-<a id="how-do-i-use-mise-with-http-proxies"></a>
-
-### 如何通过 HTTP 代理使用 mise？
+### How do I use mise with HTTP proxies?
 
 mise 会读取标准的 `https_proxy`、`http_proxy`、`all_proxy` 和 `no_proxy` 变量，变量名可以使用大写或小写：
 
@@ -157,7 +153,7 @@ Nix flake 在求值或本地构建时下载源文件（例如 `fetchTarball` URL
 
 若要通过内部镜像下载，请使用 [URL 替换](/url-replacements.html)。mise 运行的包管理器和插件（例如 npm、pip、cargo 及 asdf 插件）会读取各自的代理和证书设置。
 
-### mise 如何处理 TLS 证书？{#tls-certificates}
+### mise 如何处理 TLS 证书？ {#tls-certificates}
 
 mise 使用操作系统的信任存储验证 HTTPS 连接，因此会信任安装到其中的证书颁发机构（CA），例如企业内部 CA 或流量检查代理的 CA。官方发行版二进制文件都采用此行为，包括由其构建的 deb 和 rpm 软件包。它们使用 rustls 和平台的证书验证器。使用默认 Cargo 功能从源码构建（例如 `cargo install`）时，会使用平台的 TLS 库（Linux 上为 OpenSSL），但 macOS 仍使用 rustls。见[构建功能](/packaging.html#build-features)。
 
@@ -189,15 +185,11 @@ npm 后端除了系统证书库，也始终信任同一份内置根证书。mise
 
 <a id="how-compatible-is-mise-with-asdf"></a>
 
-<a id="how-compatible-is-mise-with-asdf"></a>
-
 mise 会读取 `.tool-versions` 文件，因此你可以先在一个项目中试用，再更改 shell 设置，团队成员也可以继续使用 asdf。[从 asdf 迁移](/dev-tools/comparison-to-asdf.html)介绍了迁移步骤、命令对照，以及如何与 asdf 用户共用 `.tool-versions`。需要先了解一个区别：`mise set` 用于设置环境变量，`mise use` 用于选择工具版本。
 
-## 范围和相关工具
+## 范围和相关工具 {#scope-and-related-tools}
 
 ### mise 能安装系统软件包或脱离 mise 使用的工具吗？ {#mise-is-for-dev-tools-not-applications-or-system-packages}
-
-<a id="how-do-i-install-tools-other-users-can-run-without-mise"></a>
 
 <a id="how-do-i-install-tools-other-users-can-run-without-mise"></a>
 
@@ -217,7 +209,7 @@ mise 会读取 `.tool-versions` 文件，因此你可以先在一个项目中试
 
 这两种方式都会为每位用户提供固定版本，不会按项目切换。若要改为给每位用户配置由 mise 管理的工具，请将工具留在 `[tools]` 中，并通过 [`mise bootstrap`](/bootstrap.html) 配置每位用户的激活方式和工具。
 
-### mise 安全吗？
+### mise 安全吗？ {#is-mise-secure}
 
 后端支持时，mise 会校验下载内容；运行项目配置中的代码前会先征求许可；此外还提供安全模式和 paranoid 模式以进一步限制行为。每项检查的范围取决于所用后端。详见[安全](/security.html)，并按照[报告安全漏洞](/security.html#reporting-a-vulnerability)中的说明提交漏洞报告。
 
@@ -233,14 +225,14 @@ mise 会读取 `.tool-versions` 文件，因此你可以先在一个项目中试
 
 mise 2026.11.14 及更早版本还会报告每次核心工具或注册表工具的安装。可在这些版本中将 [`use_versions_host_track`](/configuration/settings.html#use_versions_host_track) 设为 `false` 来关闭。
 
-### usage 是什么？
+### usage 是什么？ {#what-is-usage}
 
 [usage](https://usage.jdx.dev/) 是一种用于描述命令参数、标志和补全的规范。mise 内置了它：任务参数、`mise run <task> --help` 以及 mise 和其任务的补全都基于 usage 规范，因此无需另外安装 `usage` CLI。详见[任务参数](/tasks/task-arguments.html)。
 
-### pitchfork 是什么？
+### pitchfork 是什么？ {#what-is-pitchfork}
 
 [pitchfork](https://pitchfork.jdx.dev/) 是开发服务的进程管理器。mise 的实验性 [daemon 功能](/daemons.html)使用它来运行 `mise.toml` 中声明的数据库和开发服务器、检查服务是否就绪并在需要时重启。对于会结束的命令，请使用[任务](/tasks/)；对于持续运行的进程，请使用 daemon。
 
-### mise 的版本控制如何工作？
+### mise 的版本控制如何工作？ {#how-does-mise-versioning-work}
 
 mise 使用 `2026.10.4` 这类日历版本号，数字不代表兼容性。详见[版本号](/releases.html#versioning)。

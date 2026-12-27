@@ -66,7 +66,7 @@ mise use packslip:github.com/jdx/hk@2.5.0
 
 packslip 格式要求使用语义化版本，其中也包括 `2026.9.1` 这样的日期版本。除非启用 [`prerelease`](#prerelease) 工具选项或全局 [`prereleases`](/configuration/settings.html#prereleases) 设置，否则不会包含预发布版本。
 
-[`minimum_release_age`](/configuration/settings.html#minimum_release_age) 同样适用，因此在指定时间窗口内发布的版本暂不会提供。等待期间仍可安装精确指定的版本（例如 `hk@2.5.0`）或已记录在 `mise.lock` 中的版本；只有 `latest` 或 `2` 等请求会被暂缓。参见[最低发行版等待时间](/security.html#minimum-release-age)。
+[`minimum_release_age`](/configuration/settings.html#minimum_release_age) 同样适用，因此在指定时间窗口内发布的版本暂不会提供。等待期间仍可安装精确指定的版本（例如 `hk@2.5.0`）或已记录在 `mise.lock` 中的版本；只有 `latest` 或 `2` 等请求会被暂缓。参见[最低发行版等待时间](/security/release-age.html#minimum-release-age)。
 
 ### 如何选择 `latest` {#latest}
 

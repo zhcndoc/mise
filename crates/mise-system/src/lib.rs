@@ -69,6 +69,7 @@ mod apply_backup;
 pub mod bootstrap_user;
 pub mod command_line_tools;
 pub mod compose;
+mod copied_links;
 mod created_dirs;
 pub mod defaults;
 pub mod deps;
@@ -97,6 +98,7 @@ pub mod login_shell;
 mod macos_acl;
 pub mod macos_firewall;
 pub mod managed_files;
+mod merge_records;
 pub mod on_change;
 mod package_config;
 pub use mise_system_packages as packages;
@@ -142,7 +144,9 @@ pub mod ssh;
 pub mod subordinate_ids;
 pub use mise_ui::sudo;
 pub mod systemd;
+pub mod target_filter;
 pub(crate) mod templating;
+pub mod tool_path;
 pub mod unapply;
 pub mod user_services;
 
@@ -183,11 +187,33 @@ pub use mise_config::bootstrap::PluginVersion;
 
 pub use mise_config::dotfiles::DotfilesTomlConfig;
 
-/// Put `higher`'s values over `base`, merging nested tables key by key. A quoted dotted key such as
-/// `"appearance.blur"` means the same setting as `appearance = { blur = .. }`, so it is nested
-/// first, and a higher file's value wins however either file spells it.
+/// Put `higher`'s settings over `base`, leaving `base` as one table of dotted keys.
+/// `appearance = { blur = .. }` and `"appearance.blur"` are the same setting, so a higher file's
+/// value wins however either file spells it. A key that continues another with a dot, such as
+/// `"com.example.overlay"` beside `"com.example"`, is a separate setting. An empty table is kept
+/// as a value: it declares no key, but replaces a lower value at its path, including in a later
+/// merge.
 pub fn merge_settings_table(base: &mut toml::Table, higher: toml::Table) {
-    merge_nested_tables(base, nest_dotted_keys(higher));
+    let lower = std::mem::take(base);
+    insert_dotted_keys(base, None, lower);
+    insert_dotted_keys(base, None, higher);
+}
+
+fn insert_dotted_keys(out: &mut toml::Table, prefix: Option<&str>, table: toml::Table) {
+    for (key, value) in table {
+        let key = match prefix {
+            Some(prefix) => format!("{prefix}.{key}"),
+            None => key,
+        };
+        match value {
+            toml::Value::Table(table) if !table.is_empty() => {
+                insert_dotted_keys(out, Some(&key), table)
+            }
+            value => {
+                out.insert(key, value);
+            }
+        }
+    }
 }
 
 fn merge_nested_tables(base: &mut toml::Table, higher: toml::Table) {
@@ -201,29 +227,6 @@ fn merge_nested_tables(base: &mut toml::Table, higher: toml::Table) {
             }
         }
     }
-}
-
-/// `table` with each quoted dotted key turned into nested tables, merged with the tables the
-/// same file already spells out.
-fn nest_dotted_keys(table: toml::Table) -> toml::Table {
-    let mut out = toml::Table::new();
-    for (key, value) in table {
-        let value = match value {
-            toml::Value::Table(table) => toml::Value::Table(nest_dotted_keys(table)),
-            value => value,
-        };
-        let mut parts = key.split('.').rev();
-        let last = parts.next().unwrap_or_default().to_string();
-        let mut nested = toml::Table::new();
-        nested.insert(last, value);
-        for part in parts {
-            let mut outer = toml::Table::new();
-            outer.insert(part.to_string(), toml::Value::Table(nested));
-            nested = outer;
-        }
-        merge_nested_tables(&mut out, nested);
-    }
-    out
 }
 
 /// Combining a file's `[bootstrap]` with the one it includes; it applies mise's macOS-defaults
@@ -314,8 +317,9 @@ impl BootstrapMerge for BootstrapTomlConfig {
         for (plugin, shared) in lower.settings {
             let id = plugin_identity(&plugin);
             // a Git table key is one Git level, and a subsection such as "git@github.com:" may
-            // hold dots, so Git keys are not split at their dots
-            let merge_settings_table = if id == "git" {
+            // hold dots, so Git keys are not joined at their dots; the built-in host section has
+            // fixed keys, and a table where it expects a string stays a table to be rejected
+            let merge_settings_table = if id == "git" || id == "host" {
                 merge_nested_tables
             } else {
                 merge_settings_table

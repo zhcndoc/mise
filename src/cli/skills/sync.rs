@@ -6,12 +6,12 @@ use eyre::{Result, bail};
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};
 use crate::file::display_path;
-use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills};
+use crate::skills::{PlannedSync, Skill, SkillsScope, SkillsTarget, UnknownSkills, left_links};
 
 /// Link skills where an agent looks for them
 ///
 /// Writes one symlink per skill into DIR, named after the skill and pointing
-/// at the directory of the tool version that is active here, at the fetched
+/// at the directory of the tool version that is active here, at mise's
 /// copy of a skill `[skills]` declares, or at the directory its `path:` or
 /// `node_modules:` source leads to. DIR defaults to each directory of the
 /// `skills.dirs` setting, or to the `skills.dir` setting, under the project
@@ -146,6 +146,7 @@ impl SkillsSync {
         // some skill was there to link, and `dirs` kept it out of a directory
         let mut left_out = false;
         for sync in syncs {
+            sync.target.prepare_alias();
             let start = crate::skills::sync_start();
             let skills = crate::skills::scoped_skills(&config, sync.scope).await?;
             for missing in &skills.missing {
@@ -157,14 +158,24 @@ impl SkillsSync {
             }
             // `--dir` names the directory outright, so it takes every skill
             let all = skills.found.len();
-            let (found, unknown) = match self.dir {
-                Some(_) => (skills.found, skills.unknown),
+            let (found, unknown, unusable) = match self.dir {
+                Some(_) => (skills.found, skills.unknown, skills.unusable),
                 None => (
                     crate::skills::skills_for(&sync.target, skills.found),
                     crate::skills::unknown_for(&sync.target, skills.unknown),
+                    crate::skills::unknown_for(&sync.target, skills.unusable),
                 ),
             };
             left_out |= found.len() < all;
+            if !prune {
+                let dir = &sync.target.dir;
+                for link in left_links(dir, &unusable, &found, &unknown, &skills.unread) {
+                    warn!(
+                        "agents still use {}, which an earlier sync linked; `mise skills sync --prune` removes it",
+                        display_path(link)
+                    );
+                }
+            }
             collected.push((sync.target, found, unknown, skills.unread, start));
         }
         if !prune && collected.iter().all(|(_, skills, ..)| skills.is_empty()) {
@@ -218,12 +229,18 @@ impl SkillsSync {
 /// their skills are not known now, so that a sync that started before this one
 /// does not remove them.
 fn keep_links(target: &SkillsTarget, unknown: &[UnknownSkills], unread: &[PathBuf], start: u64) {
+    // A prior sync may have published the alias before Git's excludes
+    // were writable. Finish its registration even with no skills to link.
+    if let Err(err) = target.link_alias() {
+        warn!("could not update .claude/skills: {err}");
+    }
     if unknown.is_empty() && unread.is_empty() {
         return;
     }
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    if let Err(err) = crate::skills::sync_skills(dir, &[], unknown, unread, &roots, false, start) {
+    if let Err(err) = crate::skills::sync_skills(target, &[], unknown, unread, &roots, false, start)
+    {
         debug!(
             "could not record the links in {}: {err:#}",
             display_path(dir)
@@ -242,7 +259,7 @@ fn sync_one(
 ) -> Result<()> {
     let dir = &target.dir;
     let roots = crate::skills::link_roots();
-    let report = crate::skills::sync_skills(dir, skills, unknown, unread, &roots, prune, start)?;
+    let report = crate::skills::sync_skills(target, skills, unknown, unread, &roots, prune, start)?;
     if let Err(err) = target.link_alias() {
         warn!("could not update .claude/skills: {err}");
     }

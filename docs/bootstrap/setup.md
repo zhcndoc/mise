@@ -285,6 +285,6 @@ mise dot save --best-effort
 ## 后续步骤
 
 - 如果两台机器修改了相同的行，mise 会暂停共享并保留两个版本。`mise dot status` 和 `mise doctor` 会报告冲突；请按[解决冲突](/dotfiles/sync.html#resolve-a-conflict)选择要保留的版本。
-- 如果要根据变量生成文件（例如每台机器使用不同邮箱的 `~/.gitconfig`），请使用模板；参阅[模板](/dotfiles/managed.html#templates)。
+- 如果要根据变量生成文件（例如每台机器使用不同邮箱的 `~/.gitconfig`），请使用模板；参阅[模板](/dotfiles/content.html#templates)。
 - 如果每台机器需要不同的配置组合，请参阅[机器模块](/bootstrap/modules.html)。
 - 关于其他平台上的监视器和服务管理，请参阅[服务](/bootstrap/services.html)。

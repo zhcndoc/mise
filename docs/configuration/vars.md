@@ -3,9 +3,13 @@ description: "在 mise.toml 的 vars 中定义可复用值，并在 Tera 模板�
 socialDescription: "在 mise.toml 的 vars 中定义可复用值，并在模板中使用，而不导出给命令。"
 ---
 
-# 配置变量
+# 配置变量 {#config-variables}
 
-在 `[vars]` 中定义共用值，并在 [Tera 模板](/templates.html)中通过 <span v-pre>`{{ vars.NAME }}`</span> 引用。mise 需要用于渲染配置的值应放在 vars 中；命令需要作为环境变量读取的值则应放在 [`[env]`](/environments/) 中。mise 不会将 vars 导出到子进程。
+Define shared values in `[vars]` and reference them with
+<span v-pre>`{{ vars.NAME }}`</span> in a [Tera template](/templates.html). Use
+vars for values that mise needs to render config; use
+[`[env]`](/environments/) for values that commands need as environment
+variables. mise does not export vars to child processes.
 
 ```mise-toml
 [vars]
@@ -39,7 +43,7 @@ test_mode = "headless"
 test_mode = "headed"
 ```
 
-## 值指令
+## 值指令 {#value-directives}
 
 Vars 支持与 [`[env]`](/environments/) 相同的值指令，包括默认值、必填值、脱敏、文件、来源和[密钥](/environments/secrets/)：
 
@@ -92,7 +96,9 @@ name share one answer on a machine. A value saved with `mise vars NAME=VALUE`
 works for any var name, with or without a `prompt`, and replaces that var's
 `default` on this machine. `prompt` works only in `[vars]`, not `[env]`.
 
-## 任务局部变量
+## 任务局部变量 {#task-local-vars}
+
+要试用可运行的示例，请[预测任务的输出](/concepts/task-values.html)，观察覆盖输入时的结果。
 
 TOML 任务可以定义自己的 vars。渲染该任务时，任务局部值会覆盖配置变量，但不会改变其他位置的值：
 
@@ -107,7 +113,7 @@ run = "echo {{ vars.test_mode | quote }}"
 
 `mise run test` 会输出 `headed`；除非其他任务定义自己的值，否则仍会读取 `headless`。详见[任务的 `vars`](/tasks/task-configuration.html#task-vars)。
 
-## 变量的解析时机
+## 变量的解析时机 {#when-vars-are-resolved}
 
 mise 加载配置时会解析顶层 `[vars]` 条目，此时任务局部 vars 尚未生效。每个条目都可以引用此前已解析的条目。结果会以字符串保存，因此后续引用不会再次计算模板：
 
@@ -117,9 +123,12 @@ mode = "headless"
 args = "--mode={{ vars.mode }}"
 ```
 
-`args` 会解析为 `--mode=headless`。如果优先级更高的文件（例如 `mise.local.toml`）将 `mode` 设为 `"headed"`，<span v-pre>`{{ vars.mode }}`</span> 会渲染为 `headed`，但 `args` 仍为 `--mode=headless`。若要更改 `args`，请直接覆盖 `args`，或在使用该值的任务中构造字符串。
+`args` resolves to `--mode=headless`. If a higher-precedence file such as
+`mise.local.toml` sets `mode = "headed"`, <span v-pre>`{{ vars.mode }}`</span>
+renders `headed`, but `args` stays `--mode=headless`. To change `args`, override
+`args` itself or build the string in the task that uses it.
 
-### 任务局部变量可以更改的内容
+### 任务局部变量可以更改的内容 {#what-a-task-local-var-can-change}
 
 任务局部覆盖会更改任务模板字段中对此变量的直接引用，包括从任务模板继承的字段。但它不会重新计算使用了原始值的顶层 vars：
 
@@ -149,7 +158,7 @@ run = "echo --mode={{ vars.mode }}"
 
 此配置会输出 `--mode=headed`。如果多个任务共用同一条命令，可将 `run` 放进[任务模板](/tasks/templates.html#parameterizing-a-template-with-vars)，再由每个任务提供自己的 vars。
 
-### 缺少变量时使用默认值
+### 缺少变量时使用默认值 {#missing-vars-and-defaults}
 
 顶层变量不能引用仅存在于任务 `vars` 中的值。若没有备用值，mise 加载配置时就会因引用失败。Tera 的 `default` 过滤器可在渲染表达式的位置提供备用值：
 

@@ -2,7 +2,7 @@
 description: 使用 mise 和 pitchfork 为项目运行数据库、消息代理和开发服务器。
 ---
 
-# Daemon <Badge type="warning" text="实验性" />
+# Daemons <Badge type="warning" text="experimental" />
 
 Daemon 是会在多条命令之间持续运行的进程，例如数据库、消息代理或开发服务器。在 `mise.toml` 中声明 daemon 后，mise 会安装所需工具并提供项目环境；[pitchfork](https://pitchfork.jdx.dev/) 则负责监管进程和检查其就绪状态。
 
@@ -185,6 +185,8 @@ depends = ["postgres"]
 
 ## Start daemons before a task {#tasks-that-require-daemons}
 
+如需完整测试环境示例，请参阅[为 npm 测试启动 PostgreSQL 和 Redis](/mise-cookbook/services.html#databases)。
+
 Add `daemons` to a task to start its services before any task body runs:
 
 ```toml
@@ -236,7 +238,7 @@ run = "cargo test --test api"
 
 此功能需要 mise 2026.12.16 或更高版本。旧版本不接受表形式的条目。
 
-只有运行开始前解析出的任务（即你指定的任务及其 `depends`）会启动对应 daemon。通过 `run = [{ task = "..." }]` 调用的任务不会启动 daemon。关于 monorepo 中的名称解析、`--dry-run` 和安全模式，请参阅 [`daemons` 任务选项](/tasks/task-configuration.html#daemons)；运行 `mise tasks info <task>` 可查看任务关联的 daemon。
+只有运行开始前解析出的任务（即你指定的任务及其 `depends`）会启动对应 daemon。通过 `run = [{ task = "..." }]` 调用的任务不会启动 daemon。关于 monorepo 中的名称解析、`--dry-run` 和安全模式，请参阅 [`daemons` 任务选项](/tasks/dependency-order.html#daemons)；运行 `mise tasks info <task>` 可查看任务关联的 daemon。
 
 ## 将任务作为 daemon 运行 {#daemons-that-run-a-task}
 
@@ -260,7 +262,10 @@ Daemon 会通过 `mise run` 运行任务，因此任务可以使用工具环境�
 
 任务自身的 `daemons` 要求会被跳过，因为处理它会再次启动此 daemon。请通过 daemon 的 `depends` 启动任务所需服务，或单独启动这些服务。
 
-Daemon 任务不会使用 mise [密钥](/tasks/task-configuration.html#secrets)。如果该任务或其依赖任务声明了 `secrets`，或使用了 <code v-pre>{{ secrets.* }}</code>，daemon 启动时会报错。请直接使用 `mise run` 运行此类任务。
+A daemon's task runs without mise [secrets](/tasks/task-configuration.html#secrets).
+If that task, or a task it depends on, lists `secrets` or uses
+<code v-pre>{{ secrets.* }}</code>, the run fails with an error when the daemon
+starts. Run such a task directly with `mise run` instead.
 
 ## 先运行初始化命令 {#setup-before-the-process-starts}
 
@@ -396,7 +401,7 @@ with names or `--group`.
 
 mise 会将组及其完整 daemon ID 写入生成的 pitchfork 配置，因此 `pitchfork start --group full` 也能正常工作。pitchfork 组名在整个配置中全局有效，因此直接运行 pitchfork 时，请为不同项目使用不同的组名。
 
-## Windows {#windows}
+## Windows
 
 在 Windows 上，pitchfork 使用 `cmd /C` 运行 `run` 和 `init` 命令。请按 cmd 语法编写：省略 cmd 不支持的 `exec`，并注意 `quote` 过滤器会按 cmd 而非 POSIX shell 的规则处理引号。没有 `init` 的[任务型 daemon](#daemons-that-run-a-task)无需 shell，因此其 `args` 无需改动；使用 `init` 时，请将初始化步骤写成 cmd 命令。
 

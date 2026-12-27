@@ -51,7 +51,7 @@ See <https://mise.jdx.dev/configuration.html#target-file-for-write-operations>
   Pass a single key without a value; the value is read from stdin until EOF.
 - **`-h --help`** — Print help
 
-## 示例
+## 示例 {#examples}
 
 Set NODE_ENV in mise.toml
 
@@ -98,8 +98,9 @@ mise set --age-encrypt --prompt API_KEY
 
 <!-- generated reference navigation -->
 
-## 相关文档
+## 相关文档 {#related-documentation}
 
+- [Command and mise.toml example](/reference/#env).
 - [环境变量](/environments/)。
 - [所有命令](/cli/)。
 - [全局标志和参数语法](/cli/#global-flags)。

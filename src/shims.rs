@@ -983,6 +983,21 @@ pub fn is_shim_file(path: &Path) -> bool {
         && !is_task_stub_launcher(path)
 }
 
+/// Whether starting `path`, a program other than mise, starts one of mise's shims: it is one, or
+/// leads to one or to mise through links.
+pub fn leads_to_shim(path: &Path) -> bool {
+    if is_shim_file(path) {
+        return true;
+    }
+    let resolved = file::canonicalize_or_self(path);
+    is_shim_file(&resolved)
+        || resolved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_mise_dispatcher_name)
+        || same_file::is_same_file(&resolved, &*env::MISE_BIN).unwrap_or(false)
+}
+
 /// Whether `path` is the native launcher of a `mise generate task-stubs` stub. The launcher is a
 /// copy of `mise-shim.exe`, which tells its two jobs apart by the stub beside it, named as the
 /// launcher is without its extension. This reads the same file, and only for an `.exe`: no other
@@ -1228,10 +1243,10 @@ async fn tracked_command_wrappers(
     config: &Config,
     current_requests: Vec<&crate::toolset::ToolRequest>,
 ) -> Result<TrackedWrappers> {
-    let tracked = config.get_tracked_config_files_and_unread().await?;
+    let tracked = config.get_tracked_config_files_quietly().await?;
     let mut unknown = tracked
         .unread
-        .into_iter()
+        .into_keys()
         .find(|path| !config.config_files.contains_key(path));
     let tracked = tracked.files;
     let mut out = IndexMap::new();
@@ -2251,9 +2266,10 @@ async fn get_desired_shims(
     // backend, so a project's `path:` entry can hide the global config's for the same tool.
     let mut path_versions = toolset.list_current_versions();
     let tracked = config
-        .get_tracked_config_files()
+        .get_tracked_config_files_quietly()
         .await
-        .wrap_err("failed to load tracked configs for path: shims")?;
+        .wrap_err("failed to load tracked configs for path: shims")?
+        .files;
     let config_files = config.config_files.iter().chain(
         tracked
             .iter()

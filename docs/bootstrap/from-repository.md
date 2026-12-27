@@ -3,11 +3,11 @@ description: "从 Git 仓库初始化机器：使用 --from 指定 bootstrap 项
 socialDescription: "使用 --from 或 --adopt 从 Git 仓库初始化机器。"
 ---
 
-# 从仓库初始化
+# 从仓库初始化 {#bootstrap-from-a-repository}
 
 `mise bootstrap` 可以克隆仓库，并使用其中的配置运行。对于独立于全局配置的初始化项目，请使用 `--from`；如需将仓库设为全局 mise 配置，或恢复由仓库跟踪的 dotfiles，请使用 `--adopt`。
 
-## 选择 `--from` 还是 `--adopt`
+## 选择 `--from` 还是 `--adopt` {#choose---from-or---adopt}
 
 这两个选项会让仓库在当前机器上承担不同的用途。
 
@@ -32,7 +32,7 @@ and `--adopt` cannot be combined.
 
 克隆需要 `git`，使用 `git@github.com:you/setup.git` 之类的 SSH URL 时还需要 `ssh`。如果新机器尚未安装这些工具，mise 会先询问是否通过系统包管理器（apt、dnf、pacman、zypper、apk、Homebrew、winget、scoop 或 Chocolatey）安装，再执行克隆。传入 `--yes` 可直接同意。此时仓库尚未克隆，因而无法使用其中的 `[bootstrap.packages]`。使用 `--dry-run` 可查看缺少的工具而不执行安装。
 
-## 初始化项目（`--from`）{#a-bootstrap-project}
+## 初始化项目（`--from`） {#a-bootstrap-project}
 
 初始化项目是一个包含 `mise.toml` 及其引用源文件（例如 dotfiles 和模板）的仓库。mise 会克隆该仓库，并在检出目录中运行 `mise bootstrap`：
 
@@ -59,7 +59,7 @@ mise bootstrap --from 'https://github.com/you/workstation.git?ref=v1'
 
 尚无检出副本时使用 `--dry-run`，只会打印克隆命令后停止，因为检出仓库前没有可预览的配置。
 
-## 全局配置（`--adopt`）{#global-mise-configuration}
+## 全局配置（`--adopt`） {#global-mise-configuration}
 
 当仓库是你的全局 mise 配置，并包含 `config.toml`、`config.work.toml`、`conf.d/` 和 `tasks/` 等文件时，请使用 `--adopt`：
 
@@ -67,7 +67,9 @@ mise bootstrap --from 'https://github.com/you/workstation.git?ref=v1'
 mise bootstrap --adopt you/mise-config
 ```
 
-`OWNER/REPO` 会展开为 `https://github.com/OWNER/REPO.git`。也可以使用 HTTPS、SSH URL 和本地路径。相对路径请写成 `./OWNER/REPO`：如果当前目录中也存在同名的 `OWNER/REPO`，mise 会拒绝不带 `./` 的写法。
+`OWNER/REPO` expands to `https://github.com/OWNER/REPO.git`. HTTPS and SSH URLs
+and local paths work too. Write a relative path as `./OWNER/REPO`: mise refuses
+a bare `OWNER/REPO` that also exists in the current directory.
 
 mise 会将仓库的默认分支克隆到 `$MISE_CONFIG_DIR`（通常为 `~/.config/mise`），并从中运行 bootstrap。文件会保留在该处，因此后续每条 mise 命令都会将其作为全局配置读取。如果设置了 `$MISE_GLOBAL_CONFIG_FILE`，mise 会将仓库克隆到该文件所在目录，并加载该文件。
 
@@ -83,7 +85,7 @@ mise bootstrap --adopt 'you/mise-config?ref=laptop'
 
 [`mise dot origin set`](/cli/dotfiles/origin/set.html) 不会同步这个检出副本。它需要独立仓库，或使用当前仓库的另一个分支；详见[远程源与全局配置](/dotfiles/sync.html#origin-and-global-config)。
 
-## 初始化仓库（`--adopt`）{#shared-dotfile-history}
+## 初始化仓库（`--adopt`） {#shared-dotfile-history}
 
 初始化仓库存放受跟踪 dotfiles 的历史，并与[`mise dot origin set`](/cli/dotfiles/origin/set.html)配合使用。接管后会恢复受跟踪的文件，并从恢复的配置运行 bootstrap：
 
@@ -152,6 +154,8 @@ mise bootstrap --update
 `mise use -g`、`mise dot add` 和其他写入全局配置的命令现在都会通过链接写入该检出目录。请在该目录中提交这些更改。
 
 ## On other machines
+
+[在本地模拟第二台机器](/dotfiles/second-machine.html)，了解初始化如何处理已经编辑过的文件。
 
 To adopt a repository on another machine over SSH, see
 [Remote hosts](/bootstrap/remote.html#private-configuration-repositories).

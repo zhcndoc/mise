@@ -167,7 +167,7 @@ run = "node scripts/build-docs.js"
 
 ### 源文件和输出文件
 
-设置[`sources`](/tasks/task-configuration.html#sources) 和[`outputs`](/tasks/task-configuration.html#outputs)后，只要输出文件仍是最新状态，mise 就会跳过任务。示例请参阅[跳过已是最新状态的任务](/tasks/running-tasks.html#skip-tasks-that-are-up-to-date)，检查方式请参阅[任务缓存](/tasks/caching.html)。单独设置 `sources` 也会告知[`mise watch`](/cli/watch.html)要监视哪些文件。在运行脚本中，模板函数[`task_source_files()`](/templates.html#task-source-files)会返回与 `sources` 匹配的文件。
+设置[`sources`](/tasks/incremental-builds.html#sources) 和[`outputs`](/tasks/incremental-builds.html#outputs)后，只要输出文件仍是最新状态，mise 就会跳过任务。示例请参阅[跳过已是最新状态的任务](/tasks/running-tasks.html#skip-tasks-that-are-up-to-date)，检查方式请参阅[任务缓存](/tasks/caching.html)。单独设置 `sources` 也会告知[`mise watch`](/cli/watch.html)要监视哪些文件。在运行脚本中，模板函数[`task_source_files()`](/templates.html#task-source-files)会返回与 `sources` 匹配的文件。
 
 ### 确认
 
@@ -188,7 +188,7 @@ run = "./scripts/release.sh"
 守护进程要求在 `[settings]` 下设置 `experimental = true`。
 :::
 
-设置 `daemons = "postgres"` 可启动[项目守护进程](/daemons.html#tasks-that-require-daemons)，并在任务运行前等待守护进程就绪。任务完成后，守护进程会继续运行。可用值请参阅[`daemons`](/tasks/task-configuration.html#daemons)。
+设置 `daemons = "postgres"` 可启动[项目守护进程](/daemons.html#tasks-that-require-daemons)，并在任务运行前等待守护进程就绪。任务完成后，守护进程会继续运行。可用值请参阅[`daemons`](/tasks/dependency-order.html#daemons)。
 
 ## 指定 Shell 或解释器 {#shell-shebang}
 

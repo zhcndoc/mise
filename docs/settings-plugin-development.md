@@ -3,7 +3,7 @@ description: "编写实验性的 Lua 插件，读写 mise.toml 中的初始化�
 socialDescription: "Write a Lua plugin that applies bootstrap settings, such as the appearance settings of a Linux desktop."
 ---
 
-# 编写设置插件 <Badge type="warning" text="实验性" /> {#writing-settings-plugins}
+# Writing settings plugins <Badge type="warning" text="experimental" />
 
 ::: warning 实验性功能
 设置插件是实验性功能。用户必须设置 [`experimental = true`](/configuration/settings.html#experimental) 或 `MISE_EXPERIMENTAL=1` 才能运行它们。内置的 `git`、`host` 和 `macos` 配置节不需要 `experimental`。
@@ -81,6 +81,18 @@ mise 会将配置部分展开为点分隔的键。`[bootstrap.settings.desk.appe
 ## SettingsRead {#settingsread}
 
 `ctx.keys` 包含 mise 要查询的键：通常是所有已声明的键；写入后则只包含刚刚写入的键。请在 `values` 中返回你能够识别的 `ctx.keys` 中每个键的当前值。未设置的键不要返回。
+
+`ctx.declared` 保存配置为这些键分别声明的值，因此可以由该值指定要读取的内容。如果某个值包含超过 2^53 的整数，Lua 会将其舍入，mise 会省略这样的值。较早版本的 mise 不设置 `ctx.declared`。
+
+例如，下面这一节允许用户选择键名：
+
+```toml [mise.toml]
+[bootstrap.settings.android-config.off]
+Gmail = "com.google.android.gm"
+"Android Auto" = "com.google.android.projection.gearhead"
+```
+
+`SettingsRead` 得到 `ctx.declared["off.Gmail"] = "com.google.android.gm"`。应用关闭时，它会为 `off.Gmail` 返回同一字符串；应用开启时，返回其他值，例如 `""`，使 mise 调用 `SettingsWrite`。
 
 ```lua [hooks/settings_read.lua]
 local cmd = require("cmd")
